@@ -246,6 +246,7 @@ pub const Profile = struct {
         var big: [8]struct { ns: u64, name: [24]u8 } = @splat(.{ .ns = 0, .name = @splat(0) });
         var prev_row: ?*Row = null;
         const ex_take = exgapTake(p);
+        errdefer if (ex_take) exgapDropPass();
         for (p.recs[0..p.used], 0..) |rec, i| {
             const r = p.row(rec.handle, rec.label) catch return error.Invalid;
             r.calls += 1;
@@ -292,7 +293,7 @@ pub const Profile = struct {
                         @memcpy(big[slot].name[0..@min(name.len, 23)], name[0..@min(name.len, 23)]);
                     }
                 }
-                if (ex_take) exgapNote(std.mem.sliceTo(&r.name, 0), ns, gap_here);
+                if (ex_take and exgapIn(i)) exgapNote(std.mem.sliceTo(&r.name, 0), ns, if (i == ex_key.first) 0 else gap_here);
                 last_end = ts.global_end;
                 prev_row = r;
                 prev_end = ts.global_end;
@@ -641,30 +642,40 @@ pub fn tokEmit(ctx: *const Context) void {
 
 // TF_TP_EXGAP=1 (off by default; p3-read-fix, CL 2026-11-29 13:24Z): the exchange sites of each one-row forward, all of
 // them, on the rank that sets it. A site is a launch of tf_ink2_conv_attn_partial_tp (A) or tf_ink2_conv_mlp_partial_tp
-// (M), the folded exchange kernels of XPU_TP_ADD_FOLD; its push is the tp_dev_copy launch before it. For each site the
-// collect of the pass books, from the kernel timestamps it already reads:
-//   busy idle: device time and idle of the launches after the site before it (or the pass start) up to the push
-//   gp pd: the gap before the push and the push's device time; mid: busy plus idle of any launch between push and site
+// (M), the folded exchange kernels of XPU_TP_ADD_FOLD. Its push is the run of tp_dev_copy records directly before it
+// (the Qwen Group dev hook records them; the Inkling group installs the hook when this switch or TF_TOKLOG_EV is on).
+// For each site the collect of the pass books, from the kernel timestamps it already reads:
+//   busy idle: device time and idle of the launches after the site before (or the forward start) up to the push
+//   gp pd: the gap before the push's first copy and the push span (first copy start to last copy end)
 //   gw sd: the gap before the site launch (its wait on the peer's flag in exchange mode 3) and the site's device time
-// The ordinal of a site kernel in its pass is its layer. One line a token goes to a host buffer, and the buffer goes to
-// the log at the slot release (foldReport, both ranks), so nothing is written inside a token.
-// The tool uses the profile that is active in the forward (TF_TOKLOG_EV on rank 0, TF_TP_PROFILE on rank 1) and
-// installs its own timestamp profile for the forward when none is, so it runs beside both. With the switch off no
-// profile is installed and collect books nothing.
+//   nc: the copies of the push (1 in mode 3; 2 with a flag copy; more where resetWords ran; 0 for no push)
+// A push that a launch other than a site follows is an orphan: it is booked as busy and idle and counted. The ordinal
+// of a site kernel in its forward is its layer. Only the records of the forward (from exgapBegin to exgapEnd) are
+// booked, so a profile that holds more (TF_TP_PROFILE on rank 1: ensure, seek, begin) books the same launches as a
+// rank with its own profile. One line a token goes to a host buffer, and the buffer goes to the log at the slot
+// release (foldReport, both ranks), so nothing is written inside a token.
+// The tool uses the profile that is active in the forward (TF_TOKLOG_EV, TF_TP_PROFILE) and installs its own
+// timestamp profile for the forward when none is, so it runs beside both. Its own profile is collected on the host
+// after the forward's wait; 'col' on the end of the line is the host time of that collect. With the switch off no
+// hook and no profile is installed and collect books nothing.
 var exgap_read = false;
 var exgap_on = false;
-var ex_key: struct { valid: bool = false, slot: u32 = 0, pos: u64 = 0 } = .{};
+var ex_key: struct { valid: bool = false, ended: bool = false, prof: ?*Profile = null, first: usize = 0, last: usize = 0, slot: u32 = 0, pos: u64 = 0 } = .{};
 var ex_prof: ?Profile = null;
+var ex_ctx: ?*const Context = null;
+var ex_own = false;
 var ex_buf: std.ArrayList(u8) = .empty;
 var ex_line0: usize = 0;
 var ex_tokens: u64 = 0;
 var ex_req_tokens: u64 = 0;
 var ex_dropped: u64 = 0;
+var ex_multi: u64 = 0;
 var ex_sites: [2]u32 = .{ 0, 0 };
 var ex_busy: u64 = 0;
 var ex_idle: u64 = 0;
-var ex_push: ?struct { gap: u64, ns: u64 } = null;
-var ex_mid: u64 = 0;
+var ex_push: ?struct { gap: u64, span: u64, n: u32 } = null;
+var ex_orphan: u32 = 0;
+var ex_t0: u64 = 0;
 var ex_bad = false;
 const ex_cap: usize = 64 << 20;
 
@@ -676,31 +687,48 @@ pub fn exgapOn() bool {
     return exgap_on;
 }
 
-/// Before a one-row forward: its key (slot, position). Installs the tool's profile when none is active; true then.
-pub fn exgapBegin(ctx: *const Context, slot: u32, pos: u64) Error!bool {
+/// Before a forward: a one-row forward gets its key (slot, position) and the record range starts; a forward of more
+/// rows is counted only. Installs the tool's profile when none is active. True when the key is set.
+pub fn exgapBegin(ctx: *const Context, rows: usize, slot: u32, pos: u64) Error!bool {
     if (!exgapOn()) return false;
-    var own = false;
-    if (active == null) {
-        if (ex_prof == null) ex_prof = try Profile.init(ctx, 4096, true);
-        active = &ex_prof.?;
-        own = true;
+    if (rows != 1) {
+        ex_multi += 1;
+        return false;
     }
-    ex_key = .{ .valid = true, .slot = slot, .pos = pos };
-    return own;
+    if (active == null) {
+        if (ex_prof != null and ex_ctx != ctx) {
+            ex_prof.?.deinit();
+            ex_prof = null;
+        }
+        if (ex_prof == null) {
+            ex_prof = try Profile.init(ctx, 4096, true);
+            ex_ctx = ctx;
+        }
+        active = &ex_prof.?;
+        ex_own = true;
+    }
+    ex_key = .{ .valid = true, .prof = active, .first = active.?.used, .slot = slot, .pos = pos };
+    return true;
 }
 
-/// After the forward's wait: the tool's own profile is collected (which books the sites) and removed.
+/// After the forward's wait, before tokEvEnd: the record range ends. The tool's own profile is collected (which
+/// books the sites) and removed; a profile of another switch books them at its own collect.
 pub fn exgapEnd() Error!void {
-    const p = &(ex_prof orelse return);
+    ex_key.last = if (ex_key.prof) |p| p.used else 0;
+    ex_key.ended = true;
+    if (!ex_own) return;
+    ex_own = false;
+    const p = &ex_prof.?;
     active = null;
     defer p.reset();
     try p.collect();
 }
 
-/// A forward that fails: no line for it, and the tool's profile (when `own`) is removed.
-pub fn exgapAbort(own: bool) void {
+/// A forward that fails: no line for it, and the tool's own profile is removed.
+pub fn exgapAbort() void {
     ex_key.valid = false;
-    if (own) {
+    if (ex_own) {
+        ex_own = false;
         active = null;
         if (ex_prof) |*p| p.reset();
     }
@@ -722,57 +750,75 @@ fn exgapPut(comptime fmt: []const u8, args: anytype) void {
     };
 }
 
-fn exgapTake(p: *const Profile) bool {
-    if (!exgap_on or !p.device_time or !ex_key.valid) return false;
+fn exgapTake(p: *Profile) bool {
+    if (!exgap_on or !p.device_time or !ex_key.valid or !ex_key.ended) return false;
+    const kp = ex_key.prof orelse return false;
+    if (kp != p) return false; // the key belongs to another profile's forward
     ex_key.valid = false;
+    ex_t0 = nowNs();
     ex_line0 = ex_buf.items.len;
     ex_bad = false;
     ex_sites = .{ 0, 0 };
     ex_busy = 0;
     ex_idle = 0;
     ex_push = null;
-    ex_mid = 0;
+    ex_orphan = 0;
     exgapPut("exgap tok {d} slot {d} pos {d} |", .{ ex_tokens, ex_key.slot, ex_key.pos });
     return true;
+}
+
+/// In collect: is record `i` one of the forward's, and its gap (0 for the forward's first record).
+fn exgapIn(i: usize) bool {
+    return i >= ex_key.first and i < ex_key.last;
 }
 
 fn exUs(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e3;
 }
 
+fn exgapOrphan() void {
+    const pp = ex_push orelse return;
+    ex_orphan += pp.n;
+    ex_idle += pp.gap;
+    ex_busy += pp.span;
+    ex_push = null;
+}
+
 fn exgapNote(name: []const u8, ns: u64, gap: u64) void {
     if (std.mem.eql(u8, name, "tp_dev_copy")) {
-        // a second push before a site: the first one counts as a launch between the push and the site
-        if (ex_push) |pp| ex_mid += pp.gap + pp.ns;
-        ex_push = .{ .gap = gap, .ns = ns };
+        if (ex_push) |*pp| {
+            pp.span += gap + ns;
+            pp.n += 1;
+        } else ex_push = .{ .gap = gap, .span = ns, .n = 1 };
         return;
     }
     const site: ?u1 = if (std.mem.eql(u8, name, "tf_ink2_conv_attn_partial_tp")) 0 else if (std.mem.eql(u8, name, "tf_ink2_conv_mlp_partial_tp")) 1 else null;
     const k = site orelse {
-        if (ex_push != null) ex_mid += gap + ns else {
-            ex_busy += ns;
-            ex_idle += gap;
-        }
+        exgapOrphan();
+        ex_busy += ns;
+        ex_idle += gap;
         return;
     };
-    const pp = ex_push orelse @TypeOf(ex_push.?){ .gap = 0, .ns = 0 };
-    exgapPut(" {c}{d} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d}|", .{ @as(u8, if (k == 0) 'A' else 'M'), ex_sites[k], exUs(ex_busy), exUs(ex_idle), exUs(pp.gap), exUs(pp.ns), exUs(ex_mid), exUs(gap), exUs(ns), @intFromBool(ex_push != null) });
+    const pp = ex_push orelse @TypeOf(ex_push.?){ .gap = 0, .span = 0, .n = 0 };
+    exgapPut(" {c}{d} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d}|", .{ @as(u8, if (k == 0) 'A' else 'M'), ex_sites[k], exUs(ex_busy), exUs(ex_idle), exUs(pp.gap), exUs(pp.span), exUs(gap), exUs(ns), pp.n });
     ex_sites[k] += 1;
     ex_busy = 0;
     ex_idle = 0;
     ex_push = null;
-    ex_mid = 0;
 }
 
 fn exgapEndPass() void {
-    exgapPut(" end {d:.1} {d:.1}\n", .{ exUs(ex_busy), exUs(ex_idle) });
-    if (ex_bad) {
-        ex_buf.shrinkRetainingCapacity(ex_line0);
-        ex_dropped += 1;
-        return;
-    }
+    exgapOrphan();
+    exgapPut(" end {d:.1} {d:.1} orphan {d} col {d:.1}\n", .{ exUs(ex_busy), exUs(ex_idle), ex_orphan, exUs(nowNs() - ex_t0) });
+    if (ex_bad) return exgapDropPass();
     ex_tokens += 1;
     ex_req_tokens += 1;
+}
+
+/// A pass whose collect failed or whose line did not fit: its part line is removed and counted.
+fn exgapDropPass() void {
+    ex_buf.shrinkRetainingCapacity(ex_line0);
+    ex_dropped += 1;
 }
 
 /// At a slot release (both ranks): the lines booked since the last release go to the log, one log line a token.
@@ -780,8 +826,9 @@ pub fn exgapFlush(rank: u32) void {
     if (!exgapOn()) return;
     var it = std.mem.splitScalar(u8, ex_buf.items, '\n');
     while (it.next()) |line| if (line.len > 0) std.log.info("inkling2: rank {d} {s}", .{ rank, line });
-    std.log.info("inkling2: exgap rank {d} request: {d} token lines, {d} dropped (all requests: {d} lines)", .{ rank, ex_req_tokens, ex_dropped, ex_tokens });
+    std.log.info("inkling2: exgap rank {d} request: {d} token lines, {d} dropped, {d} forwards of more than one row (all requests: {d} lines)", .{ rank, ex_req_tokens, ex_dropped, ex_multi, ex_tokens });
     ex_buf.clearRetainingCapacity();
     ex_req_tokens = 0;
     ex_dropped = 0;
+    ex_multi = 0;
 }

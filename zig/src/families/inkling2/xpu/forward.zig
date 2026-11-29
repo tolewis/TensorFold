@@ -1327,8 +1327,8 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     const tok_ev = rows == 1 and try xpu.profile.tokEvBegin(stream.ctx);
     errdefer if (tok_ev) xpu.profile.tokEvEnd() catch {};
     // TF_TP_EXGAP=1 (off by default): host records of every exchange site of this one-row forward (xpu/profile.zig)
-    const ex_ev = rows == 1 and try xpu.profile.exgapBegin(stream.ctx, segments[0].cache.slot, segments[0].cache.len);
-    errdefer xpu.profile.exgapAbort(ex_ev);
+    const ex_ev = try xpu.profile.exgapBegin(stream.ctx, rows, segments[0].cache.slot, segments[0].cache.len);
+    errdefer if (ex_ev) xpu.profile.exgapAbort();
     if (xpu.profile.active) |prof| prof.started();
     if (rows == 1) xpu.profile.tokMark(.fstart);
     try m.r.upload(s.ids, std.mem.sliceAsBytes(ids));
@@ -1512,8 +1512,8 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     try stream.synchronize();
     if (rows == 1) xpu.profile.tokMark(.waited);
     if (xpu.profile.active) |prof| prof.waited();
+    if (ex_ev) try xpu.profile.exgapEnd(); // before tokEvEnd: the record range ends before that profile's collect
     if (tok_ev) try xpu.profile.tokEvEnd();
-    if (ex_ev) try xpu.profile.exgapEnd();
     if (picked) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
     if (group.live) |gp| gp.releaseEvents();
     if (m.options.place.rank == 0 and launch_switch.on(.head_hash)) try headHash(m.r, logits, final.logits_rows * @as(usize, m.config.text.unpadded_vocab));
