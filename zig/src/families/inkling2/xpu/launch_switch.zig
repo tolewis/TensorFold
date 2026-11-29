@@ -18,9 +18,10 @@ pub const Switch = enum(u3) {
     head_nowait = 3,
     /// XPU_TP_HEAD_KEEP (forward.headKeep reads it too): in the agreed set because C2 depends on it (review J7).
     head_keep = 4,
-    /// The C2 proof by a run (review J5): rank 0 logs a hash of its full logits row each forward, after the forward's
-    /// final synchronize, so the hash adds no wait inside the head. A server with the head waits and one without them,
-    /// on the same requests, must log the same hashes in order.
+    /// The C2 proof by a run (review J5, K4): rank 0 logs one hash of the logits rows of each decode or verify forward
+    /// (one row, or all rows of an .all window in one value), after the forward's final synchronize, so the hash adds
+    /// no wait inside the head. The prefill row is not hashed (prefill.zig keeps its head with the waits). A server
+    /// with the head waits and one without them, on the same requests, must log the same hashes in order.
     head_hash = 5,
 };
 
@@ -44,7 +45,7 @@ pub fn on(s: Switch) bool {
 }
 
 /// One byte each way on the pair socket. A difference stops both ranks with the names of the switches that differ.
-pub fn agree(sock: linux.fd_t, rank: u32) !void {
+pub fn agree(sock: linux.fd_t, rank: u32, ex: u8) !void {
     var out = [1]u8{mask()};
     if (linux.errno(linux.write(sock, &out, 1)) != .SUCCESS) return error.ByteSend;
     var in = [1]u8{0};
@@ -58,6 +59,15 @@ pub fn agree(sock: linux.fd_t, rank: u32) !void {
         return error.Inkling2TpSwitchMismatch;
     }
     std.log.info("inkling2: TP rank {d}: part 4 switches 0x{x:0>2} on both ranks", .{ rank, out[0] });
+    nowaitNote(rank, ex);
+}
+
+/// Review K3: one start line that says whether C2 is active, or why not (it has no kernel name of its own). A forward
+/// with more rows than the kept head buffers (state.max_rows) still takes the head with the waits.
+fn nowaitNote(rank: u32, ex: u8) void {
+    if (!on(.head_nowait)) return;
+    const why: ?[]const u8 = if (!on(.head_keep)) "needs XPU_TP_HEAD_KEEP=1" else if (ex != 3) "needs exchange mode 3 (TF_TP_DEVFLAG=3 on both ranks)" else if (std.c.getenv("TF_TP_DUMP") != null) "TF_TP_DUMP is set" else null;
+    if (why) |w| std.log.warn("inkling2: TP rank {d}: head nowait not taken: {s}; the head keeps its host waits", .{ rank, w }) else std.log.info("inkling2: TP rank {d}: head nowait active (exchange mode 3, head kept, rows up to the kept buffers)", .{rank});
 }
 
 fn pair() ![2]linux.fd_t {
@@ -74,13 +84,13 @@ test "TP 2 part 4: equal switch sets agree, a difference refuses on both ranks" 
     bits = 0b01;
     var peer_byte = [1]u8{0b01};
     _ = linux.write(fds[1], &peer_byte, 1);
-    try agree(fds[0], 0);
+    try agree(fds[0], 0, 0);
     var got = [1]u8{0};
     _ = linux.read(fds[1], &got, 1);
     try std.testing.expectEqual(@as(u8, 0b01), got[0]);
     peer_byte[0] = 0b11;
     _ = linux.write(fds[1], &peer_byte, 1);
-    try std.testing.expectError(error.Inkling2TpSwitchMismatch, agree(fds[0], 0));
+    try std.testing.expectError(error.Inkling2TpSwitchMismatch, agree(fds[0], 0, 0));
     bits = 0;
     read_done = false;
 }

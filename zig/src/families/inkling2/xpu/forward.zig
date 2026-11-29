@@ -172,8 +172,20 @@ fn addFold(segments_n: usize) bool {
 
 /// The check mode's scratch, one buffer that grows, for the folded kernels' outputs.
 var fold_buf: ?rt.Buffer = null;
-const FoldStat = struct { calls: u64 = 0, outputs: u64 = 0, differ: u64 = 0 };
+/// Review K2: `hist`, `taps` and `blocks` count the visits where the folded kernel wrote that output (history: commit1
+/// bit 0 at one row; taps: commit1 bit 1 clear; blocks: a boundary visit), so a row shows that the served branches ran.
+/// On other visits those parts are equal by construction. `req` holds the counts since the last request report.
+const FoldStat = struct { calls: u64 = 0, outputs: u64 = 0, differ: u64 = 0, hist: u64 = 0, taps: u64 = 0, blocks: u64 = 0 };
 var fold_stats: [3]FoldStat = @splat(.{});
+var fold_req: [3]FoldStat = @splat(.{});
+/// The bits of `FoldStat` a conv check call counts.
+fn foldWrote(rows: usize, commit1: u32, boundary: u32) u3 {
+    var w: u3 = 0;
+    if (commit1 & 1 != 0 and rows == 1) w |= 1;
+    if (commit1 & 2 == 0) w |= 2;
+    if (boundary != 0) w |= 4;
+    return w;
+}
 const fold_names = [3][]const u8{ "tf_ink2_conv_attn_partial_tp", "tf_ink2_conv_mlp_partial_tp", "tf_ink2_router_pick_keep" };
 
 fn foldScratch(r: *rt.Runtime, bytes: usize) !Ptr {
@@ -236,12 +248,27 @@ fn devCopy(r: *rt.Runtime, dst: Ptr, src: Ptr, bytes: usize) !void {
 }
 
 /// One check call: the totals of the kernel, logged at a difference and every 96 calls.
-fn foldNote(which: usize, rank: u32, outputs: u64, d: u64) void {
+fn foldNote(which: usize, rank: u32, outputs: u64, d: u64, w: u3) void {
+    for ([2]*FoldStat{ &fold_stats[which], &fold_req[which] }) |x| {
+        x.calls += 1;
+        x.outputs += outputs;
+        x.differ += d;
+        if (w & 1 != 0) x.hist += 1;
+        if (w & 2 != 0) x.taps += 1;
+        if (w & 4 != 0) x.blocks += 1;
+    }
     const st = &fold_stats[which];
-    st.calls += 1;
-    st.outputs += outputs;
-    st.differ += d;
     if (d > 0 or st.calls % 96 == 0) std.log.info("inkling2: fold check {s} rank {d} calls {d} outputs {d} differ {d} (this call {d} of {d})", .{ fold_names[which], rank, st.calls, st.outputs, st.differ, d, outputs });
+}
+/// Review K1: the check totals of one request, logged at each slot release on both ranks (rank 0 backend.releaseFn,
+/// rank 1 the follower's release action), with zero checks logged as such, so silence never reads as 0 differ. A
+/// block row needs `checks` above 0 for each kernel it names.
+pub fn foldReport(rank: u32) void {
+    if (!launch_switch.on(.fold_check)) return;
+    for (&fold_req, fold_names, fold_stats) |*q, name, t| {
+        std.log.info("inkling2: fold check request {s} rank {d} checks {d} outputs {d} differ {d} wrote history {d} taps {d} blocks {d} (all requests: checks {d} differ {d})", .{ name, rank, q.calls, q.outputs, q.differ, q.hist, q.taps, q.blocks, t.calls, t.differ });
+        q.* = .{};
+    }
 }
 pub const Segment = struct { cache: *state.Cache, rows: usize };
 pub const Options = struct {
@@ -697,7 +724,7 @@ fn routedExperts(g: Run, layer: usize, rows: usize) !void {
                     var d = try differ(g.m.r, sc, ids, rows * 8, 4);
                     d += try differ(g.m.r, plus(sc, rows * 32), at(s.route_weights, 0), rows * 8, 4);
                     d += try differ(g.m.r, plus(sc, rows * 64), counts, rows, 4);
-                    foldNote(2, pl.rank, rows * 17, d);
+                    foldNote(2, pl.rank, rows * 17, d, 0);
                 }
             }
             if (rows <= decode_rows) {
@@ -898,7 +925,7 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
                     d += try differ(g.m.r, sc_taps, staged_w, tap_n, 2);
                     d += try differ(g.m.r, sc_hist, hist, hist_n, 2);
                     d += try differ(g.m.r, sc_blk, at(s.blocks, 0), blk_n, 2);
-                    foldNote(0, g.m.options.place.rank, 2 * n + tap_n + hist_n + blk_n, d);
+                    foldNote(0, g.m.options.place.rank, 2 * n + tap_n + hist_n + blk_n, d, foldWrote(rows, commit1, boundary));
                 } else try fuse.convAttnPartialTp(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), pr, staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
             } else try fuse.convAttnPartial(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
         } else {
@@ -999,7 +1026,7 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
                     d += try differ(g.m.r, sc_p, at(s.p, 0), n, 2);
                     d += try differ(g.m.r, sc_taps, staged_w, tap_n, 2);
                     d += try differ(g.m.r, sc_hist, hist, hist_n, 2);
-                    foldNote(1, g.m.options.place.rank, 2 * n + tap_n + hist_n, d);
+                    foldNote(1, g.m.options.place.rank, 2 * n + tap_n + hist_n, d, foldWrote(rows, commit1, 0));
                 } else try fuse.convMlpPartialTp(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), pr, staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
             } else try fuse.convMlpPartial(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
         } else {
@@ -1476,7 +1503,10 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
 
 var head_hash_calls: u64 = 0;
 
-/// XPU_TP_HEAD_HASH: the hash of rank 0's logits rows (`n` f32 at the full stride) after the forward's final wait.
+/// XPU_TP_HEAD_HASH: one hash of rank 0's logits rows of a decode or verify forward (`n` f32: one row, or every row of
+/// an .all window in one value), after the forward's final wait. The prefill's row is not hashed: prefill.zig keeps
+/// its own head with the waits (headPull host_wait true), so the first token after a prefill is outside the C2 proof.
+/// Tool only (review K5): a download fault here fails a forward that already gave its pick.
 fn headHash(r: *rt.Runtime, rows_ptr: Ptr, n: usize) !void {
     const bytes = n * 4;
     const host = try std.heap.page_allocator.alloc(u8, bytes);
