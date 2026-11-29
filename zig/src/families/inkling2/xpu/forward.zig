@@ -116,6 +116,46 @@ extern "c" fn close(fd: c_int) c_int;
 
 const rt = xpu.rt;
 
+/// P3 item 11 (p3-read-fix, `XPU_TP_HEAD_KEEP=1`, off by default): on a split placement the head's own slice ("tight")
+/// and the pulled slice ("peer") live as long as the scratch, one pair a scratch of `state.max_rows` rows of this rank's
+/// slice. The base path allocs both each forward and frees them at the end of the head block, while queued copies
+/// still read them. With the switch, no free runs before such a copy. Both ranks read the switch. Off: main's allocs
+/// and frees. Review H2: the pair is a field of the scratch (made on its runtime, freed by Scratch.deinit), not a
+/// process global, so a second model or runtime never gets the pointers of another context.
+pub fn headKeep() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) {
+        const e = std.c.getenv("XPU_TP_HEAD_KEEP");
+        S.v = if (e) |z| (std.mem.span(z).len > 0 and z[0] == '1') else false;
+    }
+    return S.v.?;
+}
+
+/// Bytes of the kept pair for a rank's slice of `vocab_n` logits (review H4: the budget counts them).
+pub fn headKeepBytes(vocab_n: usize) usize {
+    return 2 * state.max_rows * vocab_n * 4;
+}
+
+/// The scratch's pair for a split head of `rows` rows, or null (switch off, or more rows than the pair holds).
+pub fn headBufs(m: *const Model, s: *state.Scratch, rows: usize) !?[2]Ptr {
+    if (!headKeep() or rows > state.max_rows) return null;
+    const bytes = headKeepBytes(m.options.place.vocabCount()) / 2;
+    if (s.head_keep) |k| {
+        if (k[0].rt != m.r or k[0].len < bytes) return error.Inkling2Tp;
+    } else {
+        var a = try m.r.alloc(bytes);
+        const b2 = m.r.alloc(bytes) catch |e| {
+            a.free();
+            return e;
+        };
+        s.head_keep = .{ a, b2 };
+        std.log.info("tp head keep: XPU_TP_HEAD_KEEP on, rank {d}, 2 buffers of {d} bytes for the scratch", .{ m.options.place.rank, bytes });
+    }
+    return .{ s.head_keep.?[0].ptr, s.head_keep.?[1].ptr };
+}
+
 /// A device address, offset already applied.
 pub const Ptr = ?*anyopaque;
 pub const Segment = struct { cache: *state.Cache, rows: usize };
@@ -1166,10 +1206,11 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         const vocab_n = m.options.place.vocabCount();
         const n_rows: usize = final.logits_rows;
         const tight_bytes = n_rows * @as(usize, vocab_n) * 4;
-        var tight = try m.r.alloc(tight_bytes);
-        defer tight.free();
-        var peer = try m.r.alloc(tight_bytes);
-        defer peer.free();
+        const kept = try headBufs(m, s, n_rows);
+        var tight = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[0], .len = tight_bytes } else try m.r.alloc(tight_bytes);
+        defer if (kept == null) tight.free();
+        var peer = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[1], .len = tight_bytes } else try m.r.alloc(tight_bytes);
+        defer if (kept == null) peer.free();
         // TF_TP_HEAD1: one row a launch, the head shape a plain decode takes. A test switch, not a speed path.
         const head1 = std.c.getenv("TF_TP_HEAD1") != null and n_rows > 1;
         if (head1) {
@@ -1205,9 +1246,23 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
                 try copyF32(m.r, plus(logits, (r * full + other) * 4), plus(peer.ptr, off), vocab_n);
             }
         }
+        // P3 (p3-read-fix): rank 0 now holds the full row in `logits`, queued in order on the one list, so the pick of
+        // one card runs on it: the same two kernels over all 200,058 logits, the same scratch offset rule and the same
+        // 4-byte read-back after the final synchronize. Rank 1 never asks for a pick (its record has no pick).
+        if (m.options.place.rank == 0 and options.pick != null and n_rows == 1 and (!options.all or rows == 1)) {
+            const full_n: u32 = m.config.text.unpadded_vocab;
+            const pick_base: usize = if (options.all) std.mem.alignForward(usize, @as(usize, full_n) * 4, 256) else 0;
+            if (pick_base + 2 * fuse.argmax_parts * 4 + 4 <= s.logits_all.len) {
+                const out = at(s.logits_all, pick_base + 2 * fuse.argmax_parts * 4);
+                try fuse.argmax(&p.fuse, stream, logits, at(s.logits_all, pick_base), out, full_n);
+                if (s.pick == null) s.pick = try m.r.allocHost(64);
+                try m.r.copy(s.pick.?, .{ .rt = s.logits_all.rt, .ptr = out, .len = 4 }, 4);
+                picked = true;
+            }
+        }
     }
     // F2 (review 2026-11-29): a pick that was asked for and not taken falls back to the host draw; say why, once.
-    if (options.pick != null and !picked) pickMissed(if (m.options.place.split()) "split placement (the logits row comes from two ranks)" else if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
+    if (options.pick != null and !picked) pickMissed(if (m.options.place.split() and group.live == null) "split placement with no live group (no logits row)" else if (m.options.place.split() and m.options.place.rank != 0) "rank 1 of a split placement (no full row)" else if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
     try g.commitFullHistories(segments);
     if (rows == 1 and fuse.emptyProbe()) try fuse.emptyLaunches(&p.fuse, stream);
     if (rows == 1 and xpu.profile.tok_live) {

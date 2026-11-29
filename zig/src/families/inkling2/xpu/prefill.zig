@@ -588,21 +588,23 @@ pub fn run(m: *const Model, s: *state.Scratch, cache: *state.Cache, ids: []const
     if (options.taps) |to| try pointwise(&p.runtime, stream, .capture_tap, final.capture_rows, 3, .{ at(s.mlp_normed, 0), to });
     if (!options.defer_head) {
         const logits = if (options.all) at(s.logits_all, 0) else at(cache.logits, 0);
-        try head(m, p, stream, at(s.mlp_normed, final.logits_row * state.hidden * 2), logits, final.logits_rows);
+        try head(m, s, p, stream, at(s.mlp_normed, final.logits_row * state.hidden * 2), logits, final.logits_rows);
     }
     if (xpu.profile.active) |prof| prof.enqueued();
     try stream.synchronize();
 }
 
-fn head(m: *const Model, p: *const model_file.Pipelines, stream: xpu.Stream, input: Ptr, logits: Ptr, rows: usize) !void {
+fn head(m: *const Model, s: *state.Scratch, p: *const model_file.Pipelines, stream: xpu.Stream, input: Ptr, logits: Ptr, rows: usize) !void {
     if (m.options.place.split()) {
         if (group.live) |gp| {
             const vocab_n = m.options.place.vocabCount();
             const tight_bytes = rows * @as(usize, vocab_n) * 4;
-            var tight = try m.r.alloc(tight_bytes);
-            defer tight.free();
-            var peer = try m.r.alloc(tight_bytes);
-            defer peer.free();
+            // XPU_TP_HEAD_KEEP=1 (P3 item 11, off by default): the scratch pair of forward.headBufs.
+            const kept = try forward.headBufs(m, s, rows);
+            var tight = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[0], .len = tight_bytes } else try m.r.alloc(tight_bytes);
+            defer if (kept == null) tight.free();
+            var peer = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[1], .len = tight_bytes } else try m.r.alloc(tight_bytes);
+            defer if (kept == null) peer.free();
             if (m.weights.unembed_q8) |h| {
                 try dense_q8_kernels.head(&p.dense_q8, stream, tensor(h), input, tight.ptr, @intCast(rows), vocab_n);
             } else try glue.logits(&p.glue, stream, input, tensor(m.weights.unembed), tight.ptr, @intCast(rows), vocab_n);
@@ -633,6 +635,6 @@ pub fn headRows(m: *const Model, s: *state.Scratch, from: usize, n: usize) !void
     const ctx = m.ctx orelse return error.Inkling2NoKernels;
     if (n == 0 or n > state.max_rows or from + n > s.rows) return error.Inkling2RowsExceeded;
     const stream = m.r.stream(ctx);
-    try head(m, p, stream, at(s.mlp_normed, from * state.hidden * 2), at(s.logits_all, 0), n);
+    try head(m, s, p, stream, at(s.mlp_normed, from * state.hidden * 2), at(s.logits_all, 0), n);
     try stream.synchronize();
 }
