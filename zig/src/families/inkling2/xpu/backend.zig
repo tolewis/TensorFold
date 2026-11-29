@@ -411,7 +411,9 @@ pub const Xpu = struct {
         const generation = if (self.prepared) self.nextTapGeneration() else 0;
         // A greedy token is drawn on the device and comes back with the forward's one wait (V7).
         var pick: u32 = std.math.maxInt(u32);
-        const greedy = sampled(stream.sampling) == null and @import("fuse.zig").greedyDevice();
+        // Review H1 (p3-read-fix P3): on a split placement the pick of a queued token needs XPU_SERVE_PICK=1, so with no
+        // switch set rank 0 draws on the host there, as at cf5e3a3f1. One card: unchanged.
+        const greedy = sampled(stream.sampling) == null and @import("fuse.zig").greedyDevice() and (!self.model.options.place.split() or servePick());
         try fwd.run(self.model, &self.scratch, cache, &.{token}, .{ .taps = self.tapPtr(), .pick = if (greedy) &pick else null });
         xpu.profile.tokMark(.fret);
         if (self.prepared) cache.tap = .{ .buf = self.scratch.taps, .start = @intCast(cache.len), .rows = 1, .gen = generation };
