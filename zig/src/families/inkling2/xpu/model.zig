@@ -696,8 +696,8 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
             l.controllers = controllers;
         };
     }
-    // tp2-even: one start line on each rank of a split place, with the switch and the experts it holds
-    if (pl.split()) std.log.info("inkling2: TP rank {d}: expert even {d}, experts held {d} a layer (ids {d} to {d})", .{ pl.rank, @intFromBool(pl.even), pl.expertCount(), pl.expertBase(), pl.expertBase() + pl.expertCount() - 1 });
+    // tp2-even: one start line on each rank of a split place (the upload pass, not the dry pass), with the switch and the experts it holds
+    if (pl.split() and !s.dry) std.log.info("inkling2: TP rank {d}: expert even {d}, experts held {d} a layer (ids {d} to {d})", .{ pl.rank, @intFromBool(pl.even), pl.expertCount(), pl.expertBase(), pl.expertBase() + pl.expertCount() - 1 });
     return w;
 }
 
