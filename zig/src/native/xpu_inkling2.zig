@@ -165,6 +165,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = why;
         return null;
     }
+    // tp2-even review N3: the XPU_TP_EXPERT_EVEN value check reads one env key, so it runs before any device opens
+    if (try evenRefused(a, problem)) return null;
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
     h.gpa = gpa;
@@ -202,14 +204,6 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         gpa.destroy(h);
         return null;
     };
-    if (try evenRefused(a, problem)) {
-        h.rt.deinit();
-        h.stream.deinit();
-        h.ctx.deinit();
-        h.driver.close();
-        gpa.destroy(h);
-        return null;
-    }
     // tp2-even (XPU_TP_EXPERT_EVEN): the even rule on a split place; launch_switch.agree checks the peer has the same
     place.even = place.split() and ink.launch_switch.evenForm() != 0;
     place.even_nv = place.split() and ink.launch_switch.evenForm() == 2;
