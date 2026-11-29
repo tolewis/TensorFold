@@ -1038,6 +1038,14 @@ fn anyPending(segments: []const Segment) bool {
     return false;
 }
 
+var pick_missed = std.atomic.Value(bool).init(false);
+
+/// The device token pick was asked for and not taken: the host draws the token. One log line a process.
+fn pickMissed(reason: []const u8) void {
+    if (pick_missed.swap(true, .monotonic)) return;
+    std.log.info("device pick not taken: {s}; the host draws the token", .{reason});
+}
+
 pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, ids: []const u32, options: Options) !void {
     const p: *const model_file.Pipelines = if (m.pipelines) |*x| x else return error.Inkling2NoKernels;
     const ctx = m.ctx orelse return error.Inkling2NoKernels;
@@ -1198,6 +1206,8 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
             }
         }
     }
+    // F2 (review 2026-11-29): a pick that was asked for and not taken falls back to the host draw; say why, once.
+    if (options.pick != null and !picked) pickMissed(if (m.options.place.split()) "split placement (the logits row comes from two ranks)" else if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
     try g.commitFullHistories(segments);
     if (rows == 1 and fuse.emptyProbe()) try fuse.emptyLaunches(&p.fuse, stream);
     if (rows == 1 and xpu.profile.tok_live) {
