@@ -148,8 +148,10 @@ pub const Sampler = struct {
         try s.r.upload(s.cfg, std.mem.sliceAsBytes(&pos));
         const stream = s.r.stream(s.ctx);
         // TF_TOKLOG_EV=1 (a tool, off by default): a KER line of the draw's launches, after the forward's KER line. The
-        // TOK line's event totals of that token are then the draw's, not the forward's.
+        // TOK line's event totals of that token are then the draw's, not the forward's. With the check on, the line also
+        // holds the base race (tf_ink2_sample_race). A failed append removes the profile (review G6).
         const ev = try xpu.profile.tokEvBegin(s.ctx);
+        errdefer if (ev) xpu.profile.tokEvEnd() catch {};
         try xpu.launch.tokStamp(stream, .sstart);
         try fuse.argmaxParts(fp, stream, logits, scratch, vocab);
         // 12 arguments: tf_ink2_sample_race_part(logits, part_v, pos, out_s, out_k, out_i, vocab, chunk, parts, seed_lo, seed_hi, inv_t)
@@ -178,8 +180,13 @@ pub fn raceSplitOn() bool {
     return envFlag("XPU_RACE_SPLIT");
 }
 
+/// Read once a process (review G4: the draw calls it every token).
 pub fn raceSplitCheck() bool {
-    return envFlag("XPU_RACE_SPLIT_CHECK");
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) S.v = envFlag("XPU_RACE_SPLIT_CHECK");
+    return S.v.?;
 }
 
 fn envFlag(name: [*:0]const u8) bool {

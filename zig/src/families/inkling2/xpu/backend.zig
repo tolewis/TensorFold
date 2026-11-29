@@ -546,10 +546,14 @@ pub const Xpu = struct {
                 // argmax_part, for one row only. The gate above (top-k 0, top-p 1, min-p 0, one seed and temperature)
                 // is the base race's gate, and R3 takes the same seed, position and inv_t. A window of more than one
                 // row, a split placement or a scratch that does not fit keeps the base race, with one log line.
+                // inv_t is at most 1e6 and never NaN (the clamp above), but it is 0 for a finite temperature above
+                // about 1.4e45 (the f32 cast; the server bounds the temperature only to a finite number,
+                // fields.zig parseNumbers). With inv_t 0 and a +inf logit the base race's fmax drops the NaN of
+                // inf * 0 and R3's lo is NaN (review G1), so inv_t 0 keeps the base race.
                 const split_base = std.mem.alignForward(usize, v * 4, 256);
                 const split_on = self.sampler.race_part != null;
                 const split_fits = split_base + sampler.race_split_bytes <= self.scratch.logits_all.len;
-                if (split_on and npos == 1 and !self.model.options.place.split() and split_fits) {
+                if (split_on and npos == 1 and !self.model.options.place.split() and split_fits and inv_t > 0) {
                     const scratch: ?*anyopaque = @ptrFromInt(@intFromPtr(self.scratch.logits_all.ptr.?) + split_base);
                     const check = sampler.raceSplitCheck();
                     const got = try self.sampler.raceSplit(&self.model.pipelines.?.fuse, self.scratch.logits_all.ptr, @intCast(v), scratch, pos[0], t0.seed, inv_t, check);
@@ -563,7 +567,7 @@ pub const Xpu = struct {
                     }
                     raced = got[0..1];
                 } else {
-                    if (split_on) raceSplitMissed(if (npos != 1) "more than one row" else if (self.model.options.place.split()) "split placement" else "the race scratch does not fit after the row in logits_all");
+                    if (split_on) raceSplitMissed(if (npos != 1) "more than one row" else if (self.model.options.place.split()) "split placement" else if (!split_fits) "the race scratch does not fit after the row in logits_all" else "inv_t is 0 (temperature above the f32 range of 1 / T)");
                     raced = try self.sampler.raceRows(self.scratch.logits_all.ptr, @intCast(v), pos[0..npos], t0.seed, inv_t);
                 }
             }
