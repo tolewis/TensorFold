@@ -688,6 +688,7 @@ pub const Xpu = struct {
             // The follower frees the slot's cache when it hears this, so the slot can serve the next stream.
             self.tell(.release, 0, &[_]group.Seg{.{ .slot = cache.slot, .rows = 0, .base = @intCast(cache.len), .capacity = @intCast(cache.capacity), .accepted = 0 }}) catch |err| std.log.err("inkling2_loop release record: {s}", .{@errorName(err)});
             self.freeSlot(cache.slot);
+            fwd.foldReport(0);
             if (cache.pending != null) cache.rollback() catch |err| std.log.err("inkling2_loop rollback at release: {s}", .{@errorName(err)});
             self.held -= streamBytes(cache.capacity);
             cache.deinit();

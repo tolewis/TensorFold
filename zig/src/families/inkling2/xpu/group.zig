@@ -533,7 +533,7 @@ pub const Group = struct {
             if (e == error.Inkling2KvMismatch) std.log.err("inkling2: kv {s} on rank {d}, {s} on its peer: both ranks need the same XPU_KV_INT8; refusing to start", .{ @tagName(kv_switch.get()), g.rank, peer_kv });
             return e;
         };
-        try launch_switch.agree(g.conn, g.rank);
+        try launch_switch.agree(g.conn, g.rank, g.ex);
     }
 
     fn rangeOff(g: *Group, ptr: *anyopaque) u64 {

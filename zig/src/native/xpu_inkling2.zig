@@ -575,6 +575,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                 };
             },
             .release => |e| {
+                ink.forward.foldReport(1);
                 if (caches[e.slot]) |c| {
                     // A slot can end while a verify window is open: roll the transaction back before the cache goes.
                     if (c.pending != null) c.rollback() catch |err| std.log.err("inkling2_loop: rank 1 rollback at release ({s})", .{@errorName(err)});
