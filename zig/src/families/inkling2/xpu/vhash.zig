@@ -12,6 +12,7 @@
 const std = @import("std");
 const xpu = @import("xpu");
 const model_mod = @import("model.zig");
+const experts = @import("experts.zig");
 const rt = xpu.rt;
 
 const chunk: usize = 64 << 20;
@@ -135,6 +136,13 @@ fn hashAll(m: *const model_mod.Model, rank: u32) void {
         extra += 1;
         w.bytes += b.len;
     }
+    // The one device buffer that lives for the process outside Model.owned and that no request writes: the routed-expert
+    // fault word (experts.armFault, 4 bytes, a kernel writes it only on a fault). Not counted in the done line.
+    if (experts.faultHits()) |p| {
+        if (deviceHash(m.r, p, 4)) |h| {
+            std.log.info("LH r{d} fault_word bytes 4 device hash {x:0>16}", .{ rank, h });
+        } else |e| std.log.err("LH r{d} fault_word ({s})", .{ rank, @errorName(e) });
+    } else std.log.info("LH r{d} fault_word not armed", .{rank});
     std.log.info("LH r{d} done: {d} tensors, {d} other owned buffers, {d} bytes, {d:.3} s", .{ rank, w.count, extra, w.bytes, nowS() - t0 });
 }
 
