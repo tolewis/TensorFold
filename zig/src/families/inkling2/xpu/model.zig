@@ -363,6 +363,8 @@ const Source = struct {
         defer s.gpa.free(host);
         try loader.readExact(inf.fd, host, inf.off + @as(u64, row0) * stride);
         try s.l.r.upload(t.buf, host);
+        // the copy reads `host` until a wait covers it (stream.zig): wait before the defer frees it
+        try s.l.r.sync();
         s.owned.appendAssumeCapacity(t.buf);
         return t;
     }
@@ -461,6 +463,7 @@ fn getCols(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const us
             @memcpy(out[i * kc ..][0..kc], row[c0 .. c0 + kc]);
         }
         try s.l.r.upload(t.buf, std.mem.sliceAsBytes(out));
+        try s.l.r.sync();
         s.owned.appendAssumeCapacity(t.buf);
         return t;
     }
@@ -475,18 +478,20 @@ fn getCols(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const us
     defer s.gpa.free(row);
     const slim = try s.gpa.alloc(u16, kc);
     defer s.gpa.free(slim);
-    const codes = try s.gpa.alloc(u8, kc);
-    defer s.gpa.free(codes);
     const scales = try s.gpa.alloc(u16, kc / q8.block);
     defer s.gpa.free(scales);
-    const base: [*]u8 = @ptrCast(t.buf.ptr.?);
+    // the whole device image on the host (codes of every row, then the scales), so no host buffer changes under a
+    // queued copy: one upload, then a wait before the defer frees it
+    const image = try s.gpa.alloc(u8, t.bytes);
+    defer s.gpa.free(image);
+    const sb = kc / q8.block * 2;
     for (0..n) |i| {
         try loader.readExact(inf.fd, std.mem.sliceAsBytes(row), inf.off + @as(u64, i) * k * 2);
         @memcpy(slim, row[c0 .. c0 + kc]);
-        q8.encodeRows(slim, 1, kc, codes, scales);
-        try s.l.r.upload(.{ .rt = t.buf.rt, .ptr = base + i * kc, .len = kc }, codes);
-        try s.l.r.upload(.{ .rt = t.buf.rt, .ptr = base + q8.scaleOffset(n, kc) + i * (kc / q8.block) * 2, .len = (kc / q8.block) * 2 }, std.mem.sliceAsBytes(scales));
+        q8.encodeRows(slim, 1, kc, image[i * kc ..][0..kc], scales);
+        @memcpy(image[q8.scaleOffset(n, kc) + i * sb ..][0..sb], std.mem.sliceAsBytes(scales));
     }
+    try s.l.r.upload(t.buf, image);
     try s.l.r.sync();
     s.owned.appendAssumeCapacity(t.buf);
     return t;
@@ -508,6 +513,7 @@ fn expertAt(s: *Source, comptime fmt: []const u8, args: anytype, dtype: DType, d
     defer s.gpa.free(host);
     try loader.readExact(inf.fd, host, inf.off + @as(u64, e0) * one);
     try s.l.r.upload(t.buf, host);
+    try s.l.r.sync();
     s.owned.appendAssumeCapacity(t.buf);
     return t;
 }
@@ -581,6 +587,7 @@ fn byteSlice(s: *Source, comptime fmt: []const u8, args: anytype, dtype: DType, 
     defer s.gpa.free(host);
     try loader.readExact(inf.fd, host, inf.off + off);
     try s.l.r.upload(t.buf, host);
+    try s.l.r.sync();
     s.owned.appendAssumeCapacity(t.buf);
     return t;
 }
@@ -606,6 +613,7 @@ fn colSlice(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const u
         @memcpy(out[i * kc ..][0..kc], row[c0 .. c0 + kc]);
     }
     try s.l.r.upload(t.buf, std.mem.sliceAsBytes(out));
+    try s.l.r.sync();
     s.owned.appendAssumeCapacity(t.buf);
     return t;
 }

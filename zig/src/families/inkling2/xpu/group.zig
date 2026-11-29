@@ -456,6 +456,11 @@ pub const Group = struct {
     fn handshake(g: *Group, name: []const u8) !void {
         const blk = try g.r.allocAlign(blk_bytes, 4096);
         const head = try g.r.alloc(head_bytes);
+        // the flag words (ready at blk_flag + 16, consumed at + 24) are read before the owner first writes them: zero
+        // both blocks, and wait, before the peer gets the handle
+        try g.r.stream(g.ctx).fill8(blk.ptr, 0, blk_bytes);
+        try g.r.stream(g.ctx).fill8(head.ptr, 0, head_bytes);
+        try g.r.sync();
         g.blk = blk.ptr;
         g.head = head.ptr;
         g.conn = try openSock(name, g.rank);
