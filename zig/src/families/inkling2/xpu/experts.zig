@@ -34,6 +34,8 @@ pub fn armFault(r: *xpu.rt.Runtime) !void {
     const buf = try r.alloc(4);
     var zero = [_]u8{ 0, 0, 0, 0 };
     try r.upload(buf, &zero);
+    // `zero` is on this frame's stack: wait for the copy before the return
+    try r.sync();
     fault_ptr = buf.ptr;
 }
 
