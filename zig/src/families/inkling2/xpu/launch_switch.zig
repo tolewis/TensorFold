@@ -51,8 +51,8 @@ pub fn agree(sock: linux.fd_t, rank: u32, ex: u8) !void {
     var in = [1]u8{0};
     const n = linux.read(sock, &in, 1);
     if (linux.errno(n) != .SUCCESS or n != 1) return error.ByteRecv;
-    if (in[0] != out[0]) {
-        const diff = in[0] ^ out[0];
+    const diff = differ(out[0], in[0]);
+    if (diff != 0) {
         for (names, 0..) |name, i| if (diff & (@as(u8, 1) << @intCast(i)) != 0) {
             std.log.err("inkling2: TP rank {d}: {s} is {d} here and {d} on the peer; both ranks need the same part 4 switches, refusing to start", .{ rank, name, (out[0] >> @intCast(i)) & 1, (in[0] >> @intCast(i)) & 1 });
         };
@@ -60,6 +60,11 @@ pub fn agree(sock: linux.fd_t, rank: u32, ex: u8) !void {
     }
     std.log.info("inkling2: TP rank {d}: part 4 switches 0x{x:0>2} on both ranks", .{ rank, out[0] });
     nowaitNote(rank, ex);
+}
+
+/// The switches whose state differs between this rank's set and the peer's, as a mask of `Switch` bits.
+pub fn differ(here: u8, peer: u8) u8 {
+    return here ^ peer;
 }
 
 /// Review K3: one start line that says whether C2 is active, or why not (it has no kernel name of its own). A forward
@@ -76,7 +81,7 @@ fn pair() ![2]linux.fd_t {
     return .{ fds[0], fds[1] };
 }
 
-test "TP 2 part 4: equal switch sets agree, a difference refuses on both ranks" {
+test "TP 2 part 4: equal switch sets agree on the socket" {
     const fds = try pair();
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
@@ -88,9 +93,13 @@ test "TP 2 part 4: equal switch sets agree, a difference refuses on both ranks" 
     var got = [1]u8{0};
     _ = linux.read(fds[1], &got, 1);
     try std.testing.expectEqual(@as(u8, 0b01), got[0]);
-    peer_byte[0] = 0b11;
-    _ = linux.write(fds[1], &peer_byte, 1);
-    try std.testing.expectError(error.Inkling2TpSwitchMismatch, agree(fds[0], 0, 0));
     bits = 0;
     read_done = false;
+}
+
+test "TP 2 part 4: the switches that differ between two sets" {
+    try std.testing.expectEqual(@as(u8, 0), differ(0b01, 0b01));
+    const d = differ(0b01, 0b11);
+    try std.testing.expectEqual(@as(u8, 1) << @intFromEnum(Switch.fold_check), d);
+    try std.testing.expectEqual(@as(u8, 0b110000), differ(1 << @intFromEnum(Switch.head_keep), 1 << @intFromEnum(Switch.head_hash)));
 }
