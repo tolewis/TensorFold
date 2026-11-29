@@ -423,12 +423,17 @@ pub var tok_dev: ?[*]u64 = null;
 pub var tok_live: bool = false;
 
 var tok_rows_on: bool = false;
+var tok_rows_read: bool = false;
 
 /// TF_TOKLOG_ROWS=1 (a tool, off by default, needs TF_TOKLOG): a window of more than one row of one stream is also a
 /// record (its TOK line says `rows`), and with TF_TOKLOG_EV=1 it has KER lines (the forward, then the draw of the
-/// sampler's select or race). Off: the log has one-row windows only, as before.
+/// sampler's select or race). Off: the log has one-row windows only, as before. Reads the key only: the log file is
+/// opened by tokEntry, as before.
 pub fn tokRowsOn() bool {
-    tokInit();
+    if (!tok_rows_read) {
+        tok_rows_read = true;
+        if (std.c.getenv("TF_TOKLOG_ROWS")) |v| tok_rows_on = v[0] == '1';
+    }
     return tok_rows_on;
 }
 
@@ -439,7 +444,6 @@ pub fn tokInit() void {
     const path = std.c.getenv("TF_TOKLOG") orelse return;
     tok_fd = platform.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
     tok_on = tok_fd >= 0;
-    if (std.c.getenv("TF_TOKLOG_ROWS")) |v| tok_rows_on = tok_on and v[0] == '1';
     if (tok_on) tokWrite("TOKLOG v11: us from the device end of the token's forward (fend). path 1 queue, 2 verify, 3 tool\n");
 }
 
@@ -534,17 +538,29 @@ pub fn tokEvBegin(ctx: *const Context) Error!bool {
 
 /// After the forward's wait: the event totals of the token into its record, then the profile is removed.
 pub fn tokEvEnd() Error!void {
+    return tokEvEndTo(true);
+}
+
+/// TF_TOKLOG_ROWS=1: the KER line of a draw (select or race), with no change to the record's event totals (the TOK
+/// line keeps the forward's).
+pub fn tokEvEndKer() Error!void {
+    return tokEvEndTo(false);
+}
+
+fn tokEvEndTo(totals: bool) Error!void {
     const p = &(tok_prof orelse return);
     active = null;
     try p.collect();
     const r = &tok_recs[tok_k % tok_ring];
-    r.ev_launches = p.launches;
-    r.ev_busy = p.device_busy_ns;
-    r.ev_span = p.device_span_ns;
-    r.ev_gap = p.device_gap_ns;
+    if (totals) {
+        r.ev_launches = p.launches;
+        r.ev_busy = p.device_busy_ns;
+        r.ev_span = p.device_span_ns;
+        r.ev_gap = p.device_gap_ns;
+    }
     // J6: the token's kernels, one line: KER k gen g | label:name calls device_ns | ... (the TOK line of k has its busy)
     var kbuf: [8192]u8 = undefined;
-    const ker_head = if (tok_rows_on) std.fmt.bufPrint(&kbuf, "KER {d} gen {d} rows {d}", .{ tok_k, r.gen, r.rows }) else std.fmt.bufPrint(&kbuf, "KER {d} gen {d}", .{ tok_k, r.gen });
+    const ker_head = if (tokRowsOn()) std.fmt.bufPrint(&kbuf, "KER {d} gen {d} rows {d} {s} dropped_total {d}", .{ tok_k, r.gen, r.rows, if (totals) "forward" else "draw", p.dropped }) else std.fmt.bufPrint(&kbuf, "KER {d} gen {d}", .{ tok_k, r.gen });
     var n = (ker_head catch return).len;
     for (p.rows.items) |row| {
         const name = std.mem.sliceTo(&row.name, 0);
@@ -649,7 +665,7 @@ pub fn tokEmit(ctx: *const Context) void {
     var line = buf[0 .. head.len + tail.len];
     // TF_TOKLOG_ROWS=1: the rows of the window after the path (off: the line is as before)
     var rbuf: [960]u8 = undefined;
-    if (tok_rows_on) {
+    if (tokRowsOn()) {
         const at = (std.mem.indexOf(u8, line, " fwd_dev ") orelse return);
         line = std.fmt.bufPrint(&rbuf, "{s} rows {d}{s}", .{ line[0..at], o.rows, line[at..] }) catch return;
     }

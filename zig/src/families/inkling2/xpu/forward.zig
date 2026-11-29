@@ -1323,7 +1323,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     // The host arrays below stay valid until the stream has finished, which this function waits for before it returns.
     const stream = m.r.stream(ctx);
     errdefer stream.synchronize() catch {};
-    const tok_rows = rows == 1 or xpu.profile.tokRowsOn();
+    const tok_rows = rows == 1 or (xpu.profile.tok_live and xpu.profile.tokRowsOn());
     const tok_ev = tok_rows and try xpu.profile.tokEvBegin(stream.ctx);
     errdefer if (tok_ev) xpu.profile.tokEvEnd() catch {};
     if (xpu.profile.active) |prof| prof.started();
@@ -1488,7 +1488,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (rows == 1 and fuse.emptyProbe()) try fuse.emptyLaunches(&p.fuse, stream);
     if (tok_rows and xpu.profile.tok_live) {
         try xpu.launch.tokStamp(stream, .fend);
-        const n_empty = xpu.profile.tokEmpties();
+        const n_empty = if (rows == 1) xpu.profile.tokEmpties() else 0;
         if (n_empty > 0) {
             // the fixed device time of a launch: n launches of an empty kernel between two device stamps
             try xpu.launch.tokStamp(stream, .estart);
