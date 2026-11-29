@@ -193,7 +193,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     };
     errdefer h.rt.deinit();
     const embed_host = if (getenv("XPU_EMBED_HOST")) |v| std.mem.eql(u8, v, "1") else false;
-    const place = ink.place.Place.parse(o.tp, o.rank) catch {
+    var place = ink.place.Place.parse(o.tp, o.rank) catch {
         problem.* = "inkling2_loop: --tp is 1 or 2, and --rank is below --tp";
         h.rt.deinit();
         h.stream.deinit();
@@ -202,6 +202,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         gpa.destroy(h);
         return null;
     };
+    // tp2-even (XPU_TP_EXPERT_EVEN): the even rule on a split place; launch_switch.agree checks the peer has the same
+    place.even = place.split() and ink.launch_switch.on(.expert_even);
     if (std.c.getenv("TF_TP_NOMODEL") != null and place.split()) {
         _ = ink.group.Group.open(gpa, &h.rt, &h.ctx, place) catch |err| {
             problem.* = try std.fmt.allocPrint(a, "inkling2_loop: the TP group did not open ({s})", .{@errorName(err)});
@@ -369,10 +371,11 @@ fn deviceOrdinal(named: ?u32) ?u32 {
 
 pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !bool {
     _ = io;
-    const place = ink.place.Place.parse(o.tp, o.rank) catch {
+    var place = ink.place.Place.parse(o.tp, o.rank) catch {
         problem.* = "inkling2_loop: --tp is 1 or 2, and --rank is below --tp";
         return false;
     };
+    place.even = place.split() and ink.launch_switch.on(.expert_even);
     if (!place.split() or place.rank == 0) {
         problem.* = "inkling2_loop: rank 1 is the follower";
         return false;

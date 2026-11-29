@@ -91,6 +91,9 @@ const production_images = [_]Production{
     .{ .name = "dflash2", .path = "zig/kernels/xpu/inkling2/dflash2.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     .{ .name = "dense_q8", .path = "zig/kernels/xpu/inkling2/dense_q8.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     .{ .name = "tp", .path = "zig/kernels/xpu/inkling2/tp.cl" },
+    // tp2-even (XPU_TP_EXPERT_EVEN): the decode-path even keep; the engine loads it only with the switch. The pick's weight
+    // division rounds as in fuse.
+    .{ .name = "even", .path = "zig/kernels/xpu/inkling2/even.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
     // the prompt chunk's row-batched glue, grouped expert GEMMs, DPAS projections and attention
     .{ .name = "prefill", .path = "zig/kernels/xpu/inkling2/prefill.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     .{ .name = "prefill_experts", .path = "zig/kernels/xpu/inkling2/prefill_experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },

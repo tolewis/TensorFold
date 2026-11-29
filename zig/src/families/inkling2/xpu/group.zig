@@ -194,6 +194,10 @@ pub const Group = struct {
     gc: ?*anyopaque = null,
     filter: xpu.Kernel = undefined,
     mod: xpu.Module = undefined,
+    /// tp2-even (XPU_TP_EXPERT_EVEN): the image `even` and its two keeps, loaded only with the switch on.
+    even_mod: ?xpu.Module = null,
+    pick_even: ?xpu.Kernel = null,
+    keep_even: ?xpu.Kernel = null,
     blk: ?*anyopaque = null,
     peer_blk: ?*anyopaque = null,
     head: ?*anyopaque = null,
@@ -224,6 +228,11 @@ pub const Group = struct {
         g.set_launch = try g.mod.kernel("tp_set_launch", .{ 1, 1, 1 });
         g.gc = (try g.r.alloc(16)).ptr;
         g.filter = try g.mod.kernel("tp_filter_items", .{ 1, 1, 1 });
+        if (launch_switch.on(.expert_even)) {
+            g.even_mod = try xpu.Module.loadNative(ctx, &images.even);
+            g.pick_even = try g.even_mod.?.kernel("tf_ink2_router_pick_even", .{ 128, 1, 1 });
+            g.keep_even = try g.even_mod.?.kernel("tp_keep_even", .{ 256, 1, 1 });
+        }
         const name = shmName();
         // A stale shm file left by an earlier run is the same path. Rank 0 unlinks it and creates a fresh one before it
         // binds the socket. Rank 1 therefore maps only after the socket handshake connects it to the live rank 0, so it

@@ -51,6 +51,22 @@ fn at(b: rt.Buffer, off: usize) Ptr {
 fn plus(p: Ptr, off: usize) Ptr {
     return @ptrFromInt(@intFromPtr(p.?) + off);
 }
+/// tp2-even option H: an expert matrix's pointers past its first `skip` experts (weight and scale rows, amax entries). The
+/// denominator is one value a matrix and stays.
+fn skipExperts(m: model_file.ExpertMatrix, skip: u32) pe.Weights {
+    return .{
+        .w = plus(tensor(m.weight), expertStride(m.weight) * skip),
+        .scales = plus(tensor(m.scale), expertStride(m.scale) * skip),
+        .amax = if (m.amax) |a| plus(tensor(a), expertStride(a) * skip) else null,
+        .den = if (m.denominator) |d| tensor(d) else null,
+    };
+}
+
+/// Bytes of one expert in a tensor whose first dimension is the expert.
+fn expertStride(t: Tensor) usize {
+    return t.bytes / t.shape[0];
+}
+
 fn tensor(t: Tensor) Ptr {
     return t.buf.ptr;
 }
@@ -408,15 +424,18 @@ const Run = struct {
         const items = at(s.items, 0);
         const count = at(s.count, 0);
         const xs = at(s.xs, 0);
-        const gu_w: pe.Weights = .{ .w = tensor(w.gu.weight), .scales = tensor(w.gu.scale), .amax = if (w.gu.amax) |a| tensor(a) else null, .den = if (w.gu.denominator) |d| tensor(d) else null };
-        const down_w: pe.Weights = .{ .w = tensor(w.down.weight), .scales = tensor(w.down.scale), .amax = if (w.down.amax) |a| tensor(a) else null, .den = if (w.down.denominator) |d| tensor(d) else null };
+        // tp2-even option H: the prompt chunk keeps the half rule. With the switch the table is full, so the pointers skip
+        // the experts below this rank's half (prefillSkip; 0 without the switch, so these are the tensors' own pointers).
+        const skip = g.m.options.place.prefillSkip();
+        const gu_w: pe.Weights = if (skip == 0) .{ .w = tensor(w.gu.weight), .scales = tensor(w.gu.scale), .amax = if (w.gu.amax) |a| tensor(a) else null, .den = if (w.gu.denominator) |d| tensor(d) else null } else skipExperts(w.gu, skip);
+        const down_w: pe.Weights = if (skip == 0) .{ .w = tensor(w.down.weight), .scales = tensor(w.down.scale), .amax = if (w.down.amax) |a| tensor(a) else null, .den = if (w.down.denominator) |d| tensor(d) else null } else skipExperts(w.down, skip);
         if (g.m.options.place.split()) if (group.live) |gp| {
-            try xpu.launch.dispatch(gp.zero_w, g.s, .{ @intCast((rows * 8 + 255) / 256), 1, 1 }, .{ at(s.route_ids, 0), at(s.route_weights, 0), @as(u32, @intCast(rows * 8)), g.m.options.place.expertBase(), g.m.options.place.expertCount() });
+            try xpu.launch.dispatch(gp.zero_w, g.s, .{ @intCast((rows * 8 + 255) / 256), 1, 1 }, .{ at(s.route_ids, 0), at(s.route_weights, 0), @as(u32, @intCast(rows * 8)), g.m.options.place.halfBase(), g.m.options.place.halfCount() });
         };
         try pe.plan(k, g.s, at(s.route_ids, 0), order, inv, items, count, rows);
         try pe.gather(k, g.s, at(s.mlp_normed, 0), order, xs, rows, state.hidden);
-        const base = g.m.options.place.expertBase();
-        const nlocal = g.m.options.place.expertCount();
+        const base = g.m.options.place.halfBase();
+        const nlocal = g.m.options.place.halfCount();
         try pe.gu(k, g.s, format, xs, gu_w, items, count, at(s.gu, 0), rows, state.hidden, state.intermediate, base, nlocal);
         try pe.down(k, g.s, format, at(s.gu, 0), down_w, items, count, at(s.down, 0), rows, state.intermediate, state.hidden, base, nlocal);
         try pe.combine(k, g.s, at(s.down, 0), inv, at(s.route_ids, 0), at(s.route_weights, 0), at(s.mlp_out, 0), rows, state.hidden);

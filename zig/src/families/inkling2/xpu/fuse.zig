@@ -361,7 +361,8 @@ pub fn convMlpPartial(p: *const Pipelines, s: xpu.Stream, history: Ref, current:
 }
 
 /// C5: the pick keeps this rank's experts [base, base + nlocal) and writes their count a row, as tp_keep_local does.
-pub const Keep = struct { counts: Ref, base: u32, nlocal: u32 };
+/// `even` (tp2-even): the pick runs tf_ink2_router_pick_even with `base` as the rank's half (0 or 1) and `nlocal` 128.
+pub const Keep = struct { counts: Ref, base: u32, nlocal: u32, even: ?xpu.Kernel = null };
 
 pub fn routerNormLaunch(p: *const Pipelines, s: xpu.Stream, x: Ref, norm_w: Ref, weight: Ref, normed: Ref, bias: Ref, scores: Ref, ids: Ref, weights: Ref, rows: u32, keep: ?Keep) !void {
     try xpu.launch.dispatch(p.router_norm, s, .{ 8, rows, 1 }, .{ x, norm_w, weight, normed, scores, rows });
@@ -376,6 +377,7 @@ pub fn routerWideLaunch(p: *const Pipelines, s: xpu.Stream, x: Ref, weight: Ref,
 /// The pick, with C5's keep folded in when `keep` is set (kernel tf_ink2_router_pick_keep).
 pub fn routerPick(p: *const Pipelines, s: xpu.Stream, scores: Ref, bias: Ref, ids: Ref, weights: Ref, rows: u32, keep: ?Keep) !void {
     if (keep) |k| {
+        if (k.even) |ke| return xpu.launch.dispatch(ke, s, .{ rows, 1, 1 }, .{ scores, bias, ids, weights, rows, k.counts, k.base, k.nlocal });
         try xpu.launch.dispatch(p.router_pick_keep, s, .{ rows, 1, 1 }, .{ scores, bias, ids, weights, rows, k.counts, k.base, k.nlocal });
     } else try xpu.launch.dispatch(p.router_pick, s, .{ rows, 1, 1 }, .{ scores, bias, ids, weights, rows });
 }
