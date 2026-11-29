@@ -425,6 +425,14 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
         return false;
     };
     defer scratch.deinit();
+    // The K/V format of this rank's caches: the switch that the start check (group.zig, kv_switch.agree) compared with
+    // the leader's. An int8 cache reads a bf16 copy of its global ring in the prompt path (prefill.zig, `kglobal`), made
+    // here at the rank's K/V heads as the leader makes it (backend.zig, Xpu.init).
+    const kv = ink.kv_switch.get();
+    if (kv == .int8) scratch.prepareInt8Global(&rt, place.kvHeads()) catch |e| {
+        problem.* = try std.fmt.allocPrint(a, "inkling2_loop: rank 1 int8 global scratch ({s})", .{@errorName(e)});
+        return false;
+    };
     // One cache a stream slot, made on that slot's first record and freed on its release. The leader gives each stream a
     // slot of its own, so a stream's K/V, convolution history and transactions stay apart (B16: S1).
     var caches: [st.max_segments + 1]?*st.Cache = @splat(null);
@@ -480,7 +488,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                         std.log.err("inkling2_loop: rank 1 cache slot {d} ({s})", .{ e.slot, @errorName(err) });
                         return false;
                     };
-                    c.* = st.Cache.init(&rt, want, &model.weight_plan, .bf16) catch |err| {
+                    c.* = st.Cache.init(&rt, want, &model.weight_plan, kv) catch |err| {
                         std.log.err("inkling2_loop: rank 1 cache slot {d} ({s})", .{ e.slot, @errorName(err) });
                         gpa.destroy(c);
                         return false;
@@ -488,6 +496,8 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                     // The follower's taps are packed at the rank width; a cache at the full width commits the wrong rows (S3).
                     c.kv_channels = place.kvWidth();
                     caches[e.slot] = c;
+                    // the format of the cache as built, so that the log is a proof of each slot's K/V format
+                    std.log.info("inkling2: rank 1 cache slot {d} built, kv {s}, {d} positions", .{ e.slot, @tagName(c.kv), want });
                 }
             },
             .seek => |e| {

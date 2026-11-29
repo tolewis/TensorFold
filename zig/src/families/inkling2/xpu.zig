@@ -15,6 +15,7 @@ pub const dflash2 = @import("xpu/dflash2.zig");
 pub const sampler = @import("xpu/sampler.zig");
 pub const place = @import("xpu/place.zig");
 pub const group = @import("xpu/group.zig");
+pub const kv_switch = @import("xpu/kv_switch.zig");
 
 test {
     _ = state;
