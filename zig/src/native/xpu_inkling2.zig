@@ -323,6 +323,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     errdefer if (h.cache) |*store| store.deinit();
     h.host.memory = .{ .read = readMemory };
     try h.host.start();
+    ink.fill.loaded(place.rank);
     std.log.info("inkling2-xpu: {s}, {d:.2} GB on the device, {d} streams of {d} tokens{s}", .{ h.ctx.name(), @as(f64, @floatFromInt(xpu.rt.alloc_now)) / 1e9, streams, window, if (draft_kind == .none) "" else if (draft_kind == .dflash2) ", DFlash2" else ", DSpark" });
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
 }
@@ -425,6 +426,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
         return false;
     };
     defer scratch.deinit();
+    ink.fill.loaded(place.rank);
     // One cache a stream slot, made on that slot's first record and freed on its release. The leader gives each stream a
     // slot of its own, so a stream's K/V, convolution history and transactions stay apart (B16: S1).
     var caches: [st.max_segments + 1]?*st.Cache = @splat(null);
@@ -572,6 +574,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                     gpa.destroy(c);
                     caches[e.slot] = null;
                 }
+                ink.fill.released(place.rank);
             },
             .save => |e| {
                 const c = caches[e.slot] orelse {
