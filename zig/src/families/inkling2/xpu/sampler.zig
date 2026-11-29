@@ -147,6 +147,9 @@ pub const Sampler = struct {
         const pos = [1]u32{position};
         try s.r.upload(s.cfg, std.mem.sliceAsBytes(&pos));
         const stream = s.r.stream(s.ctx);
+        // TF_TOKLOG_EV=1 (a tool, off by default): a KER line of the draw's launches, after the forward's KER line. The
+        // TOK line's event totals of that token are then the draw's, not the forward's.
+        const ev = try xpu.profile.tokEvBegin(s.ctx);
         try xpu.launch.tokStamp(stream, .sstart);
         try fuse.argmaxParts(fp, stream, logits, scratch, vocab);
         // 12 arguments: tf_ink2_sample_race_part(logits, part_v, pos, out_s, out_k, out_i, vocab, chunk, parts, seed_lo, seed_hi, inv_t)
@@ -164,6 +167,7 @@ pub const Sampler = struct {
         xpu.profile.tokMark(.sel_app);
         try s.r.sync();
         xpu.profile.tokMark(.sel_sync);
+        if (ev) try xpu.profile.tokEvEnd();
         return s.host_out[0..n];
     }
 };
