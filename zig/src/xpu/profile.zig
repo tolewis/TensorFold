@@ -516,6 +516,20 @@ pub fn tokEvEnd() Error!void {
         n += 1;
     }
     tokWrite(kbuf[0..n]);
+    // TP 2 split (a tool, the same switch): GAP k gen g | label:name idle_after_ns host_append_ns | ... The idle after a
+    // launch is the start of the next launch minus its end (0 on overlap), as the gap column of print(). The host append
+    // is set_ns + append_ns of its launches.
+    n = (std.fmt.bufPrint(&kbuf, "GAP {d} gen {d}", .{ tok_k, r.gen }) catch return).len;
+    for (p.rows.items) |row| {
+        const name = std.mem.sliceTo(&row.name, 0);
+        const s = std.fmt.bufPrint(kbuf[n..], " | {s}{s}{s} {d} {d}", .{ row.label, if (row.label.len > 0) ":" else "", name, row.gap_ns, row.set_ns + row.append_ns }) catch break;
+        n += s.len;
+    }
+    if (n < kbuf.len) {
+        kbuf[n] = '\n';
+        n += 1;
+    }
+    tokWrite(kbuf[0..n]);
     p.reset();
 }
 
