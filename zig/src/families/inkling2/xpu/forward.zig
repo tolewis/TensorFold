@@ -116,6 +116,39 @@ extern "c" fn close(fd: c_int) c_int;
 
 const rt = xpu.rt;
 
+/// P3 item 11 (p3-read-fix, `XPU_TP_HEAD_KEEP=1`, off by default): on a split placement the head's own slice ("tight")
+/// and the pulled slice ("peer") live for the process, one pair a rank of `state.max_rows` rows of this rank's slice.
+/// The base path allocs both each forward and frees them at the end of the head block, while queued copies still read
+/// them. With the switch, no free runs before such a copy. Both ranks read the switch. Off: main's allocs and frees.
+fn headKeep() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) {
+        const e = std.c.getenv("XPU_TP_HEAD_KEEP");
+        S.v = if (e) |z| (std.mem.span(z).len > 0 and z[0] == '1') else false;
+    }
+    return S.v.?;
+}
+
+var head_keep: ?[2]rt.Buffer = null;
+
+/// The process pair for a split head of `rows` rows, or null (switch off, or more rows than the pair holds).
+pub fn headBufs(m: *const Model, rows: usize) !?[2]Ptr {
+    if (!headKeep() or rows > state.max_rows) return null;
+    if (head_keep == null) {
+        const bytes = state.max_rows * @as(usize, m.options.place.vocabCount()) * 4;
+        var a = try m.r.alloc(bytes);
+        const b2 = m.r.alloc(bytes) catch |e| {
+            a.free();
+            return e;
+        };
+        head_keep = .{ a, b2 };
+        std.log.info("tp head keep: XPU_TP_HEAD_KEEP on, rank {d}, 2 buffers of {d} bytes for the process", .{ m.options.place.rank, bytes });
+    }
+    return .{ head_keep.?[0].ptr, head_keep.?[1].ptr };
+}
+
 /// A device address, offset already applied.
 pub const Ptr = ?*anyopaque;
 pub const Segment = struct { cache: *state.Cache, rows: usize };
@@ -1166,10 +1199,11 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         const vocab_n = m.options.place.vocabCount();
         const n_rows: usize = final.logits_rows;
         const tight_bytes = n_rows * @as(usize, vocab_n) * 4;
-        var tight = try m.r.alloc(tight_bytes);
-        defer tight.free();
-        var peer = try m.r.alloc(tight_bytes);
-        defer peer.free();
+        const kept = try headBufs(m, n_rows);
+        var tight = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[0], .len = tight_bytes } else try m.r.alloc(tight_bytes);
+        defer if (kept == null) tight.free();
+        var peer = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[1], .len = tight_bytes } else try m.r.alloc(tight_bytes);
+        defer if (kept == null) peer.free();
         // TF_TP_HEAD1: one row a launch, the head shape a plain decode takes. A test switch, not a speed path.
         const head1 = std.c.getenv("TF_TP_HEAD1") != null and n_rows > 1;
         if (head1) {
