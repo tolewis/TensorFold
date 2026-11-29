@@ -514,6 +514,9 @@ pub fn main(init: std.process.Init) !void {
     try m.loadKernels(&ctx);
     if (m.options.place.split()) _ = try ink.group.Group.open(gpa, &r, &ctx, m.options.place);
     std.debug.print("loaded {d:.2} GiB and built the kernels in {d:.1} s\n", .{ @as(f64, @floatFromInt(m.device_bytes)) / (1 << 30), secs(nowNs(init.io) - t_load) });
+    // TF_DEV_FILL (a tool, off when unset): the fill line after the load, and once more when the tool ends
+    ink.fill.loaded(0);
+    defer ink.fill.released(0);
     if (fuse_check) {
         var scratch = try state.Scratch.init(&r, state.max_rows, 64);
         defer scratch.deinit();
