@@ -1141,10 +1141,13 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         if (m.weights.unembed_q8) |head| {
             try dense_q8_kernels.head(&p.dense_q8, stream, tensor(head), head_input, logits, @intCast(final.logits_rows), vocab_n);
         } else try glue.logits(&p.glue, stream, head_input, tensor(m.weights.unembed), logits, @intCast(final.logits_rows), vocab_n);
-        if (options.pick != null and !options.all and final.logits_rows == 1) {
-            // logits_all held the router scores of the last visit, which the stream has used by now.
-            const out = at(s.logits_all, 2 * fuse.argmax_parts * 4);
-            try fuse.argmax(&p.fuse, stream, logits, at(s.logits_all, 0), out, vocab_n);
+        // logits_all held the router scores of the last visit, which the stream has used by now. A one-row window with
+        // all rows (verifyFn, the served path) writes its row at offset 0, so the argmax scratch starts after that row.
+        const pick_base: usize = if (options.all) std.mem.alignForward(usize, @as(usize, vocab_n) * 4, 256) else 0;
+        const pick_end = pick_base + 2 * fuse.argmax_parts * 4 + 4;
+        if (options.pick != null and final.logits_rows == 1 and (!options.all or rows == 1) and pick_end <= s.logits_all.len) {
+            const out = at(s.logits_all, pick_base + 2 * fuse.argmax_parts * 4);
+            try fuse.argmax(&p.fuse, stream, logits, at(s.logits_all, pick_base), out, vocab_n);
             if (s.pick == null) s.pick = try m.r.allocHost(64);
             try m.r.copy(s.pick.?, .{ .rt = s.logits_all.rt, .ptr = out, .len = 4 }, 4);
             picked = true;
