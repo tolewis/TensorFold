@@ -151,6 +151,8 @@ pub const Pipelines = struct {
     norms: xpu.Kernel,
     router_gemv: xpu.Kernel,
     router_pick: xpu.Kernel,
+    /// TP 2 part 4 C5 (XPU_TP_KEEP_FOLD): router_pick with tp_keep_local folded in.
+    router_pick_keep: xpu.Kernel,
     conv_attn: xpu.Kernel,
     conv_mlp: xpu.Kernel,
     /// TP 2 part 4 C4 (XPU_TP_ADD_FOLD): conv_attn and conv_mlp with the exchange's tp_add folded in.
@@ -183,6 +185,8 @@ pub const Pipelines = struct {
         errdefer router_gemv.deinit();
         var router_pick = try module.kernel("tf_ink2_router_pick", .{ 128, 1, 1 });
         errdefer router_pick.deinit();
+        var router_pick_keep = try module.kernel("tf_ink2_router_pick_keep", .{ 128, 1, 1 });
+        errdefer router_pick_keep.deinit();
         var conv_attn = try module.kernel("tf_ink2_conv_attn_partial", .{ 256, 1, 1 });
         errdefer conv_attn.deinit();
         var conv_mlp = try module.kernel("tf_ink2_conv_mlp_partial", .{ 256, 1, 1 });
@@ -209,7 +213,7 @@ pub const Pipelines = struct {
         };
         const argmax_part = try module.kernel("tf_ink2_argmax_part", .{ 256, 1, 1 });
         const argmax_final = try module.kernel("tf_ink2_argmax_final", .{ 256, 1, 1 });
-        return .{ .argmax_part = argmax_part, .argmax_final = argmax_final, .empty = empty, .pre = pre, .zeta = zeta, .gates = gates, .norms = norms, .router_gemv = router_gemv, .router_pick = router_pick, .conv_attn = conv_attn, .conv_mlp = conv_mlp, .conv_attn_tp = conv_attn_tp, .conv_mlp_tp = conv_mlp_tp, .zeta_wide = zeta_wide_k, .zeta_split_k = zeta_split_k, .gates_norms_k = gates_norms_k, .pre_q_k = pre_q_k, .pre_zeta_k = pre_zeta_k, .conv_kv = conv_kv, .down_epi = down_epi_k, .router_norm = router_norm };
+        return .{ .argmax_part = argmax_part, .argmax_final = argmax_final, .empty = empty, .pre = pre, .zeta = zeta, .gates = gates, .norms = norms, .router_gemv = router_gemv, .router_pick = router_pick, .router_pick_keep = router_pick_keep, .conv_attn = conv_attn, .conv_mlp = conv_mlp, .conv_attn_tp = conv_attn_tp, .conv_mlp_tp = conv_mlp_tp, .zeta_wide = zeta_wide_k, .zeta_split_k = zeta_split_k, .gates_norms_k = gates_norms_k, .pre_q_k = pre_q_k, .pre_zeta_k = pre_zeta_k, .conv_kv = conv_kv, .down_epi = down_epi_k, .router_norm = router_norm };
     }
 
     pub fn deinit(p: *Pipelines) void {
@@ -229,6 +233,7 @@ pub const Pipelines = struct {
         p.conv_attn_tp.deinit();
         p.conv_attn.deinit();
         p.router_pick.deinit();
+        p.router_pick_keep.deinit();
         p.router_gemv.deinit();
         p.norms.deinit();
         p.gates.deinit();
@@ -355,14 +360,24 @@ pub fn convMlpPartial(p: *const Pipelines, s: xpu.Stream, history: Ref, current:
     try xpu.launch.dispatch(p.conv_mlp, s, .{ groups, rows, 1 }, .{ history, current, taps, weight, conv_out, t, out, rows, channels, commit1 });
 }
 
-pub fn routerNormLaunch(p: *const Pipelines, s: xpu.Stream, x: Ref, norm_w: Ref, weight: Ref, normed: Ref, bias: Ref, scores: Ref, ids: Ref, weights: Ref, rows: u32) !void {
+/// C5: the pick keeps this rank's experts [base, base + nlocal) and writes their count a row, as tp_keep_local does.
+pub const Keep = struct { counts: Ref, base: u32, nlocal: u32 };
+
+pub fn routerNormLaunch(p: *const Pipelines, s: xpu.Stream, x: Ref, norm_w: Ref, weight: Ref, normed: Ref, bias: Ref, scores: Ref, ids: Ref, weights: Ref, rows: u32, keep: ?Keep) !void {
     try xpu.launch.dispatch(p.router_norm, s, .{ 8, rows, 1 }, .{ x, norm_w, weight, normed, scores, rows });
-    try xpu.launch.dispatch(p.router_pick, s, .{ rows, 1, 1 }, .{ scores, bias, ids, weights, rows });
+    try routerPick(p, s, scores, bias, ids, weights, rows, keep);
 }
 
-pub fn routerWideLaunch(p: *const Pipelines, s: xpu.Stream, x: Ref, weight: Ref, bias: Ref, scores: Ref, ids: Ref, weights: Ref, rows: u32) !void {
+pub fn routerWideLaunch(p: *const Pipelines, s: xpu.Stream, x: Ref, weight: Ref, bias: Ref, scores: Ref, ids: Ref, weights: Ref, rows: u32, keep: ?Keep) !void {
     try xpu.launch.dispatch(p.router_gemv, s, .{ 8, rows, 1 }, .{ x, weight, scores, rows });
-    try xpu.launch.dispatch(p.router_pick, s, .{ rows, 1, 1 }, .{ scores, bias, ids, weights, rows });
+    try routerPick(p, s, scores, bias, ids, weights, rows, keep);
+}
+
+/// The pick, with C5's keep folded in when `keep` is set (kernel tf_ink2_router_pick_keep).
+pub fn routerPick(p: *const Pipelines, s: xpu.Stream, scores: Ref, bias: Ref, ids: Ref, weights: Ref, rows: u32, keep: ?Keep) !void {
+    if (keep) |k| {
+        try xpu.launch.dispatch(p.router_pick_keep, s, .{ rows, 1, 1 }, .{ scores, bias, ids, weights, rows, k.counts, k.base, k.nlocal });
+    } else try xpu.launch.dispatch(p.router_pick, s, .{ rows, 1, 1 }, .{ scores, bias, ids, weights, rows });
 }
 
 pub fn phaseA(p: *const Pipelines, s: xpu.Stream, a: PhaseA) !void {

@@ -11,9 +11,11 @@ pub const Switch = enum(u3) {
     /// The check mode of C4 and C5: the base kernels run and serve, the folded kernels run on the same inputs into
     /// scratch, and each call counts the outputs that differ by bits.
     fold_check = 1,
+    /// C5: tp_keep_local folded into the router pick (tf_ink2_router_pick_keep).
+    keep_fold = 2,
 };
 
-pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK" };
+pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD" };
 
 var bits: u8 = 0;
 var read_done = false;
