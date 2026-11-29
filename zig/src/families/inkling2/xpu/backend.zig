@@ -487,8 +487,11 @@ pub const Xpu = struct {
         if (windows.len != out.len or windows.len > st.batch_rows) return error.InvalidInklingWindows;
         // V11 (TF_TOKLOG): a one-row window of one stream is one served decode token
         const tok = windows.len == 1 and windows[0].rows() == 1;
-        if (tok) xpu.profile.tokEntry(2);
-        defer if (tok) xpu.profile.tokRet();
+        // TF_TOKLOG_ROWS=1 (a tool, off by default): a window of more rows of one stream is a record too; `tok` alone
+        // still gates the device pick below, so the key changes no path
+        const log = tok or (windows.len == 1 and xpu.profile.tokRowsOn());
+        if (log) xpu.profile.tokEntryRows(2, @intCast(windows[0].rows()));
+        defer if (log) xpu.profile.tokRet();
         var segments: [st.batch_rows]fwd.Segment = undefined;
         var ids: [st.batch_rows]u32 = undefined;
         var total: usize = 0;

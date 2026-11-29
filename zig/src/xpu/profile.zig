@@ -388,6 +388,8 @@ const TokRec = struct {
     dl_bytes: u64 = 0,
     /// The wall clock (CLOCK_REALTIME) at the token's entry, to join the log to a sampler of the card's sysfs files.
     wall_ns: u64 = 0,
+    /// TF_TOKLOG_ROWS=1: the rows of the window (one record a window).
+    rows: u32 = 1,
 };
 
 fn wallNs() u64 {
@@ -420,6 +422,16 @@ pub var tok_dev: ?[*]u64 = null;
 /// True while a one-row decode forward or its draw runs: launch marks and device stamps go to the current token.
 pub var tok_live: bool = false;
 
+var tok_rows_on: bool = false;
+
+/// TF_TOKLOG_ROWS=1 (a tool, off by default, needs TF_TOKLOG): a window of more than one row of one stream is also a
+/// record (its TOK line says `rows`), and with TF_TOKLOG_EV=1 it has KER lines (the forward, then the draw of the
+/// sampler's select or race). Off: the log has one-row windows only, as before.
+pub fn tokRowsOn() bool {
+    tokInit();
+    return tok_rows_on;
+}
+
 /// Reads TF_TOKLOG one time a process.
 pub fn tokInit() void {
     if (tok_read) return;
@@ -427,6 +439,7 @@ pub fn tokInit() void {
     const path = std.c.getenv("TF_TOKLOG") orelse return;
     tok_fd = platform.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
     tok_on = tok_fd >= 0;
+    if (std.c.getenv("TF_TOKLOG_ROWS")) |v| tok_rows_on = tok_on and v[0] == '1';
     if (tok_on) tokWrite("TOKLOG v11: us from the device end of the token's forward (fend). path 1 queue, 2 verify, 3 tool\n");
 }
 
@@ -436,11 +449,16 @@ fn tokWrite(s: []const u8) void {
 
 /// A feed starts: a new token record. `path` 1 queueFn, 2 verifyFn (a one-row window, the served path), 3 the logits tool.
 pub fn tokEntry(path: u8) void {
+    tokEntryRows(path, 1);
+}
+
+/// tokEntry of a window of `rows` rows (TF_TOKLOG_ROWS=1 above one row).
+pub fn tokEntryRows(path: u8, rows: u32) void {
     tokInit();
     if (!tok_on) return;
     tok_k += 1;
     const r = &tok_recs[tok_k % tok_ring];
-    r.* = .{ .path = path, .gen = tok_gen, .wall_ns = wallNs() };
+    r.* = .{ .path = path, .gen = tok_gen, .wall_ns = wallNs(), .rows = rows };
     r.t[@intFromEnum(Tok.entry)] = nowNs();
     tok_live = true;
 }
@@ -526,7 +544,8 @@ pub fn tokEvEnd() Error!void {
     r.ev_gap = p.device_gap_ns;
     // J6: the token's kernels, one line: KER k gen g | label:name calls device_ns | ... (the TOK line of k has its busy)
     var kbuf: [8192]u8 = undefined;
-    var n = (std.fmt.bufPrint(&kbuf, "KER {d} gen {d}", .{ tok_k, r.gen }) catch return).len;
+    const ker_head = if (tok_rows_on) std.fmt.bufPrint(&kbuf, "KER {d} gen {d} rows {d}", .{ tok_k, r.gen, r.rows }) else std.fmt.bufPrint(&kbuf, "KER {d} gen {d}", .{ tok_k, r.gen });
+    var n = (ker_head catch return).len;
     for (p.rows.items) |row| {
         const name = std.mem.sliceTo(&row.name, 0);
         const s = std.fmt.bufPrint(kbuf[n..], " | {s}{s}{s} {d} {d}", .{ row.label, if (row.label.len > 0) ":" else "", name, row.calls, row.device_ns }) catch break;
@@ -627,7 +646,14 @@ pub fn tokEmit(ctx: *const Context) void {
         us(T.at(o, .uploaded), e),     us(T.at(o, .first), e),        us(T.at(o, .enqueued), e),
         o.cal_ns,
     }) catch return;
-    tokWrite(buf[0 .. head.len + tail.len]);
+    var line = buf[0 .. head.len + tail.len];
+    // TF_TOKLOG_ROWS=1: the rows of the window after the path (off: the line is as before)
+    var rbuf: [960]u8 = undefined;
+    if (tok_rows_on) {
+        const at = (std.mem.indexOf(u8, line, " fwd_dev ") orelse return);
+        line = std.fmt.bufPrint(&rbuf, "{s} rows {d}{s}", .{ line[0..at], o.rows, line[at..] }) catch return;
+    }
+    tokWrite(line);
     // The token's wall clock at its entry, in ms since the epoch (J6: the join to the sysfs sampler).
     var wbuf: [80]u8 = undefined;
     const wl = std.fmt.bufPrint(&wbuf, "TW {d} gen {d} wall_ms {d}.{d:0>3}\n", .{ tok_k - 2, o.gen, o.wall_ns / 1_000_000, (o.wall_ns / 1000) % 1000 }) catch return;

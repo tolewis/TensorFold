@@ -105,6 +105,9 @@ pub const Sampler = struct {
             want_z = want_z or row.norm;
         }
         try s.r.upload(s.cfg, std.mem.sliceAsBytes(s.host_cfg[0 .. rows.len * 2]));
+        // TF_TOKLOG_ROWS=1 with TF_TOKLOG_EV=1: a KER line of the draw
+        const ev = xpu.profile.tokRowsOn() and try xpu.profile.tokEvBegin(s.ctx);
+        errdefer if (ev) xpu.profile.tokEvEnd() catch {};
         try xpu.launch.tokStamp(s.r.stream(s.ctx), .sstart);
         try xpu.launch.dispatch(s.kernel, s.r.stream(s.ctx), .{ @intCast(rows.len), 1, 1 }, .{ logits, s.cfg.ptr, s.out.ptr, s.zbuf.ptr, vocab, stride });
         try xpu.launch.tokStamp(s.r.stream(s.ctx), .send);
@@ -114,6 +117,7 @@ pub const Sampler = struct {
         xpu.profile.tokMark(.sel_app);
         try s.r.sync();
         xpu.profile.tokMark(.sel_sync);
+        if (ev) try xpu.profile.tokEvEnd();
         return .{ .words = s.host_out[0..words], .stride = stride, .z = s.host_z[0..rows.len] };
     }
 
@@ -121,6 +125,9 @@ pub const Sampler = struct {
     pub fn raceRows(s: *Sampler, logits: ?*anyopaque, vocab: u32, positions: []const u32, seed: u64, inv_t: f32) ![]const u32 {
         if (positions.len == 0 or positions.len > s.rows_max) return error.Inkling2SampleRows;
         try s.r.upload(s.cfg, std.mem.sliceAsBytes(positions));
+        // TF_TOKLOG_ROWS=1 with TF_TOKLOG_EV=1: a KER line of the draw
+        const ev = xpu.profile.tokRowsOn() and try xpu.profile.tokEvBegin(s.ctx);
+        errdefer if (ev) xpu.profile.tokEvEnd() catch {};
         try xpu.launch.tokStamp(s.r.stream(s.ctx), .sstart);
         try xpu.launch.dispatch(s.race, s.r.stream(s.ctx), .{ @intCast(positions.len), 1, 1 }, .{ logits, s.cfg.ptr, s.out.ptr, vocab, @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), inv_t });
         try xpu.launch.tokStamp(s.r.stream(s.ctx), .send);
@@ -128,6 +135,7 @@ pub const Sampler = struct {
         xpu.profile.tokMark(.sel_app);
         try s.r.sync();
         xpu.profile.tokMark(.sel_sync);
+        if (ev) try xpu.profile.tokEvEnd();
         return s.host_out[0..positions.len];
     }
 

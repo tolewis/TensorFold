@@ -1323,16 +1323,17 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     // The host arrays below stay valid until the stream has finished, which this function waits for before it returns.
     const stream = m.r.stream(ctx);
     errdefer stream.synchronize() catch {};
-    const tok_ev = rows == 1 and try xpu.profile.tokEvBegin(stream.ctx);
+    const tok_rows = rows == 1 or xpu.profile.tokRowsOn();
+    const tok_ev = tok_rows and try xpu.profile.tokEvBegin(stream.ctx);
     errdefer if (tok_ev) xpu.profile.tokEvEnd() catch {};
     if (xpu.profile.active) |prof| prof.started();
-    if (rows == 1) xpu.profile.tokMark(.fstart);
+    if (tok_rows) xpu.profile.tokMark(.fstart);
     try m.r.upload(s.ids, std.mem.sliceAsBytes(ids));
     try m.r.upload(s.pos, std.mem.sliceAsBytes(pos[0..rows]));
     try m.r.upload(s.seg_of, std.mem.sliceAsBytes(seg_of[0..rows]));
     try m.r.upload(s.segs, std.mem.sliceAsBytes(segs[0..segments.len]));
     if (xpu.profile.active) |prof| prof.uploaded();
-    if (rows == 1 and xpu.profile.tok_live) {
+    if (tok_rows and xpu.profile.tok_live) {
         // V11 (TF_TOKLOG): the pinned device stamps of the token log, made on the first logged token
         if (xpu.profile.tok_dev == null) {
             const b = try m.r.allocHost(4 * 8 * 8);
@@ -1485,7 +1486,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (options.pick != null and !picked) pickMissed(if (m.options.place.split() and group.live == null) "split placement with no live group (no logits row)" else if (m.options.place.split() and m.options.place.rank != 0) "rank 1 of a split placement (no full row)" else if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
     try g.commitFullHistories(segments);
     if (rows == 1 and fuse.emptyProbe()) try fuse.emptyLaunches(&p.fuse, stream);
-    if (rows == 1 and xpu.profile.tok_live) {
+    if (tok_rows and xpu.profile.tok_live) {
         try xpu.launch.tokStamp(stream, .fend);
         const n_empty = xpu.profile.tokEmpties();
         if (n_empty > 0) {
@@ -1506,7 +1507,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (xpu.profile.active) |prof| prof.enqueued();
     xpu.profile.reportAppend(m.options.place.rank);
     try stream.synchronize();
-    if (rows == 1) xpu.profile.tokMark(.waited);
+    if (tok_rows) xpu.profile.tokMark(.waited);
     if (xpu.profile.active) |prof| prof.waited();
     if (tok_ev) try xpu.profile.tokEvEnd();
     if (picked) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
