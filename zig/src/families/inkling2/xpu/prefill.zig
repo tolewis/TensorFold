@@ -599,10 +599,12 @@ fn head(m: *const Model, p: *const model_file.Pipelines, stream: xpu.Stream, inp
         if (group.live) |gp| {
             const vocab_n = m.options.place.vocabCount();
             const tight_bytes = rows * @as(usize, vocab_n) * 4;
-            var tight = try m.r.alloc(tight_bytes);
-            defer tight.free();
-            var peer = try m.r.alloc(tight_bytes);
-            defer peer.free();
+            // XPU_TP_HEAD_KEEP=1 (P3 item 11, off by default): the process pair of forward.headBufs.
+            const kept = try forward.headBufs(m, rows);
+            var tight = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[0], .len = tight_bytes } else try m.r.alloc(tight_bytes);
+            defer if (kept == null) tight.free();
+            var peer = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[1], .len = tight_bytes } else try m.r.alloc(tight_bytes);
+            defer if (kept == null) peer.free();
             if (m.weights.unembed_q8) |h| {
                 try dense_q8_kernels.head(&p.dense_q8, stream, tensor(h), input, tight.ptr, @intCast(rows), vocab_n);
             } else try glue.logits(&p.glue, stream, input, tensor(m.weights.unembed), tight.ptr, @intCast(rows), vocab_n);
