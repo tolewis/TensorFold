@@ -488,7 +488,10 @@ pub const Xpu = struct {
         // The host path stays for: T above 0 (sampled), a grammar or tool mask (masks), logprobs (out rows), a draft or
         // tree round (tok: one window of one row; parents are refused above). The server refuses penalties for this
         // backend (no .penalties) and reads no logit_bias. XPU_SERVE_PICK_CHECK=1 also takes the host argmax of each
-        // picked token and counts the differences.
+        // picked token and counts the differences. One known difference (review F1, the V7 pick has it too): the kernel
+        // maps a NaN to -inf, the host scan keeps index 0 when the row's first logit is NaN (each compare is false). So a
+        // row with a NaN at index 0 gives token 0 on the host and the largest finite logit on the device. A NaN at another
+        // index, a row of all NaN and a row of all -inf give the same token. Ties give the lowest index on both.
         const greedy = tok and sampled(windows[0].stream.sampling) == null and windows[0].masks.len < words and out[0].rows.len != 1 and servePick();
         var pick: u32 = std.math.maxInt(u32);
         const t_fwd = verifyNow();
