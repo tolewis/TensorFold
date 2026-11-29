@@ -346,7 +346,9 @@ pub const Group = struct {
     }
 
     /// Rank 1 pushes its f32 logit slice. Rank 0 copies it to `dst` (the high half of its logit row).
-    pub fn headPull(g: *Group, src: *anyopaque, dst: *anyopaque, n_f32: u32) !void {
+    /// `host_wait` false (C2, XPU_TP_HEAD_NOWAIT) drops rank 0's sync between its copy and its consumed flag on exchange
+    /// mode 3: the flag is a device write queued after the copy on the one in-order list. Other modes keep the sync.
+    pub fn headPull(g: *Group, src: *anyopaque, dst: *anyopaque, n_f32: u32, host_wait: bool) !void {
         const bytes: usize = @as(usize, n_f32) * 4;
         if (bytes > head_bytes) return error.Inkling2Tp;
         g.seq += 1;
@@ -360,7 +362,7 @@ pub const Group = struct {
         } else {
             try g.waitFlag(off(g.blk.?, ready));
             try g.r.stream(g.ctx).copy(dst, g.head, bytes);
-            try g.r.sync();
+            if (host_wait or g.ex != 3) try g.r.sync();
             try g.writeFlag(off(g.peer_blk.?, consumed));
         }
     }
