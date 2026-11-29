@@ -23,6 +23,7 @@ fn verifyNow() u64 {
 pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64 };
 const ring = 4096;
 const kv_switch = @import("kv_switch.zig");
+const vhash = @import("vhash.zig");
 
 /// The prompt cache gets the bytes left by live streams and never evicts the state being restored.
 pub const Room = struct { ctx: *anyopaque, fit: *const fn (ctx: *anyopaque, bytes: u64, restoring: ?*anyopaque, prompt: []const u32) void };
@@ -680,6 +681,7 @@ pub const Xpu = struct {
             cache.deinit();
             self.gpa.destroy(cache);
             if (self.room) |r| r.fit(r.ctx, self.options.budget - self.held, null, &.{});
+            vhash.loadHashLate(self.model, self.model.options.place.rank);
         }
     }
 
