@@ -758,6 +758,75 @@ KERNEL(256) void tf_ink2_conv_mlp_partial(
   if ((commit1 & 1) && rows == 1 && r == 0) commit3(history, current, c, channels);
 }
 
+// TP 2 part 4 C4 (XPU_TP_ADD_FOLD): the exchange's tp_add folded into its consumer. `current` holds this rank's
+// partial and `peer` the other rank's push of the same rows, row stride `channels` (2304, the exchange's D). Each read of
+// a current value is bf16(f32(own) + f32(peer)): the own partial first, one f32 add and one bf16 rounding, as tp_add
+// (tp.cl). `current` is only read, so no work-item reads a value another one wrote.
+static inline ushort tp_sum(global const ushort *own, global const ushort *peer, size_t i) {
+  return f2bf(bf2f(own[i]) + bf2f(peer[i]));
+}
+
+// conv_y with the current rows summed. The sum of current row r (the tap and commit value) goes to *cur.
+static inline ushort conv_y_tp(global const ushort *history, global const ushort *current, global const ushort *peer,
+                               global ushort *taps, global const ushort *weight, uint r, uint c, uint channels,
+                               uint commit1, ushort *cur) {
+  float window[4];
+  for (uint tap = 0; tap < 4; ++tap) {
+    const uint k = r + tap;
+    window[tap] = bf2f(k < 3 ? history[(size_t)k * channels + c] : tp_sum(current, peer, (size_t)(k - 3) * channels + c));
+  }
+  const ushort now = tp_sum(current, peer, (size_t)r * channels + c);
+  *cur = now;
+  if ((commit1 & 2) == 0) {
+    if (r == 0)
+      for (uint k = 0; k < 3; ++k) taps[(size_t)k * channels + c] = history[(size_t)k * channels + c];
+    taps[(size_t)(r + 3) * channels + c] = now;
+  }
+  float sum = bf2f(now);
+  for (uint tap = 0; tap < 4; ++tap) sum += bf2f(weight[c * 4 + tap]) * window[tap];
+  return f2bf(sum / SQRT5);
+}
+
+// commit3 with the summed current value of row 0.
+static void commit3_tp(global ushort *history, ushort cur, uint c, uint channels) {
+  const ushort h1 = history[channels + c];
+  const ushort h2 = history[2 * channels + c];
+  history[c] = h1;
+  history[channels + c] = h2;
+  history[2 * channels + c] = cur;
+}
+
+// tf_ink2_conv_attn_partial with tp_add folded in (one more argument, `peer`, after `current`).
+KERNEL(256) void tf_ink2_conv_attn_partial_tp(
+    global const ushort *history, global const ushort *current, global const ushort *peer, global ushort *taps,
+    global const ushort *weight, global ushort *conv_out, global const ushort *p, global ushort *blocks,
+    global float *partial, uint rows, uint channels, uint boundary, uint commit1) {
+  const uint c = get_group_id(0) * 256 + get_local_id(0), r = get_group_id(1);
+  if (c >= channels || r >= rows) return;
+  ushort cur;
+  const ushort y = conv_y_tp((global ushort *)history, current, peer, taps, weight, r, c, channels, commit1, &cur);
+  conv_out[(size_t)r * channels + c] = y;
+  const uint at = r * channels + c;
+  partial[at] = boundary ? bf2f(y) : bf2f(p[at]) + bf2f(y);
+  if (boundary) blocks[(size_t)r * 4 * channels + (boundary - 1) * channels + c] = p[at];
+  if ((commit1 & 1) && rows == 1 && r == 0) commit3_tp((global ushort *)history, cur, c, channels);
+}
+
+// tf_ink2_conv_mlp_partial with tp_add folded in (one more argument, `peer`, after `current`).
+KERNEL(256) void tf_ink2_conv_mlp_partial_tp(
+    global const ushort *history, global const ushort *current, global const ushort *peer, global ushort *taps,
+    global const ushort *weight, global ushort *conv_out, global const float *t, global ushort *p, uint rows,
+    uint channels, uint commit1) {
+  const uint c = get_group_id(0) * 256 + get_local_id(0), r = get_group_id(1);
+  if (c >= channels || r >= rows) return;
+  ushort cur;
+  const ushort y = conv_y_tp((global ushort *)history, current, peer, taps, weight, r, c, channels, commit1, &cur);
+  conv_out[(size_t)r * channels + c] = y;
+  const uint at = r * channels + c;
+  p[at] = f2bf(t[at] + bf2f(y));
+  if ((commit1 & 1) && rows == 1 && r == 0) commit3_tp((global ushort *)history, cur, c, channels);
+}
+
 // Grid (ceil(channels/256), rows). K folded into the V convolution. Each channel of each is the static formula.
 KERNEL(256) void tf_ink2_conv_kv(
     global const ushort *hk, global const ushort *ck, global ushort *tk, global const ushort *wk, global ushort *ok,

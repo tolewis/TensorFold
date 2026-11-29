@@ -683,6 +683,24 @@ pub const Group = struct {
         try d.launch(d.k.tp_add, .{ .x = @intCast((n + 255) / 256) }, .{ partial, partial, peer, @as(i32, @intCast(n)) });
     }
 
+    /// TP 2 part 4 C4 (Inkling XPU_TP_ADD_FOLD): allReduce of the ex path (TF_TP_DEVFLAG=3, 4) without its tp_add: the
+    /// push, the flag and the wait, then the peer's slot, which the consumer adds (own first, peer second, as tp_add).
+    /// Null, with nothing appended, in a mode with no such slot: the caller runs allReduce.
+    pub fn pushOnly(g: *Group, d: *Dev, partial: *anyopaque, rows: u32) !?*anyopaque {
+        if (rows > rows_max) return error.TooManyRows;
+        if (!g.devflag or g.ex == 0) return null;
+        const n: usize = @as(usize, rows) * D;
+        g.seq += 1;
+        return try g.exPush(d, partial, n);
+    }
+
+    /// The tp_add of allReduce's ex path on the slot pushOnly gave (the C4 check mode runs it after the folded kernel).
+    pub fn addPeer(g: *Group, d: *Dev, partial: *anyopaque, peer: *anyopaque, rows: u32) !void {
+        _ = g;
+        const n: usize = @as(usize, rows) * D;
+        try d.launch(d.k.tp_add, .{ .x = @intCast((n + 255) / 256) }, .{ partial, partial, peer, @as(i32, @intCast(n)) });
+    }
+
     pub fn allReduce(g: *Group, d: *Dev, partial: *anyopaque, rows: u32) !void {
         if (rows > rows_max) return error.TooManyRows;
         const n: usize = @as(usize, rows) * D;
