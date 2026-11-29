@@ -424,6 +424,35 @@ pub const Xpu = struct {
         return firstLogprobRow(l, self.tokens, self.next, stream.logprobs orelse 0);
     }
 
+    var pick_checks: u64 = 0;
+    var pick_diffs: u64 = 0;
+
+    fn envOn(name: [*:0]const u8) bool {
+        const p = std.c.getenv(name) orelse return false;
+        const v = std.mem.span(p);
+        return v.len > 0 and v[0] == '1';
+    }
+
+    /// Task B: the served T 0 token pick on the device, off by default (XPU_SERVE_PICK=1 turns it on).
+    fn servePick() bool {
+        const S = struct {
+            var v: ?bool = null;
+        };
+        if (S.v == null) {
+            S.v = envOn("XPU_SERVE_PICK");
+            std.log.info("serve pick: XPU_SERVE_PICK {s}, check {s}", .{ if (S.v.?) "on" else "off", if (envOn("XPU_SERVE_PICK_CHECK")) "on" else "off" });
+        }
+        return S.v.?;
+    }
+
+    fn servePickCheck() bool {
+        const S = struct {
+            var v: ?bool = null;
+        };
+        if (S.v == null) S.v = envOn("XPU_SERVE_PICK_CHECK");
+        return S.v.?;
+    }
+
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
         const self = cast(ptr);
         const r = self.model.r;
@@ -454,9 +483,13 @@ pub const Xpu = struct {
             begun += 1;
         }
         const generation = if (self.prepared) self.nextTapGeneration() else 0;
-        // The greedy token of a one-row window with no mask and no logprobs is drawn on the device inside the forward
-        // (the V7 pick of queueFn): no 800 KB row download, no host argmax. XPU_GREEDY_HOST=1 keeps the host draw.
-        const greedy = tok and sampled(windows[0].stream.sampling) == null and windows[0].masks.len < words and out[0].rows.len != 1 and @import("fuse.zig").greedyDevice();
+        // Task B (XPU_SERVE_PICK=1, off by default): the greedy token of a one-row window is drawn on the device inside
+        // the forward (the V7 pick kernels of queueFn, text unchanged): no 800,232-byte row download and no host argmax.
+        // The host path stays for: T above 0 (sampled), a grammar or tool mask (masks), logprobs (out rows), a draft or
+        // tree round (tok: one window of one row; parents are refused above). The server refuses penalties for this
+        // backend (no .penalties) and reads no logit_bias. XPU_SERVE_PICK_CHECK=1 also takes the host argmax of each
+        // picked token and counts the differences.
+        const greedy = tok and sampled(windows[0].stream.sampling) == null and windows[0].masks.len < words and out[0].rows.len != 1 and servePick();
         var pick: u32 = std.math.maxInt(u32);
         const t_fwd = verifyNow();
         try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = self.tapPtr(), .txn = true, .pick = if (greedy) &pick else null });
@@ -515,6 +548,17 @@ pub const Xpu = struct {
                 const mask = if (w.masks.len >= (k + 1) * words) w.masks[k * words ..][0..words] else &.{};
                 if (picked) {
                     o.sampled[k] = pick;
+                    if (servePickCheck()) {
+                        try r.download(std.mem.sliceAsBytes(all[0..v]), self.scratch.logits_all);
+                        try r.sync();
+                        const host = try self.draw(l, w.stream.sampling, w.positions[k], mask);
+                        pick_checks += 1;
+                        if (host != pick) {
+                            pick_diffs += 1;
+                            std.log.warn("serve pick check: position {d} device {d} host {d}", .{ w.positions[k], pick, host });
+                        }
+                        if (pick_checks % 256 == 0 or host != pick) std.log.info("serve pick check: {d} tokens, {d} differ", .{ pick_checks, pick_diffs });
+                    }
                 } else if (raced) |toks| {
                     o.sampled[k] = toks[base + k];
                 } else if (device[base + k]) {
