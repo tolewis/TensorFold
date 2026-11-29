@@ -206,11 +206,14 @@ pub const Profile = struct {
         var buf: [64]u8 = @splat(0);
         var size: usize = 0;
         const d = p.ctx.d;
-        try d.check(d.x.zeKernelGetName(handle, &size, null), "zeKernelGetName");
         var full: [256]u8 = undefined;
-        if (size > full.len) return error.Invalid;
-        try d.check(d.x.zeKernelGetName(handle, &size, &full), "zeKernelGetName");
-        const name = std.mem.sliceTo(full[0..size], 0);
+        // a null handle is a copy the TP exchange appends (devDone)
+        const name = if (handle == null) "tp_dev_copy" else blk: {
+            try d.check(d.x.zeKernelGetName(handle, &size, null), "zeKernelGetName");
+            if (size > full.len) return error.Invalid;
+            try d.check(d.x.zeKernelGetName(handle, &size, &full), "zeKernelGetName");
+            break :blk std.mem.sliceTo(full[0..size], 0);
+        };
         for (p.rows.items, 0..) |*r, i| if (std.mem.eql(u8, std.mem.sliceTo(&r.name, 0), name) and std.mem.eql(u8, r.label, lab)) {
             try p.names.append(gpa, .{ .handle = handle, .label = lab, .row = i });
             return r;
@@ -458,6 +461,24 @@ pub fn tokSlot(d: TokDev) ?*u64 {
 }
 
 /// A kernel launch of the current token: the first sets the `first` mark.
+var dev_t0: u64 = 0;
+
+/// TF_TOKLOG_EV=1 on a TP rank: the launches (tp_add) and copies (the push) the Qwen exchange Dev appends go into the
+/// token's profile, so that its launch count, device busy and kernel table hold them. The event of the next append.
+pub fn devBegin() ze.H {
+    const p = active orelse return null;
+    dev_t0 = nowNs();
+    p.appending(dev_t0);
+    return p.nextEvent();
+}
+
+/// After the append of devBegin. `k` is null for a copy (the row tp_dev_copy).
+pub fn devDone(k: ze.H, args: usize) void {
+    const p = active orelse return;
+    p.record(k, 0, nowNs() - dev_t0, args);
+    if (tok_live) tokLaunch();
+}
+
 pub fn tokLaunch() void {
     const r = &tok_recs[tok_k % tok_ring];
     if (r.t[@intFromEnum(Tok.first)] == 0) r.t[@intFromEnum(Tok.first)] = nowNs();
