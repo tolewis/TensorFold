@@ -1,6 +1,7 @@
 // Qwen3.5's hybrids (2B, 27B) on CUDA: the Metal kernels' arithmetic and rounding; a segment is one stream's window.
 
 #include "qwen35.cuh"
+#include "qwen_pdl.cuh"
 #include "qwen35_attn_tc.cuh"
 
 using namespace tf_q35;
@@ -58,10 +59,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_q35_splice(__nv_bfloat16* _
     for (int i = threadIdx.x; i < D; i += blockDim.x) H[(size_t)blockIdx.x * D + i] = F[(size_t)s * D + i];
 }
 
-// h = bf16(h + r) (r may be null), x = bf16(w * (h * inv)), XS (may be null) x's group sums; D 256k up to 8192.
-extern "C" __global__ void __launch_bounds__(256) tf_q35_norm(__nv_bfloat16* __restrict__ H, const __nv_bfloat16* __restrict__ R,
-                                                               const __nv_bfloat16* __restrict__ W, __nv_bfloat16* __restrict__ X, float eps, int D,
-                                                               const int* __restrict__ P, float* __restrict__ XS) {
+// A norm weight as the kernel scales by it: as stored, or (SHIFT) HF's raw w as 1 + w in FP32, as torch computes it.
+template <bool SHIFT>
+__device__ __forceinline__ float norm_weight(__nv_bfloat16 w) {
+    return SHIFT ? 1.0f + bf(w) : bf(w);
+}
+
+template <bool SHIFT>
+__device__ __forceinline__ void norm_rows(__nv_bfloat16* __restrict__ H, const __nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ W,
+                                          __nv_bfloat16* __restrict__ X, float eps, int D, const int* __restrict__ P, float* __restrict__ XS) {
     constexpr int MAXE = 32;
     __shared__ float red[8];
     __shared__ __align__(16) __nv_bfloat16 xrow[8192];
@@ -117,7 +123,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_q35_norm(__nv_bfloat16* __r
             uint4 xw;
             __nv_bfloat16* xb = reinterpret_cast<__nv_bfloat16*>(&xw);
 #pragma unroll
-            for (int k = 0; k < 8; k++) xb[k] = __float2bfloat16_rn(bf(wb[k]) * (bf(hb[k]) * scale));
+            for (int k = 0; k < 8; k++) xb[k] = __float2bfloat16_rn(norm_weight<SHIFT>(wb[k]) * (bf(hb[k]) * scale));
             *reinterpret_cast<uint4*>(X + row * D + d) = xw;
             *reinterpret_cast<uint4*>(xrow + d) = xw;
         }
@@ -152,13 +158,29 @@ extern "C" __global__ void __launch_bounds__(256) tf_q35_norm(__nv_bfloat16* __r
     for (int i = 0; i < MAXE; i++) {
         if (i >= E) break;
         const int d = t * E + i;
-        const __nv_bfloat16 x = __float2bfloat16_rn(bf(W[d]) * (hv[i] * inv));
+        const __nv_bfloat16 x = __float2bfloat16_rn(norm_weight<SHIFT>(W[d]) * (hv[i] * inv));
         X[row * D + d] = x;
         xrow[d] = x;
     }
     if (XS == nullptr) return;
     __syncthreads();
     for (int g = t; g < D / 64; g += blockDim.x) XS[row * (D / 64) + g] = group_sum(xrow + g * 64);
+}
+
+// h = bf16(h + r) (r may be null), x = bf16(w * (h * inv)), XS (may be null) x's group sums; D 256k up to 8192.
+extern "C" __global__ void __launch_bounds__(256) tf_q35_norm(__nv_bfloat16* __restrict__ H, const __nv_bfloat16* __restrict__ R,
+                                                               const __nv_bfloat16* __restrict__ W, __nv_bfloat16* __restrict__ X, float eps, int D,
+                                                               const int* __restrict__ P, float* __restrict__ XS) {
+    qwen_pdl::enter();
+    norm_rows<false>(H, R, W, X, eps, D, P, XS);
+}
+
+// tf_q35_norm over HF's raw weights: x = bf16((1 + w) * (h * inv)) with 1 + w in FP32 (a BF16 checkpoint's norms).
+extern "C" __global__ void __launch_bounds__(256) tf_q35_norm_shift(__nv_bfloat16* __restrict__ H, const __nv_bfloat16* __restrict__ R,
+                                                                     const __nv_bfloat16* __restrict__ W, __nv_bfloat16* __restrict__ X, float eps,
+                                                                     int D, const int* __restrict__ P, float* __restrict__ XS) {
+    qwen_pdl::enter();
+    norm_rows<true>(H, R, W, X, eps, D, P, XS);
 }
 
 // 64-group sums of bf16 rows D wide (the decode projections' input sums). Grid (rows, groups / 64), a thread a group.
@@ -178,6 +200,7 @@ extern "C" __global__ void __launch_bounds__(32) tf_q35_gdn_pre(Geo geo, const _
                                                                   __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ K,
                                                                   __nv_bfloat16* __restrict__ V, float* __restrict__ G, __nv_bfloat16* __restrict__ BETA,
                                                                   const int* __restrict__ P) {
+    qwen_pdl::enter();
     const int lane = threadIdx.x;
     const int head = blockIdx.y;
     const int w = blockIdx.z;
@@ -249,8 +272,10 @@ extern "C" __global__ void tf_q35_conv_commit(Geo geo, const __nv_bfloat16* __re
     if (recorded(P)) {
         // gdn_pre logged each row's tail
         if (sg.rows != 1) return;
-        __nv_bfloat16* before = reinterpret_cast<__nv_bfloat16*>(sg.before + geo.nl * geo.rec() * sizeof(float)) + (size_t)layer * geo.conv_rows();
-        for (int r = 0; r < TAPS - 1; ++r) before[(size_t)r * C + c] = CS[(size_t)r * C + c];
+        if (sg.before != 0) {
+            __nv_bfloat16* before = reinterpret_cast<__nv_bfloat16*>(sg.before + geo.nl * geo.rec() * sizeof(float)) + (size_t)layer * geo.conv_rows();
+            for (int r = 0; r < TAPS - 1; ++r) before[(size_t)r * C + c] = CS[(size_t)r * C + c];
+        }
     }
     // ascending: slot r takes [r + rows], which is either a later state slot (not yet written) or a row
     for (int r = 0; r < TAPS - 1; r++) {
@@ -364,6 +389,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35_gdn_chain(Geo geo, cons
 extern "C" __global__ void __launch_bounds__(32) tf_q35_gdn_post(Geo geo, const __nv_bfloat16* __restrict__ Y, const __nv_bfloat16* __restrict__ Z,
                                                                    const __nv_bfloat16* __restrict__ NW, float eps, __nv_bfloat16* __restrict__ OUT,
                                                                    const int* __restrict__ P, float* __restrict__ XS) {
+    qwen_pdl::enter();
     __shared__ __align__(16) __nv_bfloat16 done[DK];  // the head's outputs, for XS's group sums (XS may be null)
     const int lane = threadIdx.x, hv = blockIdx.y;
     if (past_rows(P, blockIdx.z)) return;
@@ -393,9 +419,9 @@ extern "C" __global__ void __launch_bounds__(32) tf_q35_gdn_post(Geo geo, const 
 }
 
 // Per-head RMSNorm of attention rows, out packed (rows, heads, HD); grid (rows * heads), 64 threads of 4 values.
-extern "C" __global__ void __launch_bounds__(64) tf_q35_head_norm(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ W,
-                                                                    __nv_bfloat16* __restrict__ OUT, int heads, int stride, int hstride, float eps,
-                                                                    const int* __restrict__ P) {
+template <bool SHIFT>
+__device__ __forceinline__ void head_rows(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ W, __nv_bfloat16* __restrict__ OUT,
+                                          int heads, int stride, int hstride, float eps, const int* __restrict__ P) {
     __shared__ float sums[2];
     const int head = blockIdx.x % heads;
     if (past_rows(P, blockIdx.x / heads)) return;
@@ -415,8 +441,23 @@ extern "C" __global__ void __launch_bounds__(64) tf_q35_head_norm(const __nv_bfl
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         const int d = 4 * t + i;
-        OUT[(m * heads + head) * HD + d] = __float2bfloat16_rn(bf(W[d]) * (v[i] * inv));
+        OUT[(m * heads + head) * HD + d] = __float2bfloat16_rn(norm_weight<SHIFT>(W[d]) * (v[i] * inv));
     }
+}
+
+extern "C" __global__ void __launch_bounds__(64) tf_q35_head_norm(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ W,
+                                                                    __nv_bfloat16* __restrict__ OUT, int heads, int stride, int hstride, float eps,
+                                                                    const int* __restrict__ P) {
+    qwen_pdl::enter();
+    head_rows<false>(X, W, OUT, heads, stride, hstride, eps, P);
+}
+
+// tf_q35_head_norm over HF's raw q and k norm weights, 1 + w in FP32.
+extern "C" __global__ void __launch_bounds__(64) tf_q35_head_norm_shift(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ W,
+                                                                          __nv_bfloat16* __restrict__ OUT, int heads, int stride, int hstride,
+                                                                          float eps, const int* __restrict__ P) {
+    qwen_pdl::enter();
+    head_rows<true>(X, W, OUT, heads, stride, hstride, eps, P);
 }
 
 // A key and value as bf16 rows in their cache slot (qwen35.cu's layout: a layer's keys then values, kvh blocks of cap).
@@ -434,6 +475,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_q35_rope(Geo geo, __nv_bflo
                                                                 const __nv_bfloat16* __restrict__ Vr, const Seg* __restrict__ segs,
                                                                 const int* __restrict__ rowseg, const Ancestor* __restrict__ rowanc, int layer,
                                                                 const int* __restrict__ P, const int* __restrict__ M, const float* __restrict__ Y) {
+    qwen_pdl::enter();
     rope_rows(geo, Qn, Kn, Vr, segs, rowseg, rowanc, P, M, Y, StoreBf16{layer, geo.kvh});
 }
 
@@ -481,6 +523,7 @@ __device__ __forceinline__ void block_sums(__nv_bfloat16* done, size_t total, fl
 // out = bf16(y * bf16(sigmoid(gate))), the gate the second half of each query head's q_proj rows; rows qh * HD wide.
 extern "C" __global__ void tf_q35_attn_gate(Geo geo, const __nv_bfloat16* __restrict__ Y, const __nv_bfloat16* __restrict__ QRAW,
                                               __nv_bfloat16* __restrict__ OUT, int rows, const int* __restrict__ P, float* __restrict__ XS) {
+    qwen_pdl::enter();
     __shared__ __align__(16) __nv_bfloat16 done[256];
     const size_t W = (size_t)geo.qh * HD;
     if (P != nullptr) rows = P[2];
@@ -514,6 +557,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_q35_attn_rows(Geo geo, cons
                                                                      float* __restrict__ PM, float* __restrict__ PL, float* __restrict__ PO) {
     extern __shared__ __align__(16) uint4 attn_tiles[];
     tf_q35_tc::attn_rows<4, tf_q35_tc::Bf16Tiles<256>>({attn_tiles, nullptr, nullptr, nullptr}, geo, Q, segs, rowseg, rowanc, layer, P, scale, total, PM, PL, PO);
+}
+
+// tf_q35_attn_rows for a forward whose streams share pages (cuda_cache.anyShares): rows on one page run join.
+extern "C" __global__ void __launch_bounds__(256) tf_q35_attn_rows_join(Geo geo, const __nv_bfloat16* __restrict__ Q, const Seg* __restrict__ segs,
+                                                                          const int* __restrict__ rowseg, const Ancestor* __restrict__ rowanc, int layer,
+                                                                          const int* __restrict__ P, float scale, int total,
+                                                                          float* __restrict__ PM, float* __restrict__ PL, float* __restrict__ PO) {
+    extern __shared__ __align__(16) uint4 attn_tiles[];
+    tf_q35_tc::attn_rows<4, tf_q35_tc::Bf16Tiles<256>, true>({attn_tiles, nullptr, nullptr, nullptr}, geo, Q, segs, rowseg, rowanc, layer, P, scale, total, PM, PL, PO);
 }
 
 extern "C" __global__ void __launch_bounds__(128) tf_q35_attn_partial_whole(Geo geo, const __nv_bfloat16* __restrict__ Q, const Seg* __restrict__ segs,

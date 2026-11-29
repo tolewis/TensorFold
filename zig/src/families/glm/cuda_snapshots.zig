@@ -12,7 +12,7 @@ pub fn prepare(e: anytype, budget: u64) !void {
     const count = std.math.cast(u32, budget / pages.page) orelse return error.SnapshotBudget;
     try e.snaps.ensureTotalCapacity(e.gpa, count);
     try e.dropped.ensureTotalCapacity(e.gpa, @as(usize, count) + 1);
-    e.snap_pages = try pages.Pool.init(e.gpa, e.d, budget, pages.onHost());
+    e.snap_pages = try pages.Pool.init(e.gpa, e.d, budget, try pages.onHost());
 }
 
 /// A failed allocation still joins the startup agreement, so a peer never waits for a missing participant.
@@ -45,6 +45,8 @@ pub fn keepAs(e: anytype, id: u64) !void {
     if (e.cur.st.pending != 0 or e.cur.st.mtp_len > e.cur.st.pos + @import("cuda_state.zig").window_rows)
         return error.NotAtMark;
     const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
+    const profiled = e.prompt_profs[0] != null;
+    const started: i96 = if (profiled) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
     const plan = try layout.Plan.init(&e.cur.st, &e.c, e.cur.st.pos, if (e.mtp) e.cur.st.mtp_len else null, heldPages(e, e.cur.st.pos));
     var lease = try pool.take(plan.len);
     errdefer {
@@ -56,12 +58,17 @@ pub fn keepAs(e: anytype, id: u64) !void {
     try pool.move(e.stream, &lease, &plan, true);
     try e.stream.synchronize();
     e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = plan.len, .pos = e.cur.st.pos, .mtp_len = e.cur.st.mtp_len, .cur = cur, .bases = .{ e.cur.st.base, e.cur.st.mtp_base }, .shared = plan.shared });
+    if (profiled) {
+        const wall_ms: f64 = @as(f64, @floatFromInt(std.Io.Clock.awake.now(e.io).toNanoseconds() - started)) / 1e6;
+        std.log.info("glm prof snapshot rank={d} slot={d} id={d} pos={d} bytes={d} parts={d} wall_ms={d:.4}", .{ e.share.rank, e.slot, id, e.cur.st.pos, plan.len, plan.count, wall_ms });
+    }
 }
 
 pub fn restore(e: anytype, id: u64) !void {
     const s = e.snaps.getPtr(id) orelse return error.NoKeptState;
     const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
-    const plan = try layout.Plan.init(&e.cur.st, &e.c, s.pos, if (e.mtp) s.mtp_len else null, s.shared);
+    // the kept state's own parity picks the half a live-half keep carries; the slot's dead half stays as it is
+    const plan = try layout.Plan.initFor(&e.cur.st, &e.c, s.pos, if (e.mtp) s.mtp_len else null, s.shared, s.cur);
     if (plan.len != s.len) return error.SnapshotSize;
     errdefer cuda.completion.drain(e.d, e.stream, "a failed GLM snapshot restore did not drain");
     try pool.move(e.stream, &s.lease, &plan, false);

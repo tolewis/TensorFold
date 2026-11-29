@@ -248,7 +248,9 @@ pub fn reload(m: *Manager, srv: *server_mod.Server, reply: Allocator, problem_ou
         problem_out.* = "the reopened engine does not draft from the recall record; send the request again";
         return error.ReloadFailed;
     }
-    const info = opened.engine.info();
+    var info = opened.engine.info();
+    info.thinking_switch = srv.info.thinking_switch; // the chat template's facts, read once at start-up, not the engine's
+    info.thinking_applicable = srv.info.thinking_applicable;
     var keepalive: ?*api.keepalive.Keepalive = null;
     if (srv.config.keep_warm_s > 0) if (opened.engine.keepaliveTarget()) |target| {
         keepalive = api.keepalive.Keepalive.start(m.gpa, m.io, target, @as(i64, srv.config.keep_warm_s) * std.time.ns_per_s) catch |e| blk: {
@@ -271,6 +273,7 @@ pub fn reload(m: *Manager, srv: *server_mod.Server, reply: Allocator, problem_ou
     m.last_activity_ns = now(m.io);
     srv.engine = opened.engine;
     srv.info = info;
+    if (srv.witness) |w| w.bump(info); // the new engine's facts and epoch publish under one lock; its hashing starts
     srv.load.attach(opened.engine); // only the engine that serves publishes: a failed candidate never attached
     srv.keepalive = keepalive;
     m.re.replace(m.re.ctx, opened, scratch); // shutdown closes this engine, not the long-gone startup one

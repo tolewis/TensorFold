@@ -16,7 +16,9 @@ const Slot = struct {
     rows: std.ArrayList(f32) = .empty, // the last window's keys, values and taps [rows][3 dim]
     parents: std.ArrayList(i32) = .empty,
     taps: std.ArrayList(f32) = .empty,
+    hist: std.ArrayList(f32) = .empty, // committed rows' taps [len][dim] (Target.history)
     live: bool = false,
+    first: []const u32 = &.{}, // pending prompt completion mask; empty means no grammar
 
     fn deinit(s: *Slot, gpa: Allocator) void {
         s.k.deinit(gpa);
@@ -24,6 +26,7 @@ const Slot = struct {
         s.rows.deinit(gpa);
         s.parents.deinit(gpa);
         s.taps.deinit(gpa);
+        s.hist.deinit(gpa);
     }
 
     fn len(s: Slot, d: usize) usize {
@@ -43,6 +46,7 @@ pub const Twin = struct {
     slots: []Slot,
     windows: u64 = 0, // rows' passes run (tests)
     widest: usize = 0, // the most rows one forward held
+    trees: u64 = 0, // windows with parents: draft trees (tests)
 
     pub fn init(gpa: Allocator, dims: Dims, slots: usize) !*Twin {
         var prng = std.Random.DefaultPrng.init(dims.seed);
@@ -125,7 +129,10 @@ pub const Twin = struct {
         return @intCast(try lanes.sampling.choose(scratch, vals, ids, draw, smp));
     }
 
-    fn rowsOf(t: *Twin, s: *Slot, tokens: []const u32, parents: ?[]const i32, start: u64, draws: []const u64, smp: ?lanes.Sampling, choices: []u32) !void {
+    /// Grammar bits for a forward's last rows: rows [from, n) take `rows` in order (empty: none), as Segment.masks.
+    const Bits = struct { rows: []const u32 = &.{}, from: usize = 0 };
+
+    fn rowsOf(t: *Twin, s: *Slot, tokens: []const u32, parents: ?[]const i32, start: u64, draws: []const u64, smp: ?lanes.Sampling, choices: []u32, bits: Bits) !void {
         const d = t.dims.dim;
         const a = t.gpa;
         s.rows.clearRetainingCapacity();
@@ -171,9 +178,18 @@ pub const Twin = struct {
             @memcpy(h, x[0..d]);
             t.attend(q[0..d], keys[0 .. committed + depth], vals[0 .. committed + depth], h);
             t.logits(h, tokens[r], row);
+            if (bits.rows.len > 0 and r >= bits.from) {
+                const words = bits.rows.len / (n - bits.from);
+                const allowed = bits.rows[(r - bits.from) * words ..][0..words];
+                for (row, 0..) |*o, i| if (!lanes.grammar.allows(allowed, i)) {
+                    o.* = -std.math.inf(f32);
+                };
+            }
             choices[r] = try t.choose(a, row, draws[r], smp);
         }
         s.base = committed;
+        s.hist.shrinkRetainingCapacity(committed * d);
+        try s.hist.appendSlice(a, s.taps.items);
         for (0..n) |r| { // every row stays until keep (a chain that is never kept keeps them all)
             try s.k.appendSlice(a, s.rows.items[r * 2 * d ..][0..d]);
             try s.v.appendSlice(a, s.rows.items[r * 2 * d + d ..][0..d]);
@@ -182,7 +198,16 @@ pub const Twin = struct {
     }
 
     pub fn target(t: *Twin) iface.Target {
-        return .{ .ptr = t, .vtable = &.{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release } };
+        return .{ .ptr = t, .vtable = &.{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .history = history, .first_mask = firstMask } };
+    }
+
+    /// The target without `history`: a plain round's rows are then absorbed in their own round.
+    pub fn targetNoHistory(t: *Twin) iface.Target {
+        return .{ .ptr = t, .vtable = &.{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .first_mask = firstMask } };
+    }
+
+    fn firstMask(ptr: *anyopaque, slot: u32, bits: []const u32) void {
+        self(ptr).slots[slot].first = bits;
     }
 
     fn self(ptr: *anyopaque) *Twin {
@@ -202,19 +227,23 @@ pub const Twin = struct {
         draws[ids.len - 1] = draw;
         const choices = try t.gpa.alloc(u32, ids.len);
         defer t.gpa.free(choices);
-        try t.rowsOf(s, ids, null, 0, draws, smp, choices);
+        defer s.first = &.{};
+        try t.rowsOf(s, ids, null, 0, draws, smp, choices, .{ .rows = s.first, .from = ids.len - 1 });
         return choices[ids.len - 1];
     }
 
     fn window(ptr: *anyopaque, segments: []const iface.Segment, choices: [][]u32) anyerror!void {
         const t = self(ptr);
         var rows: usize = 0;
-        for (segments) |g| rows += g.tokens.len;
+        for (segments) |g| {
+            rows += g.tokens.len;
+            t.trees += @intFromBool(g.parents != null);
+        }
         t.widest = @max(t.widest, rows);
         for (segments, choices) |g, c| {
             const s = &t.slots[g.slot];
             if (!s.live or g.start != s.len(t.dims.dim)) return error.PositionMismatch;
-            try t.rowsOf(s, g.tokens, g.parents, g.start, g.draws, g.sampling, c);
+            try t.rowsOf(s, g.tokens, g.parents, g.start, g.draws, g.sampling, c, .{ .rows = g.masks });
         }
     }
 
@@ -225,9 +254,11 @@ pub const Twin = struct {
         for (path[1..], path[0 .. path.len - 1]) |r, parent| if (s.parents.items[r] != @as(i32, @intCast(parent))) return error.NotAPath;
         s.k.shrinkRetainingCapacity(s.base * d);
         s.v.shrinkRetainingCapacity(s.base * d);
+        s.hist.shrinkRetainingCapacity(s.base * d);
         for (path) |r| {
             try s.k.appendSlice(t.gpa, s.rows.items[r * 2 * d ..][0..d]);
             try s.v.appendSlice(t.gpa, s.rows.items[r * 2 * d + d ..][0..d]);
+            try s.hist.appendSlice(t.gpa, s.taps.items[r * d ..][0..d]);
         }
     }
 
@@ -236,12 +267,29 @@ pub const Twin = struct {
         const s = &t.slots[slot];
         s.k.shrinkRetainingCapacity(s.base * t.dims.dim);
         s.v.shrinkRetainingCapacity(s.base * t.dims.dim);
+        s.hist.shrinkRetainingCapacity(s.base * t.dims.dim);
     }
 
     fn taps(ptr: *anyopaque, slot: u32) iface.Taps {
         const t = self(ptr);
         const s = &t.slots[slot];
         return .{ .address = @intFromPtr(s.taps.items.ptr), .rows = @intCast(s.taps.items.len / t.dims.dim), .stride = t.dims.dim };
+    }
+
+    fn history(ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?iface.Taps {
+        const t = self(ptr);
+        const s = &t.slots[slot];
+        const d = t.dims.dim;
+        if (start + rows > s.hist.items.len / d) return null;
+        return .{ .address = @intFromPtr(s.hist.items[@intCast(start * d)..].ptr), .rows = rows, .stride = d };
+    }
+
+    /// A committed row's taps (what the drafter's ring should hold at `pos`), for the tests' ring check.
+    pub fn committedTaps(t: *const Twin, slot: u32, pos: u64) ?[]const f32 {
+        const s = &t.slots[slot];
+        const d = t.dims.dim;
+        if (pos >= s.hist.items.len / d) return null;
+        return s.hist.items[@intCast(pos * d)..][0..d];
     }
 
     fn release(ptr: *anyopaque, slot: u32) void {
@@ -286,6 +334,7 @@ pub const Drafter = struct {
     cw: []f32,
     passes: u64 = 0,
     ingests: u64 = 0, // ingest calls (tests)
+    check_ring: bool = false, // each context row must equal the target's committed taps at its position (tests)
     /// `begin` / `collect` (passAsync): the pass reads rings at `begin`, the host takes results at `collect`; all slots
     stash_drafts: []u32,
     stash_conf: []f32,
@@ -435,6 +484,7 @@ pub const Drafter = struct {
                 const pos = ctx.first + i;
                 if (x.tags[ask.slot][pos % ring] != @as(i64, @intCast(pos))) return error.RingStale;
                 const row = x.rings[ask.slot][(pos % ring) * d ..][0..d];
+                if (x.check_ring and !std.mem.eql(f32, t.committedTaps(ask.slot, pos) orelse &.{}, row)) return error.RingWrong;
                 t.project(t.wk, row, kbuf[i * 2 * d ..][0..d]);
                 t.project(t.wv, row, kbuf[i * 2 * d + d ..][0..d]);
                 keys[i] = kbuf[i * 2 * d ..][0..d];

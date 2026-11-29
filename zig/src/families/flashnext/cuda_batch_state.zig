@@ -5,6 +5,7 @@ const cuda = @import("cuda");
 const gdn = @import("cuda_gdn.zig");
 const ple = @import("cuda_ple.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const gather_lanes = @import("cuda_ple_gather_lanes.zig");
 const tk = @import("cuda_tile_kernels.zig");
 const load = @import("cuda_prompt_load.zig");
 const shared = @import("cuda_batch_side.zig");
@@ -53,7 +54,7 @@ pub const attn_lanes: usize = 32;
 pub const lanes_ptrs: usize = (wt.layers_n / 4) * attn_lanes * 4 * 8;
 pub const lanes_bytes: usize = lanes_ptrs + (4 * attn_lanes + att_rows) * 4;
 /// Rows a pass holds at most unless asked for more.
-pub const default_chunk: usize = 1536;
+pub const default_chunk: usize = 3072;
 /// The most rows TF_FLASHNEXT_CHUNK may ask for (the largest measured pass; its scratch is about 13 GiB more).
 pub const max_chunk: usize = 16384;
 const ratio = wt.index_ratio;
@@ -150,6 +151,8 @@ pub const Hooks = struct {
     prompt: bool = false,
     /// The last row's scores also in seq.logits (a sync, a vocab-row copy); drafted windows' draws read device rows.
     host_logits: bool = true,
+    /// Prompt cache marks inside this pass (TF_FLASHNEXT_KEEP_INPASS): each one's states go to its kept state's buffer.
+    marks: [max_marks]Mark = .{ .{}, .{} },
 };
 
 /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
@@ -167,10 +170,14 @@ comptime {
     std.debug.assert(@sizeOf(RollJob) == 40 and @sizeOf(RollJobs) == 1608);
 }
 
+/// A prompt cache mark inside a pass: the stream's position `at` and the kept state's device buffer (base 0: none).
+pub const Mark = struct { at: usize = 0, base: u64 = 0 };
+pub const max_marks = 2;
+
 /// TF_FLASHNEXT_VERIFY_HOST_LOGITS=1: drafted windows also copy their last row's scores to the host, as before.
 pub fn verifyHostLogits() bool {
-    const v = std.c.getenv("TF_FLASHNEXT_VERIFY_HOST_LOGITS") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "1");
+    // the startup check refused every malformed value already, so a plain default stands here
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_VERIFY_HOST_LOGITS", false) catch false;
 }
 
 /// The kernels the pass launches besides the captured Triton ones, loaded once.
@@ -296,7 +303,7 @@ pub const Scratch = struct {
     shared_out: u64 = 0,
     y: u64 = 0,
     branch: u64 = 0,
-    /// A layer's MoE output in fp32 [cap, dims] when something adds to it, and the pocket's activations [cap, 128].
+    /// A layer's MoE output in fp32 [cap + 1, dims] when something adds to it, and the pocket's activations [cap, 128].
     moe_f32: u64 = 0,
     pocket_act: u64 = 0,
     ple_emb: u64 = 0,
@@ -387,10 +394,10 @@ pub const Scratch = struct {
         n += fused_rows * (idw + 2) * 4 + lanes_bytes;
         n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
         n += cap * moe_w * 6 + cap * dims * 4;
-        n += pairs * moe_w * 2 + pairs * dims * 4 + cap * dims * 2;
+        n += pairs * moe_w * 2 + (pairs + slots) * dims * 4 + cap * dims * 2;
         n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
         n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
-        n += cap * dims * 4 + cap * pocket_stride * 4;
+        n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
         n += cap * out_k * 4 + cap * dims * 6;
         return n;
     }
@@ -463,9 +470,9 @@ pub const Scratch = struct {
         s.shared_act = try s.add(gpa, d, cap * moe_w * 2);
         s.shared_out = try s.add(gpa, d, cap * dims * 4);
         s.moe_act = try s.add(gpa, d, pairs * moe_w * 2);
-        s.y = try s.add(gpa, d, pairs * dims * 4);
+        s.y = try s.add(gpa, d, (pairs + slots) * dims * 4); // a spare row: the exchange's odd-row pad
         s.branch = try s.add(gpa, d, cap * dims * 2);
-        s.moe_f32 = try s.add(gpa, d, cap * dims * 4);
+        s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);
         s.pocket_act = try s.add(gpa, d, cap * pocket_stride * 4);
         s.ple_emb = try s.add(gpa, d, cap * dims * 2);
         s.ple_xs = try s.add(gpa, d, cap * (dims / 32) * 4);
@@ -526,15 +533,8 @@ pub const SeqState = struct {
     pg: @import("cuda_glue.zig").Pg = .{},
 };
 
-/// The block scores' row stride for a cache of `cap` tokens: its blocks rounded up to 16 (the captured _scores').
-pub fn scoreStride(cap: usize) usize {
-    return (cdiv(cap, ratio) + 15) / 16 * 16;
-}
-
-/// Bytes of block scores a pass over a cache of `cap` tokens needs for chunks of up to `rows` rows.
-pub fn scoreBytes(cap: usize, rows: usize) usize {
-    return @min(rows, att_rows) * scoreStride(cap) * 4;
-}
+pub const scoreStride = sizes.scoreStride;
+pub const scoreBytes = sizes.scoreBytes;
 
 /// One stream's rows in a shared pass from `pos` on its own caches, and its window's rollback, hidden rows and scores.
 pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0 };
@@ -576,6 +576,7 @@ pub const Gather = struct {
             };
             return;
         }
+        if (gather_lanes.early(g)) return;
         var row0: usize = 0;
         for (g.lanes) |l| {
             g.ngram.rows(l.seq.history[0..], g.ids[row0..][0..l.rows], g.emb[row0 * dims ..][0 .. l.rows * dims], g.xs[row0 * (dims / 32) ..][0 .. l.rows * (dims / 32)]) catch |err| {

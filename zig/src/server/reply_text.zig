@@ -4,7 +4,17 @@ const json = @import("json");
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
 
-pub const Markers = struct { open: []const u8, close: []const u8 };
+/// `answer_open` and `answer_end` are for replies written as messages (Inkling 2): the reply's answer message opens with
+/// `answer_open` when no thinking message comes first, and ends at `answer_end`.
+pub const Markers = struct { open: []const u8, close: []const u8, optional: bool = false, answer_open: []const u8 = "", answer_end: []const u8 = "" };
+/// Inkling 2 writes a reply as messages: a thinking message, then the answer message, each closed by `<|end_message|>`.
+/// The close token is `<|end_message|>` (server.zig); the answer starts after the whole sequence.
+pub const inkling_markers: Markers = .{
+    .open = "<|message_model|><|content_thinking|>",
+    .close = "<|end_message|>",
+    .answer_open = "<|message_model|><|content_text|>",
+    .answer_end = "<|end_message|>",
+};
 /// Qwen's prompt opens the think block; Gemma 4's reply opens its thought channel.
 pub const think_markers: Markers = .{ .open = "", .close = "</think>" };
 /// MiniMax-M3's adaptive thinking: the reply writes `<mm:think>...</mm:think>` itself, or `</mm:think>` alone.
@@ -119,6 +129,95 @@ pub fn splitThinkingTokens(a: Allocator, decode: anytype, ctx: anytype, full: []
 
 /// As `splitThinking`, but the close marker is the model's own close token: the reasoning ends at that token's bytes.
 pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Markers, close: Close) Allocator.Error!Split {
+    if (m.answer_end.len == 0) return splitBlock(a, full, finished, m, close);
+    // a reply of messages: an answer message with no thinking before it, else the thinking block and then the answer
+    if (std.mem.startsWith(u8, full, m.answer_open)) return .{ .reasoning = "", .answer = try inklingAnswer(a, full, finished) };
+    if (!finished and std.mem.startsWith(u8, m.answer_open, full)) return .{ .reasoning = "", .answer = "" };
+    const s = try splitBlock(a, full, finished, m, close);
+    return .{ .reasoning = s.reasoning, .answer = try inklingAnswer(a, s.answer, finished) };
+}
+
+/// An Inkling 2 reply's answer: each `<|message_model|>` segment is a text message or a tool call. A text message
+/// keeps its bytes; a tool segment becomes a `<tool_call>` envelope, which the shared parser reads as a call.
+fn inklingAnswer(a: Allocator, tail: []const u8, finished: bool) Allocator.Error![]const u8 {
+    const model = "<|message_model|>";
+    const text_open = "<|content_text|>";
+    const call_open = "<|content_invoke_tool_json|>";
+    const end = "<|end_message|>";
+    const eos = "<|content_model_end_sampling|>";
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    while (pos < tail.len) {
+        while (pos < tail.len and isSpaceByte(tail[pos])) pos += 1;
+        if (pos >= tail.len) break;
+        if (std.mem.startsWith(u8, tail[pos..], eos)) break;
+        if (!std.mem.startsWith(u8, tail[pos..], model)) {
+            if (!finished and std.mem.startsWith(u8, model, tail[pos..])) break;
+            // the prompt prefilled the answer message: its text ends where the message does
+            const rest = tail[pos..];
+            const cut = find(rest, end) orelse find(rest, eos);
+            if (cut) |n| {
+                try out.appendSlice(a, rest[0..n]);
+            } else {
+                const keep = if (finished) rest.len else rest.len - @max(partialTag(rest, end), partialTag(rest, eos));
+                try out.appendSlice(a, rest[0..keep]);
+            }
+            break;
+        }
+        pos += model.len;
+        const thinking_open = "<|content_thinking|>";
+        if (std.mem.startsWith(u8, tail[pos..], thinking_open)) {
+            pos += thinking_open.len;
+            if (find(tail[pos..], end)) |n| {
+                pos += n + end.len;
+                continue;
+            }
+            break; // a later thinking message is not the answer
+        }
+        if (std.mem.startsWith(u8, tail[pos..], text_open)) {
+            pos += text_open.len;
+            const at = find(tail[pos..], end);
+            if (at) |n| {
+                try out.appendSlice(a, tail[pos .. pos + n]);
+                pos += n + end.len;
+                continue;
+            }
+            const keep = if (finished) tail.len else tail.len - partialTag(tail[pos..], end);
+            try out.appendSlice(a, tail[pos..keep]);
+            break;
+        }
+        const open_at = find(tail[pos..], call_open);
+        if (open_at) |n| {
+            const payload = pos + n + call_open.len;
+            const at = find(tail[payload..], end);
+            if (at) |m2| {
+                try out.appendSlice(a, "<tool_call>");
+                try out.appendSlice(a, tail[payload .. payload + m2]);
+                try out.appendSlice(a, "</tool_call>");
+                pos = payload + m2 + end.len;
+                continue;
+            }
+            if (finished) {
+                try out.appendSlice(a, "<tool_call>");
+                try out.appendSlice(a, tail[payload..]);
+                try out.appendSlice(a, "</tool_call>");
+            }
+            break;
+        }
+        if (!finished) break; // a partial tool header is held
+        try out.appendSlice(a, tail[pos..]);
+        break;
+    }
+    return out.items;
+}
+
+/// Tokens of the reasoning, the close token included; none when a reply of messages opens with its answer.
+pub fn reasoningCountOpened(tokens: []const u32, open_id: ?u32, think_end: ?u32) usize {
+    if (open_id) |id| if (std.mem.indexOfScalar(u32, tokens[0..@min(tokens.len, 2)], id) == null) return 0;
+    return reasoningCount(tokens, think_end);
+}
+
+fn splitBlock(a: Allocator, full: []const u8, finished: bool, m: Markers, close: Close) Allocator.Error!Split {
     const o = openersOf(m);
     var text = full;
     var at: ?usize = switch (close) {
@@ -129,7 +228,7 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
         if (find(text, m.open)) |start| if (start > 0) {
             var prefix = text[0..start];
             prefix = prefix[0 .. prefix.len - partialTag(prefix, m.open)]; // a stray partial opener
-            const inner = try splitThinkingAt(a, text[start..], finished, m, switch (close) {
+            const inner = try splitBlock(a, text[start..], finished, m, switch (close) {
                 .spelled, .pending => close,
                 .token => |v| .{ .token = if (v >= start) v - start else 0 },
             });
@@ -155,6 +254,10 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
         text = trimmed;
     } else if (!finished and std.mem.startsWith(u8, openerOf(m), text)) {
         return .{ .reasoning = "", .answer = "" }; // held while the reply may still be writing that opener
+    } else if (m.optional) {
+        var held: usize = 0; // a reply without the opener answers: only a partial call opener is held while it streams
+        for (o.calls) |c| held = @max(held, if (finished) 0 else partialTag(text, c[0]));
+        return .{ .reasoning = "", .answer = text[0 .. text.len - held] };
     }
     if (at) |v| at = if (v >= shift) v - shift else null;
     const end: ?usize = switch (close) {
@@ -201,14 +304,16 @@ pub fn hideToolCalls(a: Allocator, text: []const u8, finished: bool) Allocator.E
 pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: bool, defer_closed: bool, o: Openers) Allocator.Error![]const u8 {
     out.clearRetainingCapacity();
     var pos: usize = 0;
-    var next_buf: [mm_calls.len]?usize = undefined; // each opener at or after `pos`, searched again only once `pos` passes it
+    var search: usize = 0;
+    var code: @import("reply_code.zig").Scanner = .{};
+    var next_buf: [mm_calls.len]?usize = undefined; // each opener at or after `search`, re-searched when passed
     const next = next_buf[0..o.calls.len];
     for (o.calls, next) |c, *n| n.* = findTag(text, 0, c[0]);
     while (true) {
         var start: ?usize = null;
         var which: usize = 0;
         for (o.calls, next, 0..) |c, *n, i| {
-            if (n.* != null and n.*.? < pos) n.* = findTag(text, pos, c[0]);
+            if (n.* != null and n.*.? < search) n.* = findTag(text, search, c[0]);
             if (n.*) |at| if (start == null or at < start.?) {
                 start = at;
                 which = i;
@@ -217,24 +322,33 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
         if (start == null) {
             const tail = text[pos..];
             var held: usize = 0;
-            if (!finished) for (o.calls) |c| {
-                held = @max(held, partialTag(tail, c[0]));
-            };
+            if (!finished) {
+                const scan = text[@min(text.len, @max(pos, search))..];
+                for (o.calls) |c| held = @max(held, partialTag(scan, c[0]));
+            }
             if (pos == 0) return text[0 .. text.len - held];
             try out.appendSlice(a, tail[0 .. tail.len - held]);
             return out.items;
         }
-        try out.appendSlice(a, text[pos..start.?]);
+        const st = code.check(text, start.?, finished);
+        if (st == .skip) {
+            search = st.skip;
+            continue;
+        }
         const after = start.? + o.calls[which][0].len;
-        switch (payloadOf(text[after..], o, which, finished)) {
+        switch (if (st == .pending) .wait else payloadOf(text[after..], o, which, finished)) {
             .call => {},
-            .wait => return out.items,
+            .wait => {
+                if (pos == 0) return text[0..start.?];
+                try out.appendSlice(a, text[pos..start.?]);
+                return out.items;
+            },
             .prose => {
-                try out.appendSlice(a, text[start.?..after]);
-                pos = after;
+                search = after;
                 continue;
             },
         }
+        try out.appendSlice(a, text[pos..start.?]);
         const end = findTag(text, after, o.calls[which][1]) orelse {
             // a finished reply's envelope that never closed is text, as tool_parse.parse keeps it in the content
             if (finished) try out.appendSlice(a, text[start.?..]);
@@ -243,6 +357,8 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
         // Final parsing may retain this envelope, so later prose must not overtake it.
         if (defer_closed) return out.items;
         pos = end + o.calls[which][1].len;
+        search = pos;
+        code.jumpTo(pos);
     }
 }
 
@@ -579,4 +695,66 @@ pub fn deltaOf(a: Allocator, key: []const u8, text: []const u8) Allocator.Error!
     const o = try json.newObject(a);
     try o.put(a, key, .{ .string = text });
     return .{ .object = o };
+}
+
+test "reply text: Inkling 2's messages split into reasoning and answer, with the message tags removed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = inkling_markers;
+    const reply = "<|message_model|><|content_thinking|>Compute 17*23.<|end_message|><|message_model|><|content_text|>391<|end_message|><|message_model|><|content_thinking|>more";
+    const s = try splitThinkingAt(a, reply, true, m, .spelled);
+    try std.testing.expectEqualStrings("Compute 17*23.", s.reasoning);
+    try std.testing.expectEqualStrings("391", s.answer);
+    // streamed: the close and the end tag are held while they may still complete
+    const held = try splitThinkingAt(a, "<|message_model|><|content_thinking|>Compute.<|end_message|><|message_mo", false, m, .{ .token = 45 });
+    try std.testing.expectEqualStrings("Compute.", held.reasoning);
+    try std.testing.expectEqualStrings("", held.answer);
+    const streaming = try splitThinkingAt(a, "<|message_model|><|content_thinking|>Compute.<|end_message|><|message_model|><|content_text|>39<|end", false, m, .{ .token = 45 });
+    try std.testing.expectEqualStrings("39", streaming.answer);
+    // an answer message with no thinking before it
+    const plain = try splitThinkingAt(a, "<|message_model|><|content_text|>Hello<|end_message|>", true, m, .{ .token = 40 });
+    try std.testing.expectEqualStrings("", plain.reasoning);
+    try std.testing.expectEqualStrings("Hello", plain.answer);
+    const opening = try splitThinkingAt(a, "<|message_model|>", false, m, .pending);
+    try std.testing.expectEqualStrings("", opening.reasoning);
+    try std.testing.expectEqualStrings("", opening.answer);
+    // a reply cut inside its thinking is all reasoning
+    const cut = try splitThinkingAt(a, "<|message_model|><|content_thinking|>Compute 17", true, m, .pending);
+    try std.testing.expectEqualStrings("Compute 17", cut.reasoning);
+    try std.testing.expectEqual(@as(usize, 0), reasoningCountOpened(&.{ 5, 6, 7 }, 99, 7));
+    try std.testing.expectEqual(@as(usize, 3), reasoningCountOpened(&.{ 1, 99, 7, 8 }, 99, 7));
+}
+
+test "reply text: Inkling 2's thinking ends at its own end tag, and a tool message becomes a call envelope" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = inkling_markers;
+    const call = "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls ~\"}}<|end_message|>";
+    const reply = "<|message_model|><|content_thinking|>List the home folder.<|end_message|>" ++ call ++ "<|content_model_end_sampling|>";
+    const s = try splitThinkingAt(a, reply, true, m, .spelled);
+    try std.testing.expectEqualStrings("List the home folder.", s.reasoning);
+    try std.testing.expectEqualStrings("<tool_call>{\"name\":\"bash\",\"args\":{\"command\":\"ls ~\"}}</tool_call>", s.answer);
+    // an answer message then two calls
+    const two = "<|message_model|><|content_thinking|>Look.<|end_message|><|message_model|><|content_text|>Two files.<|end_message|>" ++ call ++ call;
+    const t = try splitThinkingAt(a, two, true, m, .spelled);
+    try std.testing.expectEqualStrings("Look.", t.reasoning);
+    try std.testing.expectEqualStrings("Two files.<tool_call>{\"name\":\"bash\",\"args\":{\"command\":\"ls ~\"}}</tool_call><tool_call>{\"name\":\"bash\",\"args\":{\"command\":\"ls ~\"}}</tool_call>", t.answer);
+    // streaming: a partial end tag or call header is held, a whole call is out at once
+    const held = try splitThinkingAt(a, "<|message_model|><|content_thinking|>Look.<|end_message|><|message_model|><|content_text|>Two<|end_", false, m, .{ .token = 42 });
+    try std.testing.expectEqualStrings("Look.", held.reasoning);
+    try std.testing.expectEqualStrings("Two", held.answer);
+    const partial = try splitThinkingAt(a, "<|message_model|><|content_thinking|>Look.<|end_message|><|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls", false, m, .{ .token = 42 });
+    try std.testing.expectEqualStrings("Look.", partial.reasoning);
+    try std.testing.expectEqualStrings("", partial.answer);
+    const whole = try splitThinkingAt(a, "<|message_model|><|content_thinking|>Look.<|end_message|>" ++ call ++ "<|message_model|><|content", false, m, .{ .token = 42 });
+    try std.testing.expectEqualStrings("Look.", whole.reasoning);
+    try std.testing.expectEqualStrings("<tool_call>{\"name\":\"bash\",\"args\":{\"command\":\"ls ~\"}}</tool_call>", whole.answer);
+    // the prompt prefilled the answer message: the reply starts with its text and ends at its end tag
+    const prefilled = try splitThinkingAt(a, "A B70 is a GPU.<|end_message|><|content_model_end_sampling|>", true, m, .pending);
+    try std.testing.expectEqualStrings("", prefilled.reasoning);
+    try std.testing.expectEqualStrings("A B70 is a GPU.", prefilled.answer);
+    const prefilled_live = try splitThinkingAt(a, "A B70 is a GPU.<|end_", false, m, .pending);
+    try std.testing.expectEqualStrings("A B70 is a GPU.", prefilled_live.answer);
 }

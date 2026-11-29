@@ -35,6 +35,32 @@ The native engine installs and links neither. It reads checkpoints in their form
 `zig/kernels/metal/` repeat the arithmetic of MLX's kernels and mlx-lm's model math, many of them bit for bit.
 The Python engine, frozen at 0.6.6, installs MLX and mlx-lm as dependencies.
 
+## Nemotron 3.5 Parse on HIP
+
+The reference tool `tools/zig/nemotron_parse_reference.py` adapts `run_transformers_inference.py` from NVIDIA's
+[nvidia/Nemotron-3.5-Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) at revision
+`4035ffb1d8f8bafcdb867dfaf6f7514f101464f9`, and keeps that file's SPDX header. The native family follows the same
+release's code for its math, rounding and resizing; each file is written for TensorFold, and the file named is the
+reference:
+
+- `zig/src/families/nemotron_parse/processor.zig`: `NemotronParseImageProcessor` in `hf_nemotron_parse_processor.py`
+  (the aspect-preserving resize, the NaViT white padding, the normalization and the patch order).
+- `zig/src/families/nemotron_parse/tower.zig` and `decoder.zig`: `RadioWithNeck`, `_VisionTransformer`,
+  `NemotronParseDecoder`, `_DecoderLayer`, `_GQAAttention` and `_ScaledEmbedding` in `hf_nemotron_parse_modeling.py`.
+- `zig/kernels/hip/ops/vl_position.hpp`: `_normalized_2d_position_pages` in `hf_prefix_geometry.py`.
+
+These release files are Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, under the NVIDIA OpenMDW License 1.1; see
+[the license text](LICENSES/NVIDIA-OpenMDW-1.1.txt).
+
+## LightOnOCR-3 release fixtures
+
+The configuration fixtures for LightOnOCR-3 are LightOn's release files, unchanged, under the Apache License 2.0; see
+[the license text](LICENSES/Apache-2.0.txt). `zig/src/families/lighton_ocr/fixtures/config.json` and
+`processor_config.json` come from `lightonai/LightOnOCR-3-1B` at revision `23d544085c886bbdace647bcfab91203299417e2`.
+`zig/src/families/qwen3_5/fixtures/lighton-ocr-0.8b.json` is the `config.json` of `lightonai/LightOnOCR-3-0.8B` at
+revision `36d8636925327c671bd8e479c517a004f7566bd9`, and `lighton-ocr-4b.json` the `config.json` of
+`lightonai/LightOnOCR-3-4B` at revision `b71010f095dc3735de7ee6b9969bff8f8f50b39a`.
+
 ## MLX and mlx-lm adaptations
 
 In the Python engine, frozen at 0.6.6, the DeltaNet implementations in
@@ -233,8 +259,9 @@ runs tensor parallelism over it, under the same copyright and Apache License 2.0
 ## Cloudflare Clef
 
 `zig/src/server/clef_encode.zig` and `clef_answer.zig`, the host head in `zig/src/core/joint_schema/`
-(`reference.zig`, `reference_attn.zig`) and the device head in `zig/src/hip/joint_schema/` with its kernels in
-`zig/kernels/hip/joint_schema/joint_schema.hip` port Cloudflare's Clef release code, `joint_schema_model.py` in
+(`reference.zig`, `reference_attn.zig`), the device heads in `zig/src/hip/joint_schema/` and
+`zig/src/cuda/joint_schema/` with their kernels in `zig/kernels/hip/joint_schema/joint_schema.hip` and
+`zig/kernels/cuda/joint_schema.cu` port Cloudflare's Clef release code, `joint_schema_model.py` in
 [Cloudflare/clef](https://huggingface.co/Cloudflare/clef) and
 [Cloudflare/clef-flash](https://huggingface.co/Cloudflare/clef-flash): the record rendering and encoding
 (`render`, `question_options`, `encode_record`), the verbatim system prompt, the joint schema head
@@ -250,7 +277,10 @@ In the Python engine, frozen at 0.6.6, `src/tensorfold/drafters/vendor/z_lab_dfl
 `dflash/model_mlx.py` from
 [z-lab/dflash](https://github.com/z-lab/dflash), MIT License, Copyright © 2026 Z Lab.
 The native engine vendors no copy. Its DFlash2 drafter, `zig/src/families/qwen27/dflash/`, implements z-lab's
-architecture under that attribution.
+architecture under that attribution. The Inkling 2 Mini XPU DFlash 2 drafter, `zig/src/families/inkling2/xpu/dflash2*.zig`
+and `zig/kernels/xpu/inkling2/dflash2.cl`, implements the same architecture with the grouped dynamic convolutions and
+candidate selector of the `incoai/Inkling-2-Mini-DFlash2` model card and its SGLang patch (Apache-2.0). It shares no source
+with either.
 
 In the Python engine, frozen at 0.6.6, `src/tensorfold/families/deepseek_v4/vendor/encoding_dsv4.py` is the
 unmodified `encoding/encoding_dsv4.py` of
@@ -265,8 +295,7 @@ below); `tools/zig/bolt_ggml.py` reads them from that file. The IQ2_XXS and Q8_0
 Bolt's GGML checkpoints (`zig/kernels/cuda/ggml.cu`, `zig/src/cuda/ggml.zig`) are TensorFold's own.
 
 TensorFold ships no model weights. The `z-lab/Qwen3.8-27B-DFlash2` model card states Apache-2.0.
-The optional `incoai/GLM-5.3-Flash-DFlash2` model card states CC BY-NC-ND 4.0, for non-commercial use
-without derivatives; only the Python engine reads that drafter. Each checkpoint keeps its own license.
+The optional `incoai/GLM-5.3-Flash-DFlash2` and `incoai/Inkling-2-Mini-DFlash2` model cards state Apache-2.0 too. Each checkpoint keeps its own license.
 
 ## Structured output: libtfgrammar
 
@@ -306,9 +335,11 @@ These follow a model's release code or a library's model code for their math, ro
 
 - `tools/lfm3/ref64.py` and `zig/kernels/xpu/lfm3.cl`: `modeling_lfm3.py` in [LiquidAI/LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B). Copyright Liquid AI, LFM Open License v1.0; see [the license text](LICENSES/LFM-Open-1.0.txt).
 - `zig/kernels/metal/minimax_m3/glue.metal`: the rounding points of `modeling_minimax_m3_vl.py` in [transformers](https://github.com/huggingface/transformers).
+- `zig/src/families/ricursive/` (its layer order and rounding points), `zig/kernels/metal/ricursive/glue.metal` and `tools/zig/ricursive_reference.py`: `modeling_ricursive.py` in [ricursiveAI/Ripple-65B-Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) at revision `240d5966cbe00f0627c699e59ef58560b60303cf`: the scaled embedding, the value residual, the per-head q/k norms, RoPE on sliding layers only, the fp32 sigmoid gate, the clamped SwiGLU and the four norms a layer. The release's SGLang model `inference/server/model.py` computes the same layers; what is in it alone is its serving (the W4A4 kernels, the capture of hidden states for a drafter), which this family does not take. Copyright ricursiveAI, Apache License 2.0; see [the license text](LICENSES/Apache-2.0.txt). The reference's `--release` mode imports the release's own `modeling_ricursive.py` from the checkpoint at run time; TensorFold does not include it.
 - `zig/src/vision/qwen_cuda.zig`: `Qwen3_5VisionModel` in transformers.
 - `zig/src/core/picture/patches_test.zig`: recorded image-processor output data from `Lfm3VlImageProcessor` and `Qwen2VLImageProcessor` in transformers; the processing implementation is described below.
 - `zig/src/families/flashnext/rotary_config.zig`: `_compute_yarn_parameters` in transformers, for the 64 rotary dims.
+- `zig/kernels/metal/idol.metal`, `zig/kernels/cuda/idol.cu` and `zig/kernels/cuda/idol_attention.cuh`: the rounding points of Idol's denoiser in [speridlabs/idol-sdk](https://github.com/speridlabs/idol-sdk) at `4702a7f0`. Copyright speridlabs, Apache License 2.0; see [the license text](LICENSES/Apache-2.0.txt).
 
 transformers is Copyright The HuggingFace Team, Apache License 2.0; see [the license text](LICENSES/Apache-2.0.txt).
 
@@ -419,6 +450,14 @@ common EXL3 operators and their per-slot epilogues; tile decoding is shared.
 The ExLlamaV3 MIT attribution, Copyright (c) 2025 Turboderp, applies as described above.
 No external reference, captured cubin, model shard or CUDA compiler is bundled by this patch.
 
+## DeepSeek-V4.1 Metal image preparation
+
+The image preparation (`zig/src/families/deepseek_v41/metal/vision_prep.zig`,
+`zig/src/families/deepseek_v41/metal/vision_prepare.zig`) follows the image budgets and geometry of
+`image_processor.py` in DeepSeek AI's MIT licensed
+[deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+(revision 08c8657f02291e11b6f6b63e0e16014f8e748518), Copyright (c) 2023 DeepSeek.
+
 ## Shared EXL3 resolver setup
 
 The shared EXL3 resolver split and CUDA lane option forwarding retain work from PR #728 by @ajensenwaud,
@@ -447,3 +486,124 @@ seeded CPU generator, so that it makes the same latents bit for bit:
 - `log256_ps` and `sincos256_ps` from `avx_mathfun.h`, which PyTorch includes (zlib license, Copyright (C) 2012 Giovanni
   Garberoglio, based on Julien Pommier's `sse_mathfun.h`, Copyright (C) 2007; the license is in
   `LICENSES/avx_mathfun-zlib.txt`).
+
+## DeepSeek chat encoder output fixture
+
+`zig/src/server/fixtures/deepseek_v41_encoder/cases.jsonl.gz` contains 328
+request/output cases supplied from DeepSeek's encoder, under the MIT license,
+Copyright (c) 2026 DeepSeek. The unmodified license is beside the fixture as
+[`LICENSE`](zig/src/server/fixtures/deepseek_v41_encoder/LICENSE).
+This is test data, not an encoder implementation. TensorFold's renderer was
+written from these outputs and its existing code without consulting the encoder's source.
+
+## Thinking-off checkpoint template fixtures
+
+The fixtures in `zig/src/server/fixtures/thinking/` are unmodified release files, used only as host-test inputs:
+- `glm53.jinja` and `glm53-tokenizer_config.json` come from
+  [nvidia/GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) at revision `da920bb0b9f4`
+  (NVIDIA's quantization of zai-org's GLM-5.3-Flash), under the MIT license its model card states. See
+  [`LICENSES/MIT.txt`](LICENSES/MIT.txt).
+- `lfm2.jinja` and `lfm2-tokenizer_config.json` come from
+  [LiquidAI/LFM2.5-24B-A2B-MLX-4bit](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-MLX-4bit) at revision
+  `667408d494bde191c2cb9dd4f4549827816b9275`, under the LFM Open License v1.0. See
+  [`LICENSES/LFM-Open-1.0.txt`](LICENSES/LFM-Open-1.0.txt).
+- `qwen38.jinja` and `qwen38-tokenizer_config.json` come from
+  [TensorFold/Qwen3.8-27B-MLX-4bit](https://huggingface.co/TensorFold/Qwen3.8-27B-MLX-4bit) at revision
+  `70ae7fac63274ff2eac54152031433374cb80f2f` (an MLX conversion of
+  [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), whose template it carries), under the Apache License 2.0.
+  See [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt).
+
+## Unlimited-OCR-2
+
+The `unlimited-ocr` family (`zig/src/families/uocr/` and its kernels) follows these parts of the Python code that ships
+with [baidu/Unlimited-OCR-2](https://huggingface.co/baidu/Unlimited-OCR-2) at revision
+`0480966938291445591f69f08a13b041c073a96a`, the release's own files:
+
+- `modeling_unlimitedocr.py`: the page guard (`_uocr_page_count_guard`), gundam's tiles (`dynamic_preprocess`,
+  `find_closest_aspect_ratio`), the views' token layout and the prompt (`_uocr_build_inputs`, `infer`), which
+  `generate.zig`, `preprocess.zig`, `prompt.zig` and `chat_template.jinja` repeat;
+- `deepencoder.py`, its CLIP section only (`CLIPVisionEmbeddings`, `NoTPTransformer`, `VitModel`, `quick_gelu`,
+  `get_abs_pos`; the release's own code, citing no library there): the class row, the position table resized to a
+  tile, the pre-norm, `quick_gelu`'s 1.702 and the layer order, which `vision.zig`'s CLIP steps repeat;
+- `dash_attention.py` and `modeling_deepseekv2.py`: the DASH router (block keys, page-aware candidates, top 16,
+  entmax-1.5).
+
+The release ships no LICENSE file; its model card states `license: mit`, and these notices carry that licence's text
+("MIT License text" above). The SAM encoder, the decoder's attention, its page2d rotary and its MoE gate follow none of
+the release's code: they are written from the papers and from the release's modules measured through their inputs and
+outputs. `resize.zig` follows no code either: it is the antialiased bicubic the release asks of torch
+(`F.interpolate(mode="bicubic", antialias=True, align_corners=False)`, Keys' cubic with a = -0.5, taps spread by the
+scale and normalised) for the position tables, written to that operator's definition, with its fp32 rounding order fixed
+by measuring torch's output on the release's tables bit for bit.
+
+TensorFold ships none of these files and no Unlimited-OCR-2 weights; `tools/zig/uocr_reference.py` runs the release's
+own code as the reference.
+
+## Indian-script tokenizer fixture
+
+`INDIC` in `tools/zig/tokenizer_parity.py` holds one sentence of
+[IN22-Gen](https://huggingface.co/datasets/ai4bharat/IN22-Gen) (AI4Bharat) in its 22 languages, unchanged, under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It is tokenizer test input only. The composition exclusions
+and ZWJ/ZWNJ conjuncts after it are TensorFold's own.
+
+## Inkling 2 Small test fixtures
+
+`zig/src/families/inkling2/fixtures/` holds files and values taken from Thinking Machines' Inkling 2 Small release at
+revision `2ad1157016e1aac77b6ff1b770e7c05229403134`, under the Apache License 2.0 stated on its model card (see
+[the license text](LICENSES/Apache-2.0.txt)): `config.json`, `chat_template.jinja`, `mini_tokenizer.json` (its
+`tokenizer.json` cut to the added tokens, the byte alphabet and the first 1,500 merges) and the prompts and ids in
+`prompt_cases.json` and `mini_cases.json`, which the Hugging Face transformers and tokenizers libraries produced from
+those files. `tiny_config.json` and the tensor tables
+`tiny_model_header.txt` and `tiny_mtp_header.txt` describe `tiny-random/inkling-2` at revision
+`0a57c72e4e5b68aafe1d983dbb62980344a5fcd7`, a randomly initialised model whose model card names that release as its base
+model and states no licence; no weights are included. `tools/zig/inkling2_fixtures.py` rebuilds all of these files.
+
+## Inkling 2 Mini fixtures and loop references
+
+`mini_config.json`, `mini_model_header.txt` and `mini_mtp_header.txt` in
+`zig/src/families/inkling2/fixtures/` come from the 2026-11-20 published snapshot of
+[thinkingmachines/Inkling-2-Mini at `ed40e7da625f594fc9c4990f5f66be24873c22d7`](https://huggingface.co/thinkingmachines/Inkling-2-Mini), under the Apache License 2.0
+stated on its model card (see [the license text](LICENSES/Apache-2.0.txt)). The public model API supplied that full revision and last-modified time 2026-11-20T22:55:20Z. The fixture config differs from the supplied published `config.json` only by its explicit `_fixture_provenance` annotation; after excluding that annotation, every checkpoint config field matches. The folded tables contain only metadata from the model and MTP safetensors
+headers, no tensor data or weights. `tools/zig/inkling2_fixtures.py` rebuilds all three from the Mini release, or from its
+extracted headers, with the same revision annotation. No revision was derived from fixture digests.
+
+The Mini loop host/reference implementations in `zig/src/families/inkling2/loop.zig`, `loop_model.zig`, `loop_engine.zig`,
+`loop_math_cuda.zig`, the CUDA and Metal loop kernels and the stored-expert implementations in `modelopt.zig` and
+`zig/kernels/cuda/inkling2/modelopt.cu` are independent TensorFold implementations of the supplied math-only Mini
+specification. Its primary reference is huggingface/transformers PR #51050 at head `6173a2f6`: the Mini configuration and
+forward pass in `models/inkling2_loop/modular_inkling2_loop.py` and `modeling_inkling2_loop.py`, with the temporary
+NVFP4/MXFP8 expert dequantization in `core_model_loading.py` and the checkpoint mappings in `conversion_mapping.py`.
+ModelOpt here names the checkpoint format and that Transformers arithmetic; no NVIDIA Model Optimizer source was used or
+vendored. The specification also records Neywa-Labs/mlx-vlm at `fd6404fb` as its second reading of the loop and DSpark
+implementation (`mlx_vlm/models/inkling2/` and `mlx_vlm/speculative/drafters/inkling2_dspark/`). Transformers is Apache-2.0;
+mlx-vlm is MIT (see [`LICENSES/MIT.txt`](LICENSES/MIT.txt)). No reference source code is vendored. The supplied materials
+give only these two abbreviated reference heads, not their full commit SHAs.
+
+## Inkling 2 attention kernels
+
+`zig/kernels/cuda/inkling2/attention.cu`, `zig/kernels/cuda/inkling2/prompt_attention.cu` and
+`zig/src/families/inkling2/kernels.zig` compute the attention of Hugging Face transformers'
+`src/transformers/models/inkling2/modeling_inkling2.py` at commit `109a7d19bf66`
+([huggingface/transformers](https://github.com/huggingface/transformers), Apache-2.0). The query and key L2 clips come
+from `Inkling2L2Clip` and `Inkling2ScaledL2Clip`, the relative-position logits from `Inkling2RelativeLogits`, and the
+sinks and sigmoid output gate from `Inkling2SlidingAttention` and `Inkling2FullAttention`. The kernels, their chunked
+layout and their rounding points are TensorFold's own.
+
+## Inkling 2 glue kernels
+
+`zig/kernels/cuda/inkling2/ops.cu`, `zig/kernels/cuda/inkling2/rows.cu` and `zig/src/families/inkling2/ops.zig` compute
+these layers of Hugging Face transformers' `src/transformers/models/inkling2/modeling_inkling2.py` at commit
+`109a7d19bf66` ([huggingface/transformers](https://github.com/huggingface/transformers), Apache-2.0):
+`Inkling2NormedEmbedding`, `Inkling2BlockAttentionResidual`, `Inkling2ShortConvolution`,
+`Inkling2DynamicShortConvolution`, `Inkling2TopKRouter`, `Inkling2SoftcappedSwiGLU` and `Inkling2Softcap`. The kernels
+are TensorFold's own.
+
+## Inkling 2 expert and vision kernels
+
+`zig/kernels/cuda/inkling2/experts.cu` and `zig/src/families/inkling2/experts.zig` run `Inkling2Experts` from Hugging
+Face transformers' `src/transformers/models/inkling2/modeling_inkling2.py` at commit `109a7d19bf66`
+([huggingface/transformers](https://github.com/huggingface/transformers), Apache-2.0) on main's EXL3 grouped-expert
+arithmetic. `zig/kernels/cuda/inkling2/vision.cu` and `zig/src/families/inkling2/vision.zig` compute the same file's
+vision tower: `Inkling2VisionEmbeddings`, `Inkling2VisionRotaryEmbedding`, `Inkling2VisionAttention`,
+`Inkling2VisionMLP` and `Inkling2VisionMerger`. `zig/src/families/inkling2/image.zig` follows `Inkling2ImageProcessor`
+in `image_processing_inkling2.py` at the same commit for its 40-pixel patches and the tower's input tables.

@@ -281,7 +281,7 @@ test "Gemma shared: ring restore precedes forced snapshot eviction in reservatio
     const expected = reply(try fill(&f, &teach));
     f.release(&teach);
     f.store.?.store.limit(.{ .pages = 128, .snaps = 1 });
-    try t.expectEqual(@as(u32, 2048), f.store.?.store.find(ids).?.end);
+    try t.expectEqual(@as(u32, 2048), f.store.?.store.find(.of(ids)).?.at());
     var blocker = try stream(&.{ 99, 98, 97 });
     defer blocker.deinit(a);
     _ = try fill(&f, &blocker);
@@ -298,21 +298,22 @@ test "Gemma shared: ring restore precedes forced snapshot eviction in reservatio
         fn call(ptr: *anyopaque, want: usize) bool {
             const x: *@This() = @ptrCast(@alignCast(ptr));
             x.restored_first = x.f.g.restored_at == 2048;
-            x.f.store.?.store.forget(x.ids, 2048);
+            x.f.store.?.store.forget(.of(x.ids), 2048);
             return x.f.g.pool.?.available() >= want;
         }
     };
     var reclaim: Reclaim = .{ .f = &f, .ids = ids };
-    const original = pool.reclaim;
-    pool.reclaim = .{ .ctx = &reclaim, .call = Reclaim.call };
-    defer pool.reclaim = original;
+    const original = pool.reclaims;
+    pool.reclaims = .{};
+    try pool.joinReclaim(.{ .ctx = &reclaim, .call = Reclaim.call });
+    defer pool.reclaims = original;
     var s = try stream(ids);
     defer s.deinit(a);
     const l = try f.g.opening(&s);
     defer f.release(&s);
     try t.expect(reclaim.restored_first);
     try t.expectEqual(@as(u64, 2048), s.cached);
-    try t.expect(f.store.?.store.find(ids) == null); // its blob was reclaimed by the new lane's promise
+    try t.expect(f.store.?.store.find(.of(ids)) == null); // its blob was reclaimed by the new lane's promise
     const got = reply(try finish(&f, &s, l));
     try t.expectEqualSlices(u32, &expected, &got);
 }
@@ -344,7 +345,12 @@ test "Gemma shared: snapshots spend pool pages without new device allocations" {
     defer f.deinit();
     const layout = fwd.pages.layout(&f.m);
     try t.expectEqual(@as(u64, 7864384), layout.fixed_bytes);
+    try t.expectEqual(fwd.pages.pageBytes(&f.m), layout.pageBytes()); // the pool's page is the kernels' stride
     try t.expectEqual(@as(u64, 524288), layout.pageBytes());
+    try t.expectEqual(layout.pageBytes(), layout.group().bytes() * fwd.pages.tokens); // one group sized by its row's bytes
+    const window = layout.window.?; // a sliding row against a global one: kv heads x head width
+    try t.expectEqual(layout.group().row * geo.sliding_kv_heads * cfg.sliding_dim, window.row * geo.global_kv_heads * cfg.global_dim);
+    try t.expectEqual(@as(u32, @intCast(fwd.pages.ownLayers(&f.m))), layout.group().layers + window.layers);
     try t.expectEqual(@as(u64, 5237760), g4.snap.copyBytes(&f.m, 2048, 2048));
     try t.expectEqual(@as(usize, 10), g4.snap.blobPages(&f.m, 2048, 2048));
     const ids = try prompt();

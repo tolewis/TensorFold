@@ -1,6 +1,9 @@
 //! Missing 13.0 resources still refuse qualification after measured rows are restored.
 const std = @import("std");
 const registry = @import("registry.zig");
+test {
+    _ = @import("qwen3_asr_cuda_records.zig");
+}
 const limits = @import("limits.zig");
 const none = registry.none;
 const cuda_pending = registry.cuda_pending;
@@ -76,4 +79,5 @@ test "targeted CUDA launches still refuse every missing applicable receipt" {
 test {
     _ = @import("flashnext_heads_records.zig"); // its own test: the TP=2 DeltaNet twins' records
     _ = @import("moetile_records.zig"); // its own test: the shared down's slot-output entries
+    _ = @import("qmmf_prompt_records.zig"); // its own test: the 128-row BF16 prompt entries
 }

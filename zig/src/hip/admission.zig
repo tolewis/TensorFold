@@ -1,8 +1,12 @@
 //! What the HIP engine may serve: the CUDA path's memory rules (cuda_memory.zig) and the window and weights it reads.
 const std = @import("std");
+const builtin = @import("builtin");
 const memory = @import("cuda_memory");
 const Context = @import("context.zig").Context;
 const Allocator = std.mem.Allocator;
+
+/// Windows has no /proc/meminfo and no sysfs VRAM file; the driver's own count is the budget.
+const windows = builtin.os.tag == .windows;
 
 pub const MemInfo = memory.MemInfo;
 pub const Pool = memory.Pool;
@@ -51,16 +55,26 @@ pub fn budget(gpa: Allocator, io: std.Io, ctx: Context) !Pool {
     const integrated = (try ctx.attribute(.integrated)) != 0;
     const card = try ctx.memInfo();
     const own: MemInfo = .{ .total = card.total, .available = card.free };
+    const env = envTexts();
+    if (windows) {
+        // WDDM reports the whole budget through the driver: no host text, no dedicated-VRAM file.
+        const p = try plan(false, own, null, null, env);
+        announce(p);
+        return p.pool;
+    }
     const vram = if (integrated) vramBytes(gpa, io, ctx) else null;
     const text = if (sourceOf(integrated, own, vram) == .host) procText(gpa, io, "/proc/meminfo") else null;
     defer if (text) |t| gpa.free(t);
-    const env: Env = .{
-        .reserve = getenv("TENSORFOLD_MEMORY_RESERVE_GIB"),
-        .limit = getenv("TENSORFOLD_HIP_MEMORY_LIMIT_GB"),
-    };
     const p = try plan(integrated, own, text, vram, env);
     announce(p);
     return p.pool;
+}
+
+/// Whether `ctx`'s budget counts the host's pages: an integrated GPU without a carve-out shares them with host buffers.
+pub fn sharesHost(gpa: Allocator, io: std.Io, ctx: Context) bool {
+    const integrated = (ctx.attribute(.integrated) catch return false) != 0;
+    const card = ctx.memInfo() catch return false;
+    return sourceOf(integrated, .{ .total = card.total, .available = card.free }, vramBytes(gpa, io, ctx)) == .host;
 }
 
 /// Where a budget's count comes from: a discrete card, an integrated GPU's firmware carve-out, or the host's pages.
@@ -69,9 +83,44 @@ pub const Source = enum { card, carve_out, host };
 /// The reserve and cap variables' text, unset as null.
 pub const Env = struct { reserve: ?[]const u8 = null, limit: ?[]const u8 = null };
 
+/// The two settings' texts, registered in platform/environment.zig; `plan` refuses them against the runtime bounds.
+pub fn envTexts() Env {
+    const e = @import("sys").environment;
+    return .{ .reserve = e.rawText("TENSORFOLD_MEMORY_RESERVE_GIB"), .limit = e.rawText("TENSORFOLD_HIP_MEMORY_LIMIT_GB") };
+}
+
 pub const Plan = struct { pool: Pool, source: Source };
 
 pub const PlanError = error{ HostMemoryUnavailable, BadReserve, BadLimit };
+
+/// User-facing malformed budget text, kept separate from the pure admission error for host tests.
+pub fn badSetting(a: std.mem.Allocator, err: PlanError, env: Env) ![]const u8 {
+    const name: []const u8 = switch (err) {
+        error.BadReserve => "TENSORFOLD_MEMORY_RESERVE_GIB",
+        error.BadLimit => "TENSORFOLD_HIP_MEMORY_LIMIT_GB",
+        else => unreachable,
+    };
+    const raw = if (err == error.BadReserve) env.reserve else env.limit;
+    const forms: []const u8 = if (err == error.BadReserve)
+        "a number of GiB from 0.5 (2 on shared memory) to the memory's size"
+    else
+        "a positive number of GiB whose byte count fits in a 64-bit size";
+    return std.fmt.allocPrint(a, "{s}=\"{f}\": expected {s}", .{ name, std.zig.fmtString(raw orelse ""), forms });
+}
+
+test "HIP environment: reserve and limit refusals name the actual text and accepted form" {
+    const a = std.testing.allocator;
+    const card: MemInfo = .{ .total = 16 << 30, .available = 15 << 30 };
+    try std.testing.expectError(error.BadReserve, plan(false, card, null, null, .{ .reserve = "bad-reserve" }));
+    try std.testing.expectError(error.BadLimit, plan(false, card, null, null, .{ .limit = "bad-limit" }));
+    for ([_]PlanError{ error.BadReserve, error.BadLimit }) |err| {
+        const text = try badSetting(a, err, .{ .reserve = "bad-reserve", .limit = "bad-limit" });
+        defer a.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, if (err == error.BadReserve) "TENSORFOLD_MEMORY_RESERVE_GIB=\"bad-reserve\"" else "TENSORFOLD_HIP_MEMORY_LIMIT_GB=\"bad-limit\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "expected") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "GiB") != null);
+    }
+}
 
 /// The pool from the card's count, /proc/meminfo's text and the device's dedicated VRAM (sysfs), without I/O.
 pub fn plan(integrated: bool, card: MemInfo, text: ?[]const u8, vram: ?u64, env: Env) PlanError!Plan {
@@ -132,10 +181,6 @@ fn announce(p: Plan) void {
     const t = @as(f64, @floatFromInt(p.pool.total)) / g;
     const r = @as(f64, @floatFromInt(p.pool.reserve)) / g;
     std.log.info("HIP memory budget from {s}: {d:.1} of {d:.1} GiB free, {d:.1} GiB reserve", .{ what, f, t, r });
-}
-
-fn getenv(name: [:0]const u8) ?[]const u8 {
-    return std.mem.span(std.c.getenv(name) orelse return null);
 }
 
 /// A /proc file's text, streamed: procfs reports size 0, and a positional read (readFileAlloc) stops there.
@@ -213,4 +258,13 @@ test "a carve-out needs the card's total to be the dedicated VRAM: not past it, 
     const big = "MemTotal: 127926272 kB\nMemAvailable: 115343360 kB\n";
     const shared = plan(true, .{ .total = 60 * g, .available = 59 * g }, big, g / 2, .{ .reserve = "1" });
     try std.testing.expectError(error.BadReserve, shared); // shared memory keeps its floor of 2
+}
+
+test "HIP memory settings: the platform parses unset, valid and malformed text" {
+    const e = @import("sys").environment;
+    for ([_][:0]const u8{ "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_HIP_MEMORY_LIMIT_GB" }) |name| {
+        try std.testing.expectEqual(@as(f64, 7), try e.value(f64, name, null, 7));
+        try std.testing.expectEqual(@as(f64, 2.5), try e.value(f64, name, "2.5", 7));
+        try std.testing.expectError(error.InvalidEnvironment, e.check(name, "none"));
+    }
 }

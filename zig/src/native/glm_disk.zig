@@ -9,7 +9,7 @@ const Backend = glm.backend.Backend;
 const Allocator = std.mem.Allocator;
 
 /// The store's view of a kept state: its KDA states, then each MLA layer's rows as a whole state lays them out.
-pub const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .blank_bytes = Backend.snapReadBytes, .scatter = scatter, .whole = whole };
+pub const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .blank_bytes = Backend.snapReadBytes, .scatter = scatter, .whole = whole, .transient = transient };
 
 fn back(ptr: *anyopaque) *Backend {
     return @ptrCast(@alignCast(ptr));
@@ -83,13 +83,19 @@ fn scatter(_: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.im
     }
 }
 
+/// A completed keep must stage these borrowed MLA rows before a later slot or pool operation reuses them.
+fn transient(_: *anyopaque, saved: api.prompt_cache.Saved) bool {
+    const snap: *Snap = @ptrCast(@alignCast(saved));
+    return snap.home != null or snap.held != null;
+}
+
 /// A resident state whose slot has written below it is gone (stale): it cannot be read whole.
 fn whole(ptr: *anyopaque, saved: api.prompt_cache.Saved) bool {
     return back(ptr).sl.usable(@ptrCast(@alignCast(saved)));
 }
 
 /// What learned and disk states read under: checkpoint, split, chip, OS build, kernel sources, a probe; its rate.
-pub fn identity(io: std.Io, eng: *const glm.engine.Engine, sl: *glm.slots.Slots) !struct { id: u64, rate: f64 } {
+pub fn identity(a: Allocator, io: std.Io, dir: []const u8, eng: *const glm.engine.Engine, sl: *glm.slots.Slots) !struct { id: u64, rate: f64 } {
     var h = std.hash.Wyhash.init(0x62);
     const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
     const probe = try sl.probe(); // both Macs of a pair run it in step: its prompt pass exchanges with the peer
@@ -99,5 +105,66 @@ pub fn identity(io: std.Io, eng: *const glm.engine.Engine, sl: *glm.slots.Slots)
     h.update(api.prompt_imprint.osBuild(&os));
     h.update(std.mem.span(eng.device.name()));
     @import("disk_identity.zig").profile(&h, .{ .family = "glm5_next", .backend = "metal" });
-    return .{ .id = h.final(), .rate = 4143.0 / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
+    return .{ .id = try @import("disk_identity.zig").scoped(a, io, dir, withPolicy(h.final(), eng)), .rate = 4143.0 / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
+}
+
+/// Whether a prompt pass's MTP eh_proj runs on the tile kernel: a bf16 head and the pipeline the load built.
+pub fn ehTile(eng: anytype) bool {
+    const head = eng.w.mtp orelse return false;
+    return eng.pr != null and head.eh_bf16 != null and eng.k.wide != null and eng.k.wide.?.bf16_nax != null;
+}
+
+test "GLM disk: resident and pooled snapshots stage before expiry; whole owned images may wait" {
+    var dummy: u8 = 0;
+    var snap: Snap = .{ .id = 1, .at = 900, .buf = undefined, .bytes = 1, .home = 0 };
+    const must_stage = image.transient orelse return error.MutableImageNotRegistered;
+    try std.testing.expect(must_stage(&dummy, &snap));
+    snap.home = null;
+    snap.held = .{ 2, 4 };
+    try std.testing.expect(must_stage(&dummy, &snap));
+    snap.held = null;
+    try std.testing.expect(!must_stage(&dummy, &snap));
+}
+
+/// Extend a probe identity with the resolved execution policy; another chunk height (pr.rows) starts cold.
+pub fn withPolicy(legacy: u64, eng: anytype) u64 {
+    const c = eng.c;
+    return @import("persistence_policy.zig").extend(legacy, "glm-metal-policy-v1", &.{
+        c.run,
+        c.tp,
+        c.tp_rank,
+        c.own[0],
+        c.own[1],
+        c.inter[0],
+        c.inter[1],
+        c.dense_inter,
+        c.kda_heads,
+        c.mla_heads,
+        @intFromBool(eng.fused_route),
+        @intFromBool(eng.pr != null),
+        if (eng.pr) |p| p.rows else 0, // prompt windows and chunks sum in different orders
+        if (eng.pr) |p| @intFromBool(p.sparse_nax) else 0,
+        @intFromBool(ehTile(eng)),
+    });
+}
+
+test "GLM disk: whole images at default and native context exceed the default staging permit" {
+    var eng: glm.engine.Engine = undefined;
+    eng.c = .{};
+    var sl: glm.slots.Slots = undefined;
+    sl.e = &eng;
+    var b: Backend = undefined;
+    b.sl = &sl;
+    for ([_]u32{ 131072, 1048576 }, [_]u64{ 2664205312, 20280282112 }) |at, expected| {
+        var ps: std.ArrayList(rows.image.Part) = .empty;
+        defer ps.deinit(std.testing.allocator);
+        try image.parts(&b, at, &ps, std.testing.allocator);
+        try std.testing.expectEqual(expected, rows.image.imageBytes(ps.items));
+        try std.testing.expectEqual(expected, glm.snapshot.bytes(&eng.c, at, false));
+        try std.testing.expect(expected > 1 << 30);
+        var ranges: std.ArrayList(rows.image.Range) = .empty;
+        defer ranges.deinit(std.testing.allocator);
+        try rows.image.blockRanges(ps.items, rows.block_tokens, 0, 0, &ranges, std.testing.allocator);
+        try std.testing.expectEqual(@as(u64, 4915200), rows.image.total(ranges.items));
+    }
 }

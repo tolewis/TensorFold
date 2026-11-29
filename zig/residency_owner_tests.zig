@@ -8,11 +8,13 @@ pub const checkpoint_host = @import("src/core/checkpoint.zig");
 pub const Checkpoint = checkpoint_host.Checkpoint;
 pub const gpu_profile = @import("src/core/gpu_profile.zig");
 pub const tree_slots = @import("src/core/tree_slots.zig");
+pub const recurrent_workspace = @import("src/core/recurrent_workspace.zig");
 pub const draft_ops = @import("draft_ops");
 pub const row_projection = @import("src/core/row_projection.zig");
 pub const lane_projection = @import("src/core/lane_projection.zig");
 pub const affine4 = @import("src/core/affine4.zig");
 pub const affine4_lane = @import("src/core/affine4_lane.zig");
+pub const affine_mm = @import("src/core/affine_mm.zig");
 pub const shared_attention = @import("src/core/shared_attention.zig");
 pub const segments = @import("src/core/segments.zig");
 pub const bf16_topk_gpu = @import("bf16_topk_gpu");
@@ -20,6 +22,9 @@ pub const qwen_vl = @import("src/core/qwen_vl/qwen_vl.zig");
 pub const tree_round = @import("tree_round");
 pub const tree_commit_gpu = @import("tree_commit_gpu");
 pub const bf16_topk = @import("bf16_topk");
+/// The core pool and its Metal pages, which qwen27/kv_pages.zig reads through core.
+pub const kv_pool = @import("src/core/kv_pool.zig");
+pub const metal_kv_pages = @import("src/core/metal_kv_pages.zig");
 const a = std.testing.allocator;
 
 test "residency owner GLM: actual arena slots tower and snapshots match live unique allocations" {
@@ -53,6 +58,7 @@ test "residency owner GLM: actual arena slots tower and snapshots match live uni
             e.k = &kernels;
             e.fused_route = true;
             e.draft_vocab = 8;
+            e.dflash = null;
             e.ep = null;
             e.ev = 0;
             e.event = .{};
@@ -138,6 +144,7 @@ test "residency owner GLM: zero and a failed bound never publish a set or keepal
             e.arena = .{ .device = device, .gpa = a };
             defer e.arena.deinit();
             e.vision = null;
+            e.dflash = null;
             e.residency = null;
             e.residency_enabled = try glm.residency.policy.flag(if (enabled) "1" else "0");
             e.limit = std.mem.zeroes(@TypeOf(e.limit));

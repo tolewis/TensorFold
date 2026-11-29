@@ -1,6 +1,7 @@
-//! The XPU launches gate 5 checks: the Qwen3.8-27B glue kernels and what ocloc made of them, and the planted controls.
+//! The XPU launches gate 5 checks: Qwen3.8-27B glue and decode attention, Inkling 2 Mini attention, their recorded compiles, and controls.
 const std = @import("std");
 const limits = @import("xpu_limits.zig");
+const inkling2_experts = @import("inkling2_experts_xpu_records.zig");
 
 const X = limits.XpuLaunch;
 const U = limits.XpuUsage;
@@ -9,9 +10,15 @@ const U = limits.XpuUsage;
 pub const Record = struct { launch: X, usage: [limits.xe.len]U, compiled: bool = true };
 
 const glue = limits.Format.native;
+const dspark = @import("inkling2_dspark_xpu_records.zig");
+const dflash2 = @import("inkling2_dflash2_xpu_records.zig");
+const inkling2_dense = @import("inkling2_dense_xpu_records.zig");
+const inkling2_dense_q8 = @import("inkling2_dense_q8_xpu_records.zig");
+const inkling2_prefill_experts = @import("inkling2_prefill_experts_xpu_records.zig");
+const inkling2_prefill = @import("inkling2_prefill_xpu_records.zig");
 
-/// The six Qwen3.8-27B glue kernels that register first: row arithmetic, a stated rule and a row copy.
-pub const records = [_]Record{
+/// Qwen3.8-27B glue and attention, including the replaced pair and the attention-specific shape control.
+const qwen27_records = [_]Record{
     .{
         .launch = .{ .name = "add_rmsnorm", .symbol = "add_rmsnorm", .image = "glue", .format = glue, .threads = .{ 128, 1, 1 }, .slm = 10272, .sub_group = 16, .grf = 256 },
         .usage = .{.{ .threads = .{ 128, 1, 1 }, .slm = 10272, .sub_group = 16, .grf = 256 }},
@@ -33,10 +40,183 @@ pub const records = [_]Record{
         .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 2048, .sub_group = 16, .grf = 256 }},
     },
     .{
+        .launch = .{ .name = "topk_part", .symbol = "topk_part", .image = "glue", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 192, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 192, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "topk_merge", .symbol = "topk_merge", .image = "glue", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 192, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 192, .sub_group = 16, .grf = 256 }},
+    },
+    .{
         .launch = .{ .name = "embed", .symbol = "embed", .image = "glue", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
         .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
     },
-};
+    .{
+        .launch = .{ .name = "tp2_allreduce_f16", .symbol = "tp2_allreduce_f16", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "tp4_allreduce_f16", .symbol = "tp4_allreduce_f16", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "tp2_rs_f16", .symbol = "tp2_rs_f16", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "tp4_rs_f16", .symbol = "tp4_rs_f16", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "tp2_allreduce_bf16", .symbol = "tp2_allreduce_bf16", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "tp4_allreduce_bf16", .symbol = "tp4_allreduce_bf16", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "tp2_allreduce_f32", .symbol = "tp2_allreduce_f32", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "tp4_allreduce_f32", .symbol = "tp4_allreduce_f32", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "tp4_rs_f32", .symbol = "tp4_rs_f32", .image = "tp", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "attn_decode", .symbol = "attn_decode", .image = "decode", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "attn_merge", .symbol = "attn_merge", .image = "decode", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "upstream attn_decode", .symbol = "attn_decode", .image = "contract_attn_upstream", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "upstream attn_merge", .symbol = "attn_merge", .image = "contract_attn_upstream", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted attn_merge dropping last slice", .symbol = "tf_ctl_attn_drop_slice", .image = "contract_gate_controls", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "upstream standalone attn_merge", .symbol = "attn_merge", .image = "contract_merge_upstream", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted attn_merge weighing past its last slice", .symbol = "tf_ctl_attn_merge_unguarded", .image = "contract_gate_controls", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    // Inkling 2 Mini loop (zig/kernels/xpu/inkling2/loop.cl): the production image, then the same source with one
+    // arithmetic anchor dropped for the contract's planted controls (zig/tests/xpu/inkling2_loop.zig).
+    .{
+        .launch = .{ .name = "inkling2 loop messages", .symbol = "tf_inkling2_loop_messages", .image = "contract_inkling2_loop", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 64, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 64, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 loop zeta", .symbol = "tf_inkling2_loop_zeta", .image = "contract_inkling2_loop", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 loop gates", .symbol = "tf_inkling2_loop_gates", .image = "contract_inkling2_loop", .format = glue, .threads = .{ 64, 1, 1 }, .slm = 256, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 64, 1, 1 }, .slm = 256, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 loop messages without the 1/48 scale", .symbol = "tf_inkling2_loop_messages", .image = "contract_inkling2_loop_controls", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 64, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 64, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 loop zeta without the bf16 rounding", .symbol = "tf_inkling2_loop_zeta", .image = "contract_inkling2_loop_controls", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 loop gates beside the control zeta", .symbol = "tf_inkling2_loop_gates", .image = "contract_inkling2_loop_controls", .format = glue, .threads = .{ 64, 1, 1 }, .slm = 256, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 64, 1, 1 }, .slm = 256, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 fuse prologue", .symbol = "tf_ink2_fuse_pre", .image = "contract_inkling2_fuse", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 640, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 640, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 fuse prologue stores zero", .symbol = "tf_ink2_fuse_pre", .image = "contract_inkling2_fuse_controls", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 640, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 640, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 fuse zeta", .symbol = "tf_ink2_zeta_wide", .image = "contract_inkling2_fuse", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 fuse zeta stores zero", .symbol = "tf_ink2_zeta_wide", .image = "contract_inkling2_fuse_controls", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 fuse zeta split", .symbol = "tf_ink2_zeta_split", .image = "contract_inkling2_fuse", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 9344, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 9344, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 fuse zeta split stores zero", .symbol = "tf_ink2_zeta_split", .image = "contract_inkling2_fuse_controls", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 9280, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 fuse gates", .symbol = "tf_ink2_fuse_gates", .image = "contract_inkling2_fuse", .format = glue, .threads = .{ 64, 1, 1 }, .slm = 256, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 64, 1, 1 }, .slm = 256, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 fuse gates drops the message term", .symbol = "tf_ink2_fuse_gates", .image = "contract_inkling2_fuse_controls", .format = glue, .threads = .{ 64, 1, 1 }, .slm = 256, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 64, 1, 1 }, .slm = 256, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 fuse epilogue", .symbol = "tf_ink2_down_epilogue", .image = "contract_inkling2_fuse", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 32, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 fuse epilogue drops the residual add", .symbol = "tf_ink2_down_epilogue", .image = "contract_inkling2_fuse_controls", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 32, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 fuse norm-router", .symbol = "tf_ink2_router_norm_gemv", .image = "contract_inkling2_fuse", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 4672, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 4672, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "planted inkling2 fuse norm-router drops the norm", .symbol = "tf_ink2_router_norm_gemv", .image = "contract_inkling2_fuse_controls", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 4672, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 4672, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 attention prep", .symbol = "tf_ink2_prep", .image = "inkling2_attention", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 attention relative table", .symbol = "tf_ink2_rel_table", .image = "inkling2_attention", .format = glue, .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 attention decode", .symbol = "tf_ink2_attn_decode", .image = "inkling2_attention", .format = glue, .threads = .{ 16, 1, 1 }, .slm = 1536, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .slm = 1536, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 attention merge", .symbol = "tf_ink2_merge", .image = "inkling2_attention", .format = glue, .threads = .{ 128, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 128, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 attention merge split", .symbol = "tf_ink2_merge_split", .image = "inkling2_attention", .format = glue, .threads = .{ 128, 1, 1 }, .slm = 12288, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 128, 1, 1 }, .slm = 12288, .sub_group = 16, .grf = 256 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 prompt attention", .symbol = "tf_ink2_attn_prompt", .image = "inkling2_prompt", .format = glue, .threads = .{ 16, 1, 1 }, .slm = 512, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .slm = 512, .sub_group = 16, .grf = 256 }},
+    },
+} ++ dspark.records ++ dflash2.records;
+
+/// Every registered XPU launch: Qwen3.8-27B's, then Inkling 2 Mini's glue and runtime.
+pub const records = qwen27_records ++ @import("xpu_inkling2_records.zig").records ++ inkling2_experts.list(Record) ++ inkling2_dense.records ++ inkling2_dense_q8.records ++ inkling2_prefill_experts.records ++ inkling2_prefill.records;
 
 /// Gate 5's planted XPU controls: one for each fit rule the audit must fire.
 pub const controls = [_]Record{

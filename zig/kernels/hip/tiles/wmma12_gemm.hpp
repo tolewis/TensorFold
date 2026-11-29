@@ -1,41 +1,25 @@
 #pragma once
 
 // gfx12 WMMA BF16 GEMM tile: y = x . W^T for BF16 x (m x k) and BF16 W (n x k, as stored), fp32 sums.
-// Two block geometries (W12Geo), picked by the product's size; whatever the block, each output adds its k products in k
-// order, 16 a WMMA step into one fp32 accumulator, so a row's bytes depend on neither m nor the geometry.
+// Two block geometries (W12Geo, in tiles/wmma12_step.hpp), picked by the product's size; whatever the block, each
+// output adds its k products in k order, 16 a WMMA step into one fp32 accumulator, so a row's bytes depend on neither m
+// nor the geometry.
+// The K loop's barrier orders LDS only (no global data moves between waves), so it keeps the L0 cache.
 
 #include "common/vec.hpp"
 #include "common/wmma.hpp"
+#include "tiles/wmma12_step.hpp"
 
 namespace tf {
 namespace rocm {
 
-// A block of BM x BN outputs, WM x WN waves of (BM / WM) x (BN / WN), K steps of BK through double-buffered LDS.
-template <int BM_, int BN_, int BK_, int WM_, int WN_>
-struct W12Geo {
-    static constexpr int BM = BM_, BN = BN_, BK = BK_, WM = WM_, WN = WN_;
-    static constexpr int Ld = BK + 8;  // halves a staged row: 16-byte aligned, the pad spreads the readers' banks
-    static constexpr int Threads = 32 * WM * WN;
-    static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0, "a wave's sub-tile is whole 16 x 16 products");
-    static_assert(BK % 16 == 0, "a K step is whole 16-deep products");
-    static_assert(2 * (BM + BN) * Ld * 2 <= 64 * 1024, "double-buffered x and W rows fit 64 KiB of LDS");
-};
-
 // Few rows or narrow outputs take the small block so the grid fills the GPU; launches/dense.zig mirrors both shapes.
+// The big block's 64-deep steps take 64 KiB unpadded (swizzled): half the barriers of 32-deep steps.
 using W12Small = W12Geo<16, 64, 64, 1, 4>;
-using W12Big = W12Geo<128, 128, 32, 2, 4>;
+using W12Big = W12Geo<128, 128, 64, 2, 4>;
+// Few rows of a paired (gate/up) product: 16 x 64 with 2 waves, so each wave holds two 16-column fragments.
+using W12Pair = W12Geo<16, 64, 64, 1, 2>;
 constexpr int kW12Band = 4;  // row blocks a band of the launch order walks the column blocks with
-
-typedef __bf16 bf16x8 __attribute__((ext_vector_type(8)));
-
-// The served step, a 16-deep BF16 product into fp32 sums; the contract's control swaps in a less exact one.
-struct W12Step {
-#if TF_DEVICE_WMMA_GFX12
-    __device__ static f32x8 mma(bf16x8 a, bf16x8 b, f32x8 c) {
-        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
-    }
-#endif
-};
 
 // Block (x, y) in launch order takes tile (bx, by): bands of kW12Band row blocks share each column block's weights.
 __device__ __forceinline__ void w12_band(int& bx, int& by) {
@@ -51,7 +35,7 @@ __device__ __forceinline__ void w12_band(int& bx, int& by) {
 // One G::BM x G::BN block. gfx12 wave32 operands: A lane l holds row l % 16 with k = 8 (l / 16) + i, B lane l column
 // l % 16 with the same k; D lane l, element i is row 8 (l / 16) + i, column l % 16.
 // Rows past m stage row 0 and columns past n the last column; neither is stored.
-template <class G, class Act, class Epi, class Step = W12Step, class Args>
+template <class G, class Act, class Epi, class Step = W12Step, class Fault = W12Exact, class Args>
 __device__ __forceinline__ void wmma12_gemm_tile(const Args& a) {
 #if TF_DEVICE_WMMA_GFX12
     constexpr int kW12M = G::BM, kW12N = G::BN, kW12K = G::BK, kW12Ld = G::Ld;
@@ -97,12 +81,12 @@ __device__ __forceinline__ void wmma12_gemm_tile(const Args& a) {
 #pragma unroll
         for (int q = 0; q < XPT; ++q) {
             const int p = tid + q * kW12Threads;
-            if (XP % kW12Threads == 0 || p < XP) *reinterpret_cast<u32x4*>(&xs[buf][(p / PR) * kW12Ld + (p % PR) * 8]) = rx[q];
+            if (XP % kW12Threads == 0 || p < XP) w12_store<G>(xs[buf], p / PR, p % PR, rx[q]);
         }
 #pragma unroll
         for (int q = 0; q < WPT; ++q) {
             const int p = tid + q * kW12Threads;
-            if (WP % kW12Threads == 0 || p < WP) *reinterpret_cast<u32x4*>(&ws[buf][(p / PR) * kW12Ld + (p % PR) * 8]) = rw[q];
+            if (WP % kW12Threads == 0 || p < WP) w12_store<G>(ws[buf], p / PR, p % PR, rw[q]);
         }
     };
 
@@ -116,7 +100,7 @@ __device__ __forceinline__ void wmma12_gemm_tile(const Args& a) {
     const int koff = 8 * (lane >> 4);
     fetch(0);
     stash(0);
-    __syncthreads();
+    w12_sync<Fault>();
     for (int s = 0; s < steps; ++s) {
         const int buf = s & 1;
         if (s + 1 < steps) fetch(s + 1);
@@ -124,27 +108,47 @@ __device__ __forceinline__ void wmma12_gemm_tile(const Args& a) {
         for (int kk = 0; kk < kW12K; kk += 16) {
             bf16x8 av[TM], bv[TN];
 #pragma unroll
-            for (int i = 0; i < TM; ++i) av[i] = *reinterpret_cast<const bf16x8*>(&xs[buf][(arow + 16 * i) * kW12Ld + kk + koff]);
+            for (int i = 0; i < TM; ++i) av[i] = w12_load<G, Fault>(xs[buf], arow + 16 * i, (kk + koff) / 8);
 #pragma unroll
-            for (int j = 0; j < TN; ++j) bv[j] = *reinterpret_cast<const bf16x8*>(&ws[buf][(bcol + 16 * j) * kW12Ld + kk + koff]);
+            for (int j = 0; j < TN; ++j) bv[j] = w12_load<G, Fault>(ws[buf], bcol + 16 * j, (kk + koff) / 8);
 #pragma unroll
             for (int i = 0; i < TM; ++i)
 #pragma unroll
                 for (int j = 0; j < TN; ++j) acc[i][j] = Step::mma(av[i], bv[j], acc[i][j]);
         }
         if (s + 1 < steps) stash(buf ^ 1);
-        __syncthreads();
+        w12_sync<Fault>();
     }
+    if constexpr (requires { Epi::pairs; }) {
+        // weights packed in 16-row groups (gate f..f+15, then up f..f+15) and a wave's columns whole 32-column groups:
+        // fragments j and j + 1 hold the gate and the up sums of the same 16 features in the same lane and element
+        static_assert(TN % 2 == 0 && (kW12N / kW12WavesN) % 32 == 0, "a wave's columns are whole gate/up pairs");
 #pragma unroll
-    for (int i = 0; i < TM; ++i) {
+        for (int i = 0; i < TM; ++i) {
 #pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            const int col = n0 + wc * (kW12N / kW12WavesN) + 16 * j + (lane & 15);
-            if (col >= a.n) continue;
+            for (int j = 0; j < TN; j += 2) {
+                const int col = n0 + wc * (kW12N / kW12WavesN) + 16 * j + (lane & 15);
+                if (col >= a.n) continue;
+                const int f = col / 32 * 16 + col % 32;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int row = m0 + wr * (kW12M / kW12WavesM) + 16 * i + koff + e;
-                if (row < a.m) Epi::store(a, row, col, acc[i][j][e]);
+                for (int e = 0; e < 8; ++e) {
+                    const int row = m0 + wr * (kW12M / kW12WavesM) + 16 * i + koff + e;
+                    if (row < a.m) Epi::store_pair(a, row, f, acc[i][j][e], acc[i][j + 1][e]);
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < TM; ++i) {
+#pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                const int col = n0 + wc * (kW12N / kW12WavesN) + 16 * j + (lane & 15);
+                if (col >= a.n) continue;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int row = m0 + wr * (kW12M / kW12WavesM) + 16 * i + koff + e;
+                    if (row < a.m) Epi::store(a, row, col, acc[i][j][e]);
+                }
             }
         }
     }

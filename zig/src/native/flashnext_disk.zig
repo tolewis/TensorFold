@@ -18,7 +18,7 @@ pub fn ask(comptime H: type) *const fn (*anyopaque, *api.ImprintAsk) bool {
             const h: *H = @ptrCast(@alignCast(ctx));
             h.lock();
             defer h.unlock();
-            if (h.closing or !h.disk.push(h.gpa, a)) return false;
+            if (h.closing or (a.op == .flush and h.cache == null) or !h.disk.push(h.gpa, a)) return false; // no store: 501
             h.wake.signal(h.io);
             return true;
         }
@@ -29,19 +29,28 @@ pub fn ask(comptime H: type) *const fn (*anyopaque, *api.ImprintAsk) bool {
 pub fn idleStep(h: anytype) bool {
     h.lock();
     const asks = h.disk.take(h.gpa);
+    var flushes = h.disk.takeFlushes(); // between requests: none is in flight
     const store = if (h.cache) |*c| c else null;
     const write = if (store) |c| c.disk != null and rows.write.ready(c.disk.?) and h.queued.items.len == 0 and !h.closing and h.disk.quiet(h.served, h.now()) else false;
     h.unlock();
     defer h.gpa.free(asks);
+    defer flushes.deinit(h.gpa);
     for (asks) |a| a.answer(store, .{ .starts = false, .spans = false }); // its lookups pass neither
+    for (flushes.items) |a| a.answer(store, .{});
+    if (flushes.items.len > 0) if (store) |s| { // a reply's end publishes these; with none to come, the flush does
+        h.lock();
+        h.cache_status = api.prompt_cache.status.PromptCache(s);
+        h.disk_status = api.prompt_cache.status.Disk(s);
+        h.unlock();
+    };
     if (write) _ = rows.write.step(store.?.disk.?);
-    return write or asks.len > 0;
+    return write or asks.len > 0 or flushes.items.len > 0;
 }
 
 /// Whether the idle loop has work: asks, or kept states waiting for disk (under the lock).
 pub fn idleWork(h: anytype) bool {
-    const store = if (h.cache) |*c| c else return h.disk.asks.items.len > 0;
-    return h.disk.asks.items.len > 0 or (store.disk != null and rows.write.ready(store.disk.?));
+    const store = if (h.cache) |*c| c else return h.disk.waiting();
+    return h.disk.waiting() or (store.disk != null and rows.write.ready(store.disk.?));
 }
 
 /// The store's view of a kept state: the n-gram history at it (16 bytes), then its buffer as snapshot.zig lays it out.
@@ -130,18 +139,22 @@ fn copyIn(st: *snap.State, ranges: []const rows.image.Range, in: []const u8) voi
 }
 
 /// What learned and disk states read under: checkpoint, kernel sources, modes, the probe's bits, the OS build and chip.
-pub fn identity(gpa: Allocator, io: std.Io, eng: *fx.Engine) !struct { id: u64, rate: f64 } {
+pub fn identity(gpa: Allocator, io: std.Io, dir: []const u8, eng: *fx.Engine) !struct { id: u64, rate: f64 } {
     var h = std.hash.Wyhash.init(0x6678);
     const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
     const probe = try learned.probe(eng, gpa);
     const ns = std.Io.Clock.awake.now(io).toNanoseconds() - t0;
     const modes = [_]u64{ @intFromBool(eng.r.xnew), @intFromBool(eng.r.hc_up), @intFromBool(eng.r.device.tensorUnits()) };
     for ([_]u64{ eng.identity_hash, learned.sourceHash(), modes[0], modes[1], modes[2], probe }) |x| h.update(std.mem.asBytes(&x));
+    const variants = @import("variant_identity.zig");
+    try variants.hash(&h, gpa, eng.r.variants);
+    const precision = @import("tensorfold").frags.precision;
+    variants.policy(&h, eng.r.window.capacity, eng.r.window.factor, eng.r.device.tensorUnits() and try precision.requested());
     var os: [64]u8 = undefined;
     h.update(api.prompt_imprint.osBuild(&os));
     h.update(std.mem.span(eng.r.device.name()));
     @import("disk_identity.zig").profile(&h, .{ .family = "qwen4_exp", .backend = "metal" });
-    return .{ .id = h.final(), .rate = 4143.0 / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
+    return .{ .id = try @import("disk_identity.zig").scoped(gpa, io, dir, try withInputs(withPolicy(h.final(), eng.r), gpa, io, eng.r)), .rate = 4143.0 / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
 }
 
 /// --learn-conversations or --spill-gib: the store under `l.root`, attached to the cache (Imprint's cut files unread).
@@ -150,4 +163,29 @@ pub fn attach(gpa: Allocator, store: *api.prompt_cache.Store, id: anytype, l: an
     r.prefill_rate = id.rate;
     std.log.info("flash next: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB)", .{ r.dir, r.states.items.len, r.held() >> 20, l.cap >> 20 });
     return r;
+}
+
+/// Extend a probe identity with the loaded execution policy (`serial` orders launches, not arithmetic: not keyed).
+pub fn withPolicy(legacy: u64, run: anytype) u64 {
+    return @import("persistence_policy.zig").extend(legacy, "flash-metal-policy-v1", &.{
+        @intFromBool(run.fused_xsum),       @intFromBool(run.dense),            @intFromBool(run.dense_target),
+        @intFromBool(run.split),            @intFromBool(run.gdn_step),         @intFromBool(run.hc_mma),
+        @intFromBool(run.grouped),          @intFromBool(run.xpack),            @intFromBool(run.xfused),
+        @intFromBool(run.xsx),              @intFromBool(run.copy),             @intFromBool(run.prefetch),
+        @intFromBool(run.lane_new),         @intFromBool(run.rotary_enabled),   run.skip,
+        run.hcskip,                         run.gskip,                          run.lane_pf,
+        // fz_gdn and its kept-state form write the DeltaNet state and conv rows a snapshot copies (snapshot.zig)
+        @intFromBool(run.gdn_pipe != null), @intFromBool(run.gdn_kept != null), @intFromBool(run.gx != null),
+        if (run.gx) |g| g.min_rows else 0,  @intFromBool(run.tp != null),       if (run.tp) |tp| tp.rank else 0,
+    });
+}
+
+/// Indexed weight files include the actual pack outside the source checkpoint.
+pub fn withFiles(legacy: u64, a: Allocator, io: std.Io, files: []const c_int) !u64 {
+    return @import("persistence_policy.zig").files(legacy, a, io, files);
+}
+
+/// The loaded weight files and metadata, including a supplied reference outside the checkpoint.
+pub fn withInputs(legacy: u64, a: Allocator, io: std.Io, run: anytype) !u64 {
+    return @import("persistence_policy.zig").mapped(try withFiles(legacy, a, io, run.files.items), a, run.maps.items);
 }

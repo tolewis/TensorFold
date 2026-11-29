@@ -7,7 +7,7 @@ const json = @import("json");
 const serve = @import("dsv41_serve");
 const pipe = @import("sampling_pipe.zig");
 
-test "world four: uneven candidate and whole-row sampling match one rank" {
+test "two, three and four ranks: uneven candidate and whole-row sampling match one rank" {
     const vocab = 1280;
     const n = 4;
     const a = testing.allocator;
@@ -29,7 +29,7 @@ test "world four: uneven candidate and whole-row sampling match one rank" {
         var expected_whole: [1]usize = undefined;
         var one: Case = .{ .logits = logits, .world = 1, .uneven = true, .rows = n, .sampling = sampling, .nucleus = 64, .positions = &positions, .got = &expected, .whole = &expected_whole };
         try run(&one);
-        for ([_]u32{ 2, 4 }) |world| {
+        for ([_]u32{ 2, 3, 4 }) |world| {
             var got: [n]u32 = undefined;
             var whole: [1]usize = undefined;
             var split: Case = .{ .logits = logits, .world = world, .uneven = true, .rows = n, .sampling = sampling, .nucleus = 64, .positions = &positions, .got = &got, .whole = &whole };
@@ -39,6 +39,32 @@ test "world four: uneven candidate and whole-row sampling match one rank" {
             if (world == 4 and sampling.top_k == 400) try testing.expectEqual(@as(usize, n), whole[0]);
         }
     }
+}
+
+test "a nucleus row whose grammar masks one rank's whole slice picks from its candidates, as one rank and a whole row do" {
+    const vocab = 1280;
+    const n = 2;
+    const a = testing.allocator;
+    const logits = try a.alloc(f32, n * vocab);
+    defer a.free(logits);
+    @memset(logits, -std.math.inf(f32));
+    var random = std.Random.DefaultPrng.init(847);
+    // row 0 allows 12 tokens in rank 0's 640 columns only, row 1 12 tokens in rank 1's only
+    for (0..12) |j| {
+        logits[3 + 17 * j] = random.random().float(f32) * 4 - 2;
+        logits[vocab + 700 + 31 * j] = random.random().float(f32) * 4 - 2;
+    }
+    const positions = [_]u64{ 5, 6 };
+    const s: pipe.Sampling = .{ .seed = 847, .temperature = 0.8, .top_k = 0, .top_p = 0.9 };
+    var got: [3][n]u32 = undefined;
+    var whole: [3][1]usize = undefined;
+    for ([_]u32{ 1, 2, 2 }, [_]u32{ 64, 64, 0 }, 0..) |world, nucleus, i| {
+        var c: Case = .{ .logits = logits, .world = world, .uneven = true, .rows = n, .sampling = s, .nucleus = nucleus, .positions = &positions, .got = &got[i], .whole = &whole[i] };
+        try run(&c);
+    }
+    try testing.expectEqualSlices(u32, &got[0], &got[1]);
+    try testing.expectEqualSlices(u32, &got[2], &got[1]); // nucleus 0: every row picked from all its tokens
+    try testing.expectEqual(@as(usize, 0), whole[1][0]); // the empty slice's (-inf, NaN) statistics gather no whole row
 }
 
 const Case = struct {
@@ -266,7 +292,7 @@ test "vs_choose's mirror == the pipeline's picks over top_k x top_p x min_p x te
 
 const SegSpec = struct { row0: u32, n: u32, s: pipe.Sampling, positions: []const u64 };
 
-test "world four: batched uneven sampling keeps segment offsets and global ids" {
+test "two, three and four ranks: batched uneven sampling keeps segment offsets and global ids" {
     const vocab = 1280;
     const rows = 4;
     const a = testing.allocator;
@@ -281,7 +307,7 @@ test "world four: batched uneven sampling keeps segment offsets and global ids" 
     var expected: [rows]u32 = undefined;
     var one: Multi = .{ .logits = logits, .world = 1, .uneven = true, .rows = rows, .segs = &segs, .batched = false, .got = &expected };
     try tp.host.run(1, &one, multiBody);
-    for ([_]u32{ 2, 4 }) |world| {
+    for ([_]u32{ 2, 3, 4 }) |world| {
         var got: [rows]u32 = undefined;
         var mirror: [rows]i64 = @splat(-2);
         var split: Multi = .{ .logits = logits, .world = world, .uneven = true, .rows = rows, .segs = &segs, .batched = true, .got = &got, .mirror = &mirror };

@@ -26,9 +26,22 @@ pub const Failures = struct {
     }
 };
 
+/// Carry the notice along an exact image prefix before keeping its extension can evict it.
+pub fn imageNoted(s: *const pc.Store, tokens: []const u32) bool {
+    for (s.entries.items) |e| if (e.image_noted and std.mem.startsWith(u32, tokens, e.tokens) and
+        @import("cache_images.zig").matches(s, e)) return true;
+    return false;
+}
+
 pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
-    if (r.stopped or e.image_frame != 0 or e.images.len != 0 or !@import("cache_images.zig").diskSafe(e.tokens)) return;
+    if (r.stopped) return;
+    if (e.image_frame != 0 or e.images.len != 0 or !@import("cache_images.zig").diskSafe(e.tokens)) {
+        if (!e.image_noted) pc.note("imprint: {d} tokens kept RAM-only (ImageConversation); image states are not written to disk", .{e.at});
+        e.image_noted = true;
+        return;
+    }
     sync.queued(r, e, starts);
+    if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
 }
 
 /// Eviction removes only a save still queued (staged work owns no entry); one that waited for room counts as skipped.
@@ -62,14 +75,40 @@ fn blocked(r: *const Rows) bool {
 
 /// A spill copies the entry before RAM releases it, without waiting for filesystem work or a byte permit.
 pub fn evicted(r: *Rows, e: *pc.Entry) void {
-    if (r.sync_writes) return sync.evicted(r, e);
-    if (r.spill == .off or r.stopped) return;
+    if (r.spill == .off) return;
+    preserve(r, e, false);
+}
+
+/// Borrowed rows stay live while a keep waits; an eviction still cannot wait for a permit.
+fn preserve(r: *Rows, e: *pc.Entry, borrowed: bool) void {
+    if (r.stopped) return;
+    if (r.sync_writes) return sync.preserve(r, e);
     reap(r);
-    for (r.queue.items, 0..) |q, i| if (q.entry == e) {
-        // The entry leaves RAM now, so a full permit skips it rather than hold it.
-        _ = stage(r, r.queue.orderedRemove(i), false);
-        return;
-    };
+    while (true) {
+        const i = for (r.queue.items, 0..) |q, k| {
+            if (q.entry == e) break k;
+        } else return;
+        switch (stage(r, r.queue.orderedRemove(i), borrowed, borrowed)) {
+            .done => return,
+            .waiting => {
+                while (r.worker) |w| {
+                    if (w.ready() or w.pending() == 0) break;
+                    io.nap();
+                }
+                reap(r);
+            },
+            .oversized => {
+                // No full-image arena fits: publish older jobs, then stream bounded pieces before rows expire.
+                while (r.worker) |w| {
+                    reap(r);
+                    if (w.pending() == 0) break;
+                    io.nap();
+                }
+                sync.preserve(r, e);
+                return;
+            },
+        }
+    }
 }
 
 pub fn wanted(r: *const Rows, n: chain.Stem) bool {
@@ -83,7 +122,7 @@ pub fn step(r: *Rows) bool {
     reap(r);
     if (r.stopped or blocked(r) or (r.spill == .evicted and r.flush_clock == null)) return false;
     const q = r.queue.pop() orelse return false;
-    return stage(r, q, true);
+    return stage(r, q, true, false) != .waiting;
 }
 
 pub fn abort(r: *Rows, j: *Job) void {
@@ -202,6 +241,7 @@ fn publish(r: *Rows, j: *io.Job) !void {
     r.states.appendAssumeCapacity(s);
     r.ref(j.wants, 1);
     r.touch(r.states.items.len - 1);
+    noteWriteLatency(r, nowNs() - j.began);
     r.counts.writes += 1;
     if (j.verify) r.counts.verified += 1;
     if (!@import("builtin").is_test) std.log.info("imprint: {d} tokens on disk: {d} new blocks and its own {d} MiB ({d} MiB this state, {d} MiB of rows it shares) in {d:.0} ms", .{ j.at, j.files.len - 1, s.own >> 20, j.bytes >> 20, s.rows >> 20, @as(f64, @floatFromInt(nowNs() - j.began)) / 1e6 });
@@ -218,15 +258,17 @@ fn complete(r: *const Rows, j: *const io.Job) bool {
     return true;
 }
 
-/// Whether `q` left the queue, staged or skipped; false when it waits for room and is queued again (`may_wait`).
-fn stage(r: *Rows, q: Queued, may_wait: bool) bool {
+const Stage = enum { done, waiting, oversized };
+
+/// A borrowed keep can stream an oversized image; other saves retain the ordinary permit refusal.
+fn stage(r: *Rows, q: Queued, may_wait: bool, borrowed: bool) Stage {
     const at = q.entry.at;
     r.next_job +%= 1;
     const name = chain.state(r.keying, q.entry.tokens, q.entry.decode_spans, q.starts, at);
     const j = sync.prepare(r, q) catch |err| {
         skip(r, name, at, err);
-        return true;
-    } orelse return true;
+        return .done;
+    } orelse return .done;
     var queued_again = false;
     defer {
         if (!queued_again) r.gpa.free(j.starts);
@@ -236,17 +278,22 @@ fn stage(r: *Rows, q: Queued, may_wait: bool) bool {
         r.gpa.destroy(j);
     }
     stageJob(r, j, may_wait) catch |err| {
-        if (err == error.StagingBusy) {
+        if (err == error.StagingBusy or (borrowed and err == error.StagingFull)) {
+            if (borrowed and (!q.waited or err == error.StagingFull)) pc.note("imprint: {d} borrowed tokens: {s}; {s}", .{
+                at,
+                @errorName(err),
+                if (err == error.StagingBusy) @as([]const u8, "waiting for staging permit") else "streaming bounded pieces",
+            });
             queued_again = true;
-            r.waiting = q.entry;
-            r.queue.appendAssumeCapacity(.{ .entry = q.entry, .starts = q.starts, .waited = true });
-            return false;
+            if (err == error.StagingBusy) r.waiting = q.entry;
+            r.queue.appendAssumeCapacity(.{ .entry = q.entry, .starts = q.starts, .waited = err == error.StagingBusy });
+            return if (err == error.StagingBusy) .waiting else .oversized;
         }
         skip(r, j.name, at, err);
         if (err == error.GatherFailed or err == error.SnapshotGpuFailure) r.counts.failed += 1;
-        return true;
+        return .done;
     };
-    return true;
+    return .done;
 }
 
 /// A save given up: counted, recorded under the job id it would have had, and noted.
@@ -269,7 +316,7 @@ fn stageJob(r: *Rows, prepared: *const Job, may_wait: bool) !void {
     var bytes = newBytes(r, &promised, prepared, metadata, &count);
     var charge: u64 = 0;
     while (true) {
-        charge = bytes + @sizeOf(io.Job) + count * @sizeOf(io.File) + prepared.wants.len * @sizeOf(Want) + 4 * @sizeOf([]const u8);
+        charge = charged(bytes, count, prepared.wants.len);
         if (!w.fits(charge)) return if (may_wait and w.busy(charge)) error.StagingBusy else error.StagingFull;
         const reserved = w.reserved();
         if (!r.budget(bytes + reserved)) return error.DailyBudgetSpent;
@@ -312,6 +359,26 @@ fn stageJob(r: *Rows, prepared: *const Job, may_wait: bool) !void {
     w.submit(j);
 }
 
+/// A staged job's charge: its files' bytes and the bookkeeping the worker holds beside them.
+fn charged(bytes: u64, files: usize, wants: usize) u64 {
+    return bytes + @sizeOf(io.Job) + files * @sizeOf(io.File) + wants * @sizeOf(Want) + 4 * @sizeOf([]const u8);
+}
+
+/// The most staging a state of `at` tokens charges: none of its blocks on disk, spans and starts at most one a token.
+pub fn coldCharge(r: *const Rows, at: u32) !u64 {
+    if (at == 0) return 0;
+    const ps = try r.parts(r.gpa, at);
+    defer r.gpa.free(ps);
+    var groups: [8]u32 = undefined;
+    var blocks: usize = 0;
+    for (try image.groups(ps, &groups)) |g| {
+        const w = image.wholeBlocks(at, r.keying.block, g);
+        blocks += w.end - w.first;
+    }
+    const metadata = 4 * (4 + 4 * @as(u64, at));
+    return charged(image.imageBytes(ps) + metadata + (blocks + 1) * @sizeOf(file.Trailer), blocks + 1, blocks);
+}
+
 /// Whether the state's block is for this job to write: the disk lacks it and no job in flight is writing it.
 fn lacks(r: *const Rows, promised: *const io.Promised, want: Want) bool {
     const n = chain.stem(want.name);
@@ -326,4 +393,14 @@ fn newBytes(r: *const Rows, promised: *const io.Promised, j: *const Job, metadat
         count.* += 1;
     };
     return bytes;
+}
+
+// Times a write took, in milliseconds: the last, the smoothed and the histogram, and the wall time it landed.
+fn noteWriteLatency(r: *Rows, ns: i128) void {
+    if (ns <= 0) return;
+    const ms = @as(f64, @floatFromInt(ns)) / 1e6;
+    r.file_io.write_ms_last = ms;
+    r.file_io.write_ms_ema = if (r.file_io.write_ms_ema == 0) ms else 0.8 * r.file_io.write_ms_ema + 0.2 * ms;
+    r.file_io.write_lat.observe(ms);
+    r.file_io.last_write_ms = @import("rows_io.zig").wallMs();
 }
