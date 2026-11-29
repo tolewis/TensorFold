@@ -700,20 +700,28 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
     // tp2-even: one start line on each rank of a split place (the upload pass, not the dry pass), with the switch form and
     // the experts it holds a layer by format
     if (pl.split() and !s.dry) {
-        const Held = struct { layers: u32 = 0, base: u32 = 0, count: u32 = 0 };
+        const Held = struct { layers: u32 = 0, base: u32 = 0, count: u32 = 0, bytes: usize = 0 };
         var held = [2]Held{ .{}, .{} }; // NVFP4, MXFP8
         for (0..w.layers.len) |i| {
             const nv = wp.at(@intCast(i)).precision == .nvfp4;
             const lp = pl.at(nv);
             const h = &held[if (nv) 0 else 1];
-            h.* = .{ .layers = h.layers + 1, .base = lp.expertBase(), .count = lp.expertCount() };
+            const l = &w.layers[i];
+            var b: usize = 0;
+            for ([_]*const ExpertMatrix{ &l.gu, &l.down }) |m| {
+                b += m.weight.bytes + m.scale.bytes;
+                if (m.amax) |x| b += x.bytes;
+                if (m.denominator) |x| b += x.bytes;
+            }
+            h.* = .{ .layers = h.layers + 1, .base = lp.expertBase(), .count = lp.expertCount(), .bytes = h.bytes + b };
         }
-        std.log.info("inkling2: TP rank {d}: expert even {d}, experts held a layer: NVFP4 {d} (ids {d} to {d}, {d} layers), MXFP8 {d} (ids {d} to {d}, {d} layers)", .{
+        std.log.info("inkling2: TP rank {d}: expert even {d}, experts held a layer: NVFP4 {d} (ids {d} to {d}, {d} layers, {d} B), MXFP8 {d} (ids {d} to {d}, {d} layers, {d} B)", .{
             pl.rank,         pl.evenForm(),
             held[0].count,   held[0].base,
             held[0].base + held[0].count -| 1, held[0].layers,
-            held[1].count,   held[1].base,
-            held[1].base + held[1].count -| 1, held[1].layers,
+            held[0].bytes,   held[1].count,
+            held[1].base,    held[1].base + held[1].count -| 1,
+            held[1].layers,  held[1].bytes,
         });
     }
     return w;

@@ -202,6 +202,14 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         gpa.destroy(h);
         return null;
     };
+    if (try evenRefused(a, problem)) {
+        h.rt.deinit();
+        h.stream.deinit();
+        h.ctx.deinit();
+        h.driver.close();
+        gpa.destroy(h);
+        return null;
+    }
     // tp2-even (XPU_TP_EXPERT_EVEN): the even rule on a split place; launch_switch.agree checks the peer has the same
     place.even = place.split() and ink.launch_switch.evenForm() != 0;
     place.even_nv = place.split() and ink.launch_switch.evenForm() == 2;
@@ -370,12 +378,21 @@ fn deviceOrdinal(named: ?u32) ?u32 {
     return std.fmt.parseInt(u32, std.mem.span(z), 10) catch null;
 }
 
+/// tp2-even review N1: XPU_TP_EXPERT_EVEN takes only 0, 1 or 2. Another value names the key and the value and ends the start.
+fn evenRefused(a: Allocator, problem: *[]const u8) !bool {
+    const v = ink.launch_switch.evenBadValue() orelse return false;
+    std.log.err("inkling2: XPU_TP_EXPERT_EVEN={s}: the value must be 0, 1 or 2; refusing to start", .{v});
+    problem.* = try std.fmt.allocPrint(a, "inkling2_loop: XPU_TP_EXPERT_EVEN={s}: the value must be 0, 1 or 2", .{v});
+    return true;
+}
+
 pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !bool {
     _ = io;
     var place = ink.place.Place.parse(o.tp, o.rank) catch {
         problem.* = "inkling2_loop: --tp is 1 or 2, and --rank is below --tp";
         return false;
     };
+    if (try evenRefused(a, problem)) return false;
     place.even = place.split() and ink.launch_switch.evenForm() != 0;
     place.even_nv = place.split() and ink.launch_switch.evenForm() == 2;
     if (!place.split() or place.rank == 0) {

@@ -48,11 +48,30 @@ pub fn mask() u8 {
     return bits;
 }
 
-/// The bit that value `v` of switch variable `i` sets: "1" sets bit i, and "2" of XPU_TP_EXPERT_EVEN sets bit 7 (form 2).
+/// The bit that value `v` of switch variable `i` sets. A switch is on when its value starts with "1" (the rule of
+/// 8da6eaa81). XPU_TP_EXPERT_EVEN takes only the exact strings: "1" sets bit 6 (form 1), "2" sets bit 7 (form 2), any
+/// other value sets no bit, and the start refuses it (`evenBadValue`).
 fn bitOf(i: usize, v: [*:0]const u8) u8 {
+    if (i == @intFromEnum(Switch.expert_even)) {
+        const s = std.mem.span(v);
+        if (std.mem.eql(u8, s, "1")) return @as(u8, 1) << @intFromEnum(Switch.expert_even);
+        if (std.mem.eql(u8, s, "2")) return @as(u8, 1) << @intFromEnum(Switch.expert_even_nv);
+        return 0;
+    }
     if (v[0] == '1') return @as(u8, 1) << @intCast(i);
-    if (i == @intFromEnum(Switch.expert_even) and v[0] == '2') return @as(u8, 1) << @intFromEnum(Switch.expert_even_nv);
     return 0;
+}
+
+/// A value of XPU_TP_EXPERT_EVEN that is set and is not one of "0", "1", "2" (review N1): the native start prints it and
+/// refuses to start. Null when the key is unset or valid.
+pub fn evenBadValue() ?[:0]const u8 {
+    const v = std.c.getenv(names[@intFromEnum(Switch.expert_even)]) orelse return null;
+    const s = std.mem.span(v);
+    return if (evenValid(s)) null else s;
+}
+
+fn evenValid(s: []const u8) bool {
+    return std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "2");
 }
 
 /// The form of XPU_TP_EXPERT_EVEN: 0 off, 1 the even rule on every layer, 2 on the NVFP4 layers only.
@@ -139,6 +158,14 @@ test "tp2-even form 2: the value 2 sets bit 7, and the two forms of a pair diffe
     try t.expectEqual(@as(u8, 0x80), bitOf(ev, "2"));
     try t.expectEqual(@as(u8, 0), bitOf(ev, "0"));
     try t.expectEqual(@as(u8, 0), bitOf(0, "2"));
+    // review N1: only the exact strings 0, 1, 2 for this key; others set no bit and the start refuses them
+    for ([_][:0]const u8{ "3", "on", "true", "20", "2x", "10", "12", "" }) |bad| {
+        try t.expectEqual(@as(u8, 0), bitOf(ev, bad));
+        try t.expect(!evenValid(bad));
+    }
+    for ([_][:0]const u8{ "0", "1", "2" }) |good| try t.expect(evenValid(good));
+    // the other switches keep the first-character rule of 8da6eaa81
+    try t.expectEqual(@as(u8, 0x01), bitOf(0, "10"));
     try t.expectEqual(@as(u8, 0x01), bitOf(0, "1"));
     try t.expectEqualStrings("XPU_TP_EXPERT_EVEN=2", names[@intFromEnum(Switch.expert_even_nv)]);
     // the live ship set with form 1 (0x55) against form 2 (0x95): bits 6 and 7 differ, so the pair stops
