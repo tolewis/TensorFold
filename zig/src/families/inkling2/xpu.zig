@@ -36,4 +36,5 @@ test {
     _ = @import("xpu/dspark_weights.zig");
     _ = model;
     _ = group;
+    _ = scribble;
 }

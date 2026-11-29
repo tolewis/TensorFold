@@ -10,9 +10,9 @@
 //!
 //! Sites (model.zig unless named): 1 getRows, 2 getCols (bf16 branch), 3 getCols (q8 branch), 4 expertAt, 5 byteSlice,
 //! 6 colSlice, 7 experts.zig armFault, 9 group.zig handshake (the ready and consumed words, blk_flag + 16 and + 24).
-//! Site 9 writes the word value after the allocation, with a wait, before the peer gets the handle: into the ready and
-//! consumed words of the Inkling block (16 bytes), and into the two flag and two peer-consumed words of the Qwen direct
-//! block (qwen_group/tp.zig openDirect, 32 bytes, only on the device-flag path). It does not need TF_SRC_SCRIBBLE.
+//! Site 9 writes the word value into the ready and consumed words of the Inkling block (16 bytes) after their allocation,
+//! with a wait, before the peer gets the handle. It does not need TF_SRC_SCRIBBLE. No Qwen direct block write: on the
+//! device-flag path selfTest (qwen_group/tp.zig) sets those 32 bytes before any exchange, so a write there has no effect.
 const std = @import("std");
 
 pub const max_site = 9;
@@ -29,6 +29,13 @@ pub var group_peer_mode: u8 = 0xff;
 pub var group_ex: u8 = 0xff;
 pub var bytes: [max_site + 1]usize = @splat(0);
 
+/// Only the characters 0 to 9, 1 to `max` of them (parseInt also takes a sign and '_').
+fn allDigits(v: []const u8, max: usize) bool {
+    if (v.len == 0 or v.len > max) return false;
+    for (v) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
 fn read() void {
     if (state == 1) return;
     state = 1;
@@ -37,7 +44,7 @@ fn read() void {
         sites = 0;
         var it = std.mem.splitScalar(u8, std.mem.span(z), ',');
         while (it.next()) |t| {
-            const n = std.fmt.parseInt(u8, t, 10) catch 0;
+            const n = if (allDigits(t, 1)) std.fmt.parseInt(u8, t, 10) catch 0 else 0;
             if (n == 0 or n > max_site or n == 8) {
                 std.log.err("TF_SRC_SCRIBBLE_SITES must list site numbers 1 to 7 or 9, with commas; the scribble is off", .{});
                 return;
@@ -54,8 +61,8 @@ fn read() void {
     }
     if (std.c.getenv("TF_SRC_SCRIBBLE_FLAG")) |z| {
         const v = std.mem.span(z);
-        const n = std.fmt.parseInt(u64, v, 10) catch 0;
-        if (v.len > 0 and v.len <= 10 and std.ascii.isDigit(v[0]) and n >= 1 and n <= std.math.maxInt(u32)) {
+        const n = if (allDigits(v, 10)) std.fmt.parseInt(u64, v, 10) catch 0 else 0;
+        if (n >= 1 and n <= std.math.maxInt(u32)) {
             flag_v = n;
         } else std.log.err("TF_SRC_SCRIBBLE_FLAG must be a decimal from 1 to 4294967295; site 9 is off", .{});
     }
@@ -109,6 +116,11 @@ pub fn loaded(rank: u32) void {
     std.log.info("inkling2: scribble r{d} after the load: group mode {d} peer mode {d} ex {d}, byte {s}, flag {d}{s}", .{ rank, group_mode, group_peer_mode, group_ex, bs, flag() orelse 0, w.buffered() });
 }
 
-test "scribble keys" {
-    try std.testing.expect(max_site == 9);
+test "scribble keys: digits only" {
+    try std.testing.expect(allDigits("9", 1));
+    try std.testing.expect(!allDigits("+3", 1));
+    try std.testing.expect(!allDigits("1_0", 10));
+    try std.testing.expect(!allDigits("", 10));
+    try std.testing.expect(allDigits("4294967295", 10));
+    try std.testing.expect(!allDigits("42949672950", 10));
 }
