@@ -427,6 +427,27 @@ pub fn tokInit() void {
     if (tok_on) tokWrite("TOKLOG v11: us from the device end of the token's forward (fend). path 1 queue, 2 verify, 3 tool\n");
 }
 
+var tok_row_read: bool = false;
+var tok_row_on: bool = false;
+
+/// TF_TOKLOG_ROWHASH (with TF_TOKLOG, off by default, a tool): each greedy row that the host draws from (the first token of
+/// a request and the one-row windows) writes `ROW <src> gen <g> k <k> bytes <n> hash <wyhash> token <t>` to the token log.
+pub fn tokRowOn() bool {
+    if (tok_row_read) return tok_row_on;
+    tok_row_read = true;
+    tokInit();
+    tok_row_on = tok_on and std.c.getenv("TF_TOKLOG_ROWHASH") != null;
+    return tok_row_on;
+}
+
+/// The ROW line of one host row: `src` "first" (the row after a prefill) or "window" (a one-row window, token k).
+pub fn tokRow(src: []const u8, row: []const f32, token: u32) void {
+    const h = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row));
+    var b: [160]u8 = undefined;
+    const s = std.fmt.bufPrint(&b, "ROW {s} gen {d} k {d} bytes {d} hash {x:0>16} token {d}\n", .{ src, tok_gen, tok_k, row.len * 4, h, token }) catch return;
+    tokWrite(s);
+}
+
 fn tokWrite(s: []const u8) void {
     if (tok_fd >= 0) _ = std.c.write(tok_fd, s.ptr, s.len);
 }

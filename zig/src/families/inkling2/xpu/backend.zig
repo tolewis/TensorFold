@@ -197,7 +197,12 @@ pub const Xpu = struct {
     /// with the whole row too where the draw sums every token (top_k off); greedy and masked rows are drawn from the row.
     fn drawLast(self: *Xpu, cache: *st.Cache, sampling: ?lanes.Sampling, position: u64, mask: []const u32) !u32 {
         defer xpu.profile.tokMark(.draw);
-        const t = sampled(sampling) orelse return self.draw(try self.logits(cache), sampling, position, mask);
+        const t = sampled(sampling) orelse {
+            const l = try self.logits(cache);
+            const token = try self.draw(l, sampling, position, mask);
+            if (xpu.profile.tokRowOn()) xpu.profile.tokRow("first", l, token);
+            return token;
+        };
         if (mask.len > 0 or !sampler.Row.supported(t)) return self.draw(try self.logits(cache), sampling, position, mask);
         const row = sampler.Row.of(t);
         const set = try self.sampler.select(cache.logits.ptr, @intCast(self.vocab()), &.{row});
@@ -619,6 +624,7 @@ pub const Xpu = struct {
                     }
                 } else {
                     o.sampled[k] = try self.draw(l, w.stream.sampling, w.positions[k], mask);
+                    if (tok and sampled(w.stream.sampling) == null and xpu.profile.tokRowOn()) xpu.profile.tokRow("window", l, o.sampled[k]);
                 }
                 if (o.rows.len == seg.rows) o.rows[k] = logprobRow(l, o.sampled[k], w.stream.logprobs orelse 0);
             }
