@@ -614,7 +614,7 @@ fn head(m: *const Model, s: *state.Scratch, p: *const model_file.Pipelines, stre
             const other: usize = (full + 1) / 2;
             for (0..rows) |r| {
                 const off = r * @as(usize, vocab_n) * 4;
-                try gp.headPull(plus(tight.ptr, off).?, plus(peer.ptr, off).?, vocab_n);
+                try gp.headPull(plus(tight.ptr, off).?, plus(peer.ptr, off).?, vocab_n, true);
                 if (m.options.place.rank == 0) {
                     try m.r.copy(.{ .rt = m.r, .ptr = plus(logits, (r * full + own) * 4), .len = vocab_n * 4 }, .{ .rt = m.r, .ptr = plus(tight.ptr, off), .len = vocab_n * 4 }, vocab_n * 4);
                     try m.r.copy(.{ .rt = m.r, .ptr = plus(logits, (r * full + other) * 4), .len = vocab_n * 4 }, .{ .rt = m.r, .ptr = plus(peer.ptr, off), .len = vocab_n * 4 }, vocab_n * 4);

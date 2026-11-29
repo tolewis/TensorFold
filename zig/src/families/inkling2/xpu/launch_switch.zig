@@ -13,9 +13,12 @@ pub const Switch = enum(u3) {
     fold_check = 1,
     /// C5: tp_keep_local folded into the router pick (tf_ink2_router_pick_keep).
     keep_fold = 2,
+    /// C2: the split head with no host wait on exchange mode 3 (no synchronize before headPull, no sync in it). It
+    /// needs XPU_TP_HEAD_KEEP=1: without it the head buffers are fresh allocations freed at the end of the head block.
+    head_nowait = 3,
 };
 
-pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD" };
+pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD", "XPU_TP_HEAD_NOWAIT" };
 
 var bits: u8 = 0;
 var read_done = false;

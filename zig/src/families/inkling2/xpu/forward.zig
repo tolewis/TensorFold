@@ -1379,7 +1379,10 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         } else if (m.weights.unembed_q8) |head| {
             try dense_q8_kernels.head(&p.dense_q8, stream, tensor(head), head_input, tight.ptr, @intCast(n_rows), vocab_n);
         } else try glue.logits(&p.glue, stream, head_input, tensor(m.weights.unembed), tight.ptr, @intCast(n_rows), vocab_n);
-        try stream.synchronize();
+        // C2 (XPU_TP_HEAD_NOWAIT): on exchange mode 3 with the kept head pair, the head's copies and flags are queued in
+        // order behind the head kernel on the one list, so neither rank waits on the host here. A dump keeps the waits.
+        const head_nowait = launch_switch.on(.head_nowait) and kept != null and gp.ex == 3 and std.c.getenv("TF_TP_DUMP") == null;
+        if (!head_nowait) try stream.synchronize();
         if (!slice_own_dumped) {
             try dumpF32(m.r, m.options.place.rank, "slice-all", tight.ptr, vocab_n * @as(u32, @intCast(n_rows)));
             slice_own_dumped = true;
@@ -1389,7 +1392,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         const other: usize = (full + 1) / 2;
         for (0..n_rows) |r| {
             const off = r * @as(usize, vocab_n) * 4;
-            try gp.headPull(plus(tight.ptr, off).?, plus(peer.ptr, off).?, vocab_n);
+            try gp.headPull(plus(tight.ptr, off).?, plus(peer.ptr, off).?, vocab_n, !head_nowait);
             if (r + 1 == n_rows and m.options.place.rank == 0 and !slice_pulled_dumped) {
                 try stream.synchronize();
                 try dumpF32(m.r, 0, "slice-pulled-all", peer.ptr, vocab_n * @as(u32, @intCast(n_rows)));
