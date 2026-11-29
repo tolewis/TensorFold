@@ -22,6 +22,7 @@ pub const Settings = struct {
     max_rows: u64 = 64,
     code_accept: bool = false, // TF_DSV41_CODE_ACCEPT: expand high-acceptance short-context chains
     context_bucket: u64 = 2048, // TF_DSV41_GRAPH_BUCKET; short contexts only use its linear buckets
+    plain_streams: usize = 0, // TF_DSV41_DRAFT_PLAIN_STREAMS: a round with this many active streams or more decodes plain; 0 = off
 };
 
 /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
@@ -53,15 +54,15 @@ pub fn bestK(qs: []const f64, verify: []const f64, rate: f64, least: usize) Best
     return best;
 }
 
-const Round = struct { tokens: f64, ms: f64 };
+pub const Round = struct { tokens: f64, ms: f64 };
 
 /// The last `rate_window` rounds: (tokens, modelled ms), oldest first.
-const Ring = struct {
+pub const Ring = struct {
     items: [rate_window]Round = undefined,
     len: usize = 0,
     head: usize = 0,
 
-    fn push(r: *Ring, x: Round) void {
+    pub fn push(r: *Ring, x: Round) void {
         r.items[(r.head + r.len) % rate_window] = x;
         if (r.len < rate_window) r.len += 1 else r.head = (r.head + 1) % rate_window;
     }

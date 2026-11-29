@@ -1,4 +1,4 @@
-// GLM's sparse MLA for prompt chunks on the tensor units: exact bf16 products, fp32 sums, probabilities in three bf16 parts (exact).
+// GLM's sparse MLA, prompt chunks, tensor units: exact bf16 products, fp32 sums, probabilities as 3 bf16 parts (exact).
 #include <metal_stdlib>
 using namespace metal;
 #include "../nax.h"
@@ -38,7 +38,7 @@ inline void sparse_queries(thread frag<bfloat> (&q)[8], const device bfloat* qba
   for (short t = 0; t < 8; t++) frag_get(q[t], qbase, RANK, 0, 16 * t, home);
 }
 
-// List entries [lo, hi) of one row (an entry outside [0, key_length) is no key): scores, the online softmax, values into `acc`.
+// One row's entries [lo, hi) (an entry outside [0, key_length) is no key): scores, online softmax, values into `acc`.
 inline void sparse_pass(thread frag<float> (&acc)[4][2], thread float (&m)[2], thread float (&l)[2], thread const frag<bfloat> (&q)[8],
                         const device bfloat* keys, const device int32_t* list, int lo, int hi, int key_length, float scale,
                         threadgroup float (&partial)[4][32][16], threadgroup int (&keyrow)[BLOCK], uint s, uint lane, short2 home, int d0) {
@@ -106,7 +106,7 @@ inline void sparse_pass(thread frag<float> (&acc)[4][2], thread float (&m)[2], t
     TF_UNROLL
     for (short i = 0; i < 16; i++) {
       const short e = i & 7, h = e >> 2, kb = i < 8 ? 0 : 1;
-      const float p = sc[i] > NO_SCORE ? fast::exp(sc[i] - m[h]) : 0.0f;
+      const float p = (sc[i] > NO_SCORE || isnan(sc[i])) ? fast::exp(sc[i] - m[h]) : 0.0f;
       bsum[h] += p;
       const bfloat a = bfloat(p);
       const float r1 = p - float(a);
@@ -148,6 +148,10 @@ inline void sparse_pass(thread frag<float> (&acc)[4][2], thread float (&m)[2], t
           v1[e] = keys[long(k) * RANK + d + 16];
         }
 #endif
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) {
+          if (keyrow[16 * kb + p_row(e, home)] < 0) v0[e] = v1[e] = bfloat(0);
+        }
         mma_16x32<false, false>(acc[c][0], acc[c][1], p1[kb], v0, v1);
         mma_16x32<false, false>(acc[c][0], acc[c][1], p2[kb], v0, v1);
         mma_16x32<false, false>(acc[c][0], acc[c][1], p3[kb], v0, v1);
@@ -167,7 +171,7 @@ inline void sparse_clear(thread frag<float> (&acc)[4][2], thread float (&m)[2], 
   l[0] = l[1] = 0.0f;
 }
 
-// out [rows, 64, 512] over each row's `width` listed keys (an entry outside [0, key_length) is no key); grid (4 head groups, rows).
+// out [rows, 64, 512] over rows' `width` keys (an entry outside [0, key_length) is no key); grid (4 head groups, rows).
 [[kernel]] void glm_sparse_nax(const device bfloat* ql [[buffer(0)]], const device bfloat* keys [[buffer(1)]],
                                const device int32_t* indices [[buffer(2)]], constant float& scale [[buffer(3)]],
                                constant int4& meta [[buffer(4)]], device bfloat* out [[buffer(5)]],
@@ -198,7 +202,7 @@ inline void sparse_clear(thread frag<float> (&acc)[4][2], thread float (&m)[2], 
   }
 }
 
-// Decode rows: block b's `span` list entries of each row, unnormalized, into po [rows, blocks, 64, 512] fp32 and its max and sum into pm, pl [rows, blocks, 64]; grid (4 head groups, blocks, rows).
+// Decode b's unnormalized `span` rows: po [rows,blocks,64,512], max pm, sum pl [rows,blocks,64]; grid (4,blocks,rows).
 [[kernel]] void glm_sparse_split(const device bfloat* ql [[buffer(0)]], const device bfloat* keys [[buffer(1)]],
                                  const device int32_t* indices [[buffer(2)]], constant float& scale [[buffer(3)]],
                                  constant int4& meta [[buffer(4)]], device float* po [[buffer(5)]], device float* pm [[buffer(6)]],
@@ -232,7 +236,7 @@ inline void sparse_clear(thread frag<float> (&acc)[4][2], thread float (&m)[2], 
   }
 }
 
-// Decode rows: each head's blocks combined in block order, out [rows, 64, 512] bf16; grid (64 heads, rows), 128 threads of 4 dims.
+// Decode rows: heads' blocks merged in order, out [rows,64,512] bf16; grid (64 heads, rows), 128 threads x 4 dims.
 [[kernel]] void glm_sparse_combine(const device float* po [[buffer(0)]], const device float* pm [[buffer(1)]],
                                    const device float* pl [[buffer(2)]], constant int& blocks [[buffer(3)]],
                                    device bfloat* out [[buffer(4)]], uint t [[thread_index_in_threadgroup]],

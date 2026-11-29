@@ -40,9 +40,8 @@ pub const Options = struct {
     several: bool = false,
 };
 
-fn flag(name: [*:0]const u8) bool {
-    const v = std.c.getenv(name) orelse return false;
-    return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(v), " "), "1");
+fn flag(name: [:0]const u8) !bool {
+    return @import("sys").environment.read(bool, name, false);
 }
 
 /// The store's policy from the family's options: an unset residency stays unlimited, as sessions.Policy reads null.
@@ -61,7 +60,7 @@ test "the default session options keep idle chats unlimited; an explicit 0 keeps
 
 pub fn optionsFromEnv() !Options {
     var o: Options = .{};
-    if (std.c.getenv("TF_DSV41_SESSIONS")) |v| o.enabled = !std.mem.eql(u8, std.mem.trim(u8, std.mem.span(v), " "), "0");
+    o.enabled = try @import("sys").environment.read(bool, "TF_DSV41_SESSIONS", o.enabled);
     if (std.c.getenv("TF_DSV41_SESSION_DISK")) |v| if (std.mem.trim(u8, std.mem.span(v), " ").len > 0) {
         o.disk = std.mem.trim(u8, std.mem.span(v), " ");
     };
@@ -77,9 +76,9 @@ pub fn optionsFromEnv() !Options {
         o.ram_bytes = (try std.fmt.parseInt(u64, std.mem.span(v), 10)) << 20;
     };
     if (std.c.getenv("TF_DSV41_SESSION_STAGING_MIB")) |v| o.staging_mib = try std.fmt.parseInt(u32, std.mem.span(v), 10);
-    o.skip_covered = flag("TF_DSV41_SESSION_SKIP_COVERED");
-    o.delta = flag("TF_DSV41_SESSION_DELTA");
-    o.several = flag("TF_DSV41_SESSION_SLOTS");
+    o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
+    o.delta = try flag("TF_DSV41_SESSION_DELTA");
+    o.several = try flag("TF_DSV41_SESSION_SLOTS");
     return o;
 }
 
@@ -423,10 +422,7 @@ pub const Sessions = struct {
     /// Admits the request, then restores the longest entry strictly prefixing `prompt`; its position (0: none).
     pub fn resume_(s: *Sessions, prompt: []const u32, max_new: ?u64) !u64 {
         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
-        const hit = try s.find(prompt);
-        if (max_new) |mn| try s.admit(hit, prompt.len, mn);
-        s.ds_valid[s.cur()] = 0;
-        return (try s.resumeHit(prompt, hit)).at;
+        return (try @import("request_admission.zig").resumeRequest(s, prompt, max_new orelse 0)).at;
     }
 
     /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill), null: none.
@@ -465,22 +461,6 @@ pub const Sessions = struct {
         if (!try s.restoreAs(h.id, want, ids)) return .{ .damaged = true };
         std.log.scoped(.dsv41).info("sessions: slot {d} resumed {d} of {d} prompt tokens from {s}", .{ s.cur(), h.pos, n, if (h.ram) "RAM" else "NVMe" });
         return .{ .at = h.pos };
-    }
-
-    /// The request's admission: every rank evicts the leader's picks and reserves pages, else goes on unreserved.
-    fn admit(s: *Sessions, hit: ?sessions.store.Hit, n: usize, max_new: u64) !void {
-        var spills: std.ArrayList(u32) = .empty;
-        defer spills.deinit(s.gpa);
-        const held: []const u32 = if (hit) |h| &.{h.id} else &.{};
-        const plan = try kv.sess.admit(&s.store, hit, n, max_new, s.kx.slot.capacity, held, 0, &spills);
-        s.stats.admits += 1;
-        if (plan.wait) {
-            s.stats.waits += 1;
-            if (!quiet) std.log.scoped(.dsv41).warn("sessions: a {d}-token request (+{d}) needs {d} pool pages, {d} are free and unreserved even with every RAM entry gone; the reference server would queue it, it runs unreserved", .{ n, max_new, plan.want, s.kx.pool.available() });
-            return;
-        }
-        try s.f.sendSessAdmit(plan.need, spills.items);
-        try s.applyAdmit(plan.need, spills.items);
     }
 
     fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {

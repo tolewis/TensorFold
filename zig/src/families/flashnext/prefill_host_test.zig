@@ -365,7 +365,7 @@ test "flashnext prefill: an active flag share leaves a gated family's chunks exa
     var ends: [64]u32 = undefined;
     var n: usize = 0;
     while (true) {
-        const hint = hostfill.capRows(&host);
+        const hint = hostfill.capRows(&host, s.prompt_len -| s.cached);
         try std.testing.expectEqual(@as(u32, 0), hint); // gated out: the flag alone never caps this family
         const done = try fill.step(&f, &s, hint);
         ends[n] = @intCast(s.fill_at.load(.monotonic));
@@ -374,7 +374,7 @@ test "flashnext prefill: an active flag share leaves a gated family's chunks exa
     }
     try std.testing.expectEqualSlices(u32, cold_ends[0..cold_n], ends[0..n]); // exactness by construction: no drift
     core.backend.chunk_invariant = true; // the knob is live: a qualified family's cap arrives
-    try std.testing.expectEqual(hostfill.decode_cap_rows, hostfill.capRows(&host));
+    try std.testing.expectEqual(hostfill.decode_cap_rows, hostfill.capRows(&host, s.prompt_len -| s.cached));
 }
 
 // The host's nonzero hint caps a call beside decoders in place of decode_rows; 0 keeps them.
@@ -444,10 +444,9 @@ test "flashnext prefill: a prompt's steps beside decoders grow after it has wait
     for (steps) |rows| try std.testing.expectEqual(fill.decode_rows, rows);
 }
 
-test "flashnext prefill: replies take the default share without tensor units; the flag and the env keep their meanings" {
-    try std.testing.expectEqual(@as(?f64, fill.decode_share), fill.shareOf(null, false, false));
-    try std.testing.expectEqual(@as(?f64, null), fill.shareOf(null, false, true)); // tensor units: unchanged until measured
-    try std.testing.expectEqual(@as(?f64, null), fill.shareOf(null, true, false)); // the env's own meaning: the prompt's share
-    try std.testing.expectEqual(@as(?f64, 0.25), fill.shareOf(0.25, true, true)); // the flag over the env, as in Share.withDecode
-    try std.testing.expectEqual(@as(?f64, 0), fill.shareOf(0, false, false)); // --decode-share 0 keeps whole prompts first
+test "flashnext prefill: replies take the default share; the flag and the env keep their meanings" {
+    try std.testing.expectEqual(@as(?f64, fill.decode_share), fill.shareOf(null, false));
+    try std.testing.expectEqual(@as(?f64, null), fill.shareOf(null, true)); // the env's own meaning: the prompt's share
+    try std.testing.expectEqual(@as(?f64, 0.25), fill.shareOf(0.25, true)); // the flag over the env, as in Share.withDecode
+    try std.testing.expectEqual(@as(?f64, 0), fill.shareOf(0, false)); // --decode-share 0 keeps whole prompts first
 }

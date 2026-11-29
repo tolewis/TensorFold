@@ -1,10 +1,12 @@
-# Qwen3.5-2B, native Metal preview
+# Qwen3.5-2B, native Metal and CUDA
 
 This recipe covers text generation with
 [`mlx-community/Qwen3.5-2B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-2B-MLX-4bit/tree/93760be4f1f69842a46bc13dbdc0f19e291392a3),
 revision `93760be4f1f69842a46bc13dbdc0f19e291392a3`.
 Build from `main` with Zig **0.17.0** and Xcode's Metal toolchain, as described in
-[the native preview](../../ZIG-PREVIEW.md#build). Keep weights outside the source checkout.
+[the native preview](../zig-preview.md#build). Keep weights outside the source checkout.
+On Linux with an NVIDIA GPU, the release archive serves it without a build: follow the
+[quick start](../../README.md#linux-with-an-nvidia-gpu).
 
 ```bash
 hf download mlx-community/Qwen3.5-2B-MLX-4bit \
@@ -44,7 +46,8 @@ one-row rounds still go through the shared lane engine. GPU execution failures s
 The qualified path has up to 16 rows per stream and 32 rows per shared forward. Prompt chunks have up to
 128 rows and follow the server's planned boundaries. `--no-drafts` supplies the plain reference.
 
-Cross-request prompt reuse is opt-in with `--prompt-cache-gib N`; omitting it or passing zero keeps fresh execution.
+Cross-request prompt reuse is on by default, sized as the [serve flags](../run-guide.md#serve-flags) describe;
+`--prompt-cache-gib N` sets its budget and `--prompt-cache-gib 0` keeps fresh execution.
 The core prompt-cache store keeps committed recurrence, convolution tails, attention K/V and logits in host memory.
 It reuses only compatible prompt cuts on the 128-token grid or the request's explicit chunk boundaries, within the
 memory budget. The optional paged K/V path restores the same image into newly allocated pages. This is RAM retention;
@@ -59,7 +62,8 @@ that length. `--context` controls request admission; KV buffers are sized for ea
 | Pinned affine 4-bit/group-64 checkpoint, M5 Max, macOS 27 | Native operation, forward, cache and server checks exercised; see the contribution's receipt for results and outstanding checks. |
 | M1, M2, M3, M4 | Untested for this model. Uses simdgroup matrix kernels without M5 tensor units; the local load check does not replace full hardware qualification. |
 | M5 on other macOS / runtime versions | Untested. Rerun the operation, fidelity and exactness checks. |
-| CUDA, non-Apple platforms | No native Qwen3.5-2B backend in this contribution. |
+| CUDA, GB10 (sm_121), release archive | Serves the pinned checkpoint: chat, streaming, tool calls and copy drafts. |
+| Other CUDA GPUs and non-Apple platforms | Not covered here; see the [CUDA release checks](../../CHANGELOG.md#110). |
 | Other checkpoints, model sizes, quantizations, vision / video | Outside the qualified scope. |
 
 The preview's unresolved M1–M4 exactness qualification for existing families remains in force.
@@ -67,23 +71,21 @@ An M5 result does not establish correctness on those GPUs.
 
 ## Verification
 
-Install the repository's test dependencies in an isolated environment. The capture and trusted-forward
-checks also require the checkpoint's tokenizer and `mlx-lm`.
+Install the checks' Python dependency in an isolated environment. The trusted-forward check also requires
+the checkpoint's tokenizer and `mlx-lm`.
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -e '.[test,tui]'
-zig build test test-native check-generated -Dcpu=apple_m1
+python -m pip install mlx-lm
+zig build test test-native -Dcpu=apple_m1
 zig build tf-qwen35-check tf-qwen35-forward tf-qwen35-exact -Dcpu=apple_m1
-python tools/zig/capture_qwen35.py "$HOME/models/qwen35-2b" /tmp/qwen35-ops
-zig-out/bin/tf-qwen35-check "$HOME/models/qwen35-2b" /tmp/qwen35-ops
+zig-out/bin/tf-qwen35-check "$HOME/models/qwen35-2b"
 zig-out/bin/tf-qwen35-exact "$HOME/models/qwen35-2b"
 python tools/zig/qwen35_fidelity.py "$HOME/models/qwen35-2b" /tmp/qwen35-fidelity
-TENSORFOLD_QWEN35_MODEL="$HOME/models/qwen35-2b" python -m pytest -q tests
 ```
 
-Operation captures check binding and weight hashes with exact equality. The forward/cache sweep covers
+The forward/cache sweep covers
 attention chunk boundaries, partial acceptance followed by continuation, and unequal stream lengths.
 Model fidelity is separate: the tool reports teacher-forced NLL and top-token agreement on the public
 benchmark prompts, this repository's contribution guide and Python's standard library. Stock `mlx-lm`

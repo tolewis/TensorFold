@@ -18,6 +18,7 @@ pub const snap_lookahead: u32 = 0;
 pub const explains_open = true;
 /// A request's last verify window: its pages hold that many rows past its prompt and reply.
 pub const window_rows: u32 = be.max_window;
+pub const kept_view = @import("cuda_disk.zig"); // the disk store's image (native/cuda_kept.zig)
 
 /// The server's reading of the room left after the weights; null if unreadable.
 pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
@@ -67,7 +68,8 @@ const Plan = struct {
 
 /// Whether the full layers' caches lease the pool's pages: asked, and not turned off by TENSORFOLD_SPARK25_KV_PAGES=0.
 fn pagesOn(o: Options) bool {
-    return o.kv_pages and !envOff("TENSORFOLD_SPARK25_KV_PAGES");
+    const off = if (@import("core").profile.get(.TENSORFOLD_SPARK25_KV_PAGES)) |v| std.mem.eql(u8, v, "0") else false;
+    return o.kv_pages and !off;
 }
 
 /// Paged: the first stream's rings and the scratch must fit; the host plans the pool after.

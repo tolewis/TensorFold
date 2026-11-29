@@ -12,6 +12,7 @@ pub const Saved = struct {
     blob: []u32 = &.{}, // the copied rows in pages the store holds (TF_KV_SHARE), else in `buf`
     buf: cuda.DeviceBuffer,
     draft: ?cuda.DeviceBuffer = null,
+    images: bool = false, // its prompt held an image before `at`: RAM alone tells which one
 
     fn copyTo(k: *const Saved, m: *const fwd.Model, s: cuda.Stream, out: bool) Copy {
         if (k.blob.len > 0) return .{ .m = m, .s = s, .blob = .{ .ids = k.blob, .chunk = chunk(m), .regions = regions(m) }, .out = out };
@@ -20,11 +21,11 @@ pub const Saved = struct {
 };
 
 /// Positions a sliding layer keeps at `at`: the keys the next row's window reaches back to.
-fn tail(at: usize) usize {
+pub fn tail(at: usize) usize {
     return @min(at, cfg.window - 1);
 }
 
-fn rowBytes(m: *const fwd.Model, i: usize) usize {
+pub fn rowBytes(m: *const fwd.Model, i: usize) usize {
     return m.geo.kvHeads(i) * cfg.headDim(i) * 2;
 }
 
@@ -36,7 +37,7 @@ pub fn copyBytes(m: *const fwd.Model, at: usize, from: usize) u64 {
 }
 
 /// Each layer's cache, K then V, positions [first, at) of `slot` (full: from `from`), one copy a run, in order.
-fn each(m: *const fwd.Model, slot: usize, at: usize, from: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
+pub fn each(m: *const fwd.Model, slot: usize, at: usize, from: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
     if (from > 0 and (!m.paged or from % fwd.pages.tokens != 0 or from > at)) return error.KeptPagesUnpaged;
     var off: usize = 0;
     for (0..fwd.pages.ownLayers(m)) |i| for ([_][]u64{ m.kc, m.vc }) |cache| {
@@ -113,6 +114,16 @@ pub fn blobPages(m: *const fwd.Model, at: usize, from: usize) usize {
     return Blob.pagesFor(copyBytes(m, at, from), chunk(m), regions(m));
 }
 
+/// A state of `at` positions in buffers of its own, `draft` bytes of drafter context: the disk store fills them.
+pub fn blank(gpa: std.mem.Allocator, m: *const fwd.Model, at: u32, draft: u64) !*Saved {
+    const k = try gpa.create(Saved);
+    errdefer gpa.destroy(k);
+    k.* = .{ .at = at, .buf = try cuda.DeviceBuffer.alloc(m.d, copyBytes(m, at, 0)) };
+    errdefer k.buf.free();
+    if (draft > 0) k.draft = try cuda.DeviceBuffer.alloc(m.d, draft);
+    return k;
+}
+
 /// Copy `slot`'s state at `at` (full layers from `from`) to new storage or `blob`'s pages, queued after its chunk.
 pub fn saveShared(gpa: std.mem.Allocator, m: *const fwd.Model, s: cuda.Stream, slot: usize, at: u32, from: u32, blob: []u32) !*Saved {
     if (at == 0 or at > m.context) return error.NotAtMark;
@@ -165,6 +176,7 @@ test "a state holds global layers' positions and each sliding ring's last window
     m.layers = 6; // layer 5 is global
     m.context = 4096;
     m.paged = false;
+    m.prompt_most = fwd.prompt_rows;
     m.kc = &k;
     m.vc = &v;
     const at = 2000; // sliding: positions 977..1999, ring rows 977..1535 then 0..463
@@ -182,6 +194,28 @@ test "a state holds global layers' positions and each sliding ring's last window
     try testing.expectEqual([3]usize{ (12 << 30) + 4096 * gb, 2 * 5 * 1023 * sb + at * gb, at * gb }, last);
 }
 
+test "a solo model's wider ring holds the same window - 1 positions, unwrapped where the grid ring wraps" {
+    var k = [_]u64{ 1 << 30, 2 << 30, 3 << 30, 4 << 30, 5 << 30, 6 << 30 };
+    var v = [_]u64{ 7 << 30, 8 << 30, 9 << 30, 10 << 30, 11 << 30, 12 << 30 };
+    var m: fwd.Model = undefined;
+    m.geo = cfg.unified12b;
+    m.layers = 6;
+    m.context = 4096;
+    m.paged = false;
+    m.prompt_most = 2048; // ring rows 3072: positions 977..1999 sit in rows 977..1999
+    m.kc = &k;
+    m.vc = &v;
+    const at = 2000;
+    const sb = 8 * 256 * 2;
+    const gb = 1 * 512 * 2;
+    try testing.expectEqual(@as(u64, 5 * 2 * 1023 * sb + 2 * at * gb), bytes(&m, at));
+    var runs: std.ArrayList([3]usize) = .empty;
+    defer runs.deinit(testing.allocator);
+    try each(&m, 1, at, 0, Count{ .runs = &runs }, Count.add);
+    try testing.expectEqual(@as(usize, 5 * 2 + 2), runs.items.len);
+    try testing.expectEqual([3]usize{ (1 << 30) + (3072 + 977) * sb, 0, 1023 * sb }, runs.items[0]);
+}
+
 test "a paged state takes a global layer's positions through the slot's pages, a run a page, in position order" {
     var k = [_]u64{ 1 << 30, 2 << 30, 3 << 30, 4 << 30, 5 << 30, 6 << 30 };
     var v = [_]u64{ 7 << 30, 8 << 30, 9 << 30, 10 << 30, 11 << 30, 12 << 30 };
@@ -191,6 +225,7 @@ test "a paged state takes a global layer's positions through the slot's pages, a
     m.layers = 6; // layer 5 is global
     m.context = 4 * fwd.pages.tokens;
     m.paged = true;
+    m.prompt_most = fwd.prompt_rows;
     m.ids = &ids;
     m.kc = &k;
     m.vc = &v;

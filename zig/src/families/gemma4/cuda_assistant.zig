@@ -79,7 +79,7 @@ pub const Drafter = struct {
         const hid = c.hidden;
         const qw = c.heads * cfg.global_dim;
         const wide: Window = .{ .h = c.heads, .hk = geo.global_kv_heads, .d = cfg.global_dim, .win = 0, .ring = m.context, .scale = 1 };
-        const narrow: Window = .{ .h = c.heads, .hk = geo.sliding_kv_heads, .d = cfg.sliding_dim, .win = cfg.window, .ring = fwd.ring, .scale = 1 };
+        const narrow: Window = .{ .h = c.heads, .hk = geo.sliding_kv_heads, .d = cfg.sliding_dim, .win = cfg.window, .ring = m.ringRows(), .scale = 1 };
         const part = @max(cuda.window_attention.WindowAttention.scratchBytes(wide, 16), cuda.window_attention.WindowAttention.scratchBytes(narrow, 16));
         x.x = .{
             .ids = try x.alloc(n * 4),
@@ -327,7 +327,7 @@ pub const Drafter = struct {
         const hid = x.m.geo.hidden;
         for (0..steps) |step| {
             if (step > 0) try x.nextIds(step - 1, rows);
-            try x.k.embed.affine(x.s, s.ids, x.m.w.embed_w, x.m.w.embed_s, x.m.w.embed_b, s.e, rows, hid, .{ .bits = @intCast(x.m.w.embed_bits), .group = cfg.group, .scale = fwd.embedScale(hid) });
+            try x.m.w.embed(&x.k.embed, x.s, s.ids, s.e, rows, fwd.embedScale(hid));
             try x.copy2d(s.cat, 4 * hid, s.e, 2 * hid, 2 * hid, rows);
             try x.copy2d(s.cat + 2 * hid, 4 * hid, s.hin, 2 * hid, 2 * hid, rows);
             try x.k.act.groupSums(x.s, s.cat, 2 * hid, s.xs, rows, 2 * hid);
@@ -367,7 +367,7 @@ pub const Drafter = struct {
         try x.chain(items[0..holds.len], steps);
         var picks: [depth * max_items]Pick = undefined;
         try x.s.synchronize();
-        try x.d.check(x.d.api.cuMemcpyDtoH_v2(&picks, x.x.picks, steps * max_items * @sizeOf(Pick)), "cuMemcpyDtoH");
+        try cuda.memory.download(x.d, x.x.picks, std.mem.asBytes(&picks)[0 .. steps * max_items * @sizeOf(Pick)]);
         for (items[0..holds.len], 0..) |it, r| {
             for (it.lane.held[0..it.depth], 0..) |*tok, step| {
                 const p = picks[step * max_items + r];

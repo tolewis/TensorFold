@@ -61,7 +61,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     const scratch: u64 = s5.state.scratchBytes(c, c.context, s5.state.window_rows) + s5.state.scratchBytes(c, c.context, s5.state.prompt_rows);
     const budget = s5.budget.caches(ram, model.device.maxWorkingSet(), text, model.checkpoint.residentBytes() + scratch) catch {
         model.deinit();
-        problem.* = "STEP5_LOAD_LIMIT_GB is not a load limit: give a number of GB above 0, or unset it for 75% of RAM";
+        problem.* = "STEP5_LOAD_LIMIT_GB is not a load limit: give a number of GB above 0 and at most this Mac's RAM, or unset it for 75% of RAM";
         return null;
     };
     const fits = s5.budget.longest(&model.config, budget, model.config.context);
@@ -89,7 +89,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     var vis: ?api.Vision = null;
     if (o.vision) |v| {
         h.markers = .{ 128000, 128001, 128002, 128003, 128004, 128005 };
-        vis = .{ .ctx = h, .prepare = prepareImage, .image_token = h.markers[1], .markers = &h.markers, .part_type = "image", .image_tokens = v.image_tokens, .max_images = v.max_images, .explain = s5.image.decoderProblem };
+        vis = .{ .ctx = h, .prepare = prepareImage, .image_token = h.markers[1], .markers = &h.markers, .part_type = "image", .image_tokens = v.image_tokens, .max_images = v.max_images, .image_share = v.image_share, .explain = s5.image.decoderProblem };
     }
     h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = o.lanes, .context_window = @intCast(window), .prefill_step = s5.state.prompt_rows, .decode_share = o.decode_share, .structures = true, .logprobs = true, .vision = vis });
     h.cache = null;

@@ -8,6 +8,7 @@ const Lanes = lanes_mod.Lanes;
 const Staging = lanes_mod.Staging;
 const Op = lanes_mod.Op;
 const up = lanes_mod.up;
+const disk_pages = @import("disk_pages.zig");
 const format = @import("format.zig");
 const Layout = format.Layout;
 const Head = format.Head;
@@ -16,6 +17,10 @@ const PageStore = @import("pagestore.zig").PageStore;
 const pool_mod = @import("pool.zig");
 const Family = pool_mod.Family;
 const Digest = @import("prefix.zig").Digest;
+
+pub const ReadSink = disk_pages.ReadSink;
+pub const ownedIn = disk_pages.ownedIn;
+pub const logicalOf = disk_pages.logicalOf;
 
 pub const none = std.math.maxInt(u32);
 
@@ -75,17 +80,6 @@ pub const Extent = struct {
     first_page: u32,
     lo: u32,
     hi: u32,
-};
-
-/// Where a restore puts rows: per family, the family-tensor page of each of the slot's logical pages.
-pub const ReadSink = struct {
-    store: PageStore,
-    families: []const Family,
-    page: u32,
-    world: u32,
-    rank: u32,
-    /// per family: family-tensor pages for logical pages [0, npages)
-    pages: []const []const u32,
 };
 
 /// The bounded state a restore returns (owned).
@@ -152,9 +146,9 @@ pub const Disk = struct {
         errdefer gpa.destroy(d);
         var name_buf: [64]u8 = undefined;
         const sub = try std.fmt.bufPrint(&name_buf, "{x}/rank{d}", .{ opts.compat[0..8], opts.rank });
-        var root = try Io.Dir.cwd().createDirPathOpen(io, opts.root, .{});
+        var root = try Io.Dir.cwd().createDirPathOpen(io, opts.root, .{ .permissions = @import("disk_namespace.zig").private });
         defer root.close(io);
-        const dir = try root.createDirPathOpen(io, sub, .{ .open_options = .{ .iterate = true } });
+        const dir = try root.createDirPathOpen(io, sub, .{ .open_options = .{ .iterate = true }, .permissions = @import("disk_namespace.zig").private });
         errdefer dir.close(io);
         try @import("disk_namespace.zig").prepare(dir, io, opts.fresh_start);
         d.* = .{ .gpa = gpa, .io = io, .opts = opts, .dir = dir, .staging = try Staging.init(gpa, io, @max(2, opts.staging), up(opts.chunk)), .lanes = undefined };
@@ -190,7 +184,7 @@ pub const Disk = struct {
     }
 
     fn openFile(d: *Disk, name: [:0]const u8, write: bool) !struct { fd: linux.fd_t, direct: bool } {
-        var flags: linux.O = .{ .ACCMODE = if (write) .WRONLY else .RDONLY, .CLOEXEC = true };
+        var flags: linux.O = .{ .ACCMODE = if (write) .WRONLY else .RDONLY, .CLOEXEC = true, .NOFOLLOW = true };
         if (write) {
             flags.CREAT = true;
             flags.TRUNC = true;
@@ -198,10 +192,10 @@ pub const Disk = struct {
         if (d.opts.direct) {
             var f2 = flags;
             f2.DIRECT = true;
-            const rc = linux.openat(d.dir.handle, name, f2, 0o644);
+            const rc = linux.openat(d.dir.handle, name, f2, 0o600);
             if (linux.errno(rc) == .SUCCESS) return .{ .fd = @intCast(rc), .direct = true };
         }
-        const rc = linux.openat(d.dir.handle, name, flags, 0o644);
+        const rc = linux.openat(d.dir.handle, name, flags, 0o600);
         if (linux.errno(rc) != .SUCCESS) return if (linux.errno(rc) == .NOENT) error.FileNotFound else error.OpenFailed;
         return .{ .fd = @intCast(rc), .direct = false };
     }
@@ -289,7 +283,7 @@ pub const Disk = struct {
         const hn = std.mem.readInt(u32, buf[12..16], .little);
         if (up(hn) > buf.len) return error.BadHeader;
         if (hn > 4096) try lanes_mod.preadAll(fd, buf[4096..up(hn)], 4096);
-        return Layout.decode(d.gpa, buf[0..up(hn)]);
+        return Layout.decode(d.gpa, buf[0..up(hn)], d.staging.size);
     }
 
     /// Reads pages [lo, hi) of one restore file into the sink, each chunk checked first; blobs too when want_blobs.
@@ -313,9 +307,10 @@ pub const Disk = struct {
         }
         var op = try Op.init(d.gpa, d.io, &d.staging);
         defer op.deinit();
-        errdefer op.wait() catch {};
+        // a failed restore still owns finished reads' staging: give each back, or the next pump waits for it forever
+        errdefer while (op.next()) |j| d.staging.put(j.staging);
         // (segment, chunk) jobs; the pump keeps at most staging - 1 in flight (one buffer for the header path)
-        var jobs: std.ArrayList(struct { seg: u32, chunk: u32 }) = .empty;
+        var jobs: std.ArrayList(struct { seg: u32, chunk: u32, output: usize }) = .empty;
         defer jobs.deinit(d.gpa);
         for (lay.segs, 0..) |*s, si| switch (s.kind) {
             .pool => {
@@ -329,15 +324,16 @@ pub const Disk = struct {
                 const kpp = s.chunk / pb;
                 const c0 = skip / kpp;
                 const c1 = if (need == 0) c0 else (skip + need + kpp - 1) / kpp;
-                for (c0..c1) |c| try jobs.append(d.gpa, .{ .seg = @intCast(si), .chunk = @intCast(c) });
+                for (c0..c1) |c| try jobs.append(d.gpa, .{ .seg = @intCast(si), .chunk = @intCast(c), .output = 0 });
             },
             .blob => if (want_blobs) {
                 const buf = try d.gpa.alloc(u8, s.nbytes);
                 errdefer d.gpa.free(buf);
                 const name = try d.gpa.dupe(u8, s.nameOf());
                 errdefer d.gpa.free(name);
+                const output = out.items.len;
                 try out.append(d.gpa, .{ .name = name, .bytes = buf });
-                for (0..s.nchunks) |c| try jobs.append(d.gpa, .{ .seg = @intCast(si), .chunk = @intCast(c) });
+                for (0..s.nchunks) |c| try jobs.append(d.gpa, .{ .seg = @intCast(si), .chunk = @intCast(c), .output = output });
             },
             else => {},
         };
@@ -361,7 +357,8 @@ pub const Disk = struct {
             const s = &lay.segs[jb.seg];
             const data = d.staging.buf(j.staging)[0..j.data];
             if (s.kind == .blob) {
-                for (out.items) |b| if (std.mem.eql(u8, b.name, s.nameOf())) @memcpy(@constCast(b.bytes)[@as(u64, jb.chunk) * s.chunk ..][0..data.len], data);
+                const b = out.items[jb.output];
+                @memcpy(@constCast(b.bytes)[@as(u64, jb.chunk) * s.chunk ..][0..data.len], data);
                 continue;
             }
             try d.drain(s, jb.chunk, data, ext, sink);
@@ -493,7 +490,7 @@ pub const Disk = struct {
         var st: linux.Statx = undefined;
         if (linux.errno(linux.statx(f.fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true, .MTIME = true }, &st)) != .SUCCESS or st.size < h.total) return error.Truncated;
         const seg = lay.find(.ids, "ids") orelse return error.BadHeader;
-        if (seg.nbytes % 4 != 0 or seg.nbytes / 4 != h.pos - @as(u64, h.first_page) * h.page) return error.BadHeader;
+        if (seg.nbytes % 4 != 0 or h.pos < @as(u64, h.first_page) * h.page or seg.nbytes / 4 != h.pos - @as(u64, h.first_page) * h.page) return error.BadHeader;
         const ids = try d.gpa.alloc(i32, seg.nbytes / 4);
         errdefer d.gpa.free(ids);
         const sb = try d.staging.get();
@@ -581,19 +578,3 @@ pub const Disk = struct {
         }
     }
 };
-
-/// Owned (this rank's) logical pages of family f in [first, k): the file's index of logical page k.
-pub fn ownedIn(f: Family, sink: *const ReadSink, first: u32, k: u32) u32 {
-    if (!(f.split and sink.world > 1)) return k - first;
-    var by: [pool_mod.max_world]u32 = undefined;
-    pool_mod.span(first, k, sink.world, &by);
-    return by[sink.rank];
-}
-
-/// The logical page of a family's j-th stored page of a file that starts at first.
-pub fn logicalOf(f: Family, sink: *const ReadSink, first: u32, j: u32) u32 {
-    if (!(f.split and sink.world > 1)) return first + j;
-    const w = sink.world;
-    const r0 = first + (sink.rank + w - first % w) % w; // the first owned logical page at or after first
-    return r0 + j * w;
-}

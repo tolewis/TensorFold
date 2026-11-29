@@ -23,6 +23,7 @@ pub const Gpu = struct { name: []const u8, memory_bytes: ?u64 = null, cores: ?u6
 
 pub const Hardware = struct {
     cpu_model: ?[]const u8 = null,
+    form_factor: ?@import("benchmark_form_factor.zig").FormFactor = null,
     system_memory_bytes: ?u64 = null,
     memory_type: []const u8 = "unknown",
     gpus: []const Gpu = &.{},
@@ -38,6 +39,7 @@ pub const Runtime = struct {
 };
 
 pub const Settings = struct {
+    thinking_mode: ?[]const u8 = null,
     tokens: u32,
     repetitions: u32,
     temperatures: []const f64,
@@ -115,6 +117,7 @@ pub fn value(a: Allocator, run_id: []const u8, created_at: []const u8, model: Mo
     try st.str("kv_cache", settings.kv_cache);
     try st.put("managed", .{ .bool = settings.managed });
     try st.int("rank_count", settings.rank_count);
+    if (settings.thinking_mode) |mode| try st.str("thinking_mode", mode);
     try top.put("settings", st.value());
     if (settings.group) |g| try top.put("group", g);
     const rows = try a.alloc(Value, samples.len);
@@ -129,6 +132,7 @@ pub fn value(a: Allocator, run_id: []const u8, created_at: []const u8, model: Mo
 pub fn hardwareValue(a: Allocator, hardware: Hardware) !Value {
     const h = try Builder.init(a);
     try h.str("cpu_model", hardware.cpu_model);
+    if (hardware.form_factor) |f| try h.str("form_factor", f.label());
     try h.int("system_memory_bytes", hardware.system_memory_bytes);
     try h.str("memory_type", hardware.memory_type);
     const gpus = try a.alloc(Value, hardware.gpus.len);

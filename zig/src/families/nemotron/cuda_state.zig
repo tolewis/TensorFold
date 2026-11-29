@@ -10,18 +10,33 @@ const sampler = @import("cuda_sampler.zig");
 const seq_graphs = @import("cuda_seq_graphs.zig");
 const latent = @import("cuda_latent.zig");
 const worker = @import("cuda_worker.zig");
+const wide = @import("cuda_wide.zig");
 
 pub const max_rows = 32; // a verify window's rows at most (the widest row tile of the row-parallel kernels)
 pub const prefill_rows = 2048; // rows of a staggered segment's chunk, and of a pass under dumps or lessons
 pub const pass_rows = 2 * prefill_rows; // rows a serial prompt pass runs at most (a row's bits are the same at any cut)
 pub const yield_rows = 256; // rows of a background pass's chunk: a request that arrives waits for one at most
 pub const chunk_keys = 512; // keys an attention chunk holds, at fixed absolute positions
-const shared_rows = cuda.qlinear.Affine4Kernels.max_rows; // rows a shared plan covers (windowRows without a latent MoE)
-const shared_words = 2 * shared_rows + 8 * shared_rows; // the shared expert's members, then (items, counts) a row count
+/// The shared plans' layout, as at load: main's 16 rows of 8 words with the switch off, 32 rows of 14 with it.
+const Plans = struct { rows: usize, per: usize, counts: usize };
+const narrow_plans: Plans = .{ .rows = cuda.qlinear.Affine4Kernels.max_rows, .per = 8, .counts = 6 };
+const wide_plans: Plans = .{ .rows = max_rows, .per = 14, .counts = 12 };
+fn plansOf(wide_rounds: bool) Plans {
+    return if (wide_rounds) wide_plans else narrow_plans;
+}
+/// Words the shared plans take: the shared expert's members, then (items, counts) a row count.
+fn planWords(p: Plans) usize {
+    return 2 * p.rows + p.per * p.rows;
+}
 
 /// Super verifies 32 rows; Bolt copies and non-latent affine models retain their qualified 16-row window.
 pub fn windowRows(c: Config) usize {
     return if (c.latent > 0 and !c.bolt) max_rows else cuda.qlinear.Affine4Kernels.max_rows;
+}
+
+/// A shared round's rows at most: windowRows, or 32 with TF_NEMOTRON_WIDE_ROUNDS (a lone window stays windowRows).
+pub fn sharedRows(c: Config) usize {
+    return if (c.wide_rounds) max_rows else windowRows(c);
 }
 
 /// Sub-allocations of one device allocation, 256-byte aligned like the driver's own.
@@ -101,17 +116,17 @@ fn lanePartBytes(c: Config) usize {
     }
     return most;
 }
-const scratch_count = 44;
+const scratch_count = 48;
 
-/// Bytes of the shared expert's fixed plans (Buffers.shared): shared_words, or a latent MoE's plan for every row count.
+/// Bytes of the fixed shared plans: shared_words, or a latent MoE's (Bolt's too) plan for every row count.
 fn sharedBytes(c: Config) usize {
-    return (if (c.latent > 0 and !c.bolt) windowRows(c) * Buffers.latentPlanWords(c) else shared_words) * 4;
+    return (if (c.latent > 0) windowRows(c) * Buffers.latentPlanWords(c) else planWords(plansOf(c.wide_rounds))) * 4;
 }
 
 /// Scratch windows and chunks share on one stream: window logits, chunk io, activations, the expert plan.
 fn scratchSizes(c: Config, nch: usize) [scratch_count]usize {
     const R: usize = pass_rows;
-    const W: usize = windowRows(c);
+    const W: usize = sharedRows(c);
     const D: usize = c.hidden;
     const ns: usize = c.slots();
     const qd: usize = c.heads * c.head_dim;
@@ -132,6 +147,9 @@ fn scratchSizes(c: Config, nch: usize) [scratch_count]usize {
     const ck4 = if (c.ck and lat) @import("cuda_latent_ck.zig").rowsBytes(c, R) else 0;
     // its passes of prompt_tokens rows or more write up's rows to ck4: bf16 activations only for the calls under them
     const act_rows: usize = if (c.ck and lat) cuda.ck.prompt_tokens - 1 else R;
+    // Bolt's shared expert runs beside the routed pairs: its own bf16 activations and fp32 rows, a window wide
+    const sact = if (c.bolt) W * c.shared_width * 2 else act_rows * own * sw * 2;
+    const sout = if (c.bolt) W * D * 4 else 0;
     return .{
         W * c.vocab * 2,                   16,                                             R * 4,
         R * D * 2,                         c.vocab * 2,                                    16,
@@ -145,9 +163,10 @@ fn scratchSizes(c: Config, nch: usize) [scratch_count]usize {
         pairs * own * 4,                   items * 12,                                     8,
         pairs * own * 4,                   (pairs * own + 1023) / 1024 * plan_experts * 4, act_rows * ns * c.expert_width * 2,
         ymoe,                              sharedBytes(c),                                 R * kern.pocket_width * 4,
-        R * c.latent * 2,                  R * c.latent * 2,                               act_rows * own * sw * 2,
-        R * own * 4,                       job,                                            ck8,
-        ck4,                               lanePartBytes(c),
+        R * c.latent * 2,                  R * c.latent * 2,                               sact,
+        sout,                              R * own * 4,                                    job,
+        ck8,                               ck4,                                            lanePartBytes(c),
+        W * 32,                            W * 4,                                          W * 4,
     };
 }
 
@@ -288,15 +307,20 @@ pub const Buffers = struct {
     rule: u64, // the sequence's sampled rule, as sample.cu reads it
     table: u64, // the bound sequence's page table (0: contiguous KV planes)
     shared: u64, // the shared expert's fixed plans: one initialized plan per row count
+    wide_plans: bool = false, // their layout, the switch's at load (it can only turn off after, using fewer rows)
     pocket: u64, // the pocket's activations, fp32 [rows, pocket_width]
     lane_part: u64, // the lane matmul's fp32 slice partials on a card without clusters (rows short of fusing)
     lat: u64, // a latent MoE's rows in the latent width (bf16)
     comb: u64, // its routed pairs' latent sum a row (bf16)
     sact: u64, // its shared expert's activations (bf16)
+    sout: u64, // a Bolt shared expert's fp32 rows, apart from the routed pairs it runs beside
     sids: u64, // its shared expert's pair ids, share i % own (cuda_latent.initShareIds)
     job: u64, // rank 0's job to the other ranks: a header and the rows their shares read (cuda_worker.zig)
     ck8: u64, // the checkpoint's math: e4m3 rows an FP8 projection reads
     ck4: u64, // and a latent MoE's NVFP4 rows (cuda_latent_ck.zig)
+    draw_rules: u64, // a batched draw's rules, one a row (32 bytes each)
+    draw_meta: u64, // its rows' positions, one a row
+    draw_tokens: u64, // a batched draw's tokens, one a row
 
     /// Sizes every buffer for `max_len` cache rows and `nch` attention chunk partials a row; the own sequence's first.
     pub fn init(d: *const cuda.Driver, c: Config, max_len: usize, nch: usize, carve: ?*cuda.Carveout) !Buffers {
@@ -309,6 +333,7 @@ pub const Buffers = struct {
         var a: Arena = .{ .buf = try cuda.DeviceBuffer.alloc(d, total) };
         errdefer a.buf.free();
         var b: Buffers = undefined;
+        b.wide_plans = c.wide_rounds;
         b.carved = carved;
         b.table = 0;
         b.state_bytes = own[0..7].*;
@@ -343,18 +368,19 @@ pub const Buffers = struct {
     /// Every scratch field, in scratchSizes' order.
     fn scratchPtrs(b: *Buffers) [scratch_count]*u64 {
         return .{
-            &b.logits,    &b.p_meta,    &b.p_ids, &b.p_hidden,  &b.p_logits, &b.p_sampled, &b.emb, &b.h[0],         &b.h[1],       &b.y,
-            &b.xs,        &b.delta,     &b.proj,  &b.p_xc,      &b.sy,       &b.g,         &b.gxs, &b.qkv,          &b.q,          &b.att,
-            &b.axs,       &b.po,        &b.pm,    &b.pl,        &b.part,     &b.pick,      &b.wts, &b.plan.members, &b.plan.items, &b.plan.counts,
-            &b.plan.rank, &b.plan.hist, &b.act,   &b.ymoe,      &b.shared,   &b.pocket,    &b.lat, &b.comb,         &b.sact,       &b.sids,
-            &b.job,       &b.ck8,       &b.ck4,   &b.lane_part,
+            &b.logits,    &b.p_meta,    &b.p_ids, &b.p_hidden, &b.p_logits,  &b.p_sampled,  &b.emb,       &b.h[0],         &b.h[1],       &b.y,
+            &b.xs,        &b.delta,     &b.proj,  &b.p_xc,     &b.sy,        &b.g,          &b.gxs,       &b.qkv,          &b.q,          &b.att,
+            &b.axs,       &b.po,        &b.pm,    &b.pl,       &b.part,      &b.pick,       &b.wts,       &b.plan.members, &b.plan.items, &b.plan.counts,
+            &b.plan.rank, &b.plan.hist, &b.act,   &b.ymoe,     &b.shared,    &b.pocket,     &b.lat,       &b.comb,         &b.sact,       &b.sout,
+            &b.sids,      &b.job,       &b.ck8,   &b.ck4,      &b.lane_part, &b.draw_rules, &b.draw_meta, &b.draw_tokens,
         };
     }
 
     /// The shared expert's plan at `rows` rows: halves `experts` and `experts + 1` over slots top_k and top_k + 1.
     pub fn sharedPlan(b: *const Buffers, rows: usize) kern.Plan {
-        const items = b.shared + (2 * shared_rows + 8 * @as(u64, rows - 1)) * 4;
-        return .{ .members = b.shared, .items = items, .counts = items + 6 * 4, .rank = 0, .hist = 0 };
+        const p = plansOf(b.wide_plans);
+        const items = b.shared + (2 * p.rows + p.per * @as(u64, rows - 1)) * 4;
+        return .{ .members = b.shared, .items = items, .counts = items + p.counts * 4, .rank = 0, .hist = 0 };
     }
 
     /// Words one row count's latent shared plan takes: the pairs of a window's rows, then their items and counts.
@@ -362,13 +388,18 @@ pub const Buffers = struct {
         return latentPlanAt(c).counts + 2;
     }
 
-    /// Where a latent shared plan's items and counts start, in words from its members.
-    fn latentPlanAt(c: Config) struct { items: usize, counts: usize } {
-        const pairs = windowRows(c) * c.ownShares();
-        return .{ .items = pairs, .counts = pairs + 3 * kern.maxItems(pairs, c.ownShares(), 16) };
+    /// A shared expert's pairs a row: a latent MoE's row holds every share, Bolt's one pair with its one expert.
+    fn sharedPairs(c: Config) usize {
+        return if (c.latent > 0 and !c.bolt) c.ownShares() else 1;
     }
 
-    /// A latent MoE's shared plan at `rows` rows (1 to max_rows) as initShared wrote it; rank and hist are b.plan's.
+    /// Where a latent shared plan's items and counts start, in words from its members.
+    fn latentPlanAt(c: Config) struct { items: usize, counts: usize } {
+        const pairs = windowRows(c) * sharedPairs(c);
+        return .{ .items = pairs, .counts = pairs + 3 * kern.maxItems(pairs, sharedPairs(c), 16) };
+    }
+
+    /// A latent MoE's (or Bolt's) shared plan at `rows` rows (1 to windowRows), as initShared wrote it.
     pub fn latentPlan(b: *const Buffers, c: Config, rows: usize) kern.Plan {
         const at = latentPlanAt(c);
         const members = b.shared + (rows - 1) * latentPlanWords(c) * 4;
@@ -377,26 +408,28 @@ pub const Buffers = struct {
 
     /// Writes every row count's shared plan: a latent MoE's (row, share) pairs by Ops.plan, else pairs in row order.
     pub fn initShared(b: *const Buffers, ops: kern.Ops, c: Config) !void {
-        if (c.latent > 0 and !c.bolt) {
-            try latent.initShareIds(ops.k.latent.?, ops.s, b.sids, pass_rows, c.ownShares());
-            for (1..windowRows(c) + 1) |rows| try ops.plan(b.sids, rows * c.ownShares(), c.ownShares(), 16, b.latentPlan(c, rows));
+        if (c.latent > 0) {
+            if (c.bolt) {
+                const z: [pass_rows]u32 = @splat(0);
+                try ops.upload(b.sids, std.mem.sliceAsBytes(&z));
+            } else try latent.initShareIds(ops.k.latent.?, ops.s, b.sids, pass_rows, c.ownShares());
+            for (1..windowRows(c) + 1) |rows| try ops.plan(b.sids, rows * sharedPairs(c), sharedPairs(c), 16, b.latentPlan(c, rows));
             return ops.s.synchronize();
         }
-        var w: [shared_words]u32 = undefined;
-        for (0..shared_rows) |r| {
+        const p = plansOf(b.wide_plans);
+        var buf: [planWords(wide_plans)]u32 = undefined;
+        const w = buf[0..planWords(p)];
+        for (0..p.rows) |r| {
             w[r] = @intCast(r * c.slots() + c.top_k);
-            w[shared_rows + r] = @intCast(r * c.slots() + c.top_k + 1);
+            w[p.rows + r] = @intCast(r * c.slots() + c.top_k + 1);
         }
-        for (1..shared_rows + 1) |rows| {
-            const at = 2 * shared_rows + 8 * (rows - 1);
+        for (1..p.rows + 1) |rows| {
+            const at = 2 * p.rows + p.per * (rows - 1);
             const n: u32 = @intCast(rows);
-            w[at..][0..8].* = .{ @intCast(c.experts), 0, n, @intCast(c.experts + 1), shared_rows, n, 2, 2 };
+            // off: main's own words; on: 16-row items past 16 rows (cuda_wide.sharedItems)
+            if (b.wide_plans) w[at..][0..14].* = wide.sharedItems(@intCast(c.experts), @intCast(p.rows), rows) else w[at..][0..8].* = .{ @intCast(c.experts), 0, n, @intCast(c.experts + 1), @intCast(p.rows), n, 2, 2 };
         }
-        try ops.upload(b.shared, std.mem.sliceAsBytes(&w));
-        if (c.latent > 0) {
-            const z: [pass_rows]u32 = @splat(0);
-            try ops.upload(b.sids, std.mem.sliceAsBytes(&z));
-        }
+        try ops.upload(b.shared, std.mem.sliceAsBytes(w));
         try ops.s.synchronize();
     }
 
@@ -469,4 +502,43 @@ test "each row count's latent shared plan holds its pairs and items, apart from 
             try std.testing.expect(if (rows < max_rows) end <= b.latentPlan(c, rows + 1).members else end <= sharedBytes(c));
         }
     }
+}
+
+test "Bolt's shared slot holds a plan for every window row count" {
+    var c: Config = undefined;
+    c.latent = 1024;
+    c.bolt = true;
+    c.shares = 2;
+    c.world = 1;
+    var b: Buffers = undefined;
+    b.shared = 0;
+    b.plan.rank = 0;
+    b.plan.hist = 0;
+    const W = windowRows(c);
+    try std.testing.expect(sharedBytes(c) >= W * Buffers.latentPlanWords(c) * 4); // main sizes Bolt as shared_words
+    for (1..W + 1) |rows| {
+        const p = b.latentPlan(c, rows);
+        try std.testing.expect(p.items - p.members >= rows * 4); // one pair a row
+        try std.testing.expect(p.counts - p.items >= 3 * kern.maxItems(rows, 1, 16) * 4);
+        const end = p.counts + 8;
+        try std.testing.expect(if (rows < W) end <= b.latentPlan(c, rows + 1).members else end <= sharedBytes(c));
+    }
+}
+
+test "wide rounds: with the switch off the shared plans are main's, in bytes and in where each row count's plan sits (REV83 2)" {
+    var c: Config = .{ .hidden = 8, .vocab = 16, .layers = 2, .mamba_heads = 2, .mamba_head_dim = 4, .groups = 1, .state = 4, .conv_kernel = 4, .heads = 2, .kv_heads = 1, .head_dim = 4, .experts = 4, .top_k = 2, .expert_width = 4, .shared_width = 8, .routed_scaling = 1, .eps = 1e-5 };
+    // main: 16 rows of members a half, then 8 words a row count (items at 0, counts at 6)
+    try std.testing.expectEqual(@as(usize, (2 * 16 + 8 * 16) * 4), sharedBytes(c));
+    var b: Buffers = undefined;
+    b.shared = 0x1000;
+    b.wide_plans = false;
+    for (1..17) |rows| {
+        const p = b.sharedPlan(rows);
+        try std.testing.expectEqual(@as(u64, 0x1000 + (2 * 16 + 8 * (rows - 1)) * 4), p.items);
+        try std.testing.expectEqual(p.items + 6 * 4, p.counts);
+    }
+    c.wide_rounds = true;
+    try std.testing.expectEqual(@as(usize, (2 * 32 + 14 * 32) * 4), sharedBytes(c));
+    b.wide_plans = true;
+    try std.testing.expectEqual(@as(u64, 0x1000 + (2 * 32 + 14 * 16) * 4), b.sharedPlan(17).items);
 }

@@ -156,6 +156,25 @@ test "correct CPU kernels pass gates 1-4 and every planted fault goes red at its
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
 
+test "initialization failures are tallied and later kernels and controls still run" {
+    const a = std.testing.allocator;
+    var f = Fake{ .a = a, .op = .sum };
+    defer f.deinit();
+    const missing: g.Kernel = .{ .spec = spec("missing library", .sum), .ctx = undefined, .vt = undefined, .init_error = error.NoFunction };
+    const missed_control: g.Kernel = .{ .spec = spec("missing control library", .sum), .ctx = undefined, .vt = undefined, .control = .shapes, .init_error = error.NoFunction };
+    g.quiet = true;
+    defer g.quiet = false;
+    var t: g.Tally = .{};
+    try g.runAll(a, &.{ missing, missed_control, f.kernel("after missing library", null) }, 0x5eed, &t);
+    try std.testing.expectEqual(@as(usize, 2), t.kernels);
+    try std.testing.expectEqual(@as(usize, 1), t.failed);
+    try std.testing.expectEqual(@as(usize, 1), t.passed);
+    try std.testing.expectEqual(@as(usize, 1), t.controls);
+    try std.testing.expectEqual(@as(usize, 1), t.missed);
+    try std.testing.expectEqual(@as(usize, 2), t.problems());
+    try std.testing.expect(f.runs > 0);
+}
+
 test "a tail fault passes at whole tiles: the edges are what catch it" {
     const a = std.testing.allocator;
     var f = Fake{ .a = a, .op = .sum, .fault = .tail };
@@ -176,4 +195,42 @@ test "a prepare that runs out of memory leaves nothing to free twice" {
     try std.testing.expect(try Fake.prepare(&f, shape, .random, 1));
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, Fake.prepare(&f, shape, .random, 2));
+}
+
+test "completed gate buffers release after success, failure and controls and can be reused" {
+    const Cleanup = struct {
+        var calls: usize = 0;
+        var completed_runs: usize = 0;
+        fn finish(ctx: *anyopaque) void {
+            const f: *Fake = @ptrCast(@alignCast(ctx));
+            calls += 1;
+            completed_runs = f.runs;
+            f.deinit();
+        }
+    };
+    var f = Fake{ .a = std.testing.allocator, .op = .sum };
+    defer f.deinit();
+    var vt = Fake.vt;
+    vt.release = Cleanup.finish;
+    var k = f.kernel("cleanup", null);
+    k.vt = &vt;
+    g.quiet = true;
+    defer g.quiet = false;
+    Cleanup.calls = 0;
+    var t: g.Tally = .{};
+    try g.runAll(f.a, &.{k}, 1, &t);
+    try std.testing.expectEqual(@as(usize, 1), t.passed);
+    try std.testing.expectEqual(@as(usize, 1), Cleanup.calls);
+    try std.testing.expect(Cleanup.completed_runs > 5);
+    try std.testing.expect(f.r == null);
+    f.fault = .tail;
+    try g.runAll(f.a, &.{k}, 1, &t);
+    try std.testing.expectEqual(@as(usize, 1), t.failed);
+    try std.testing.expectEqual(@as(usize, 2), Cleanup.calls);
+    try std.testing.expect(f.r == null);
+    k.control = .shapes;
+    try g.runAll(f.a, &.{k}, 1, &t);
+    try std.testing.expectEqual(@as(usize, 1), t.caught);
+    try std.testing.expectEqual(@as(usize, 3), Cleanup.calls);
+    try std.testing.expect(f.r == null);
 }

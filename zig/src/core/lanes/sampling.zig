@@ -17,6 +17,11 @@ pub const Sampling = struct {
     pub fn minLog(s: Sampling) f64 {
         return if (s.min_p > 0.0) log(s.min_p) else -std.math.inf(f64);
     }
+
+    /// The rule every GPU sampler reads (gpu_rule.rule); backends that cannot import lanes reach it through here.
+    pub fn gpuRule(s: Sampling) @import("gpu_rule.zig").Rule {
+        return @import("gpu_rule.zig").rule(s);
+    }
 };
 
 /// OpenAI's presence and frequency penalties: a reply's token loses presence + frequency * its count, greedy too.
@@ -70,7 +75,7 @@ pub fn keyBits(seed: u64, position: u64, id: u64) u64 {
 }
 
 /// keyBits before the id, shared by every candidate of one draw.
-fn keyBase(seed: u64, position: u64) u64 {
+pub fn keyBase(seed: u64, position: u64) u64 {
     return mix(mix(seed +% 0x9E3779B97F4A7C15) ^ (position *% 0xD1B54A32D192ED03));
 }
 

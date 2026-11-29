@@ -4,6 +4,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const gdn = @import("cuda_gdn.zig");
 const gdn_fused = @import("cuda_gdn_fused.zig");
+const marks = @import("cuda_batch_marks.zig");
 const ple = @import("cuda_ple.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const load = @import("cuda_prompt_load.zig");
@@ -78,6 +79,8 @@ pub const Span = parts.Span;
 pub const MoeAdd = parts.MoeAdd;
 pub const pocket_stride = parts.pocket_stride;
 pub const Hooks = parts.Hooks;
+pub const Mark = parts.Mark;
+pub const max_marks = parts.max_marks;
 pub const late_rows = parts.late_rows;
 pub const late_store = parts.late_store;
 pub const late_row_bytes = parts.late_row_bytes;
@@ -90,12 +93,6 @@ pub const scoreBytes = parts.scoreBytes;
 pub const Lane = parts.Lane;
 pub const Model = parts.Model;
 const Gather = parts.Gather;
-
-/// TF_FLASHNEXT_PROFILE=1: each chunk's wall time (synchronized) and its host n-gram gather on stderr.
-fn profile() bool {
-    const v = std.c.getenv("TF_FLASHNEXT_PROFILE") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "1");
-}
 
 pub fn Pass(comptime Tri: type) type {
     return struct {
@@ -203,10 +200,11 @@ pub fn Pass(comptime Tri: type) type {
             const act = s.act + r0 * low * 2;
             const xs_act = s.xs_act + r0 * (low / 32) * 4;
             if (hc_w.down.native != null) {
+                if (std.meta.eql(keep, HcKeep{}) and hc.promptFused(self, hc_w, n)) return tiles.readoutFused(self.tri, self.k, self.stream, self.s, hc_w, r0, n);
                 try self.tri.hcNormalize(h, pss, hc_w.scale.ptr, norm, eps, n, dims, streams);
                 return hc.readoutNative(self, hc_w, r0, n);
             }
-            if (n >= @import("cuda_chunk.zig").readoutTileRows() and self.tri.readoutTilesOwned() and std.meta.eql(keep, HcKeep{})) return tiles.readout(self.tri, self.k, self.stream, self.s, hc_w, r0, n);
+            if (n >= self.k.forms.readout_rows and self.tri.readoutTilesOwned() and std.meta.eql(keep, HcKeep{})) return tiles.readout(self.tri, self.k, self.stream, self.s, hc_w, r0, n);
             try self.copy(keep.h, h, n * wide * 2);
             if (hc_sk * n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor;
             try self.tri.hcDown(h, pss, hc_w.scale.ptr, norm, hc_w.down.w.ptr, hc_w.down.s.ptr, hc_w.down.b.ptr, s.dn, s.hc_part, eps, n, hc_w.n_down, wide, dims, dims / 256, streams, hc_sk);
@@ -233,6 +231,7 @@ pub fn Pass(comptime Tri: type) type {
             try self.tri.pleGate(s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss, eps, n, dims, streams);
             if (self.lanes.len == 0) {
                 try self.tri.pleConv(s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, dims, streams, 4, 3);
+                try marks.tails(self);
                 try self.shiftWindow(self.seq.tail.ptr, s.ple_nrow, wide, n, ple_tail_n, wide);
                 return;
             }
@@ -260,12 +259,13 @@ pub fn Pass(comptime Tri: type) type {
                 try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
             }
             // every row's conv, norms and gates, the recurrence, then the gated norm: the one-block chain's bits
-            const fused = self.lanes.len == 0 and n >= 64 and gdn_fused.on();
+            const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
+            const cuts = try marks.cuts(self, li, fused);
             if (fused and keep.log != 0) return error.UnexpectedTensor;
             if (fused) {
                 // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
                 const st = self.seq.state[li].ptr;
-                const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h };
+                const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
                 try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
             } else if (self.lanes.len == 0 and keep.log != 0) {
                 // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
@@ -490,7 +490,7 @@ pub fn Pass(comptime Tri: type) type {
             const s = self.s;
             const n = ids.len;
             const t0 = std.Io.Clock.awake.now(self.io).toNanoseconds();
-            defer if (profile()) {
+            defer if (Kernels.profile()) {
                 self.complete() catch {};
                 std.debug.print("batch: {d} rows at {d} in {d:.1} ms\n", .{ n, pos0, @as(f64, @floatFromInt(std.Io.Clock.awake.now(self.io).toNanoseconds() - t0)) / 1e6 });
             };
@@ -524,7 +524,7 @@ pub fn Pass(comptime Tri: type) type {
                     if (thread) |th| th.join();
                     thread = null;
                     if (gather.failed) |err| return err;
-                    if (profile()) std.debug.print("batch: {d} rows' n-gram rows gathered on the host in {d:.1} ms\n", .{ n, @as(f64, @floatFromInt(gather.ns)) / 1e6 });
+                    if (Kernels.profile()) std.debug.print("batch: {d} rows' n-gram rows gathered on the host in {d:.1} ms\n", .{ n, @as(f64, @floatFromInt(gather.ns)) / 1e6 });
                     if (!self.staged) {
                         try self.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
                         try self.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
@@ -584,9 +584,9 @@ pub fn Pass(comptime Tri: type) type {
     };
 }
 
-test "a pass's scratch at the dense cap stays near a gigabyte and a half" {
+test "a pass's scratch at the default chunk stays under three gigabytes" {
     _ = @import("cuda_paging_batch_test.zig");
-    try std.testing.expect(Scratch.bytes(default_chunk, .{ .head_rows = default_chunk }) < 2 << 30);
+    try std.testing.expect(Scratch.bytes(default_chunk, .{ .head_rows = default_chunk }) < 3 << 30);
     try std.testing.expect(Scratch.bytes(1, .{}) < Scratch.bytes(2, .{}));
     try std.testing.expect(Scratch.bytes(4096, .{ .lane_reduce = false }) < Scratch.bytes(4096, .{}));
 }

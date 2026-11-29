@@ -183,12 +183,16 @@ pub const Runtime = struct {
         return .{ .ctx = c, .list = self.list };
     }
 
-    pub fn alloc(self: *Runtime, bytes: usize) Error!Buffer {
+    pub fn allocAlign(self: *Runtime, bytes: usize, alignment: usize) Error!Buffer {
         var p: ?*anyopaque = null;
-        try self.drv.check(self.drv.api.zeMemAllocDevice(self.ctx, &.{}, bytes, 64, self.device, &p), "zeMemAllocDevice");
+        try self.drv.check(self.drv.api.zeMemAllocDevice(self.ctx, &.{}, bytes, alignment, self.device, &p), "zeMemAllocDevice");
         alloc_now += bytes;
         alloc_peak = @max(alloc_peak, alloc_now);
         return .{ .rt = self, .ptr = p, .len = bytes };
+    }
+
+    pub fn alloc(self: *Runtime, bytes: usize) Error!Buffer {
+        return self.allocAlign(bytes, 64);
     }
 
     /// Pinned host memory the kernels read directly over PCIe; for large tables read a few rows at a time.
@@ -206,6 +210,7 @@ pub const Runtime = struct {
 
     pub fn download(self: *Runtime, dst: []u8, src: Buffer) Error!void {
         if (dst.len > src.len) return error.Invalid;
+        if (@import("profile.zig").tok_live) @import("profile.zig").tokDownload(dst.len);
         try self.drv.check(self.drv.api.zeCommandListAppendMemoryCopy(self.list, dst.ptr, src.ptr, dst.len, null, 0, null), "download");
     }
 
@@ -214,8 +219,34 @@ pub const Runtime = struct {
         try self.drv.check(self.drv.api.zeCommandListAppendMemoryCopy(self.list, dst.ptr, src.ptr, bytes, null, 0, null), "copy");
     }
 
+    pub var sync_calls: u64 = 0;
+    pub var sync_ns: u64 = 0;
+    pub var sync_max_ns: u64 = 0;
+
+    fn noteSync(dt: u64) void {
+        sync_calls += 1;
+        sync_ns += dt;
+        if (dt > sync_max_ns) sync_max_ns = dt;
+    }
+
+    pub fn resetSyncLog() void {
+        sync_calls = 0;
+        sync_ns = 0;
+        sync_max_ns = 0;
+    }
+
+    pub fn logSync(prefix: []const u8) void {
+        if (std.c.getenv("TF_TP_SYNCLOG") == null) return;
+        const n: f64 = @floatFromInt(@max(sync_calls, 1));
+        std.log.info("inkling2: {s} syncs {d} total {d:.2} ms mean {d:.1} us max {d:.1} us", .{ prefix, sync_calls, @as(f64, @floatFromInt(sync_ns)) / 1e6, @as(f64, @floatFromInt(sync_ns)) / 1e3 / n, @as(f64, @floatFromInt(sync_max_ns)) / 1e3 });
+    }
+
     pub fn sync(self: *Runtime) Error!void {
+        if (@import("profile.zig").tok_live) @import("profile.zig").tokSync();
+        const log = std.c.getenv("TF_TP_SYNCLOG") != null;
+        const t0: u64 = if (log) profNow() else 0;
         try self.drv.check(self.drv.api.zeCommandListHostSynchronize(self.list, std.math.maxInt(u64)), "sync");
+        if (log) noteSync(profNow() - t0);
     }
 
     /// Builds a SPIR-V module; a refused build logs the driver text.

@@ -304,11 +304,18 @@ const Printer = struct {
     }
 };
 
-const hip_drafter = "the HIP engine runs no DFlash2 drafter yet";
-/// Why a ROCm run refuses a named ``--drafter`` before it starts.
-pub const rocm_drafter = "--drafter: " ++ hip_drafter ++ ", so a rocm run takes none; --drafter none runs without it";
+/// The family the HIP engine runs a DFlash2 drafter over: the dense Qwen3.5 checkpoints (Qwen3.8-27B's).
+const hip_drafted = "qwen3_5";
+/// Why a ROCm run refuses a named ``--drafter`` on another family before it starts.
+pub const rocm_drafter = "--drafter: the HIP engine runs a DFlash2 drafter over dense " ++ hip_drafted ++
+    " checkpoints only, so a rocm run of this model takes none; --drafter none runs without it";
 
-/// The drafter ``--drafter auto`` names: the family's own; none under --serial or on rocm (HIP runs no DFlash2 yet).
+/// Whether a ROCm run passes a named drafter to this checkpoint's family.
+fn rocmDrafts(config: json.Value) bool {
+    return std.mem.eql(u8, model.modelType(config) orelse "", hip_drafted);
+}
+
+/// The drafter ``--drafter auto`` names: the family's own; none under --serial or on rocm (a named one only there).
 pub fn autoDrafter(config: json.Value, backend: []const u8, serial: bool) ?[]const u8 {
     if (serial or std.mem.eql(u8, backend, "rocm")) return null;
     return model.knownDrafter(config);
@@ -366,7 +373,7 @@ fn run(ctx: *const Context, args: Args) !u8 {
         } else return fail(ctx, try std.fmt.allocPrint(a, "This build does not serve model_type {s}; tensorfold-native capabilities --json lists what it serves", .{kind}));
         const auto = std.mem.eql(u8, args.drafter, "auto");
         const given = !auto and !std.mem.eql(u8, args.drafter, "none") and args.drafter.len > 0;
-        if (rocm and given) return fail(ctx, rocm_drafter);
+        if (rocm and given and !rocmDrafts(config.value)) return fail(ctx, rocm_drafter);
         // auto passes the family's own drafter only when serve's cache lookup finds it; nothing is downloaded.
         const known = if (auto) autoDrafter(config.value, backend, args.serial) else null;
         const drafter = if (args.serial) null else if (given) args.drafter else known;
@@ -399,7 +406,7 @@ fn run(ctx: *const Context, args: Args) !u8 {
             else => |x| return x,
         };
         if (args.serial and given) note = try std.fmt.allocPrint(a, "--serial passes no drafter, so --drafter {s} is not used.", .{args.drafter});
-        if (rocm and auto and !args.serial and model.knownDrafter(config.value) != null) note = "This run passes no drafter: " ++ hip_drafter ++ ".";
+        if (rocm and auto and !args.serial and model.knownDrafter(config.value) != null) note = "This run passes no drafter: on rocm only a named --drafter passes one.";
         if (known) |k| note = if (drafter_dir != null)
             try std.fmt.allocPrint(a, "This run passes the cached drafter {s}; --drafter none runs without it.", .{k})
         else
@@ -442,6 +449,10 @@ fn run(ctx: *const Context, args: Args) !u8 {
         rank_count = got.rank_count;
         group = got.group;
     }
+    const thinking = try stream.discoverThinking(a, ctx.io, target);
+    target.thinking_switch = thinking.switchable;
+    target.thinking_applicable = thinking.applicable;
+    try say(ctx, "Chat thinking: {s}", .{if (target.thinking_applicable == false) "not applicable" else if (target.thinking_switch == false) "server default (off unsupported; local only)" else if (target.thinking_switch == true) "off" else "off requested (unverified)"});
     var printer: Printer = .{ .ctx = ctx, .reps = args.reps };
     const samples = stream.run(a, ctx.io, target, .{ .tokens = @intCast(args.tokens), .reps = @intCast(args.reps), .temperatures = args.temperatures, .serial = args.serial, .timeout_s = args.timeout, .chat_only = chat_only }, .{ .ctx = &printer, .call = Printer.call, .said = Printer.said }) catch |e| {
         if (managed) |*m| _ = m.stop();
@@ -453,6 +464,7 @@ fn run(ctx: *const Context, args: Args) !u8 {
     const created = receipt.createdAt(std.Io.Clock.real.now(ctx.io).toNanoseconds(), &stamp);
     var recorded = settings;
     recorded.rank_count = rank_count;
+    if (target.thinking_switch == false and target.thinking_applicable != false) recorded.thinking_mode = "server_default";
     recorded.group = group;
     const v = try receipt.value(a, &run_id, created, facts.model, facts.runtime, facts.hardware, recorded, samples);
     try show(ctx, v);

@@ -1,4 +1,4 @@
-//! TensorFold's tokenizer for Hugging Face tokenizer.json files: encode equals tokenizers' encode(text, add_special_tokens=False).
+//! TensorFold tokenizer for HF tokenizer.json files: encode equals tokenizers' encode(text, add_special_tokens=False).
 const std = @import("std");
 pub const kimi_tiktoken = @import("tiktoken.zig");
 pub const unicode = @import("unicode.zig");
@@ -8,16 +8,15 @@ const models = @import("model.zig");
 const qwen2_slow = @import("qwen2_slow.zig");
 const Allocator = std.mem.Allocator;
 pub const Memo = @import("memo.zig").Memo;
-pub const eos = @import("eos.zig");
-/// A digest of what ids mean as loaded (identity.zig): what Recall keys its record by.
-pub const identity = @import("identity.zig").identity;
+pub const eos = @import("checkpoint_eos"); // a shared module: std-only families read it too
+pub const identity = @import("identity.zig").identity; // what ids mean as loaded: what Recall keys its record by
 
 pub const Kind = models.Kind;
 pub const Error = models.Error || std.json.ParseError(std.json.Scanner) || error{ UnsupportedAddedToken, BadRequestSpans, UnsafeNormalizedAddedTokenMask, UnsafeAddedTokenMask };
 pub const Span = [2]usize;
-pub const MaskWork = struct { spans: usize = 0, matcher: usize = 0 };
-// Small calls keep their scratch on the stack before spilling to the tokenizer allocator.
-const scratch_stack_bytes = 4096;
+pub const MaskWork = struct { spans: usize = 0, matcher: usize = 0, masked: usize = 0 };
+const Pre = struct { text: []const u8, zero: usize }; // a gap already normalized, and its first-piece offset
+const scratch_stack_bytes = 4096; // small calls keep their scratch on the stack before spilling to the allocator
 
 pub const AddedToken = struct {
     id: u32,
@@ -34,6 +33,7 @@ pub const IdTable = struct {
     tokens: std.ArrayList(?[]const u8) = .empty,
 
     pub fn put(t: *IdTable, id: u32, token: []const u8) Allocator.Error!void {
+        if (id > models.max_id) return error.OutOfMemory; // loaders refuse such a file first; `id + 1` must never wrap
         if (id >= t.tokens.items.len) try t.tokens.appendNTimes(t.allocator, null, id + 1 - t.tokens.items.len);
         t.tokens.items[id] = token;
     }
@@ -193,7 +193,7 @@ pub const Tokenizer = struct {
         }
         var ids: std.ArrayList(u32) = .empty;
         for (try t.splitAdded(&ctx, &t.raw, valid)) |seg| {
-            if (seg.id) |id| try ids.append(ctx.a, id) else if (seg.end > seg.start) try t.encodeSegment(&ctx, valid[seg.start..seg.end], seg.start == 0, &ids);
+            if (seg.id) |id| try ids.append(ctx.a, id) else if (seg.end > seg.start) try t.encodeSegment(&ctx, valid[seg.start..seg.end], seg.start == 0, &ids, null);
         }
         return a.dupe(u32, ids.items);
     }
@@ -203,7 +203,7 @@ pub const Tokenizer = struct {
         return t.encodeMaskedCounted(a, text, spans, null);
     }
 
-    /// The optional work receipt counts span visits and trie transitions, independent of timing.
+    /// The optional work receipt counts span visits, trie transitions and masked gaps, independent of timing.
     pub fn encodeMaskedCounted(t: *const Tokenizer, a: Allocator, text: []const u8, spans: []const Span, work: ?*MaskWork) Error![]u32 {
         if (spans.len == 0) return t.encode(a, text);
         var previous: usize = 0;
@@ -232,11 +232,15 @@ pub const Tokenizer = struct {
             }
             const request = cursor < valid.spans.len and valid.spans[cursor][0] < seg.end;
             const gap = valid.text[seg.start..seg.end];
-            if (!request or t.normalized.ends.items.len == 0) {
+            var pre: Pre = .{ .text = gap, .zero = if (seg.start == 0) unicode.decodeAt(gap, 0).len else 0 };
+            const check = request and t.normalized.ends.items.len > 0;
+            if (check and t.normalizer != null) pre.text = try t.normalizer.?.apply(&ctx, gap, &pre.zero);
+            if (!check or t.normalized.next(pre.text, 0) == null) {
                 const from = ids.items.len;
-                try t.encodeSegment(&ctx, gap, seg.start == 0, &ids);
+                try t.encodeSegment(&ctx, gap, seg.start == 0, &ids, if (check) pre else null);
                 if (request) try t.refuseAdded(ids.items[from..]);
             } else {
+                if (work) |w| w.masked += 1;
                 // A cached gap with this text may have been encoded using a different mask.
                 var clipped: std.ArrayList(Span) = .empty;
                 var j = cursor;
@@ -245,7 +249,7 @@ pub const Tokenizer = struct {
                     try clipped.append(ctx.a, .{ @max(seg.start, p[0]) - seg.start, @min(seg.end, p[1]) - seg.start });
                     if (work) |w| w.spans += 1;
                 }
-                try t.encodeTextMasked(&ctx, gap, seg.start == 0, &ids, true, clipped.items);
+                try t.encodeTextMasked(&ctx, gap, seg.start == 0, &ids, true, clipped.items, pre);
             }
         }
         return a.dupe(u32, ids.items);
@@ -259,13 +263,13 @@ pub const Tokenizer = struct {
         }
     }
 
-    /// encodeText through the memo for a long segment: its kept ids, else encoded and kept.
-    fn encodeSegment(t: *const Tokenizer, ctx: *steps.Context, text: []const u8, first: bool, ids: *std.ArrayList(u32)) Error!void {
-        const m = t.memo orelse return t.encodeText(ctx, text, first, ids);
-        if (text.len < @import("memo.zig").min_bytes) return t.encodeText(ctx, text, first, ids);
+    /// Encode through the memo for a segment of `min_bytes` or more: its kept ids, else encoded and kept.
+    fn encodeSegment(t: *const Tokenizer, ctx: *steps.Context, text: []const u8, first: bool, ids: *std.ArrayList(u32), pre: ?Pre) Error!void {
+        const m = t.memo orelse return t.encodeTextMasked(ctx, text, first, ids, true, &.{}, pre);
+        if (text.len < @import("memo.zig").min_bytes) return t.encodeTextMasked(ctx, text, first, ids, true, &.{}, pre);
         if (try m.append(text, first, ctx.a, ids)) return;
         const from = ids.items.len;
-        try t.encodeText(ctx, text, first, ids);
+        try t.encodeTextMasked(ctx, text, first, ids, true, &.{}, pre);
         m.put(text, first, ids.items[from..]);
     }
 
@@ -287,17 +291,13 @@ pub const Tokenizer = struct {
         return a.dupe(u32, ids.items);
     }
 
-    fn encodeText(t: *const Tokenizer, ctx: *steps.Context, text: []const u8, first: bool, ids: *std.ArrayList(u32)) Error!void {
-        return t.encodeTextWith(ctx, text, first, ids, true);
-    }
-
     fn encodeTextWith(t: *const Tokenizer, ctx: *steps.Context, text: []const u8, first: bool, ids: *std.ArrayList(u32), added: bool) Error!void {
-        return t.encodeTextMasked(ctx, text, first, ids, added, &.{});
+        return t.encodeTextMasked(ctx, text, first, ids, added, &.{}, null);
     }
 
-    fn encodeTextMasked(t: *const Tokenizer, ctx: *steps.Context, text: []const u8, first: bool, ids: *std.ArrayList(u32), added: bool, spans: []const Span) Error!void {
-        var zero: usize = if (first) unicode.decodeAt(text, 0).len else 0;
-        const normalized = if (t.normalizer) |*n| try n.apply(ctx, text, &zero) else text;
+    fn encodeTextMasked(t: *const Tokenizer, ctx: *steps.Context, text: []const u8, first: bool, ids: *std.ArrayList(u32), added: bool, spans: []const Span, pre: ?Pre) Error!void {
+        var zero: usize = if (pre) |p| p.zero else if (first) unicode.decodeAt(text, 0).len else 0;
+        const normalized = if (pre) |p| p.text else if (t.normalizer) |*n| try n.apply(ctx, text, &zero) else text;
         const whole = [_]Segment{.{ .start = 0, .end = normalized.len, .id = null }};
         // A normalized match in a mixed gap requires exact byte offsets; otherwise refuse it.
         const exact_offsets = if (t.normalizer) |*n| n.preservesBytes() else true;
@@ -509,7 +509,8 @@ fn addTokens(t: *Tokenizer, keep: Allocator, scratch: Allocator, list: std.json.
         if (content.len == 0) continue;
         if (steps.flag(item, "special", false)) try t.specials.put(keep, try keep.dupe(u8, content), {});
         if (ids.contains(content)) continue;
-        const id = t.model.id(&t.vocab, content) orelse if (max) |m| (if (m >= t.model.size or t.model.size == 0) m + 1 else t.model.size) else t.model.size;
+        const id = t.model.id(&t.vocab, content) orelse if (max) |m| (if (m >= t.model.size or t.model.size == 0) (if (m < std.math.maxInt(u32) - 1) m + 1 else return error.InvalidTokenizer) else t.model.size) else t.model.size;
+        if (id > models.max_id) return error.InvalidTokenizer;
         max = @max(max orelse id, id);
         try ids.put(content, id);
     }
@@ -556,6 +557,26 @@ fn addTokens(t: *Tokenizer, keep: Allocator, scratch: Allocator, list: std.json.
         for (tokens.items) |token| bits[token.id / 64] |= @as(u64, 1) << @as(u6, @intCast(token.id % 64));
         t.added_ids = bits;
     }
+}
+
+/// A vocabulary id of 2^32 - 2, set without its 64 GiB dense entry, then added tokens: new ids 2^32 - 1, then 2^32.
+fn addPastLastId(added: []const u8) !void {
+    var t = try parse(std.testing.allocator, "{\"model\":{\"type\":\"WordLevel\",\"unk_token\":\"a\",\"vocab\":{\"a\":0}}}");
+    defer t.deinit();
+    t.vocab.getPtr("a").?.* = std.math.maxInt(u32) - 1;
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const list = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), added, .{});
+    try std.testing.expectError(error.InvalidTokenizer, addTokens(&t, t.arena.?.allocator(), scratch.allocator(), list));
+}
+
+// In a child: if addTokens' u32 `m + 1` is unchecked, a safe build panics and only this test fails
+test "an added token whose new id would be 2^32 - 1 or more is refused, not wrapped" {
+    const isolate = @import("sys").isolate;
+    const lists = [_][]const u8{ "[{\"content\":\"a\"},{\"content\":\"b\"},{\"content\":\"c\"}]", "[{\"content\":\"a\"},{\"content\":\"b\",\"special\":true}]" };
+    var outcomes: [lists.len]isolate.Outcome = undefined;
+    for (lists, &outcomes) |added, *outcome| outcome.* = try isolate.run(addPastLastId, .{added});
+    try std.testing.expectEqualSlices(isolate.Outcome, &.{ .passed, .passed }, &outcomes);
 }
 
 test {

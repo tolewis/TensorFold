@@ -8,6 +8,39 @@ It is not a prompt cache, a retrieval index or an adapter: each fact it keeps be
 model, written into the checkpoint's own safetensors files. Nothing the model already had is changed. It shipped in 1.0.3
 as Sliding Weights (experimental), and its flag and API use the name `slide`.
 
+## At a glance
+
+Start a Nemotron 3.5 Lightning server with `--slide` and tell it something: each fact that passes the lesson's checks
+is written into the checkpoint folder's files. It is experimental: related facts can disturb each other, recall drops
+past a few dozen facts and with thinking on, and learned facts cost some decode speed on a Mac.
+[Known issues](known-issues.md#living-weights---slide) has the details.
+
+```sh
+tensorfold pull TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit
+hub="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--TensorFold--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit"
+src="$hub/snapshots/$(cat "$hub/refs/main")"
+mkdir -p ~/models && cp -RL "$src" ~/models/nemotron-living   # always teach a copy
+(umask 077; openssl rand -hex 24 > ~/models/slide-key)        # --slide starts only with a key
+tensorfold serve ~/models/nemotron-living --slide --api-key-file ~/models/slide-key
+```
+
+Leave that server running and send a lesson from another terminal:
+
+```sh
+curl -N http://127.0.0.1:8080/v1/slide/learn -H "Authorization: Bearer $(cat ~/models/slide-key)" \
+  -H 'Content-Type: application/json' -d '{"text": "I like blue."}'
+```
+
+Send it a document instead and it finds the facts in it and learns them one by one. Open
+`http://127.0.0.1:8080/slide` to watch in 3D: the facts, the neurons each one took in the model's layers, the shard
+files that hold them, and the lesson running now.
+
+Learning runs on Apple-silicon Macs and on an NVIDIA GB10 (DGX Spark), and a folder that learned on one serves on the
+other. On an APFS volume, `cp -cRL` makes a clone that shares the original's data until lessons change it. It rewrites
+the folder's files: before the first lesson the server keeps the originals in a hidden snapshot, and
+`tensorfold slide rollback ~/models/nemotron-living` puts them back, undoing every lesson. The rest of this guide covers
+the key, teaching files and web pages, omp's `/learn` command, the 3D view, undoing lessons, and what to expect.
+
 ## Repeating a lesson
 
 The same text and supplied questions can take different steps and choose different neurons on separate runs.
@@ -204,8 +237,8 @@ data. The page asks for the server's key once and keeps it for that browser tab.
 ## Audit a pocket
 
 `tensorfold slide audit --server http://127.0.0.1:8080 --key-stdin < ~/models/slide-key` explicitly measures what each
-learned fact's neurons fire on. Add `--json` for the complete machine-readable audit, or `--threshold 0.02` to flag
-an off-subject firing rate above 2% instead of the default 1%. The same request is
+learned fact's neurons fire on. Add `--json` for the complete machine-readable audit, or `--threshold 0.02` (a rate
+from 0 through 1) to flag an off-subject firing rate above 2% instead of the default 1%. The same request is
 `GET /v1/slide/graph?audit=1&threshold=0.02`; its response adds `audit` and keeps the existing graph fields.
 Ordinary graph requests do not run an audit, and audits require a pocket learner served with `--slide`.
 
@@ -378,7 +411,12 @@ The rollback:
 - only then removes what the lessons added: lesson files (`living-weights-00001.safetensors` and on, or an older
   `living-weights.safetensors`), writes a lesson left cut short (`NAME.tmp` beside a kept or lesson file), and the
   fact graph files that `--slide-graph` named while the folder learned. A fact graph can live outside the folder; the
-  rollback removes it all the same, since it describes weights that are gone, and prints every path it removes.
+  rollback removes it all the same, since it describes weights that are gone, and prints every path it removes. It
+  removes one only when the `GRAPH.folders` file a `--slide` server writes beside the graph lists this folder, because
+  the snapshot's own list sits inside the model folder, where a downloaded repository could plant one, and removes
+  that file with the graph. A graph it leaves for that reason, or because its `GRAPH.folders` file cannot be read, is
+  printed too: one taught by an earlier version has no such file until a `--slide` server next teaches the folder, so
+  delete it by hand if you roll back first.
 - leaves everything else: files you added after the snapshot, files a lesson never writes (the tokenizer, templates,
   a download's `.cache`), and the snapshot itself, so you can teach the folder again and roll back again.
 
@@ -468,3 +506,41 @@ If the fact does not come back, or another answer changes, the whole lesson is t
 It also asks a few questions about the user that nothing told it, such as a cat's name or the user's own name; a lesson
 that makes it answer one with something made up ("Your cat's name is Whiskers.") is taken out too. Keep the original
 model for anything that matters.
+
+
+### Fixed drift and supplied recall
+
+With `--slide --slide-drift-gate`, each candidate that reaches the commit checks is measured against `server/slide_panel.zig`:
+115 original unrelated prompts, 15 untold personal controls and 20 fictional neighbour questions.
+This is a new fixed panel, not the reporter's unavailable 155-question panel.
+The graph records the untaught replies and token SHA-256 hashes once. Every later candidate checks
+that the untaught replies still match that baseline. It never substitutes the previous taught reply.
+Greedy replies use 64 tokens with thinking off; where supported, a separate bounded thinking pass is recorded.
+Changed unrelated replies are classified as byte-equal, alike, judged the same, or changed in meaning.
+
+Supply fixed external recall wordings separately from the writer's `questions`:
+
+```json
+{"text":"I like blue.","recall":[{"fact":"I like blue.","question":"Which shade do I favour?","answer":"blue"}]}
+```
+
+`fact` must match an extracted fact exactly and `answer` must occur in it. These wordings never go to
+the writer. A wording that the generated training plan also reads makes the measurement incomplete.
+The graph's `facts[].recall` and `facts[].evaluation` retain the external set and per-lesson receipt;
+`drift_baseline` retains the original replies. Early refusals are explicitly `not_measured`.
+Measured refusals keep their candidate receipt even after the fitted lesson is taken out.
+
+`--slide --slide-drift-gate` adds an opt-in commit gate, after every existing acceptance check.
+Missing external recall, a changed baseline/profile, an incomplete panel or a failed receipt write refuses.
+The hard limits are zero invented personal answers, zero leaks, at most two meaning changes before ten
+kept facts and at most five from ten onward, plus 90% supplied recall and, from ten facts, 90% earlier-fact retention.
+Drift uses the worst of three greedy passes and recall the median. Thinking recall is reported separately.
+Byte-equality targets (103/115 after three facts, 92/115 after ten) remain report-only.
+Without the flag, `recall` is ignored and no fixed-panel requests, receipt writes or new graph fields are added.
+An earlier fact without supplied recall and a complete receipt makes the next measurement incomplete.
+To enable the gate over an existing graph, delete facts missing those records, then re-teach them with the gate
+and external wordings enabled.
+
+These three passes observe one fitted candidate. They do not replace the release experiment's three
+fresh-checkpoint lesson sequences. Full-model results, keep rates and measurement cost on every backend
+remain unchecked; no family is qualified by the host fixtures.

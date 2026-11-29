@@ -11,6 +11,12 @@ pub const dense = @import("contract/dense.zig");
 pub const bf16_round = @import("bf16_round");
 pub const attention_range = @import("attention_range.zig");
 pub const limits = @import("contract/limits.zig");
+pub const inkling2_glue_metal_records = @import("contract/inkling2_glue_metal_records.zig");
+pub const inkling2_dspark_metal_records = @import("contract/inkling2_dspark_metal_records.zig");
+pub const inkling2_loop_metal_records = @import("contract/inkling2_loop_metal_records.zig");
+pub const inkling2_runtime_metal_records = @import("contract/inkling2_runtime_metal_records.zig");
+pub const lane_q8 = @import("contract/lane_q8_records.zig");
+pub const q27_prompt = @import("contract/qwen27_prompt_records.zig");
 pub const registry = @import("contract/registry.zig");
 pub const cubin = @import("contract/cubin.zig");
 pub const hsaco = @import("contract/hsaco.zig");
@@ -18,6 +24,7 @@ pub const hip_records = @import("contract/hip_records.zig");
 pub const vulkan_records = @import("contract/vulkan_records.zig");
 pub const xpu_limits = @import("contract/xpu_limits.zig");
 pub const xpu_records = @import("contract/xpu_records.zig");
+pub const xpu_ref = @import("contract/xpu_ref.zig");
 pub const zebin = @import("contract/zebin.zig");
 pub const zeinfo = @import("contract/zeinfo.zig");
 test {
@@ -25,6 +32,9 @@ test {
 }
 test {
     _ = xpu_records;
+}
+test {
+    _ = xpu_ref;
 }
 test {
     _ = zebin;
@@ -35,11 +45,19 @@ test {
     _ = @import("contract/delta_slots_records.zig");
     _ = @import("contract/vit_records.zig");
     _ = @import("contract/simd_pairs_records.zig");
+    _ = @import("contract/simd_half_records.zig");
     _ = @import("contract/glm_rows_records.zig");
+    _ = @import("contract/glm_tap_records.zig");
+    _ = @import("contract/glm_dflash_records.zig");
+    _ = @import("contract/row_wide_records.zig");
     _ = @import("contract/nemotron_experts_records.zig");
     _ = @import("contract/moss_image_records.zig");
+    _ = @import("contract/idol_records.zig");
+    _ = @import("contract/idol_dino_records.zig");
     _ = @import("contract/metal_pair_records.zig");
     _ = @import("contract/affine_gather_records.zig");
+    _ = @import("contract/flint_records.zig");
+    _ = @import("contract/ling_mla_records.zig");
     _ = spec;
     _ = gates;
     _ = rows;
