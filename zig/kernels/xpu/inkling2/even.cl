@@ -10,10 +10,10 @@
 // Grid (rows). tf_ink2_router_pick_keep (fuse.cl) with the even keep in place of the half keep. The pick (keys, rank,
 // masks, den) is that kernel's code, byte for byte, so the picks and the weights are its bits. The eight slots are in
 // expert order: slot `at` of a pick is its place in ascending id order, so the 4 lowest are slots 0 to 3. A pick with
-// at / 4 == half stores its global id and weight at slot at - 4 half.
+// at / 4 == keep_half stores its global id and weight at slot at - 4 keep_half.
 __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1))) kernel void tf_ink2_router_pick_even(
     global const float *scores_in, global const float *bias, global uint *ids, global float *weights, uint rows,
-    global int *counts, uint half, uint nlocal) {
+    global int *counts, uint keep_half, uint nlocal) {
   const uint row = get_group_id(0), t = get_local_id(0), lane = get_sub_group_local_id(), sg = get_sub_group_id();
   if (row >= rows) return;
   local float4 keys4[32];
@@ -55,16 +55,16 @@ __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_si
       m &= m - 1u;
     }
   }
-  if (at < 8 && at / 4u == half) {
-    ids[(size_t)row * 8 + (at - 4u * half)] = t;
-    weights[(size_t)row * 8 + (at - 4u * half)] = sc / den * 8.0f;
+  if (at < 8 && at / 4u == keep_half) {
+    ids[(size_t)row * 8 + (at - 4u * keep_half)] = t;
+    weights[(size_t)row * 8 + (at - 4u * keep_half)] = sc / den * 8.0f;
   }
 }
 
 // One work-item a row (as tp_keep_local, tp.cl). The even keep on the ids and weights of a pick with no keep: the rank of
 // each slot's id among the row's 8 (ties by slot, as evenKeep) selects it, in slot order, packed at the front. The ids may
 // come in any slot order. Weight bits are copied.
-__kernel void tp_keep_even(__global int *ids, __global float *weights, __global int *counts, int rows, int half, int nlocal) {
+__kernel void tp_keep_even(__global int *ids, __global float *weights, __global int *counts, int rows, int keep_half, int nlocal) {
   const int row = get_global_id(0);
   if (row >= rows) return;
   int in[8];
@@ -79,7 +79,7 @@ __kernel void tp_keep_even(__global int *ids, __global float *weights, __global 
   for (int j = 0; j < 8; ++j) {
     int below = 0;
     for (int i = 0; i < 8; ++i) below += (in[i] < in[j] || (in[i] == in[j] && i < j)) ? 1 : 0;
-    if (below / 4 == half && kept < 4) {
+    if (below / 4 == keep_half && kept < 4) {
       loc[kept] = in[j];
       kw[kept] = w[j];
       kept++;
