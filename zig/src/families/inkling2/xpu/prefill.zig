@@ -624,6 +624,8 @@ fn head(m: *const Model, p: *const model_file.Pipelines, stream: xpu.Stream, inp
                     try m.r.copy(.{ .rt = m.r, .ptr = plus(logits, (r * full + other) * 4), .len = vocab_n * 4 }, .{ .rt = m.r, .ptr = plus(peer.ptr, off), .len = vocab_n * 4 }, vocab_n * 4);
                 }
             }
+            // the copies read tight and peer: wait for them before the defers free both
+            try stream.synchronize();
             return;
         }
     }
