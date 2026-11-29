@@ -15,15 +15,9 @@ pub const DeviceBuffer = struct {
     pub fn alloc(ctx: *const Context, len: usize) Error!DeviceBuffer {
         var p: ?*anyopaque = null;
         if (len > 0) try ctx.d.check(ctx.d.api.zeMemAllocDevice(ctx.gpu.context, &.{}, len, 64, ctx.gpu.device, &p), "zeMemAllocDevice");
-        if (ze.fill.byte()) |v| if (len > 0) {
-            // TF_DEV_FILL (ze.zig): on a list of its own, waited for, so the fill is complete before the return
-            errdefer _ = ctx.d.api.zeMemFree(ctx.gpu.context, p);
-            var l: ze.H = null;
-            try ctx.d.check(ctx.d.api.zeCommandListCreateImmediate(ctx.gpu.context, ctx.gpu.device, &.{ .ordinal = 0, .flags = ze.queue_in_order, .mode = 2, .priority = 0 }, &l), "TF_DEV_FILL zeCommandListCreateImmediate");
-            defer _ = ctx.d.x.zeCommandListDestroy(l);
-            try ctx.d.check(ctx.d.x.zeCommandListAppendMemoryFill(l, p, &v, 1, len, null, 0, null), "TF_DEV_FILL zeCommandListAppendMemoryFill");
-            try ctx.d.check(ctx.d.api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)), "TF_DEV_FILL zeCommandListHostSynchronize");
-            ze.fill.noteDevice(len);
+        ze.fill.device(@constCast(&ctx.d.lib), ctx.gpu.context, ctx.gpu.device, p, len, 1) catch |e| {
+            _ = ctx.d.api.zeMemFree(ctx.gpu.context, p);
+            return e;
         };
         return .{ .ctx = ctx, .ptr = p, .len = len };
     }
@@ -86,7 +80,10 @@ pub const HostBuffer = struct {
         if (len == 0) return error.Invalid;
         var p: ?*anyopaque = null;
         try ctx.d.check(ctx.d.api.zeMemAllocHost(ctx.gpu.context, &.{}, len, 64, &p), "zeMemAllocHost");
-        ze.fill.host(p, len);
+        ze.fill.host(@constCast(&ctx.d.lib), ctx.gpu.context, p, len, 1) catch |e| {
+            _ = ctx.d.api.zeMemFree(ctx.gpu.context, p);
+            return e;
+        };
         const base: [*]align(16) u8 = @ptrCast(@alignCast(p.?));
         return .{ .ctx = ctx, .bytes = base[0..len] };
     }
