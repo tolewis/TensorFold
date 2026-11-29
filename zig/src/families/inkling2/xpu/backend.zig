@@ -23,6 +23,19 @@ fn verifyNow() u64 {
 pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64 };
 const ring = 4096;
 const kv_switch = @import("kv_switch.zig");
+const place = @import("place.zig");
+
+/// P3 (p3-read-fix): the rank whose device holds the full logits row after a forward. One card holds it, and on a split
+/// placement rank 0 holds it (the head places both slices in its row). Rank 1 holds only its own slice.
+fn fullRow(p: place.Place) bool {
+    return !p.split() or p.rank == 0;
+}
+
+test "the full logits row is on one card and on rank 0 of a split, not on rank 1" {
+    try std.testing.expect(fullRow(try place.Place.parse(1, 0)));
+    try std.testing.expect(fullRow(try place.Place.parse(2, 0)));
+    try std.testing.expect(!fullRow(try place.Place.parse(2, 1)));
+}
 
 /// The prompt cache gets the bytes left by live streams and never evicts the state being restored.
 pub const Room = struct { ctx: *anyopaque, fit: *const fn (ctx: *anyopaque, bytes: u64, restoring: ?*anyopaque, prompt: []const u32) void };
@@ -545,7 +558,8 @@ pub const Xpu = struct {
                 // R3 (XPU_RACE_SPLIT=1, off by default, p3-small-fix section 13): the same race over the 108 groups of
                 // argmax_part, for one row only. The gate above (top-k 0, top-p 1, min-p 0, one seed and temperature)
                 // is the base race's gate, and R3 takes the same seed, position and inv_t. A window of more than one
-                // row, a split placement or a scratch that does not fit keeps the base race, with one log line.
+                // row, rank 1 of a split placement (no full row; it never draws) or a scratch that does not fit keeps the base
+                // race, with one log line. Rank 0 of a split holds the full row (P3, p3-read-fix).
                 // inv_t is at most 1e6 and never NaN (the clamp above), but it is 0 for a finite temperature above
                 // about 1.4e45 (the f32 cast; the server bounds the temperature only to a finite number,
                 // fields.zig parseNumbers). With inv_t 0 and a +inf logit the base race's fmax drops the NaN of
@@ -553,7 +567,7 @@ pub const Xpu = struct {
                 const split_base = std.mem.alignForward(usize, v * 4, 256);
                 const split_on = self.sampler.race_part != null;
                 const split_fits = split_base + sampler.race_split_bytes <= self.scratch.logits_all.len;
-                if (split_on and npos == 1 and !self.model.options.place.split() and split_fits and inv_t > 0) {
+                if (split_on and npos == 1 and fullRow(self.model.options.place) and split_fits and inv_t > 0) {
                     const scratch: ?*anyopaque = @ptrFromInt(@intFromPtr(self.scratch.logits_all.ptr.?) + split_base);
                     const check = sampler.raceSplitCheck();
                     const got = try self.sampler.raceSplit(&self.model.pipelines.?.fuse, self.scratch.logits_all.ptr, @intCast(v), scratch, pos[0], t0.seed, inv_t, check);
@@ -567,7 +581,7 @@ pub const Xpu = struct {
                     }
                     raced = got[0..1];
                 } else {
-                    if (split_on) raceSplitMissed(if (npos != 1) "more than one row" else if (self.model.options.place.split()) "split placement" else if (!split_fits) "the race scratch does not fit after the row in logits_all" else "inv_t is 0 (temperature above the f32 range of 1 / T)");
+                    if (split_on) raceSplitMissed(if (npos != 1) "more than one row" else if (!fullRow(self.model.options.place)) "split placement on a rank without the full row" else if (!split_fits) "the race scratch does not fit after the row in logits_all" else "inv_t is 0 (temperature above the f32 range of 1 / T)");
                     raced = try self.sampler.raceRows(self.scratch.logits_all.ptr, @intCast(v), pos[0..npos], t0.seed, inv_t);
                 }
             }

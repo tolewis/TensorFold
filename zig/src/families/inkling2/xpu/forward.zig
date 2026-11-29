@@ -1205,9 +1205,23 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
                 try copyF32(m.r, plus(logits, (r * full + other) * 4), plus(peer.ptr, off), vocab_n);
             }
         }
+        // P3 (p3-read-fix): rank 0 now holds the full row in `logits`, queued in order on the one list, so the pick of
+        // one card runs on it: the same two kernels over all 200,058 logits, the same scratch offset rule and the same
+        // 4-byte read-back after the final synchronize. Rank 1 never asks for a pick (its record has no pick).
+        if (m.options.place.rank == 0 and options.pick != null and n_rows == 1 and (!options.all or rows == 1)) {
+            const full_n: u32 = m.config.text.unpadded_vocab;
+            const pick_base: usize = if (options.all) std.mem.alignForward(usize, @as(usize, full_n) * 4, 256) else 0;
+            if (pick_base + 2 * fuse.argmax_parts * 4 + 4 <= s.logits_all.len) {
+                const out = at(s.logits_all, pick_base + 2 * fuse.argmax_parts * 4);
+                try fuse.argmax(&p.fuse, stream, logits, at(s.logits_all, pick_base), out, full_n);
+                if (s.pick == null) s.pick = try m.r.allocHost(64);
+                try m.r.copy(s.pick.?, .{ .rt = s.logits_all.rt, .ptr = out, .len = 4 }, 4);
+                picked = true;
+            }
+        }
     }
     // F2 (review 2026-11-29): a pick that was asked for and not taken falls back to the host draw; say why, once.
-    if (options.pick != null and !picked) pickMissed(if (m.options.place.split()) "split placement (the logits row comes from two ranks)" else if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
+    if (options.pick != null and !picked) pickMissed(if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
     try g.commitFullHistories(segments);
     if (rows == 1 and fuse.emptyProbe()) try fuse.emptyLaunches(&p.fuse, stream);
     if (rows == 1 and xpu.profile.tok_live) {
