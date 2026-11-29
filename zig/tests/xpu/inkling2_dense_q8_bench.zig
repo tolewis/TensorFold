@@ -6,6 +6,14 @@
 //!   tf-xpu-inkling2-dense-q8-bench [IMAGE.bin [quick|full [WORK-GROUP]]]
 //!
 //! An image path times another build of dense_q8.cl (with its Q8_WG); `quick` times only the one-row calls.
+//!
+//!   tf-xpu-inkling2-dense-q8-bench IMAGE.bin|- seg1 [RUNS]
+//!
+//! `seg1` (kv8-fix Part 7) times only `dense_q8_seg1` at the served decode shapes: wq 3,072, wk 1,024, wv 1,024,
+//! wr 384 and gate 3,072 columns of k = 2,304, three activation rows as the forward sends them (q, k, v norms), the
+//! bf16 sink of 24 columns on. Weights rotate over copies past the L2. Each run: the median of 56 timestamped launches
+//! (8 more untimed first), in order on one list. Then the sha256 of the five outputs and the sink output of one launch
+//! on the first copy, outputs zeroed first.
 const std = @import("std");
 const xpu = @import("xpu");
 const rig_ = @import("contract_rig.zig");
@@ -221,6 +229,12 @@ pub fn main(init: std.process.Init) !u8 {
         try dev.addImage("inkling2_dense_q8", bin);
     } else try dev.addImage("inkling2_dense_q8", &images.inkling2_dense_q8);
     quick = args.len > 2 and std.mem.eql(u8, args[2], "quick");
+    if (args.len > 2 and std.mem.eql(u8, args[2], "seg1")) {
+        var kk = try host.Kernels.loadAt(dev.named("inkling2_dense_q8").?.*, false, host.group_threads);
+        defer kk.deinit();
+        const runs: usize = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 3;
+        return seg1Bench(init, &dev, &kk, runs);
+    }
     const threads: u32 = if (args.len > 3) try std.fmt.parseInt(u32, args[3], 10) else host.group_threads;
     var b: Bench = .{ .io = init.io, .dev = &dev, .k = try host.Kernels.loadAt(dev.named("inkling2_dense_q8").?.*, false, threads), .a = init.gpa };
     defer {
@@ -279,5 +293,133 @@ pub fn main(init: std.process.Init) !u8 {
         }
         b.release(keep);
     }
+    return 0;
+}
+
+
+/// kv8-fix Part 7: one `dense_q8_seg1` launch at the served decode shapes, by its kernel timestamp, and its output sha.
+fn seg1Bench(init: std.process.Init, dev: *rig_.Dev, kk: *host.Kernels, runs: usize) !u8 {
+    const a = init.gpa;
+    const k: u32 = 2304;
+    const n = [5]u32{ 3072, 1024, 1024, 384, 3072 };
+    const sink_n: u32 = 24;
+    var bufs: std.ArrayList(xpu.DeviceBuffer) = .empty;
+    defer {
+        for (bufs.items) |*d| d.free();
+        bufs.deinit(a);
+    }
+    const alloc = struct {
+        fn f(al: std.mem.Allocator, list: *std.ArrayList(xpu.DeviceBuffer), d_: *rig_.Dev, bytes: usize) !xpu.DeviceBuffer {
+            const d = try xpu.DeviceBuffer.alloc(&d_.ctx, bytes);
+            try list.append(al, d);
+            return d;
+        }
+    }.f;
+    var prng = std.Random.DefaultPrng.init(0x7b70);
+    const rng = prng.random();
+    const codes = try a.alloc(u8, 16 << 20);
+    defer a.free(codes);
+    rng.bytes(codes);
+    for (codes) |*c| c.* = if (c.* == 0x80) 0 else c.*;
+    const scales = try a.alloc(u16, 1 << 20);
+    defer a.free(scales);
+    for (scales) |*v| v.* = @bitCast(@as(f16, @floatCast(rng.float(f32) * 0.01)));
+    var seg_bytes: usize = 0;
+    for (n) |ni| seg_bytes += q8.bytes(ni, k);
+    const sink_bytes: usize = @as(usize, sink_n) * k * 2;
+    const copies = @max(2, (pool_bytes + seg_bytes - 1) / seg_bytes);
+    // weight copies: five Q8 segments and the bf16 sink each
+    const ws = try a.alloc([6]host.Ref, copies);
+    defer a.free(ws);
+    const sinkw = try a.alloc(u16, sink_n * k);
+    defer a.free(sinkw);
+    for (sinkw) |*v| v.* = bf(rng.float(f32) * 0.1 - 0.05);
+    for (ws) |*c| {
+        for (0..5) |si| {
+            const d = try alloc(a, &bufs, dev, q8.bytes(n[si], k));
+            const plane = @as(usize, n[si]) * k;
+            var at: usize = 0;
+            while (at < plane) : (at += @min(codes.len, plane - at)) try d.upload(dev.s, at, codes[0..@min(codes.len, plane - at)]);
+            const sb = @as(usize, n[si]) * (k / 32) * 2;
+            at = 0;
+            while (at < sb) : (at += @min(scales.len * 2, sb - at)) try d.upload(dev.s, plane + at, std.mem.sliceAsBytes(scales)[0..@min(scales.len * 2, sb - at)]);
+            c[si] = try d.at(0);
+        }
+        const d = try alloc(a, &bufs, dev, sink_bytes);
+        try d.upload(dev.s, 0, std.mem.sliceAsBytes(sinkw));
+        c[5] = try d.at(0);
+    }
+    // three activation rows (q, k and v norms): q feeds wq, wr and gate
+    var xs: [3]host.Ref = undefined;
+    for (&xs) |*x| {
+        const v = try a.alloc(u16, k);
+        defer a.free(v);
+        for (v) |*e| e.* = bf(rng.float(f32) * 0.5 - 0.25);
+        const d = try alloc(a, &bufs, dev, k * 2);
+        try d.upload(dev.s, 0, std.mem.sliceAsBytes(v));
+        x.* = try d.at(0);
+    }
+    var ys: [6]xpu.DeviceBuffer = undefined;
+    var yr: [6]host.Ref = undefined;
+    for (&ys, &yr, 0..) |*d, *r, i| {
+        d.* = try alloc(a, &bufs, dev, (if (i < 5) n[i] else sink_n) * 2);
+        r.* = try d.at(0);
+    }
+    try dev.s.synchronize();
+    const xa = [5]host.Ref{ xs[0], xs[1], xs[2], xs[0], xs[0] };
+    var groups: u32 = 0;
+    for (n) |ni| groups += (ni + kk.columns - 1) / kk.columns;
+    const bytes: f64 = @floatFromInt(seg_bytes + sink_bytes);
+    const p = try dev.properties(kk.seg1);
+    std.debug.print("SEG1 grid {d} groups of {d}, {d} spill bytes, {d} private bytes, {d:.0} bytes of weights a launch (sink {d}), {d} copies\n", .{ groups, host.group_threads, p.spillMemSize, p.privateMemSize, bytes, sink_bytes, copies });
+    const kern = kk.seg1;
+    const set = struct {
+        fn f(kn: xpu.Kernel, x_: [5]host.Ref, w_: [6]host.Ref, y_: [6]host.Ref, n_: [5]u32, k_: u32, sn: u32) !void {
+            for (0..5) |i| try kn.setPtr(@intCast(i), x_[i]);
+            for (0..5) |i| try kn.setPtr(@intCast(5 + i), w_[i]);
+            for (0..5) |i| try kn.setPtr(@intCast(10 + i), y_[i]);
+            for (0..5) |i| try kn.setU32(@intCast(15 + i), n_[i]);
+            try kn.setU32(20, k_);
+            try kn.setPtr(21, w_[5]);
+            try kn.setPtr(22, y_[5]);
+            try kn.setU32(23, sn);
+            try kn.setU32(24, 1);
+        }
+    }.f;
+    const count = 64;
+    var gpu = &dev.ctx.gpu;
+    const d = dev.ctx.d;
+    const gc: ze.GroupCount = .{ .x = groups, .y = 1, .z = 1 };
+    for (0..runs) |run| {
+        const events = try gpu.events(count);
+        for (0..count + 8) |i| {
+            const timed = i >= 8;
+            try set(kern, xa, ws[i % ws.len], yr, n, k, sink_n);
+            try d.check(d.api.zeCommandListAppendLaunchKernel(dev.s.list, kern.handle, &gc, if (timed) events[i - 8] else null, 0, null), "launch");
+        }
+        try dev.s.synchronize();
+        var ts: [count]ze.KernelTimestampResult = undefined;
+        for (events, &ts) |ev, *t| try d.check(d.api.zeEventQueryKernelTimestamp(ev, t), "timestamp");
+        const hz: f64 = @floatFromInt(gpu.props.timerResolution);
+        var durs: [count - 8]f64 = undefined;
+        for (ts[8..], 0..) |t, i| durs[i] = @as(f64, @floatFromInt(t.global_end -% t.global_start)) / hz;
+        std.mem.sort(f64, &durs, {}, std.sort.asc(f64));
+        const med = (durs[(count - 8) / 2 - 1] + durs[(count - 8) / 2]) / 2;
+        std.debug.print("SEG1 run {d}: {d:.2} us a launch, median of {d} (least {d:.2}, most {d:.2}), {d:.1} GB/s at the median\n", .{ run + 1, med * 1e6, count - 8, durs[0] * 1e6, durs[count - 9] * 1e6, bytes / med / 1e9 });
+    }
+    for (&ys) |*y| try y.fill8(dev.s, 0);
+    try set(kern, xa, ws[0], yr, n, k, sink_n);
+    try d.check(d.api.zeCommandListAppendLaunchKernel(dev.s.list, kern.handle, &gc, null, 0, null), "launch");
+    try dev.s.synchronize();
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for (&ys, 0..) |*y, i| {
+        const out = try a.alloc(u8, (if (i < 5) n[i] else sink_n) * 2);
+        defer a.free(out);
+        try y.download(dev.s, 0, out);
+        h.update(out);
+    }
+    var dg: [32]u8 = undefined;
+    h.final(&dg);
+    std.debug.print("SEG1 DIGEST {x}\n", .{dg[0..16]});
     return 0;
 }
