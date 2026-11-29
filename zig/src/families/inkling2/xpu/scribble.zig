@@ -10,8 +10,9 @@
 //!
 //! Sites (model.zig unless named): 1 getRows, 2 getCols (bf16 branch), 3 getCols (q8 branch), 4 expertAt, 5 byteSlice,
 //! 6 colSlice, 7 experts.zig armFault, 9 group.zig handshake (the ready and consumed words, blk_flag + 16 and + 24).
-//! Site 9 writes the word value into both words of this rank's block after their allocation, with a wait, before the
-//! peer gets the handle. It does not need TF_SRC_SCRIBBLE.
+//! Site 9 writes the word value after the allocation, with a wait, before the peer gets the handle: into the ready and
+//! consumed words of the Inkling block (16 bytes), and into the two flag and two peer-consumed words of the Qwen direct
+//! block (qwen_group/tp.zig openDirect, 32 bytes, only on the device-flag path). It does not need TF_SRC_SCRIBBLE.
 const std = @import("std");
 
 pub const max_site = 9;

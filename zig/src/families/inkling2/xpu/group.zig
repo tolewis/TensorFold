@@ -245,7 +245,9 @@ pub const Group = struct {
         qg.q.setRank(p.rank);
         _ = setenv("TF_TP_SHM", "/dev/shm/tf-tp-inkling2-qwen", 1);
         g.qdev = try qg.dev.bind(@constCast(&r.drv.lib), ctx.gpu.driver, r.ctx, r.device, r.list, g.add.handle, ctx.gpu.props.timerResolution);
+        qg.tp.scribble_flag = scribble.flag(); // TF_SRC_SCRIBBLE site 9 on the Qwen direct block (null: off)
         g.qgroup = try qg.tp.Group.open(&g.qdev);
+        for (0..qg.tp.scribble_flag_writes) |_| scribble.noteFlag(32);
         std.log.info("inkling2: TP {d} rank {d}: Qwen Group exchange", .{ g.tp, g.rank });
         if (std.c.getenv("TF_TP_PEER_PID")) |z| {
             const pid = std.fmt.parseInt(i32, std.mem.span(z), 10) catch 0;
