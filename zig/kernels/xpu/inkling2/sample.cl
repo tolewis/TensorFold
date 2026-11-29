@@ -266,3 +266,81 @@ KERNEL(SMP_W) void tf_ink2_sample_race(global const float *logits, global const 
   }
   if (t == 0) tok[row] = best_i[0];
 }
+
+// p3-small-fix section 12: time-only forms of tf_ink2_sample_race (its text above is unchanged). XPU_RACE_FORM=<n> in
+// sampler.zig serves form n in place of the race; off by default. Each form adds stages from F0. The token a form
+// writes is not the race's draw (F3 writes the greedy token, F0 to F2 a token from 1000 to 1255).
+// F0: the grid and the store. No load, no arithmetic.
+KERNEL(SMP_W) void tf_ink2_sample_race_f0(global const float *logits, global const uint *pos, global uint *tok, uint vocab, uint seed_lo, uint seed_hi, float inv_t) {
+  if (get_local_id(0) == 0) tok[get_group_id(0)] = 1000u + (seed_lo & 255u);
+}
+
+// F1: F0 and the loads of pass 1. No scale, no max: an XOR fold of the bits goes into a store that is never taken.
+KERNEL(SMP_W) void tf_ink2_sample_race_f1(global const float *logits, global const uint *pos, global uint *tok, uint vocab, uint seed_lo, uint seed_hi, float inv_t) {
+  const uint t = get_local_id(0);
+  const uint row = get_group_id(0);
+  global const float *l = logits + (ulong)row * vocab;
+  uint x = 0;
+  for (uint i = t; i < vocab; i += SMP_W) x ^= as_uint(l[i]);
+  if (x == seed_hi + 0x7FC00001u) tok[row] = x;
+  if (t == 0) tok[row] = 1000u + (seed_lo & 255u);
+}
+
+// F2: pass 1 whole (loads, scale, max) and its local-memory max tree.
+KERNEL(SMP_W) void tf_ink2_sample_race_f2(global const float *logits, global const uint *pos, global uint *tok, uint vocab, uint seed_lo, uint seed_hi, float inv_t) {
+  local float best_s[SMP_W];
+  const uint t = get_local_id(0);
+  const uint row = get_group_id(0);
+  global const float *l = logits + (ulong)row * vocab;
+  float m = -INFINITY;
+  for (uint i = t; i < vocab; i += SMP_W) m = fmax(m, l[i] * inv_t);
+  best_s[t] = m;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint n = SMP_W >> 1; n > 0; n >>= 1) {
+    if (t < n) best_s[t] = fmax(best_s[t], best_s[t + n]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (t == 0) tok[row] = 1000u + (as_uint(best_s[0]) & 255u);
+}
+
+// F3: F2, then pass 2 with its loads, scale, cut (max - 24), compare and the local-memory tree, with the value in place
+// of the score. It leaves out the noise: the seed and position mix, the hash of each id, the uniform and the two logs.
+KERNEL(SMP_W) void tf_ink2_sample_race_f3(global const float *logits, global const uint *pos, global uint *tok, uint vocab, uint seed_lo, uint seed_hi, float inv_t) {
+  local float best_s[SMP_W];
+  local uint best_k[SMP_W];
+  local uint best_i[SMP_W];
+  const uint t = get_local_id(0);
+  const uint row = get_group_id(0);
+  global const float *l = logits + (ulong)row * vocab;
+  float m = -INFINITY;
+  for (uint i = t; i < vocab; i += SMP_W) m = fmax(m, l[i] * inv_t);
+  best_s[t] = m;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint n = SMP_W >> 1; n > 0; n >>= 1) {
+    if (t < n) best_s[t] = fmax(best_s[t], best_s[t + n]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  const float lo = best_s[0] - 24.0f;
+  float bs = -INFINITY;
+  uint bk = 0, bi = 0xFFFFFFFFu;
+  for (uint i = t; i < vocab; i += SMP_W) {
+    const float v = l[i] * inv_t;
+    if (!(v >= lo)) continue;
+    const float score = v;
+    const uint k = order_key(v);
+    const bool win = score > bs || (score == bs && (k > bk || (k == bk && i < bi)));
+    if (win) { bs = score; bk = k; bi = i; }
+  }
+  best_s[t] = bs; best_k[t] = bk; best_i[t] = bi;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint n = SMP_W >> 1; n > 0; n >>= 1) {
+    if (t < n) {
+      const float os = best_s[t + n];
+      const uint ok = best_k[t + n], oi = best_i[t + n];
+      const bool take = os > best_s[t] || (os == best_s[t] && (ok > best_k[t] || (ok == best_k[t] && oi < best_i[t])));
+      if (take) { best_s[t] = os; best_k[t] = ok; best_i[t] = oi; }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (t == 0) tok[row] = best_i[0];
+}

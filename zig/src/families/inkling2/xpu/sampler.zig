@@ -31,6 +31,21 @@ pub const Row = struct {
     }
 };
 
+/// p3-small-fix section 12, time-only: XPU_RACE_FORM=0..3 serves a form of the race kernel (sample.cl) in its place.
+/// Off by default. A form does not draw the race's token.
+fn raceName() [:0]const u8 {
+    const p = std.c.getenv("XPU_RACE_FORM") orelse return "tf_ink2_sample_race";
+    const name: [:0]const u8 = switch (p[0]) {
+        '0' => "tf_ink2_sample_race_f0",
+        '1' => "tf_ink2_sample_race_f1",
+        '2' => "tf_ink2_sample_race_f2",
+        '3' => "tf_ink2_sample_race_f3",
+        else => "tf_ink2_sample_race",
+    };
+    std.log.info("race form: XPU_RACE_FORM {s}, kernel {s}", .{ std.mem.span(p), name });
+    return name;
+}
+
 pub const Sampler = struct {
     gpa: std.mem.Allocator,
     r: *rt.Runtime,
@@ -51,7 +66,7 @@ pub const Sampler = struct {
         errdefer module.unload();
         var kernel = try module.kernel("tf_ink2_sample_top", .{ 256, 1, 1 });
         errdefer kernel.deinit();
-        var race = try module.kernel("tf_ink2_sample_race", .{ 256, 1, 1 });
+        var race = try module.kernel(raceName(), .{ 256, 1, 1 });
         errdefer race.deinit();
         var cfg = try r.alloc(rows_max * 8);
         errdefer cfg.free();
