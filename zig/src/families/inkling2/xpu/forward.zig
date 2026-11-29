@@ -1471,6 +1471,20 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (tok_ev) try xpu.profile.tokEvEnd();
     if (picked) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
     if (group.live) |gp| gp.releaseEvents();
+    if (m.options.place.rank == 0 and launch_switch.on(.head_hash)) try headHash(m.r, logits, final.logits_rows * @as(usize, m.config.text.unpadded_vocab));
+}
+
+var head_hash_calls: u64 = 0;
+
+/// XPU_TP_HEAD_HASH: the hash of rank 0's logits rows (`n` f32 at the full stride) after the forward's final wait.
+fn headHash(r: *rt.Runtime, rows_ptr: Ptr, n: usize) !void {
+    const bytes = n * 4;
+    const host = try std.heap.page_allocator.alloc(u8, bytes);
+    defer std.heap.page_allocator.free(host);
+    try r.download(host, .{ .rt = r, .ptr = rows_ptr, .len = bytes });
+    try r.sync();
+    head_hash_calls += 1;
+    std.log.info("inkling2: head row hash call {d} bytes {d} {x:0>16}", .{ head_hash_calls, bytes, std.hash.Wyhash.hash(0, host) });
 }
 
 test "the final plan unembeds one row unless all rows or taps are asked" {

@@ -16,9 +16,15 @@ pub const Switch = enum(u3) {
     /// C2: the split head with no host wait on exchange mode 3 (no synchronize before headPull, no sync in it). It
     /// needs XPU_TP_HEAD_KEEP=1: without it the head buffers are fresh allocations freed at the end of the head block.
     head_nowait = 3,
+    /// XPU_TP_HEAD_KEEP (forward.headKeep reads it too): in the agreed set because C2 depends on it (review J7).
+    head_keep = 4,
+    /// The C2 proof by a run (review J5): rank 0 logs a hash of its full logits row each forward, after the forward's
+    /// final synchronize, so the hash adds no wait inside the head. A server with the head waits and one without them,
+    /// on the same requests, must log the same hashes in order.
+    head_hash = 5,
 };
 
-pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD", "XPU_TP_HEAD_NOWAIT" };
+pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD", "XPU_TP_HEAD_NOWAIT", "XPU_TP_HEAD_KEEP", "XPU_TP_HEAD_HASH" };
 
 var bits: u8 = 0;
 var read_done = false;
