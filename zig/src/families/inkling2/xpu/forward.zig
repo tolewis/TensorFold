@@ -60,6 +60,8 @@ fn dumpF32(r: *xpu.rt.Runtime, rank: u32, name: []const u8, src: ?*anyopaque, n:
     const bytes: usize = @as(usize, n) * 4;
     const host = try std.heap.page_allocator.alloc(u8, bytes);
     defer std.heap.page_allocator.free(host);
+    // join review F3: a failed sync leaves the download queued into host: wait before the free
+    errdefer r.sync() catch {};
     try r.download(host, .{ .rt = r, .ptr = ptr, .len = bytes });
     try r.sync();
     var path_buf: [512]u8 = undefined;
@@ -207,6 +209,8 @@ fn differ(r: *rt.Runtime, a: Ptr, b: Ptr, n: usize, elem: usize) !u64 {
     defer std.heap.page_allocator.free(ha);
     const hb = try std.heap.page_allocator.alloc(u8, bytes);
     defer std.heap.page_allocator.free(hb);
+    // join review F3: a failed download or sync leaves a download queued into ha or hb: wait before the frees
+    errdefer r.sync() catch {};
     try r.download(ha, .{ .rt = r, .ptr = a, .len = bytes });
     try r.download(hb, .{ .rt = r, .ptr = b, .len = bytes });
     try r.sync();
@@ -1411,10 +1415,15 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         const n_rows: usize = final.logits_rows;
         const tight_bytes = n_rows * @as(usize, vocab_n) * 4;
         const kept = try headBufs(m, s, n_rows);
+        // Join review F1: with XPU_TP_HEAD_KEEP off, or more rows than the kept pair (kept null), tight and peer are
+        // this block's allocations, and the queued copies of both ranks read them after the code below. The frees
+        // wait for the synchronize at the block end. On an error before it, both leak: no free under a queued copy,
+        // and no wait on a peer that may be gone.
+        var head_drained = false;
         var tight = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[0], .len = tight_bytes } else try m.r.alloc(tight_bytes);
-        defer if (kept == null) tight.free();
+        defer if (kept == null and head_drained) tight.free();
         var peer = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[1], .len = tight_bytes } else try m.r.alloc(tight_bytes);
-        defer if (kept == null) peer.free();
+        defer if (kept == null and head_drained) peer.free();
         // TF_TP_HEAD1: one row a launch, the head shape a plain decode takes. A test switch, not a speed path.
         const head1 = std.c.getenv("TF_TP_HEAD1") != null and n_rows > 1;
         if (head1) {
@@ -1467,6 +1476,10 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
                 picked = true;
             }
         }
+        // F1: the copies of this block read tight and peer: wait for them before the defers free both (one host wait
+        // a forward on each rank, KEEP off and the null fallback only)
+        if (kept == null) try stream.synchronize();
+        head_drained = true;
     }
     // F2 (review 2026-11-29): a pick that was asked for and not taken falls back to the host draw; say why, once.
     if (options.pick != null and !picked) pickMissed(if (m.options.place.split() and group.live == null) "split placement with no live group (no logits row)" else if (m.options.place.split() and m.options.place.rank != 0) "rank 1 of a split placement (no full row)" else if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
@@ -1511,6 +1524,8 @@ fn headHash(r: *rt.Runtime, rows_ptr: Ptr, n: usize) !void {
     const bytes = n * 4;
     const host = try std.heap.page_allocator.alloc(u8, bytes);
     defer std.heap.page_allocator.free(host);
+    // join review F3: a failed sync leaves the download queued into host: wait before the free
+    errdefer r.sync() catch {};
     try r.download(host, .{ .rt = r, .ptr = rows_ptr, .len = bytes });
     try r.sync();
     head_hash_calls += 1;
