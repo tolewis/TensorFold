@@ -6,6 +6,7 @@ const xpu = @import("xpu");
 const lanes = @import("lanes");
 const images = @import("inkling2_xpu_images");
 const rt = xpu.rt;
+const fuse = @import("fuse.zig");
 const rule = lanes.gpu_rule;
 
 pub const top_max: u32 = lanes.gpu_full.top_max;
@@ -38,6 +39,9 @@ pub const Sampler = struct {
     module: xpu.Module,
     kernel: xpu.Kernel,
     race: xpu.Kernel,
+    /// R3 (XPU_RACE_SPLIT=1): the race over the groups of `argmax_part` and its reduce; loaded only with the switch on.
+    race_part: ?xpu.Kernel = null,
+    race_final: ?xpu.Kernel = null,
     cfg: rt.Buffer,
     out: rt.Buffer,
     zbuf: rt.Buffer,
@@ -53,6 +57,11 @@ pub const Sampler = struct {
         errdefer kernel.deinit();
         var race = try module.kernel("tf_ink2_sample_race", .{ 256, 1, 1 });
         errdefer race.deinit();
+        if (raceSplitOn()) std.log.info("race split: XPU_RACE_SPLIT on, check {s}", .{if (raceSplitCheck()) "on" else "off"});
+        var race_part: ?xpu.Kernel = if (raceSplitOn()) try module.kernel("tf_ink2_sample_race_part", .{ 256, 1, 1 }) else null;
+        errdefer if (race_part) |*k| k.deinit();
+        var race_final: ?xpu.Kernel = if (raceSplitOn()) try module.kernel("tf_ink2_sample_race_final", .{ 256, 1, 1 }) else null;
+        errdefer if (race_final) |*k| k.deinit();
         var cfg = try r.alloc(rows_max * 8);
         errdefer cfg.free();
         var out = try r.alloc(rows_max * top_max * 8);
@@ -64,7 +73,7 @@ pub const Sampler = struct {
         const host_out = try gpa.alloc(u32, rows_max * top_max * 2);
         errdefer gpa.free(host_out);
         const host_z = try gpa.alloc(f32, rows_max);
-        return .{ .gpa = gpa, .r = r, .ctx = ctx, .module = module, .kernel = kernel, .race = race, .cfg = cfg, .out = out, .zbuf = zbuf, .host_cfg = host_cfg, .host_out = host_out, .host_z = host_z, .rows_max = rows_max };
+        return .{ .gpa = gpa, .r = r, .ctx = ctx, .module = module, .kernel = kernel, .race = race, .race_part = race_part, .race_final = race_final, .cfg = cfg, .out = out, .zbuf = zbuf, .host_cfg = host_cfg, .host_out = host_out, .host_z = host_z, .rows_max = rows_max };
     }
 
     pub fn deinit(s: *Sampler) void {
@@ -74,6 +83,8 @@ pub const Sampler = struct {
         s.gpa.free(s.host_cfg);
         s.out.free();
         s.cfg.free();
+        if (s.race_part) |*k| k.deinit();
+        if (s.race_final) |*k| k.deinit();
         s.race.deinit();
         s.kernel.deinit();
         s.module.unload();
@@ -119,7 +130,62 @@ pub const Sampler = struct {
         xpu.profile.tokMark(.sel_sync);
         return s.host_out[0..positions.len];
     }
+
+    /// R3: the token of one row by the race over the 108 groups of `argmax_part`, with the base race's result.
+    /// Three launches: argmax_part (the parts' maxes), tf_ink2_sample_race_part (a best a part), tf_ink2_sample_race_final.
+    /// `scratch` holds `race_split_bytes` on the device. With `check`, the base race also runs into the second word: the
+    /// result's [1] is the base token.
+    pub fn raceSplit(s: *Sampler, fp: *const fuse.Pipelines, logits: ?*anyopaque, vocab: u32, scratch: ?*anyopaque, position: u32, seed: u64, inv_t: f32, check: bool) ![]const u32 {
+        const parts = fuse.argmax_parts;
+        const chunk = (vocab + parts - 1) / parts;
+        const sb = @intFromPtr(scratch.?);
+        const out_s: ?*anyopaque = @ptrFromInt(sb + 2 * parts * 4);
+        const out_k: ?*anyopaque = @ptrFromInt(sb + 3 * parts * 4);
+        const out_i: ?*anyopaque = @ptrFromInt(sb + 4 * parts * 4);
+        const lo: u32 = @truncate(seed);
+        const hi: u32 = @truncate(seed >> 32);
+        const pos = [1]u32{position};
+        try s.r.upload(s.cfg, std.mem.sliceAsBytes(&pos));
+        const stream = s.r.stream(s.ctx);
+        try xpu.launch.tokStamp(stream, .sstart);
+        try fuse.argmaxParts(fp, stream, logits, scratch, vocab);
+        // 12 arguments: tf_ink2_sample_race_part(logits, part_v, pos, out_s, out_k, out_i, vocab, chunk, parts, seed_lo, seed_hi, inv_t)
+        try xpu.launch.dispatch(s.race_part.?, stream, .{ parts, 1, 1 }, .{ logits, scratch, s.cfg.ptr, out_s, out_k, out_i, vocab, chunk, parts, lo, hi, inv_t });
+        // 5 arguments: tf_ink2_sample_race_final(in_s, in_k, in_i, tok, parts)
+        try xpu.launch.dispatch(s.race_final.?, stream, .{ 1, 1, 1 }, .{ out_s, out_k, out_i, s.out.ptr, parts });
+        try xpu.launch.tokStamp(stream, .send);
+        if (check) {
+            const second: ?*anyopaque = @ptrFromInt(@intFromPtr(s.out.ptr.?) + 4);
+            // 7 arguments: tf_ink2_sample_race(logits, pos, tok, vocab, seed_lo, seed_hi, inv_t), as raceRows
+            try xpu.launch.dispatch(s.race, stream, .{ 1, 1, 1 }, .{ logits, s.cfg.ptr, second, vocab, lo, hi, inv_t });
+        }
+        const n: usize = if (check) 2 else 1;
+        try s.r.download(std.mem.sliceAsBytes(s.host_out[0..n]), s.out);
+        xpu.profile.tokMark(.sel_app);
+        try s.r.sync();
+        xpu.profile.tokMark(.sel_sync);
+        return s.host_out[0..n];
+    }
 };
+
+/// R3 of the race (p3-small-fix section 13): `XPU_RACE_SPLIT=1` draws a one-row race over the 108 groups of
+/// `argmax_part`. Off by default. `XPU_RACE_SPLIT_CHECK=1` also runs the base race and counts the differences.
+pub fn raceSplitOn() bool {
+    return envFlag("XPU_RACE_SPLIT");
+}
+
+pub fn raceSplitCheck() bool {
+    return envFlag("XPU_RACE_SPLIT_CHECK");
+}
+
+fn envFlag(name: [*:0]const u8) bool {
+    const p = std.c.getenv(name) orelse return false;
+    const v = std.mem.span(p);
+    return v.len > 0 and v[0] == '1';
+}
+
+/// Bytes of the R3 scratch: the 2 * 108 words of `argmax_part`, then 3 * 108 words of the race parts.
+pub const race_split_bytes: usize = 5 * fuse.argmax_parts * 4;
 
 /// The candidate lists of one `select`.
 pub const Set = struct {
