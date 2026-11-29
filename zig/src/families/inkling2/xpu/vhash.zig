@@ -74,9 +74,9 @@ const Walk = struct {
                 const n = std.fmt.bufPrint(&b, "{s}[{d}]", .{ name, i }) catch name;
                 try w.walk(a.child, x, n);
             },
-            .@"struct" => |s| inline for (s.fields) |f| {
-                const n = std.fmt.bufPrint(&b, "{s}.{s}", .{ name, f.name }) catch name;
-                try w.walk(f.type, &@field(v.*, f.name), n);
+            .@"struct" => |s| inline for (s.field_names, s.field_types) |fname, ftype| {
+                const n = std.fmt.bufPrint(&b, "{s}.{s}", .{ name, fname }) catch name;
+                try w.walk(ftype, &@field(v.*, fname), n);
             },
             .@"union" => switch (v.*) {
                 inline else => |x, tag| {
