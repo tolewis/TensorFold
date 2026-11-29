@@ -17,6 +17,7 @@ const dense_q8_kernels = @import("dense_q8.zig");
 const pk = @import("prefill_kernels.zig");
 const pe = @import("prefill_experts.zig");
 const group = @import("group.zig");
+const vhash = @import("vhash.zig");
 const state = @import("state.zig");
 const model_file = @import("model.zig");
 const forward = @import("forward.zig");
@@ -573,7 +574,12 @@ pub fn run(m: *const Model, s: *state.Scratch, cache: *state.Cache, ids: []const
     }
     const g = Run{ .m = m, .p = p, .s = stream, .sc = s, .rows = rows, .old_experts = options.old_experts, .old_dense = options.old_dense, .old_loop = options.old_loop, .old_sliding = options.old_sliding, .gl_slice = gl_slice, .sl_slice = sl_slice, .sl_seg0 = gl_n };
     try glue.embedNorm(&p.glue, stream, at(s.ids, 0), tensor(m.weights.embed), tensor(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
-    for (m.weight_plan.visits[0..m.weight_plan.n_visits]) |*v| try g.visit(cache, v, options.taps);
+    vhash.begin();
+    defer vhash.end();
+    for (m.weight_plan.visits[0..m.weight_plan.n_visits], 0..) |*v, vi| {
+        try g.visit(cache, v, options.taps);
+        vhash.row(m.r, m.options.place.rank, vi, rows, at(s.p, 0), rows * state.hidden * 2);
+    }
     try g.widen(at(s.p, 0), at(s.partial, 0), rows);
     const all = options.all or options.defer_head;
     const final = forward.finalPlan(rows, all, options.taps != null);

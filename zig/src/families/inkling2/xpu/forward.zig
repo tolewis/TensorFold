@@ -19,6 +19,7 @@ const Model = model_file.Model;
 const Tensor = model_file.Tensor;
 const place_mod = @import("place.zig");
 const group = @import("group.zig");
+const vhash = @import("vhash.zig");
 
 var dump_fwd: u32 = 0;
 
@@ -1105,12 +1106,15 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     const vdump = std.c.getenv("TF_TP_VDUMP") != null and rows <= state.batch_rows;
     const seq = vdump_seq;
     if (vdump) vdump_seq += 1;
+    vhash.begin();
+    defer vhash.end();
     for (m.weight_plan.visits[0..m.weight_plan.n_visits], 0..) |*v, vi| {
         vdump_visit = vi;
         vdump_cur = seq;
         vdump_active = vdump;
         try g.visit(v, segments, rows, options.taps, vi);
         if (vdump) try dumpVisit(m.r, m.options.place.rank, seq, vi, at(s.p, 0), rows, state.hidden);
+        vhash.row(m.r, m.options.place.rank, vi, rows, at(s.p, 0), rows * state.hidden * 2);
     }
     vdump_active = false;
     if (vdump) {

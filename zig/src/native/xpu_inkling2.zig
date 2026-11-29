@@ -241,6 +241,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             return null;
         };
     }
+    ink.vhash.loadHash(h.model, place.rank);
     const drafter_dir = drafterDirectory(o);
     h.drafter = null;
     h.flash = null;
@@ -425,6 +426,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
         return false;
     };
     defer scratch.deinit();
+    ink.vhash.loadHash(model, place.rank);
     // One cache a stream slot, made on that slot's first record and freed on its release. The leader gives each stream a
     // slot of its own, so a stream's K/V, convolution history and transactions stay apart (B16: S1).
     var caches: [st.max_segments + 1]?*st.Cache = @splat(null);
