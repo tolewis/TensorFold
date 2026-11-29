@@ -74,6 +74,10 @@ fn devflagBytes() usize {
     return if (hsplit_env) blk_head_flag + 16 else blk_head_win;
 }
 const blk_legacy_bytes = 4 * slot_bytes; // the device-direct path: this rank's two slots, then its two peer copies
+/// TF_SRC_SCRIBBLE site 9 (a tool): the word value the device-direct open writes into the flag and peer-consumed words
+/// (inkling2 scribble.zig sets it before the group opens), and the count of those writes (32 bytes each).
+pub var scribble_flag: ?u64 = null;
+pub var scribble_flag_writes: usize = 0;
 const fh_ring = 512; // host staging slots for the flag value (a round queues at most 128 exchanges before a settle)
 pub const rec_words = 1024; // 4 KiB a record
 pub const rec_data = rec_words - 8;
@@ -1172,6 +1176,15 @@ pub const Group = struct {
         if (g.tp != 2) return error.DirectNeedsTwoRanks;
         const want_flag = devflag;
         const blk = try d.g.deviceAlloc(if (want_flag) devflagBytes() else blk_legacy_bytes);
+        // TF_SRC_SCRIBBLE site 9 (a tool, set by the Inkling group before the open; null: off): the word value into the
+        // two flag words and the two peer-consumed words of this rank's block, with a wait, before the peer gets the
+        // handle. Not the timeout word and not the XPU_HSPLIT head words. No other change.
+        if (want_flag) if (scribble_flag) |v| {
+            var words = [4]u64{ v, v, v, v };
+            try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, off(blk, blk_flag), &words, 32, null, 0, null));
+            try d.sync();
+            scribble_flag_writes += 1;
+        };
         var handle: ze.IpcHandle = undefined;
         try ze.check(d.g.api.zeMemGetIpcHandle(d.g.context, blk, &handle));
         var fds = [1]i32{std.mem.readInt(i32, handle.data[0..4], .little)};
