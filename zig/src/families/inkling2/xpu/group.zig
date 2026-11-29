@@ -304,7 +304,8 @@ pub const Group = struct {
     /// then runs allReduce.
     pub fn reducePush(g: *Group, partial: *anyopaque, rows: u32) !?*anyopaque {
         if (rows == 0 or rows > 2048) return error.Inkling2Tp;
-        const qgg = &(g.qgroup orelse return error.Inkling2Tp);
+        if (g.qgroup == null) return error.Inkling2Tp;
+        const qgg = &g.qgroup.?; // the group itself: pushOnly advances its sequence
         if (rows > 1 and std.c.getenv("TF_TP_AR1") != null) return null;
         if (!qgg.devflag or qgg.ex == 0) return null;
         qg.dev.noteKernel(xpu.profile.last_kernel);
@@ -314,7 +315,8 @@ pub const Group = struct {
 
     /// The add reducePush left out, on its slot (the C4 check mode).
     pub fn reduceAdd(g: *Group, partial: *anyopaque, peer: *anyopaque, rows: u32) !void {
-        const qgg = &(g.qgroup orelse return error.Inkling2Tp);
+        if (g.qgroup == null) return error.Inkling2Tp;
+        const qgg = &g.qgroup.?; // the group itself: pushOnly advances its sequence
         return qgg.addPeer(&g.qdev, partial, peer, rows);
     }
 
