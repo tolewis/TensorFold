@@ -11,6 +11,7 @@ const rt = xpu.rt;
 const qg = @import("qwen_group");
 const st = @import("state.zig");
 const snapshot = @import("snapshot.zig");
+const vhash = @import("vhash.zig");
 
 const D = place.hidden;
 const rows_max: u32 = 64;
@@ -291,7 +292,9 @@ pub const Group = struct {
             }
             return;
         }
-        return g.qgroup.?.allReduce(&g.qdev, partial, rows);
+        vhash.exchange(g.r, g.rank, "ar", "in", partial, @as(usize, rows) * D * 2);
+        try g.qgroup.?.allReduce(&g.qdev, partial, rows);
+        vhash.exchange(g.r, g.rank, "ar", "out", partial, @as(usize, rows) * D * 2);
     }
 
     /// TF_TP_SEQPAR: rank r keeps rows [r*half, (r+1)*half) summed and leaves the other half summed as well, which the
@@ -330,6 +333,7 @@ pub const Group = struct {
         const ready = blk_flag + 16;
         const consumed = blk_flag + 24;
         if (g.rank != 0) {
+            vhash.exchange(g.r, g.rank, "head", "in", src, bytes);
             try g.r.stream(g.ctx).copy(g.peer_head.?, src, bytes);
             try g.writeFlag(off(g.peer_blk.?, ready));
             try g.waitFlag(off(g.blk.?, consumed));
@@ -337,6 +341,7 @@ pub const Group = struct {
             try g.waitFlag(off(g.blk.?, ready));
             try g.r.stream(g.ctx).copy(dst, g.head, bytes);
             try g.r.sync();
+            vhash.exchange(g.r, g.rank, "head", "out", dst, bytes);
             try g.writeFlag(off(g.peer_blk.?, consumed));
         }
     }
