@@ -266,14 +266,12 @@ pub const Profile = struct {
                         _ = std.c.write(overlap_fd, s.ptr, s.len);
                     } else |_| {}
                 };
-                var gap_here: u64 = 0;
                 if (i == 0) first = ts.global_start else {
                     // A launch can start before the launch before it ends (the two overlap on the clock). Its gap is 0, not
                     // the wrapped difference.
                     const diff = (ts.global_start -% prev_end) & mask;
                     const gap: u64 = if (diff > mask / 2) 0 else @intFromFloat(@as(f64, @floatFromInt(diff)) * res);
                     gap_ns += gap;
-                    gap_here = gap;
                     // the idle time before this launch belongs to the launch before it, in this pass
                     if (prev_row) |pr| pr.gap_ns += gap;
                     const name = std.mem.sliceTo(&r.name, 0);
@@ -293,7 +291,7 @@ pub const Profile = struct {
                         @memcpy(big[slot].name[0..@min(name.len, 23)], name[0..@min(name.len, 23)]);
                     }
                 }
-                if (ex_take and exgapIn(i)) exgapNote(std.mem.sliceTo(&r.name, 0), ns, if (i == ex_key.first) 0 else gap_here);
+                if (ex_take and exgapIn(i)) exgapNote(std.mem.sliceTo(&r.name, 0), ts.global_start, ts.global_end, mask, res);
                 last_end = ts.global_end;
                 prev_row = r;
                 prev_end = ts.global_end;
@@ -648,7 +646,7 @@ pub fn tokEmit(ctx: *const Context) void {
 //   busy idle: device time and idle of the launches after the site before (or the forward start) up to the push
 //   gp pd: the gap before the push's first copy and the push span (first copy start to last copy end)
 //   gw sd: the gap before the site launch (its wait on the peer's flag in exchange mode 3) and the site's device time
-//   nc: the copies of the push (1 in mode 3; 2 with a flag copy; more where resetWords ran; 0 for no push)
+//   all parts, col and span in whole ns; nc: the copies of the push (1 in mode 3; 2 with a flag copy; more where resetWords ran; 0 for no push)
 // A push that a launch other than a site follows is an orphan: it is booked as busy and idle and counted. The ordinal
 // of a site kernel in its forward is its layer. Only the records of the forward (from exgapBegin to exgapEnd) are
 // booked, so a profile that holds more (TF_TP_PROFILE on rank 1: ensure, seek, begin) books the same launches as a
@@ -656,7 +654,8 @@ pub fn tokEmit(ctx: *const Context) void {
 // release (foldReport, both ranks), so nothing is written inside a token.
 // The tool uses the profile that is active in the forward (TF_TOKLOG_EV, TF_TP_PROFILE) and installs its own
 // timestamp profile for the forward when none is, so it runs beside both. Its own profile is collected on the host
-// after the forward's wait; 'col' on the end of the line is the host time of that collect. With the switch off no
+// after the forward's wait; 'col' on the end of the line is the host time of that collect, 'span' the forward's
+// first launch start to last launch end. With the switch off no
 // hook and no profile is installed and collect books nothing.
 var exgap_read = false;
 var exgap_on = false;
@@ -676,6 +675,8 @@ var ex_idle: u64 = 0;
 var ex_push: ?struct { gap: u64, span: u64, n: u32 } = null;
 var ex_orphan: u32 = 0;
 var ex_t0: u64 = 0;
+var ex_first: ?u64 = null; // the device ticks of the forward's first launch start
+var ex_prev_end: u64 = 0; // ns since ex_first: the end of the launch before
 var ex_bad = false;
 const ex_cap: usize = 64 << 20;
 
@@ -763,6 +764,8 @@ fn exgapTake(p: *Profile) bool {
     ex_idle = 0;
     ex_push = null;
     ex_orphan = 0;
+    ex_first = null;
+    ex_prev_end = 0;
     exgapPut("exgap tok {d} slot {d} pos {d} |", .{ ex_tokens, ex_key.slot, ex_key.pos });
     return true;
 }
@@ -770,10 +773,6 @@ fn exgapTake(p: *Profile) bool {
 /// In collect: is record `i` one of the forward's, and its gap (0 for the forward's first record).
 fn exgapIn(i: usize) bool {
     return i >= ex_key.first and i < ex_key.last;
-}
-
-fn exUs(ns: u64) f64 {
-    return @as(f64, @floatFromInt(ns)) / 1e3;
 }
 
 fn exgapOrphan() void {
@@ -784,7 +783,18 @@ fn exgapOrphan() void {
     ex_push = null;
 }
 
-fn exgapNote(name: []const u8, ns: u64, gap: u64) void {
+/// Each time stamp of the forward goes to whole ns since the forward's first launch start, once, and each part is a
+/// difference of those, so the parts of a token with no overlap add to its span exactly.
+fn exgapNote(name: []const u8, start: u64, end: u64, mask: u64, res: f64) void {
+    const t0 = ex_first orelse blk: {
+        ex_first = start;
+        break :blk start;
+    };
+    const s: u64 = @intFromFloat(@as(f64, @floatFromInt((start -% t0) & mask)) * res);
+    const e: u64 = @intFromFloat(@as(f64, @floatFromInt((end -% t0) & mask)) * res);
+    const ns = e -| s;
+    const gap = s -| ex_prev_end; // a launch that starts before the one before it ends: gap 0, as collect books it
+    ex_prev_end = e;
     if (std.mem.eql(u8, name, "tp_dev_copy")) {
         if (ex_push) |*pp| {
             pp.span += gap + ns;
@@ -800,7 +810,7 @@ fn exgapNote(name: []const u8, ns: u64, gap: u64) void {
         return;
     };
     const pp = ex_push orelse @TypeOf(ex_push.?){ .gap = 0, .span = 0, .n = 0 };
-    exgapPut(" {c}{d} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d}|", .{ @as(u8, if (k == 0) 'A' else 'M'), ex_sites[k], exUs(ex_busy), exUs(ex_idle), exUs(pp.gap), exUs(pp.span), exUs(gap), exUs(ns), pp.n });
+    exgapPut(" {c}{d} {d} {d} {d} {d} {d} {d} {d}|", .{ @as(u8, if (k == 0) 'A' else 'M'), ex_sites[k], ex_busy, ex_idle, pp.gap, pp.span, gap, ns, pp.n });
     ex_sites[k] += 1;
     ex_busy = 0;
     ex_idle = 0;
@@ -809,7 +819,8 @@ fn exgapNote(name: []const u8, ns: u64, gap: u64) void {
 
 fn exgapEndPass() void {
     exgapOrphan();
-    exgapPut(" end {d:.1} {d:.1} orphan {d} col {d:.1}\n", .{ exUs(ex_busy), exUs(ex_idle), ex_orphan, exUs(nowNs() - ex_t0) });
+    // span: the forward's first launch start to its last launch's end, in the same ns as the parts
+    exgapPut(" end {d} {d} orphan {d} col {d} span {d}\n", .{ ex_busy, ex_idle, ex_orphan, nowNs() - ex_t0, ex_prev_end });
     if (ex_bad) return exgapDropPass();
     ex_tokens += 1;
     ex_req_tokens += 1;
