@@ -57,7 +57,10 @@ pub fn streamBytes(positions: usize) u64 {
 /// includes the bf16 copy of the global ring at all 8 K/V heads (a TP 2 rank allocates its 4: the budget counts the most).
 pub fn scratchBytes(capacity: usize) u64 {
     const global: usize = if (kv_switch.get() == .int8) st.int8GlobalBytes(capacity, st.kv_heads) else 0;
-    return st.scratchBytes(st.prompt_rows, capacity) + global;
+    // Review H4 (p3-read-fix P3): XPU_TP_HEAD_KEEP=1 keeps the split head's pair in the scratch, at most the larger
+    // slice of a rank (unused on one card, counted as at TP 2).
+    const keep: usize = if (fwd.headKeep()) fwd.headKeepBytes((place.unpadded + 1) / 2) else 0;
+    return st.scratchBytes(st.prompt_rows, capacity) + global + keep;
 }
 
 pub const Xpu = struct {
