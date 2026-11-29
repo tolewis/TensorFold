@@ -4,16 +4,24 @@ const std = @import("std");
 pub const H = ?*anyopaque;
 pub const Error = error{ LoaderUnavailable, MissingSymbol, ZeFailed, NoDevice, OutOfMemory };
 
-/// TF_DEV_FILL=<two hex digits> (a tool, off when unset): each new device buffer of this module's allocators is filled
-/// with the byte before the allocator returns (the fill is complete: the list is synchronized), and each new host buffer
-/// is set to the byte. A buffer a rank opens from the peer's IPC handle is not filled by the opener. Unset or not two
-/// hex digits: no fill call and no memset (a value that is not two hex digits logs one error line).
+/// TF_DEV_FILL=<two hex digits> (a tool, off when unset): each new buffer of this module's allocators is set to the byte
+/// over its real size (zeMemGetAddressRange, from the returned pointer to the end of the allocation) before the allocator
+/// returns. A device buffer is filled on an immediate list of its own and waited for (capped at `wait_cap_ns`), so the
+/// fill is complete before the caller has the buffer. A host buffer is set by memset. A buffer a rank opens from the
+/// peer's IPC handle and a shm segment are not allocations of this module, so they are not filled. Unset, or a value that
+/// is not two hex digit characters: off, no added call and no memset (a bad value logs one error line).
 pub const fill = struct {
     var state: u16 = 0x100; // 0x100 not read yet, 0x200 off, below 0x100 the byte
-    pub var dev_n: usize = 0;
-    pub var dev_bytes: usize = 0;
-    pub var host_n: usize = 0;
-    pub var host_bytes: usize = 0;
+    /// The allocator modules that count into this struct, by index.
+    pub const sites = [_][]const u8{"rt", "memory", "xpu.ze"};
+    /// The cap of the wait for one device fill (a tool value): a fill that has not ended by then fails the allocation.
+    pub const wait_cap_ns: u64 = 60 * std.time.ns_per_s;
+    pub var dev_n: [sites.len]usize = @splat(0);
+    pub var dev_req: [sites.len]usize = @splat(0);
+    pub var dev_real: [sites.len]usize = @splat(0);
+    pub var host_n: [sites.len]usize = @splat(0);
+    pub var host_req: [sites.len]usize = @splat(0);
+    pub var host_real: [sites.len]usize = @splat(0);
 
     pub fn byte() ?u8 {
         var s = @atomicLoad(u16, &state, .acquire);
@@ -21,30 +29,67 @@ pub const fill = struct {
             s = 0x200;
             if (std.c.getenv("TF_DEV_FILL")) |z| {
                 const v = std.mem.span(z);
-                if (v.len == 2) {
-                    if (std.fmt.parseInt(u8, v, 16)) |b| s = b else |_| {}
+                if (v.len == 2 and std.ascii.isHex(v[0]) and std.ascii.isHex(v[1])) {
+                    s = std.fmt.parseInt(u8, v, 16) catch 0x200;
                 }
-                if (s == 0x200) std.log.err("TF_DEV_FILL must be two hex digits; the fill is off", .{});
+                if (s == 0x200) std.log.err("TF_DEV_FILL must be two hex digit characters; the fill is off", .{});
             }
             @atomicStore(u16, &state, s, .release);
         }
         return if (s < 0x100) @intCast(s) else null;
     }
 
-    pub fn noteDevice(n: usize) void {
-        _ = @atomicRmw(usize, &dev_n, .Add, 1, .monotonic);
-        _ = @atomicRmw(usize, &dev_bytes, .Add, n, .monotonic);
+    fn add(c: *usize, n: usize) void {
+        _ = @atomicRmw(usize, c, .Add, n, .monotonic);
     }
 
-    /// Sets `n` host bytes at `p` to the byte, when the fill is on.
-    pub fn host(p: ?*anyopaque, n: usize) void {
-        const b = byte() orelse return;
+    /// The bytes from `p` to the end of its allocation.
+    fn realSize(lib: *std.DynLib, ctx: H, p: *anyopaque) Error!usize {
+        const range = lib.lookup(*const fn (H, ?*const anyopaque, *?*anyopaque, *usize) callconv(.c) u32, "zeMemGetAddressRange") orelse return error.MissingSymbol;
+        var base: ?*anyopaque = null;
+        var size: usize = 0;
+        if (range(ctx, p, &base, &size) != 0) return error.ZeFailed;
+        const b = @intFromPtr(base orelse return error.ZeFailed);
+        const a = @intFromPtr(p);
+        if (a < b or a - b >= size) return error.ZeFailed;
+        return size - (a - b);
+    }
+
+    /// Fills the device buffer `p` (`n` bytes asked) over its real size, on an immediate list of its own, and waits.
+    pub fn device(lib: *std.DynLib, ctx: H, dev: H, p: ?*anyopaque, n: usize, site: usize) Error!void {
+        const v = byte() orelse return;
         const q = p orelse return;
         if (n == 0) return;
+        const real = try realSize(lib, ctx, q);
+        const create = lib.lookup(*const fn (H, H, *const QueueDesc, *H) callconv(.c) u32, "zeCommandListCreateImmediate") orelse return error.MissingSymbol;
+        const append = lib.lookup(*const fn (H, ?*anyopaque, *const anyopaque, usize, usize, H, u32, ?[*]H) callconv(.c) u32, "zeCommandListAppendMemoryFill") orelse return error.MissingSymbol;
+        const sync = lib.lookup(*const fn (H, u64) callconv(.c) u32, "zeCommandListHostSynchronize") orelse return error.MissingSymbol;
+        const destroy = lib.lookup(*const fn (H) callconv(.c) u32, "zeCommandListDestroy") orelse return error.MissingSymbol;
+        var l: H = null;
+        if (create(ctx, dev, &.{ .ordinal = 0, .flags = queue_in_order, .mode = 2, .priority = 0 }, &l) != 0) return error.ZeFailed;
+        defer _ = destroy(l);
+        if (append(l, q, &v, 1, real, null, 0, null) != 0) return error.ZeFailed;
+        const rc = sync(l, wait_cap_ns);
+        if (rc != 0) {
+            std.log.err("TF_DEV_FILL: the fill of {d} bytes ({s}) did not end in the cap (rc 0x{x})", .{ real, sites[site], rc });
+            return error.ZeFailed;
+        }
+        add(&dev_n[site], 1);
+        add(&dev_req[site], n);
+        add(&dev_real[site], real);
+    }
+
+    /// Sets the host buffer `p` (`n` bytes asked) to the byte over its real size.
+    pub fn host(lib: *std.DynLib, ctx: H, p: ?*anyopaque, n: usize, site: usize) Error!void {
+        const v = byte() orelse return;
+        const q = p orelse return;
+        if (n == 0) return;
+        const real = try realSize(lib, ctx, q);
         const bytes: [*]u8 = @ptrCast(q);
-        @memset(bytes[0..n], b);
-        _ = @atomicRmw(usize, &host_n, .Add, 1, .monotonic);
-        _ = @atomicRmw(usize, &host_bytes, .Add, n, .monotonic);
+        @memset(bytes[0..real], v);
+        add(&host_n[site], 1);
+        add(&host_req[site], n);
+        add(&host_real[site], real);
     }
 };
 
@@ -498,16 +543,9 @@ pub const Gpu = struct {
     pub fn deviceAlloc(g: *Gpu, size: usize) Error!*anyopaque {
         var p: ?*anyopaque = null;
         try check(g.api.zeMemAllocDevice(g.context, &.{}, size, 4096, g.device, &p));
-        if (fill.byte()) |v| if (size > 0) {
-            errdefer _ = g.api.zeMemFree(g.context, p);
-            const fillFn = g.lib.lookup(*const fn (H, ?*anyopaque, *const anyopaque, usize, usize, H, u32, ?[*]H) callconv(.c) u32, "zeCommandListAppendMemoryFill") orelse return error.MissingSymbol;
-            // TF_DEV_FILL: on a list of its own, waited for, so the fill is complete before the caller has the buffer
-            var l: H = null;
-            try check(g.api.zeCommandListCreateImmediate(g.context, g.device, &.{ .ordinal = 0, .flags = queue_in_order, .mode = 2, .priority = 0 }, &l));
-            defer _ = g.api.zeCommandListDestroy(l);
-            try check(fillFn(l, p, &v, 1, size, null, 0, null));
-            try check(g.api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)));
-            fill.noteDevice(size);
+        fill.device(&g.lib, g.context, g.device, p, size, 2) catch |e| {
+            _ = g.api.zeMemFree(g.context, p);
+            return e;
         };
         return g.keepMem(p.?);
     }
@@ -515,7 +553,10 @@ pub const Gpu = struct {
     pub fn hostAlloc(g: *Gpu, size: usize) Error!*anyopaque {
         var p: ?*anyopaque = null;
         try check(g.api.zeMemAllocHost(g.context, &.{}, size, 4096, &p));
-        fill.host(p, size);
+        fill.host(&g.lib, g.context, p, size, 2) catch |e| {
+            _ = g.api.zeMemFree(g.context, p);
+            return e;
+        };
         return g.keepMem(p.?);
     }
 

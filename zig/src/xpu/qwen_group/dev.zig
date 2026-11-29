@@ -31,12 +31,20 @@ pub const Gpu = struct {
     pub fn deviceAlloc(g: *Gpu, size: usize) ! *anyopaque {
         var p: ?*anyopaque = null;
         try ze.check(g.api.zeMemAllocDevice(g.context, &.{}, size, 4096, g.device, &p));
+        if (ze.fill.byte() != null) ze.fill.device(ze_lib orelse return error.MissingSymbol, g.context, g.device, p, size, 1) catch |e| {
+            _ = g.api.zeMemFree(g.context, p);
+            return e;
+        };
         return p.?;
     }
 
     pub fn hostAlloc(g: *Gpu, size: usize) ! *anyopaque {
         var p: ?*anyopaque = null;
         try ze.check(g.api.zeMemAllocHost(g.context, &.{}, size, 4096, &p));
+        if (ze.fill.byte() != null) ze.fill.host(ze_lib orelse return error.MissingSymbol, g.context, p, size, 1) catch |e| {
+            _ = g.api.zeMemFree(g.context, p);
+            return e;
+        };
         return p.?;
     }
 

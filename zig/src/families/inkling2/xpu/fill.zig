@@ -1,22 +1,36 @@
-//! TF_DEV_FILL (a tool, off when unset; xpu/ze.zig and qwen_group/ze.zig hold the switch): the fill line of a rank,
-//! one after the load and one after the first request has ended. Off: no line.
+//! TF_DEV_FILL (a tool, off when unset; xpu/ze.zig and qwen_group/ze.zig hold the switch and the counts): the fill line
+//! of a rank, one after the load and one after the first request has ended. Off: no line. Each allocator module has its
+//! own counts (rt, memory, xpu.ze, qg.ze, qg.dev): buffers, bytes asked and real bytes filled, device and host.
 const std = @import("std");
 const xpu = @import("xpu");
 const qg = @import("qwen_group");
 
+fn ld(c: *const usize) usize {
+    return @atomicLoad(usize, c, .monotonic);
+}
+
+fn part(w: *std.Io.Writer, comptime F: type, tot: *[4]usize) !void {
+    inline for (F.sites, 0..) |name, i| {
+        const dn = ld(&F.dev_n[i]);
+        const dr = ld(&F.dev_real[i]);
+        const hn = ld(&F.host_n[i]);
+        const hr = ld(&F.host_real[i]);
+        tot[0] += dn;
+        tot[1] += dr;
+        tot[2] += hn;
+        tot[3] += hr;
+        try w.print("; {s} dev {d} asked {d} real {d} host {d} asked {d} real {d}", .{ name, dn, ld(&F.dev_req[i]), dr, hn, ld(&F.host_req[i]), hr });
+    }
+}
+
 fn line(rank: u32, when: []const u8) void {
     const b = xpu.ze.fill.byte() orelse return;
-    const a = xpu.ze.fill;
-    const q = qg.ze.fill;
-    std.log.info("inkling2: fill r{d} {s}: byte {x:0>2}, device buffers {d} bytes {d}, host buffers {d} bytes {d} (xpu device {d} bytes {d} host {d} bytes {d}, qwen_group device {d} bytes {d} host {d} bytes {d})", .{
-        rank,                                                                               when,                                                                                                                b,
-        @atomicLoad(usize, &a.dev_n, .monotonic) + @atomicLoad(usize, &q.dev_n, .monotonic), @atomicLoad(usize, &a.dev_bytes, .monotonic) + @atomicLoad(usize, &q.dev_bytes, .monotonic),
-        @atomicLoad(usize, &a.host_n, .monotonic) + @atomicLoad(usize, &q.host_n, .monotonic), @atomicLoad(usize, &a.host_bytes, .monotonic) + @atomicLoad(usize, &q.host_bytes, .monotonic),
-        @atomicLoad(usize, &a.dev_n, .monotonic),                                            @atomicLoad(usize, &a.dev_bytes, .monotonic),
-        @atomicLoad(usize, &a.host_n, .monotonic),                                           @atomicLoad(usize, &a.host_bytes, .monotonic),
-        @atomicLoad(usize, &q.dev_n, .monotonic),                                            @atomicLoad(usize, &q.dev_bytes, .monotonic),
-        @atomicLoad(usize, &q.host_n, .monotonic),                                           @atomicLoad(usize, &q.host_bytes, .monotonic),
-    });
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var tot: [4]usize = .{ 0, 0, 0, 0 };
+    part(&w, xpu.ze.fill, &tot) catch {};
+    part(&w, qg.ze.fill, &tot) catch {};
+    std.log.info("inkling2: fill r{d} {s}: byte {x:0>2}, device buffers {d} real bytes {d}, host buffers {d} real bytes {d}{s}", .{ rank, when, b, tot[0], tot[1], tot[2], tot[3], w.buffered() });
 }
 
 /// After the load of the rank.
