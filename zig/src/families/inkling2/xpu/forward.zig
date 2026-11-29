@@ -236,9 +236,16 @@ fn keepFold(pl: place_mod.Place) ?fuse.Keep {
     return .{ .counts = null, .base = pl.expertBase(), .nlocal = pl.expertCount() };
 }
 
-/// The fold check's name of kernel `which`: with tp2-even, the router keep is tf_ink2_router_pick_even.
+/// tp2-even: the place of one layer (form 2 keeps the half rule on the MXFP8 layers).
+fn layerPlace(m: anytype, layer: usize) place_mod.Place {
+    return m.options.place.at(m.weight_plan.at(@intCast(layer)).precision == .nvfp4);
+}
+
+/// The fold check's name of kernel `which`: with tp2-even, the router keep is tf_ink2_router_pick_even (form 2: that on
+/// the NVFP4 layers and tf_ink2_router_pick_keep on the MXFP8 layers, in one count).
 fn foldName(which: usize) []const u8 {
     if (which == 2 and launch_switch.on(.expert_even)) return "tf_ink2_router_pick_even";
+    if (which == 2 and launch_switch.on(.expert_even_nv)) return "tf_ink2_router_pick_even and tf_ink2_router_pick_keep";
     return fold_names[which];
 }
 
@@ -705,8 +712,8 @@ fn keepServe(pl: place_mod.Place, s: *const state.Scratch) ?fuse.Keep {
 
 /// The C5 check: the folded pick on the same scores into scratch, after the base pick; routedExperts compares it with
 /// what tp_keep_local leaves.
-fn keepCheckPick(g: Run, rows: usize, bias: Ptr) !void {
-    var k = keepFold(g.m.options.place) orelse return;
+fn keepCheckPick(g: Run, layer: usize, rows: usize, bias: Ptr) !void {
+    var k = keepFold(layerPlace(g.m, layer)) orelse return;
     if (!launch_switch.on(.fold_check)) return;
     const s = g.sc;
     const sc = try keepScratch(g.m.r, rows);
@@ -729,7 +736,7 @@ fn routedExperts(g: Run, layer: usize, rows: usize) !void {
         try experts.armFault(g.m.r);
         const act = at(s.gu, 0);
         const down = at(s.down, 0);
-        const pl = g.m.options.place;
+        const pl = layerPlace(g.m, layer);
         if (pl.split()) {
             const counts = at(s.members, 0);
             if (group.live) |gp| {
@@ -980,11 +987,11 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
         } else if (!fuse.normRouter()) try g.norm(at(s.mlp_ar, 0), w.mlp_norm, at(s.mlp_normed, 0), rows);
         if (fuse.normRouter() and fuse.routerWide()) {
             const src = if (gated) at(s.mlp_gated, 0) else at(s.mlp_ar, 0);
-            try fuse.routerNormLaunch(&g.p.fuse, g.s, src, tensor(w.mlp_norm), tensor(w.router_weight), at(s.mlp_normed, 0), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows), keepServe(g.m.options.place, s));
-            try keepCheckPick(g, rows, tensor(w.router_bias));
+            try fuse.routerNormLaunch(&g.p.fuse, g.s, src, tensor(w.mlp_norm), tensor(w.router_weight), at(s.mlp_normed, 0), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows), keepServe(layerPlace(g.m, v.layer), s));
+            try keepCheckPick(g, v.layer, rows, tensor(w.router_bias));
         } else if (fuse.routerWide()) {
-            try fuse.routerWideLaunch(&g.p.fuse, g.s, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows), keepServe(g.m.options.place, s));
-            try keepCheckPick(g, rows, tensor(w.router_bias));
+            try fuse.routerWideLaunch(&g.p.fuse, g.s, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows), keepServe(layerPlace(g.m, v.layer), s));
+            try keepCheckPick(g, v.layer, rows, tensor(w.router_bias));
         } else try glue.router(&g.p.glue, g.s, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows));
         if (route_trace) |tb| try g.s.copy(plus(tb.ptr, v.cache_slot * rows * 32), at(s.route_ids, 0), rows * 32);
         try g.routedExperts(v.layer, rows);

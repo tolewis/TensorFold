@@ -203,7 +203,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         return null;
     };
     // tp2-even (XPU_TP_EXPERT_EVEN): the even rule on a split place; launch_switch.agree checks the peer has the same
-    place.even = place.split() and ink.launch_switch.on(.expert_even);
+    place.even = place.split() and ink.launch_switch.evenForm() != 0;
+    place.even_nv = place.split() and ink.launch_switch.evenForm() == 2;
     if (std.c.getenv("TF_TP_NOMODEL") != null and place.split()) {
         _ = ink.group.Group.open(gpa, &h.rt, &h.ctx, place) catch |err| {
             problem.* = try std.fmt.allocPrint(a, "inkling2_loop: the TP group did not open ({s})", .{@errorName(err)});
@@ -375,7 +376,8 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
         problem.* = "inkling2_loop: --tp is 1 or 2, and --rank is below --tp";
         return false;
     };
-    place.even = place.split() and ink.launch_switch.on(.expert_even);
+    place.even = place.split() and ink.launch_switch.evenForm() != 0;
+    place.even_nv = place.split() and ink.launch_switch.evenForm() == 2;
     if (!place.split() or place.rank == 0) {
         problem.* = "inkling2_loop: rank 1 is the follower";
         return false;

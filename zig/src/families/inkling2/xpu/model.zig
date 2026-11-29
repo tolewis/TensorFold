@@ -682,9 +682,10 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
         l.mlp_conv = try s.get("model.llm.layers.{d}.mlp_sconv.weight", .{layer}, .bf16, &.{ 2304, 1, 4 });
         l.router_weight = try s.get("model.llm.layers.{d}.mlp.gate.weight", .{layer}, .bf16, &.{ 128, 2304 });
         l.router_bias = try s.get("model.llm.layers.{d}.mlp.gate.bias", .{layer}, .f32, &.{128});
-        // tp2-even: with the switch a split rank loads all 128 experts, as TP 1 does
-        l.gu = if (pl.split() and !pl.even) try matrixAt(s, layer, "w13", p.precision, 2304, 2304, pl.expertBase(), pl.expertCount()) else try matrix(s, layer, "w13", p.precision, 2304, 2304);
-        l.down = if (pl.split() and !pl.even) try matrixAt(s, layer, "w2", p.precision, 2304, 1152, pl.expertBase(), pl.expertCount()) else try matrix(s, layer, "w2", p.precision, 2304, 1152);
+        // tp2-even: with the switch a split rank loads all 128 experts, as TP 1 does (form 2: the NVFP4 layers only)
+        const lpl = pl.at(p.precision == .nvfp4);
+        l.gu = if (lpl.split() and !lpl.even) try matrixAt(s, layer, "w13", p.precision, 2304, 2304, lpl.expertBase(), lpl.expertCount()) else try matrix(s, layer, "w13", p.precision, 2304, 2304);
+        l.down = if (lpl.split() and !lpl.even) try matrixAt(s, layer, "w2", p.precision, 2304, 1152, lpl.expertBase(), lpl.expertCount()) else try matrix(s, layer, "w2", p.precision, 2304, 1152);
         l.controllers = null;
         if (config.text.loop) |lp| if (layer >= lp.core_start and layer < lp.core_end) {
             var controllers: [4]Controller = undefined;
@@ -696,8 +697,25 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
             l.controllers = controllers;
         };
     }
-    // tp2-even: one start line on each rank of a split place (the upload pass, not the dry pass), with the switch and the experts it holds
-    if (pl.split() and !s.dry) std.log.info("inkling2: TP rank {d}: expert even {d}, experts held {d} a layer (ids {d} to {d})", .{ pl.rank, @intFromBool(pl.even), pl.expertCount(), pl.expertBase(), pl.expertBase() + pl.expertCount() - 1 });
+    // tp2-even: one start line on each rank of a split place (the upload pass, not the dry pass), with the switch form and
+    // the experts it holds a layer by format
+    if (pl.split() and !s.dry) {
+        const Held = struct { layers: u32 = 0, base: u32 = 0, count: u32 = 0 };
+        var held = [2]Held{ .{}, .{} }; // NVFP4, MXFP8
+        for (0..w.layers.len) |i| {
+            const nv = wp.at(@intCast(i)).precision == .nvfp4;
+            const lp = pl.at(nv);
+            const h = &held[if (nv) 0 else 1];
+            h.* = .{ .layers = h.layers + 1, .base = lp.expertBase(), .count = lp.expertCount() };
+        }
+        std.log.info("inkling2: TP rank {d}: expert even {d}, experts held a layer: NVFP4 {d} (ids {d} to {d}, {d} layers), MXFP8 {d} (ids {d} to {d}, {d} layers)", .{
+            pl.rank,         pl.evenForm(),
+            held[0].count,   held[0].base,
+            held[0].base + held[0].count -| 1, held[0].layers,
+            held[1].count,   held[1].base,
+            held[1].base + held[1].count -| 1, held[1].layers,
+        });
+    }
     return w;
 }
 

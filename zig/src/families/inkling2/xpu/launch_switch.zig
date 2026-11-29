@@ -26,9 +26,13 @@ pub const Switch = enum(u3) {
     /// tp2-even (XPU_TP_EXPERT_EVEN): each rank loads all 128 experts and the decode-path keep gives it 4 of the 8 picks of
     /// each row (tf_ink2_router_pick_even, tp_keep_even). The prefill chunk keeps the half rule.
     expert_even = 6,
+    /// tp2-even form 2 (XPU_TP_EXPERT_EVEN=2): the even rule and the full load on the NVFP4 layers only. The MXFP8 layers
+    /// keep the half rule and the half load. It is the value 2 of XPU_TP_EXPERT_EVEN, so a rank sets bit 6 or bit 7, never
+    /// both, and a pair with the two forms differs in both bits.
+    expert_even_nv = 7,
 };
 
-pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD", "XPU_TP_HEAD_NOWAIT", "XPU_TP_HEAD_KEEP", "XPU_TP_HEAD_HASH", "XPU_TP_EXPERT_EVEN" };
+pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD", "XPU_TP_HEAD_NOWAIT", "XPU_TP_HEAD_KEEP", "XPU_TP_HEAD_HASH", "XPU_TP_EXPERT_EVEN", "XPU_TP_EXPERT_EVEN=2" };
 
 var bits: u8 = 0;
 var read_done = false;
@@ -36,11 +40,26 @@ var read_done = false;
 pub fn mask() u8 {
     if (!read_done) {
         read_done = true;
-        for (names, 0..) |n, i| if (std.c.getenv(n)) |v| {
-            if (v[0] == '1') bits |= @as(u8, 1) << @intCast(i);
-        };
+        for (names, 0..) |n, i| {
+            if (i == @intFromEnum(Switch.expert_even_nv)) continue; // the value 2 of XPU_TP_EXPERT_EVEN, not a variable
+            if (std.c.getenv(n)) |v| bits |= bitOf(i, v);
+        }
     }
     return bits;
+}
+
+/// The bit that value `v` of switch variable `i` sets: "1" sets bit i, and "2" of XPU_TP_EXPERT_EVEN sets bit 7 (form 2).
+fn bitOf(i: usize, v: [*:0]const u8) u8 {
+    if (v[0] == '1') return @as(u8, 1) << @intCast(i);
+    if (i == @intFromEnum(Switch.expert_even) and v[0] == '2') return @as(u8, 1) << @intFromEnum(Switch.expert_even_nv);
+    return 0;
+}
+
+/// The form of XPU_TP_EXPERT_EVEN: 0 off, 1 the even rule on every layer, 2 on the NVFP4 layers only.
+pub fn evenForm() u2 {
+    if (on(.expert_even)) return 1;
+    if (on(.expert_even_nv)) return 2;
+    return 0;
 }
 
 pub fn on(s: Switch) bool {
@@ -111,4 +130,18 @@ test "tp2-even: the expert even switch is bit 6 of the agreed byte" {
     try std.testing.expectEqualStrings("XPU_TP_EXPERT_EVEN", names[@intFromEnum(Switch.expert_even)]);
     try std.testing.expectEqual(@as(u8, 0x40), differ(0x15, 0x55));
     try std.testing.expectEqual(names.len, std.enums.values(Switch).len);
+}
+
+test "tp2-even form 2: the value 2 sets bit 7, and the two forms of a pair differ" {
+    const t = std.testing;
+    const ev = @intFromEnum(Switch.expert_even);
+    try t.expectEqual(@as(u8, 0x40), bitOf(ev, "1"));
+    try t.expectEqual(@as(u8, 0x80), bitOf(ev, "2"));
+    try t.expectEqual(@as(u8, 0), bitOf(ev, "0"));
+    try t.expectEqual(@as(u8, 0), bitOf(0, "2"));
+    try t.expectEqual(@as(u8, 0x01), bitOf(0, "1"));
+    try t.expectEqualStrings("XPU_TP_EXPERT_EVEN=2", names[@intFromEnum(Switch.expert_even_nv)]);
+    // the live ship set with form 1 (0x55) against form 2 (0x95): bits 6 and 7 differ, so the pair stops
+    try t.expectEqual(@as(u8, 0xc0), differ(0x55, 0x95));
+    try t.expectEqual(@as(u8, 0x80), differ(0x15, 0x95));
 }

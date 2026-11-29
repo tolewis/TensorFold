@@ -16,6 +16,9 @@ pub const Place = struct {
     /// XPU_TP_EXPERT_EVEN (tp2-even): a split rank holds all 128 experts of each layer, and the decode-path keep gives it 4
     /// of the 8 picks of each row (`evenKeep`). The native start sets it on a split place only. TP 1 ignores it.
     even: bool = false,
+    /// XPU_TP_EXPERT_EVEN=2 (tp2-even form 2): the even rule on the NVFP4 layers only. The MXFP8 layers keep the half rule
+    /// and the half load. `at` gives the place of one layer. Set with `even` on a split place only.
+    even_nv: bool = false,
 
     pub fn parse(tp: u32, rank: u32) !Place {
         if (tp != 1 and tp != 2) return error.Inkling2Tp;
@@ -45,6 +48,20 @@ pub const Place = struct {
 
     pub fn relWidth(p: Place) u32 {
         return p.qHeads() * d_rel;
+    }
+
+    /// The place of one layer (`nvfp4`: the layer's experts are NVFP4). Form 2 clears the even rule on an MXFP8 layer.
+    /// Form 1 and the base give the place as it is.
+    pub fn at(p: Place, nvfp4: bool) Place {
+        var q = p;
+        q.even = p.even and (nvfp4 or !p.even_nv);
+        return q;
+    }
+
+    /// The form of the even switch of a model place: 0 off, 1 on every layer, 2 on the NVFP4 layers only.
+    pub fn evenForm(p: Place) u2 {
+        if (!p.even) return 0;
+        return if (p.even_nv) 2 else 1;
     }
 
     /// The even rule is in force: a split place with the switch.
@@ -211,5 +228,35 @@ test "tp2-even: the two ranks keep disjoint halves of 4 whose union is the 8 pic
             try t.expectEqual(in_a, pa & (@as(u8, 1) << @intCast(j)) != 0);
         }
         try t.expect(lo_max < hi_min);
+    }
+}
+
+test "tp2-even form 2: the NVFP4 layers take the even rule, the MXFP8 layers keep the half rule and the half load" {
+    const t = std.testing;
+    for ([_]u32{ 0, 1 }) |r| {
+        var two = try Place.parse(2, r);
+        two.even = true;
+        two.even_nv = true;
+        try t.expectEqual(@as(u2, 2), two.evenForm());
+        const nv = two.at(true);
+        const mx = two.at(false);
+        try t.expect(nv.evenSplit() and !mx.evenSplit());
+        try t.expectEqual(@as(u32, 0), nv.expertBase());
+        try t.expectEqual(@as(u32, 128), nv.expertCount());
+        try t.expectEqual(r * 64, nv.prefillSkip());
+        try t.expectEqual(r * 64, mx.expertBase());
+        try t.expectEqual(@as(u32, 64), mx.expertCount());
+        try t.expectEqual(@as(u32, 0), mx.prefillSkip());
+        // the MXFP8 layer place is the base place
+        const off = try Place.parse(2, r);
+        try t.expectEqual(off.expertBase(), mx.expertBase());
+        try t.expectEqual(off.expertCount(), mx.expertCount());
+        // form 1 keeps the even rule on both formats
+        var one = try Place.parse(2, r);
+        one.even = true;
+        try t.expectEqual(@as(u2, 1), one.evenForm());
+        try t.expect(one.at(true).evenSplit() and one.at(false).evenSplit());
+        try t.expectEqual(@as(u2, 0), off.evenForm());
+        try t.expect(!off.at(true).evenSplit() and !off.at(false).evenSplit());
     }
 }

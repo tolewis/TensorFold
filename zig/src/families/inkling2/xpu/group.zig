@@ -228,7 +228,7 @@ pub const Group = struct {
         g.set_launch = try g.mod.kernel("tp_set_launch", .{ 1, 1, 1 });
         g.gc = (try g.r.alloc(16)).ptr;
         g.filter = try g.mod.kernel("tp_filter_items", .{ 1, 1, 1 });
-        if (launch_switch.on(.expert_even)) {
+        if (launch_switch.evenForm() != 0) {
             g.even_mod = try xpu.Module.loadNative(ctx, &images.even);
             g.pick_even = try g.even_mod.?.kernel("tf_ink2_router_pick_even", .{ 128, 1, 1 });
             g.keep_even = try g.even_mod.?.kernel("tp_keep_even", .{ 256, 1, 1 });

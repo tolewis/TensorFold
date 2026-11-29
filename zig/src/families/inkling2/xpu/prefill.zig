@@ -426,7 +426,8 @@ const Run = struct {
         const xs = at(s.xs, 0);
         // tp2-even option H: the prompt chunk keeps the half rule. With the switch the table is full, so the pointers skip
         // the experts below this rank's half (prefillSkip; 0 without the switch, so these are the tensors' own pointers).
-        const skip = g.m.options.place.prefillSkip();
+        const lpl = g.m.options.place.at(g.m.weight_plan.at(@intCast(layer)).precision == .nvfp4); // form 2: per layer
+        const skip = lpl.prefillSkip();
         const gu_w: pe.Weights = if (skip == 0) .{ .w = tensor(w.gu.weight), .scales = tensor(w.gu.scale), .amax = if (w.gu.amax) |a| tensor(a) else null, .den = if (w.gu.denominator) |d| tensor(d) else null } else skipExperts(w.gu, skip);
         const down_w: pe.Weights = if (skip == 0) .{ .w = tensor(w.down.weight), .scales = tensor(w.down.scale), .amax = if (w.down.amax) |a| tensor(a) else null, .den = if (w.down.denominator) |d| tensor(d) else null } else skipExperts(w.down, skip);
         if (g.m.options.place.split()) if (group.live) |gp| {
