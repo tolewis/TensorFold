@@ -230,6 +230,11 @@ fn keepScratch(r: *rt.Runtime, rows: usize) !Ptr {
     return keep_buf.?.ptr;
 }
 
+/// Device to device on the one list, in order with the kernels (the check's scratch copies).
+fn devCopy(r: *rt.Runtime, dst: Ptr, src: Ptr, bytes: usize) !void {
+    try r.copy(.{ .rt = r, .ptr = dst, .len = bytes }, .{ .rt = r, .ptr = src, .len = bytes }, bytes);
+}
+
 /// One check call: the totals of the kernel, logged at a difference and every 96 calls.
 fn foldNote(which: usize, rank: u32, outputs: u64, d: u64) void {
     const st = &fold_stats[which];
@@ -868,21 +873,32 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             const staged_w = seg.cache.staged(v.cache_slot, 2, 0).ptr();
             if (attn_peer) |pr| {
                 if (launch_switch.on(.fold_check)) {
-                    // the folded kernel into scratch (no history commit, every tap row), then tp_add and the base
-                    // kernel, which serve; then the bits of the conv output, the partial and the sums
+                    // Review J1-J3: the folded kernel with the served commit1 on scratch copies of the history, the
+                    // taps and the blocks (the base path reads none of the scratch), then tp_add and the base kernel,
+                    // which serve; then every output the fold writes: conv out, partial, taps, history, blocks.
                     const n = rows * channels;
-                    const sc = try foldScratch(g.m.r, n * 2 + n * 4 + (rows + 3) * channels * 2);
+                    const tap_n = (rows + 3) * channels;
+                    const hist_n = 3 * channels;
+                    const blk_n = rows * 4 * channels;
+                    const sc = try foldScratch(g.m.r, n * 2 + n * 4 + tap_n * 2 + hist_n * 2 + blk_n * 2);
                     const sc_conv = sc;
                     const sc_part = plus(sc, n * 2);
                     const sc_taps = plus(sc, n * 6);
-                    try fuse.convAttnPartialTp(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), pr, sc_taps, tensor(w.attn_conv), sc_conv, at(s.p, 0), at(s.blocks, 0), sc_part, @intCast(rows), channels, boundary, commit1 & ~@as(u32, 3));
+                    const sc_hist = plus(sc, n * 6 + tap_n * 2);
+                    const sc_blk = plus(sc, n * 6 + tap_n * 2 + hist_n * 2);
+                    try devCopy(g.m.r, sc_taps, staged_w, tap_n * 2);
+                    try devCopy(g.m.r, sc_hist, hist, hist_n * 2);
+                    try devCopy(g.m.r, sc_blk, at(s.blocks, 0), blk_n * 2);
+                    try fuse.convAttnPartialTp(&g.p.fuse, g.s, sc_hist, at(s.attn_dense, 0), pr, sc_taps, tensor(w.attn_conv), sc_conv, at(s.p, 0), sc_blk, sc_part, @intCast(rows), channels, boundary, commit1);
                     const gp = group.live.?;
                     try gp.reduceAdd(at(s.attn_dense, 0).?, pr, @intCast(rows));
                     try fuse.convAttnPartial(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
                     var d = try differ(g.m.r, sc_conv, at(s.attn_conv, 0), n, 2);
                     d += try differ(g.m.r, sc_part, at(s.partial, 0), n, 4);
-                    d += try differ(g.m.r, plus(sc_taps, 3 * channels * 2), at(s.attn_dense, 0), n, 2);
-                    foldNote(0, g.m.options.place.rank, 4 * n, d);
+                    d += try differ(g.m.r, sc_taps, staged_w, tap_n, 2);
+                    d += try differ(g.m.r, sc_hist, hist, hist_n, 2);
+                    d += try differ(g.m.r, sc_blk, at(s.blocks, 0), blk_n, 2);
+                    foldNote(0, g.m.options.place.rank, 2 * n + tap_n + hist_n + blk_n, d);
                 } else try fuse.convAttnPartialTp(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), pr, staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
             } else try fuse.convAttnPartial(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
         } else {
@@ -963,20 +979,27 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             const staged_w = seg.cache.staged(v.cache_slot, 3, 0).ptr();
             if (mlp_peer) |pr| {
                 if (launch_switch.on(.fold_check)) {
-                    // as the attention check: folded into scratch, then tp_add and the base kernel, which serve
+                    // as the attention check (review J1, J3): the served commit1 on scratch copies of the history and
+                    // the taps; compare conv out, p, taps and history
                     const n = rows * channels;
-                    const sc = try foldScratch(g.m.r, n * 2 + n * 2 + (rows + 3) * channels * 2);
+                    const tap_n = (rows + 3) * channels;
+                    const hist_n = 3 * channels;
+                    const sc = try foldScratch(g.m.r, n * 2 + n * 2 + tap_n * 2 + hist_n * 2);
                     const sc_conv = sc;
                     const sc_p = plus(sc, n * 2);
                     const sc_taps = plus(sc, n * 4);
-                    try fuse.convMlpPartialTp(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), pr, sc_taps, tensor(w.mlp_conv), sc_conv, at(s.partial, 0), sc_p, @intCast(rows), channels, commit1 & ~@as(u32, 3));
+                    const sc_hist = plus(sc, n * 4 + tap_n * 2);
+                    try devCopy(g.m.r, sc_taps, staged_w, tap_n * 2);
+                    try devCopy(g.m.r, sc_hist, hist, hist_n * 2);
+                    try fuse.convMlpPartialTp(&g.p.fuse, g.s, sc_hist, at(s.mlp_out, 0), pr, sc_taps, tensor(w.mlp_conv), sc_conv, at(s.partial, 0), sc_p, @intCast(rows), channels, commit1);
                     const gp = group.live.?;
                     try gp.reduceAdd(at(s.mlp_out, 0).?, pr, @intCast(rows));
                     try fuse.convMlpPartial(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
                     var d = try differ(g.m.r, sc_conv, at(s.mlp_conv, 0), n, 2);
                     d += try differ(g.m.r, sc_p, at(s.p, 0), n, 2);
-                    d += try differ(g.m.r, plus(sc_taps, 3 * channels * 2), at(s.mlp_out, 0), n, 2);
-                    foldNote(1, g.m.options.place.rank, 3 * n, d);
+                    d += try differ(g.m.r, sc_taps, staged_w, tap_n, 2);
+                    d += try differ(g.m.r, sc_hist, hist, hist_n, 2);
+                    foldNote(1, g.m.options.place.rank, 2 * n + tap_n + hist_n, d);
                 } else try fuse.convMlpPartialTp(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), pr, staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
             } else try fuse.convMlpPartial(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
         } else {
