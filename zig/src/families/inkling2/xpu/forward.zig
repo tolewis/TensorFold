@@ -279,6 +279,7 @@ fn foldNote(which: usize, rank: u32, outputs: u64, d: u64, w: u3) void {
 /// rank 1 the follower's release action), with zero checks logged as such, so silence never reads as 0 differ. A
 /// block row needs `checks` above 0 for each kernel it names.
 pub fn foldReport(rank: u32) void {
+    xpu.profile.exgapFlush(rank);
     if (!launch_switch.on(.fold_check)) return;
     for (&fold_req, fold_stats, 0..) |*q, t, which| {
         const name = foldName(which);
@@ -1343,6 +1344,9 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     errdefer stream.synchronize() catch {};
     const tok_ev = rows == 1 and try xpu.profile.tokEvBegin(stream.ctx);
     errdefer if (tok_ev) xpu.profile.tokEvEnd() catch {};
+    // TF_TP_EXGAP=1 (off by default): host records of every exchange site of this one-row forward (xpu/profile.zig)
+    const ex_ev = try xpu.profile.exgapBegin(stream.ctx, rows, segments[0].cache.slot, segments[0].cache.len);
+    errdefer if (ex_ev) xpu.profile.exgapAbort();
     if (xpu.profile.active) |prof| prof.started();
     if (rows == 1) xpu.profile.tokMark(.fstart);
     try m.r.upload(s.ids, std.mem.sliceAsBytes(ids));
@@ -1526,6 +1530,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     try stream.synchronize();
     if (rows == 1) xpu.profile.tokMark(.waited);
     if (xpu.profile.active) |prof| prof.waited();
+    if (ex_ev) try xpu.profile.exgapEnd(); // before tokEvEnd: the record range ends before that profile's collect
     if (tok_ev) try xpu.profile.tokEvEnd();
     if (picked) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
     if (group.live) |gp| gp.releaseEvents();

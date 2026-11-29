@@ -254,10 +254,12 @@ pub const Group = struct {
         qg.q.setRank(p.rank);
         _ = setenv("TF_TP_SHM", "/dev/shm/tf-tp-inkling2-qwen", 1);
         g.qdev = try qg.dev.bind(@constCast(&r.drv.lib), ctx.gpu.driver, r.ctx, r.device, r.list, g.add.handle, ctx.gpu.props.timerResolution);
-        // TF_TOKLOG_EV=1: the exchange's own launches and copies go into the token's event log (Recipe TP 2 part 4)
+        // TF_TOKLOG_EV=1: the exchange's own launches and copies go into the token's event log (Recipe TP 2 part 4).
+        // TF_TP_EXGAP=1: the same hook, so the pushes are in the forward's records on every rank that sets it.
         if (std.c.getenv("TF_TOKLOG_EV")) |v| if (v[0] == '1') {
             qg.dev.hook = .{ .begin = xpu.profile.devBegin, .done = xpu.profile.devDone };
         };
+        if (xpu.profile.exgapOn()) qg.dev.hook = .{ .begin = xpu.profile.devBegin, .done = xpu.profile.devDone };
         g.qgroup = try qg.tp.Group.open(&g.qdev);
         std.log.info("inkling2: TP {d} rank {d}: Qwen Group exchange", .{ g.tp, g.rank });
         if (std.c.getenv("TF_TP_PEER_PID")) |z| {
