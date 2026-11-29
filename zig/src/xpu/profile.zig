@@ -245,6 +245,7 @@ pub const Profile = struct {
         var reduce_gaps: u64 = 0;
         var big: [8]struct { ns: u64, name: [24]u8 } = @splat(.{ .ns = 0, .name = @splat(0) });
         var prev_row: ?*Row = null;
+        const ex_take = exgapTake(p);
         for (p.recs[0..p.used], 0..) |rec, i| {
             const r = p.row(rec.handle, rec.label) catch return error.Invalid;
             r.calls += 1;
@@ -264,12 +265,14 @@ pub const Profile = struct {
                         _ = std.c.write(overlap_fd, s.ptr, s.len);
                     } else |_| {}
                 };
+                var gap_here: u64 = 0;
                 if (i == 0) first = ts.global_start else {
                     // A launch can start before the launch before it ends (the two overlap on the clock). Its gap is 0, not
                     // the wrapped difference.
                     const diff = (ts.global_start -% prev_end) & mask;
                     const gap: u64 = if (diff > mask / 2) 0 else @intFromFloat(@as(f64, @floatFromInt(diff)) * res);
                     gap_ns += gap;
+                    gap_here = gap;
                     // the idle time before this launch belongs to the launch before it, in this pass
                     if (prev_row) |pr| pr.gap_ns += gap;
                     const name = std.mem.sliceTo(&r.name, 0);
@@ -289,12 +292,14 @@ pub const Profile = struct {
                         @memcpy(big[slot].name[0..@min(name.len, 23)], name[0..@min(name.len, 23)]);
                     }
                 }
+                if (ex_take) exgapNote(std.mem.sliceTo(&r.name, 0), ns, gap_here);
                 last_end = ts.global_end;
                 prev_row = r;
                 prev_end = ts.global_end;
                 try d.check(d.api.zeEventHostReset(p.events[i]), "zeEventHostReset");
             }
         }
+        if (ex_take) exgapEndPass();
         if (p.device_time and std.c.getenv("TF_TP_GAPS") != null) {
             std.log.info("inkling2: idle between kernels {d:.2} ms; before tp_* {d} gaps {d:.2} ms", .{ @as(f64, @floatFromInt(gap_ns)) / 1e6, reduce_gaps, @as(f64, @floatFromInt(reduce_gap_ns)) / 1e6 });
             for (big) |b| if (b.ns > 0) std.log.info("inkling2: gap {d:.1} us before {s}", .{ @as(f64, @floatFromInt(b.ns)) / 1e3, std.mem.sliceTo(&b.name, 0) });
@@ -632,4 +637,151 @@ pub fn tokEmit(ctx: *const Context) void {
     var wbuf: [80]u8 = undefined;
     const wl = std.fmt.bufPrint(&wbuf, "TW {d} gen {d} wall_ms {d}.{d:0>3}\n", .{ tok_k - 2, o.gen, o.wall_ns / 1_000_000, (o.wall_ns / 1000) % 1000 }) catch return;
     tokWrite(wl);
+}
+
+// TF_TP_EXGAP=1 (off by default; p3-read-fix, CL 2026-11-29 13:24Z): the exchange sites of each one-row forward, all of
+// them, on the rank that sets it. A site is a launch of tf_ink2_conv_attn_partial_tp (A) or tf_ink2_conv_mlp_partial_tp
+// (M), the folded exchange kernels of XPU_TP_ADD_FOLD; its push is the tp_dev_copy launch before it. For each site the
+// collect of the pass books, from the kernel timestamps it already reads:
+//   busy idle: device time and idle of the launches after the site before it (or the pass start) up to the push
+//   gp pd: the gap before the push and the push's device time; mid: busy plus idle of any launch between push and site
+//   gw sd: the gap before the site launch (its wait on the peer's flag in exchange mode 3) and the site's device time
+// The ordinal of a site kernel in its pass is its layer. One line a token goes to a host buffer, and the buffer goes to
+// the log at the slot release (foldReport, both ranks), so nothing is written inside a token.
+// The tool uses the profile that is active in the forward (TF_TOKLOG_EV on rank 0, TF_TP_PROFILE on rank 1) and
+// installs its own timestamp profile for the forward when none is, so it runs beside both. With the switch off no
+// profile is installed and collect books nothing.
+var exgap_read = false;
+var exgap_on = false;
+var ex_key: struct { valid: bool = false, slot: u32 = 0, pos: u64 = 0 } = .{};
+var ex_prof: ?Profile = null;
+var ex_buf: std.ArrayList(u8) = .empty;
+var ex_line0: usize = 0;
+var ex_tokens: u64 = 0;
+var ex_req_tokens: u64 = 0;
+var ex_dropped: u64 = 0;
+var ex_sites: [2]u32 = .{ 0, 0 };
+var ex_busy: u64 = 0;
+var ex_idle: u64 = 0;
+var ex_push: ?struct { gap: u64, ns: u64 } = null;
+var ex_mid: u64 = 0;
+var ex_bad = false;
+const ex_cap: usize = 64 << 20;
+
+pub fn exgapOn() bool {
+    if (!exgap_read) {
+        exgap_read = true;
+        if (std.c.getenv("TF_TP_EXGAP")) |p| exgap_on = p[0] == '1';
+    }
+    return exgap_on;
+}
+
+/// Before a one-row forward: its key (slot, position). Installs the tool's profile when none is active; true then.
+pub fn exgapBegin(ctx: *const Context, slot: u32, pos: u64) Error!bool {
+    if (!exgapOn()) return false;
+    var own = false;
+    if (active == null) {
+        if (ex_prof == null) ex_prof = try Profile.init(ctx, 4096, true);
+        active = &ex_prof.?;
+        own = true;
+    }
+    ex_key = .{ .valid = true, .slot = slot, .pos = pos };
+    return own;
+}
+
+/// After the forward's wait: the tool's own profile is collected (which books the sites) and removed.
+pub fn exgapEnd() Error!void {
+    const p = &(ex_prof orelse return);
+    active = null;
+    defer p.reset();
+    try p.collect();
+}
+
+/// A forward that fails: no line for it, and the tool's profile (when `own`) is removed.
+pub fn exgapAbort(own: bool) void {
+    ex_key.valid = false;
+    if (own) {
+        active = null;
+        if (ex_prof) |*p| p.reset();
+    }
+}
+
+fn exgapPut(comptime fmt: []const u8, args: anytype) void {
+    if (ex_bad) return;
+    var line: [160]u8 = undefined;
+    const s = std.fmt.bufPrint(&line, fmt, args) catch {
+        ex_bad = true;
+        return;
+    };
+    if (ex_buf.items.len + s.len > ex_cap) {
+        ex_bad = true;
+        return;
+    }
+    ex_buf.appendSlice(std.heap.c_allocator, s) catch {
+        ex_bad = true;
+    };
+}
+
+fn exgapTake(p: *const Profile) bool {
+    if (!exgap_on or !p.device_time or !ex_key.valid) return false;
+    ex_key.valid = false;
+    ex_line0 = ex_buf.items.len;
+    ex_bad = false;
+    ex_sites = .{ 0, 0 };
+    ex_busy = 0;
+    ex_idle = 0;
+    ex_push = null;
+    ex_mid = 0;
+    exgapPut("exgap tok {d} slot {d} pos {d} |", .{ ex_tokens, ex_key.slot, ex_key.pos });
+    return true;
+}
+
+fn exUs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e3;
+}
+
+fn exgapNote(name: []const u8, ns: u64, gap: u64) void {
+    if (std.mem.eql(u8, name, "tp_dev_copy")) {
+        // a second push before a site: the first one counts as a launch between the push and the site
+        if (ex_push) |pp| ex_mid += pp.gap + pp.ns;
+        ex_push = .{ .gap = gap, .ns = ns };
+        return;
+    }
+    const site: ?u1 = if (std.mem.eql(u8, name, "tf_ink2_conv_attn_partial_tp")) 0 else if (std.mem.eql(u8, name, "tf_ink2_conv_mlp_partial_tp")) 1 else null;
+    const k = site orelse {
+        if (ex_push != null) ex_mid += gap + ns else {
+            ex_busy += ns;
+            ex_idle += gap;
+        }
+        return;
+    };
+    const pp = ex_push orelse @TypeOf(ex_push.?){ .gap = 0, .ns = 0 };
+    exgapPut(" {c}{d} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d}|", .{ @as(u8, if (k == 0) 'A' else 'M'), ex_sites[k], exUs(ex_busy), exUs(ex_idle), exUs(pp.gap), exUs(pp.ns), exUs(ex_mid), exUs(gap), exUs(ns), @intFromBool(ex_push != null) });
+    ex_sites[k] += 1;
+    ex_busy = 0;
+    ex_idle = 0;
+    ex_push = null;
+    ex_mid = 0;
+}
+
+fn exgapEndPass() void {
+    exgapPut(" end {d:.1} {d:.1}\n", .{ exUs(ex_busy), exUs(ex_idle) });
+    if (ex_bad) {
+        ex_buf.shrinkRetainingCapacity(ex_line0);
+        ex_dropped += 1;
+        return;
+    }
+    ex_tokens += 1;
+    ex_req_tokens += 1;
+}
+
+/// At a slot release (both ranks): the lines booked since the last release go to the log, one log line a token.
+pub fn exgapFlush(rank: u32) void {
+    if (!exgapOn()) return;
+    var it = std.mem.splitScalar(u8, ex_buf.items, '\n');
+    while (it.next()) |line| if (line.len > 0) std.log.info("inkling2: rank {d} {s}", .{ rank, line });
+    std.log.info("inkling2: exgap rank {d} request: {d} token lines, {d} dropped (all requests: {d} lines)", .{ rank, ex_req_tokens, ex_dropped, ex_tokens });
+    ex_buf.clearRetainingCapacity();
+    ex_req_tokens = 0;
+    ex_dropped = 0;
 }

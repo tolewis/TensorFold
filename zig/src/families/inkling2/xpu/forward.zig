@@ -268,6 +268,7 @@ fn foldNote(which: usize, rank: u32, outputs: u64, d: u64, w: u3) void {
 /// rank 1 the follower's release action), with zero checks logged as such, so silence never reads as 0 differ. A
 /// block row needs `checks` above 0 for each kernel it names.
 pub fn foldReport(rank: u32) void {
+    xpu.profile.exgapFlush(rank);
     if (!launch_switch.on(.fold_check)) return;
     for (&fold_req, fold_names, fold_stats) |*q, name, t| {
         std.log.info("inkling2: fold check request {s} rank {d} checks {d} outputs {d} differ {d} wrote history {d} taps {d} blocks {d} (all requests: checks {d} differ {d})", .{ name, rank, q.calls, q.outputs, q.differ, q.hist, q.taps, q.blocks, t.calls, t.differ });
@@ -1325,6 +1326,9 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     errdefer stream.synchronize() catch {};
     const tok_ev = rows == 1 and try xpu.profile.tokEvBegin(stream.ctx);
     errdefer if (tok_ev) xpu.profile.tokEvEnd() catch {};
+    // TF_TP_EXGAP=1 (off by default): host records of every exchange site of this one-row forward (xpu/profile.zig)
+    const ex_ev = rows == 1 and try xpu.profile.exgapBegin(stream.ctx, segments[0].cache.slot, segments[0].cache.len);
+    errdefer xpu.profile.exgapAbort(ex_ev);
     if (xpu.profile.active) |prof| prof.started();
     if (rows == 1) xpu.profile.tokMark(.fstart);
     try m.r.upload(s.ids, std.mem.sliceAsBytes(ids));
@@ -1509,6 +1513,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (rows == 1) xpu.profile.tokMark(.waited);
     if (xpu.profile.active) |prof| prof.waited();
     if (tok_ev) try xpu.profile.tokEvEnd();
+    if (ex_ev) try xpu.profile.exgapEnd();
     if (picked) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
     if (group.live) |gp| gp.releaseEvents();
     if (m.options.place.rank == 0 and launch_switch.on(.head_hash)) try headHash(m.r, logits, final.logits_rows * @as(usize, m.config.text.unpadded_vocab));
