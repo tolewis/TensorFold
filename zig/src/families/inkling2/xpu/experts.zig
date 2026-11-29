@@ -34,6 +34,7 @@ pub fn armFault(r: *xpu.rt.Runtime) !void {
     const buf = try r.alloc(4);
     var zero = [_]u8{ 0, 0, 0, 0 };
     try r.upload(buf, &zero);
+    @import("scribble.zig").write(7, &zero); // TF_SRC_SCRIBBLE site 7: before the frame of `zero` ends
     fault_ptr = buf.ptr;
 }
 
