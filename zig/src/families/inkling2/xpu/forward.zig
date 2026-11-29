@@ -1255,7 +1255,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         }
     }
     // F2 (review 2026-11-29): a pick that was asked for and not taken falls back to the host draw; say why, once.
-    if (options.pick != null and !picked) pickMissed(if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
+    if (options.pick != null and !picked) pickMissed(if (m.options.place.split() and group.live == null) "split placement with no live group (no logits row)" else if (m.options.place.split() and m.options.place.rank != 0) "rank 1 of a split placement (no full row)" else if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
     try g.commitFullHistories(segments);
     if (rows == 1 and fuse.emptyProbe()) try fuse.emptyLaunches(&p.fuse, stream);
     if (rows == 1 and xpu.profile.tok_live) {
