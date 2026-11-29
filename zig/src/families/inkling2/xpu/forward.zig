@@ -206,6 +206,30 @@ fn differ(r: *rt.Runtime, a: Ptr, b: Ptr, n: usize, elem: usize) !u64 {
     return d;
 }
 
+/// TP 2 part 4 C5 (XPU_TP_KEEP_FOLD, or its check XPU_TP_FOLD_CHECK): tp_keep_local folds into the router pick of a
+/// split visit with a live group on the fuse router (normRouter with routerWide, or routerWide), and no route trace
+/// (the trace copies the ids the pick wrote, before the keep). Both the router and routedExperts ask it.
+fn keepFold(pl: place_mod.Place) ?fuse.Keep {
+    if (!launch_switch.on(.keep_fold) and !launch_switch.on(.fold_check)) return null;
+    if (!pl.split() or group.live == null or route_trace != null or !fuse.routerWide()) return null;
+    return .{ .counts = null, .base = pl.expertBase(), .nlocal = pl.expertCount() };
+}
+
+/// The C5 check's scratch (ids, weights and counts of the folded pick), apart from the C4 scratch.
+var keep_buf: ?rt.Buffer = null;
+
+fn keepScratch(r: *rt.Runtime, rows: usize) !Ptr {
+    const bytes = rows * 8 * 4 * 2 + rows * 4;
+    if (keep_buf) |b| if (b.len >= bytes) return b.ptr;
+    if (keep_buf) |*b| {
+        try r.sync();
+        b.free();
+        keep_buf = null;
+    }
+    keep_buf = try r.alloc(bytes);
+    return keep_buf.?.ptr;
+}
+
 /// One check call: the totals of the kernel, logged at a difference and every 96 calls.
 fn foldNote(which: usize, rank: u32, outputs: u64, d: u64) void {
     const st = &fold_stats[which];
@@ -622,6 +646,26 @@ fn seg4() bool {
     return v;
 }
 
+/// C5 as it serves: the keep for the router pick, or null (switch off, the fold does not apply, or the check mode, which
+/// serves the base pick and tp_keep_local).
+fn keepServe(pl: place_mod.Place, s: *const state.Scratch) ?fuse.Keep {
+    var k = keepFold(pl) orelse return null;
+    if (launch_switch.on(.fold_check)) return null;
+    k.counts = at(s.members, 0);
+    return k;
+}
+
+/// The C5 check: the folded pick on the same scores into scratch, after the base pick; routedExperts compares it with
+/// what tp_keep_local leaves.
+fn keepCheckPick(g: Run, rows: usize, bias: Ptr) !void {
+    var k = keepFold(g.m.options.place) orelse return;
+    if (!launch_switch.on(.fold_check)) return;
+    const s = g.sc;
+    const sc = try keepScratch(g.m.r, rows);
+    k.counts = plus(sc, rows * 64);
+    try fuse.routerPick(&g.p.fuse, g.s, at(s.logits_all, 0), bias, sc, plus(sc, rows * 32), @intCast(rows), k);
+}
+
 fn routedExperts(g: Run, layer: usize, rows: usize) !void {
         const s = g.sc;
         const w = &g.m.weights.layers[layer];
@@ -641,7 +685,15 @@ fn routedExperts(g: Run, layer: usize, rows: usize) !void {
         if (pl.split()) {
             const counts = at(s.members, 0);
             if (group.live) |gp| {
-                try xpu.launch.dispatch(gp.zero, g.s, .{ @intCast(rows), 1, 1 }, .{ ids, at(s.route_weights, 0), counts, @as(u32, @intCast(rows)), pl.expertBase(), pl.expertCount() });
+                // C5: the pick kept this rank's experts already, unless the check mode serves the base kernels
+                if (keepServe(pl, s) == null) try xpu.launch.dispatch(gp.zero, g.s, .{ @intCast(rows), 1, 1 }, .{ ids, at(s.route_weights, 0), counts, @as(u32, @intCast(rows)), pl.expertBase(), pl.expertCount() });
+                if (keepFold(pl) != null and launch_switch.on(.fold_check)) {
+                    const sc = keep_buf.?.ptr;
+                    var d = try differ(g.m.r, sc, ids, rows * 8, 4);
+                    d += try differ(g.m.r, plus(sc, rows * 32), at(s.route_weights, 0), rows * 8, 4);
+                    d += try differ(g.m.r, plus(sc, rows * 64), counts, rows, 4);
+                    foldNote(2, pl.rank, rows * 17, d);
+                }
             }
             if (rows <= decode_rows) {
                 try decodeExperts(g, layer, rows, precision, pl.expertCount());
@@ -863,9 +915,11 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
         } else if (!fuse.normRouter()) try g.norm(at(s.mlp_ar, 0), w.mlp_norm, at(s.mlp_normed, 0), rows);
         if (fuse.normRouter() and fuse.routerWide()) {
             const src = if (gated) at(s.mlp_gated, 0) else at(s.mlp_ar, 0);
-            try fuse.routerNormLaunch(&g.p.fuse, g.s, src, tensor(w.mlp_norm), tensor(w.router_weight), at(s.mlp_normed, 0), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows));
+            try fuse.routerNormLaunch(&g.p.fuse, g.s, src, tensor(w.mlp_norm), tensor(w.router_weight), at(s.mlp_normed, 0), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows), keepServe(g.m.options.place, s));
+            try keepCheckPick(g, rows, tensor(w.router_bias));
         } else if (fuse.routerWide()) {
-            try fuse.routerWideLaunch(&g.p.fuse, g.s, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows));
+            try fuse.routerWideLaunch(&g.p.fuse, g.s, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows), keepServe(g.m.options.place, s));
+            try keepCheckPick(g, rows, tensor(w.router_bias));
         } else try glue.router(&g.p.glue, g.s, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows));
         if (route_trace) |tb| try g.s.copy(plus(tb.ptr, v.cache_slot * rows * 32), at(s.route_ids, 0), rows * 32);
         try g.routedExperts(v.layer, rows);
@@ -1062,7 +1116,7 @@ pub fn checkRouter(m: *const Model, s: *state.Scratch, r: *xpu.rt.Runtime) !usiz
     try r.download(std.mem.sliceAsBytes(&ids_a), s.route_ids);
     try r.download(std.mem.sliceAsBytes(&w_a), s.route_weights);
     try r.sync();
-    try fuse.routerWideLaunch(&pipes.fuse, stream, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), 1);
+    try fuse.routerWideLaunch(&pipes.fuse, stream, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.logits_all, 0), at(s.route_ids, 0), at(s.route_weights, 0), 1, null);
     try stream.synchronize();
     try r.download(std.mem.sliceAsBytes(&ids_b), s.route_ids);
     try r.download(std.mem.sliceAsBytes(&w_b), s.route_weights);

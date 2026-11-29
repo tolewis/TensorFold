@@ -699,6 +699,73 @@ __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_si
   }
 }
 
+// The count of picked experts with index below `lim` (masks[g] bit `lane` is expert 16 g + lane).
+static inline uint picked_below(local const uint *masks, uint lim) {
+  uint n = 0;
+  for (uint g = 0; g < 8; ++g) {
+    const uint lo = 16u * g;
+    if (lim >= lo + 16u) n += popcount(masks[g]);
+    else if (lim > lo) n += popcount(masks[g] & ((1u << (lim - lo)) - 1u));
+  }
+  return n;
+}
+
+// TP 2 part 4 C5 (XPU_TP_KEEP_FOLD): tf_ink2_router_pick with tp_keep_local (tp.cl) folded in. The pick is the same
+// code. The eight slots are in expert order, so this rank's experts [base, base + nlocal) are one run of them: a kept
+// expert's slot is its pick slot less the picks below `base`, its id is local, its weight is the pick's weight bits.
+// The slots after the kept ones get id nlocal and weight 0, and counts[row] the kept count, as tp_keep_local writes.
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1))) kernel void tf_ink2_router_pick_keep(
+    global const float *scores_in, global const float *bias, global uint *ids, global float *weights, uint rows,
+    global int *counts, uint base, uint nlocal) {
+  const uint row = get_group_id(0), t = get_local_id(0), lane = get_sub_group_local_id(), sg = get_sub_group_id();
+  if (row >= rows) return;
+  local float4 keys4[32];
+  local float scores[128];
+  local uint masks[8];
+  local float *keys = (local float *)keys4;
+  const float sc = scores_in[(size_t)row * 128 + t];
+  scores[t] = sc;
+  const float key = sc + bias[t];
+  const float ke = isnan(key) ? -INFINITY : key;
+  keys[t] = ke;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint rank = 0;
+  for (uint q = 0; q < 32; ++q) {
+    const float4 k4 = keys4[q];
+    const uint j = 4 * q;
+    rank += (k4.x > ke || (k4.x == ke && j < t)) ? 1u : 0u;
+    rank += (k4.y > ke || (k4.y == ke && j + 1 < t)) ? 1u : 0u;
+    rank += (k4.z > ke || (k4.z == ke && j + 2 < t)) ? 1u : 0u;
+    rank += (k4.w > ke || (k4.w == ke && j + 3 < t)) ? 1u : 0u;
+  }
+  const uint flag = rank < 8 ? 1u : 0u;
+  const uint mask = sub_group_reduce_add(flag << lane); // the bits are disjoint, so the sum is the mask
+  if (lane == 0) masks[sg] = mask;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint below = min(picked_below(masks, base), 8u);
+  const uint kept = min(picked_below(masks, base + nlocal), 8u) - below;
+  if (t < 8 && t >= kept) {
+    ids[(size_t)row * 8 + t] = nlocal;
+    weights[(size_t)row * 8 + t] = 0.0f;
+  }
+  if (t == 0) counts[row] = (int)kept;
+  if (!flag) return;
+  uint at = popcount(mask & ((1u << lane) - 1u));
+  for (uint g = 0; g < sg; ++g) at += popcount(masks[g]);
+  float den = 1e-20f;
+  for (uint g = 0; g < 8; ++g) {
+    uint m = masks[g];
+    while (m != 0u) {
+      den += scores[16 * g + ctz(m)];
+      m &= m - 1u;
+    }
+  }
+  if (at < 8 && t >= base && t < base + nlocal) {
+    ids[(size_t)row * 8 + (at - below)] = t - base;
+    weights[(size_t)row * 8 + (at - below)] = sc / den * 8.0f;
+  }
+}
+
 #define SQRT5 0x1.1e377ap+1f
 
 // commit1 bit 0: the kernel commits the history of a one-row launch. Bit 1: no reader needs the staged window (no
