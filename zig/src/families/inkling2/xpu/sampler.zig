@@ -159,7 +159,7 @@ pub const Sampler = struct {
         // TOK line's event totals of that token are then the draw's, not the forward's. With the check on, the line also
         // holds the base race (tf_ink2_sample_race). A failed append removes the profile (review G6).
         const ev = try xpu.profile.tokEvBegin(s.ctx);
-        errdefer if (ev) xpu.profile.tokEvEnd() catch {};
+        errdefer if (ev) xpu.profile.tokEvEndSplit() catch {};
         try xpu.launch.tokStamp(stream, .sstart);
         try fuse.argmaxParts(fp, stream, logits, scratch, vocab);
         // 12 arguments: tf_ink2_sample_race_part(logits, part_v, pos, out_s, out_k, out_i, vocab, chunk, parts, seed_lo, seed_hi, inv_t)
@@ -177,7 +177,7 @@ pub const Sampler = struct {
         xpu.profile.tokMark(.sel_app);
         try s.r.sync();
         xpu.profile.tokMark(.sel_sync);
-        if (ev) try xpu.profile.tokEvEnd();
+        if (ev) try xpu.profile.tokEvEndSplit();
         return s.host_out[0..n];
     }
 };

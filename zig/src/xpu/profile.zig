@@ -538,16 +538,22 @@ pub fn tokEvBegin(ctx: *const Context) Error!bool {
 
 /// After the forward's wait: the event totals of the token into its record, then the profile is removed.
 pub fn tokEvEnd() Error!void {
-    return tokEvEndTo(true);
+    return tokEvEndTo(true, false);
+}
+
+/// The end of the race-split draw's profile: the event totals into the record, as tokEvEnd (8da6eaa81), and the KER line
+/// labelled 'draw' under TF_TOKLOG_ROWS.
+pub fn tokEvEndSplit() Error!void {
+    return tokEvEndTo(true, true);
 }
 
 /// TF_TOKLOG_ROWS=1: the KER line of a draw (select or race), with no change to the record's event totals (the TOK
 /// line keeps the forward's).
 pub fn tokEvEndKer() Error!void {
-    return tokEvEndTo(false);
+    return tokEvEndTo(false, true);
 }
 
-fn tokEvEndTo(totals: bool) Error!void {
+fn tokEvEndTo(totals: bool, draw: bool) Error!void {
     const p = &(tok_prof orelse return);
     active = null;
     try p.collect();
@@ -560,7 +566,7 @@ fn tokEvEndTo(totals: bool) Error!void {
     }
     // J6: the token's kernels, one line: KER k gen g | label:name calls device_ns | ... (the TOK line of k has its busy)
     var kbuf: [8192]u8 = undefined;
-    const ker_head = if (tokRowsOn()) std.fmt.bufPrint(&kbuf, "KER {d} gen {d} rows {d} {s} dropped_total {d}", .{ tok_k, r.gen, r.rows, if (totals) "forward" else "draw", p.dropped }) else std.fmt.bufPrint(&kbuf, "KER {d} gen {d}", .{ tok_k, r.gen });
+    const ker_head = if (tokRowsOn()) std.fmt.bufPrint(&kbuf, "KER {d} gen {d} rows {d} {s} dropped_total {d}", .{ tok_k, r.gen, r.rows, if (draw) "draw" else "forward", p.dropped }) else std.fmt.bufPrint(&kbuf, "KER {d} gen {d}", .{ tok_k, r.gen });
     var n = (ker_head catch return).len;
     for (p.rows.items) |row| {
         const name = std.mem.sliceTo(&row.name, 0);
