@@ -574,6 +574,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                     gpa.destroy(c);
                     caches[e.slot] = null;
                 }
+                ink.vhash.loadHashLate(model, place.rank);
             },
             .save => |e| {
                 const c = caches[e.slot] orelse {

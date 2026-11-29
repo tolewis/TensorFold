@@ -1,5 +1,7 @@
 //! Tools for the TP 2 start-to-start bisect, both off by default.
-//! TF_TP_LOADHASH (T1): after the load of each rank and before the first request, one `LH` log line for each weight
+//! TF_TP_LOADHASH (T1): =1 after the load of each rank and before the first request, =2 late: nothing between the load
+//! and the first request, the lines come once after the first request has ended (rank 0 at its stream release, rank 1
+//! in its release action). One `LH` log line for each weight
 //! tensor (the Weights struct by field name, the head slice and the embed table among them; a pinned host tensor is read
 //! on the host) and for each buffer of `Model.owned` that no named tensor starts at: rank, name, bytes, Wyhash. Then one
 //! `LH r<rank> done` line with the count, the bytes and the seconds it took.
@@ -89,9 +91,28 @@ const Walk = struct {
     }
 };
 
-/// T1. Logs and goes on if a hash fails: a tool must not stop the start.
+/// 0 off, 1 at the load, 2 after the first request.
+fn loadMode() u8 {
+    const z = std.c.getenv("TF_TP_LOADHASH") orelse return 0;
+    return if (std.mem.eql(u8, std.mem.span(z), "2")) 2 else 1;
+}
+
+/// T1 at the load (TF_TP_LOADHASH=1).
 pub fn loadHash(m: *const model_mod.Model, rank: u32) void {
-    if (std.c.getenv("TF_TP_LOADHASH") == null) return;
+    if (loadMode() == 1) hashAll(m, rank);
+}
+
+var late_done = false;
+/// T1 late (TF_TP_LOADHASH=2): once, after the first request of the process has ended.
+pub fn loadHashLate(m: *const model_mod.Model, rank: u32) void {
+    if (late_done or loadMode() != 2) return;
+    late_done = true;
+    std.log.info("LH r{d} late: after the first request", .{rank});
+    hashAll(m, rank);
+}
+
+/// Logs and goes on if a hash fails: a tool must not stop the start.
+fn hashAll(m: *const model_mod.Model, rank: u32) void {
     const t0 = nowS();
     var w: Walk = .{ .r = m.r, .rank = rank, .gpa = m.gpa };
     defer w.starts.deinit(m.gpa);
