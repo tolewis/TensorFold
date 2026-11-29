@@ -16,6 +16,7 @@ pub const sampler = @import("xpu/sampler.zig");
 pub const place = @import("xpu/place.zig");
 pub const group = @import("xpu/group.zig");
 pub const kv_switch = @import("xpu/kv_switch.zig");
+pub const fill = @import("xpu/fill.zig");
 
 test {
     _ = state;

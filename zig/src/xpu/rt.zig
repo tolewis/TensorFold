@@ -186,6 +186,13 @@ pub const Runtime = struct {
     pub fn allocAlign(self: *Runtime, bytes: usize, alignment: usize) Error!Buffer {
         var p: ?*anyopaque = null;
         try self.drv.check(self.drv.api.zeMemAllocDevice(self.ctx, &.{}, bytes, alignment, self.device, &p), "zeMemAllocDevice");
+        if (ze.fill.byte()) |v| if (bytes > 0) {
+            // TF_DEV_FILL (ze.zig): on the runtime's in-order list, waited for, so the fill is complete before the return
+            errdefer _ = self.drv.api.zeMemFree(self.ctx, p);
+            try self.drv.check(self.drv.x.zeCommandListAppendMemoryFill(self.list, p, &v, 1, bytes, null, 0, null), "TF_DEV_FILL zeCommandListAppendMemoryFill");
+            try self.drv.check(self.drv.api.zeCommandListHostSynchronize(self.list, std.math.maxInt(u64)), "TF_DEV_FILL zeCommandListHostSynchronize");
+            ze.fill.noteDevice(bytes);
+        };
         alloc_now += bytes;
         alloc_peak = @max(alloc_peak, alloc_now);
         return .{ .rt = self, .ptr = p, .len = bytes };
@@ -199,6 +206,7 @@ pub const Runtime = struct {
     pub fn allocHost(self: *Runtime, bytes: usize) Error!Buffer {
         var p: ?*anyopaque = null;
         try self.drv.check(self.drv.api.zeMemAllocHost(self.ctx, &.{}, bytes, 64, &p), "zeMemAllocHost");
+        ze.fill.host(p, bytes);
         host_now += bytes;
         return .{ .rt = self, .ptr = p, .len = bytes, .host = true };
     }

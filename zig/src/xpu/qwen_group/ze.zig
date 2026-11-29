@@ -4,6 +4,50 @@ const std = @import("std");
 pub const H = ?*anyopaque;
 pub const Error = error{ LoaderUnavailable, MissingSymbol, ZeFailed, NoDevice, OutOfMemory };
 
+/// TF_DEV_FILL=<two hex digits> (a tool, off when unset): each new device buffer of this module's allocators is filled
+/// with the byte before the allocator returns (the fill is complete: the list is synchronized), and each new host buffer
+/// is set to the byte. A buffer a rank opens from the peer's IPC handle is not filled by the opener. Unset or not two
+/// hex digits: no fill call and no memset (a value that is not two hex digits logs one error line).
+pub const fill = struct {
+    var state: u16 = 0x100; // 0x100 not read yet, 0x200 off, below 0x100 the byte
+    pub var dev_n: usize = 0;
+    pub var dev_bytes: usize = 0;
+    pub var host_n: usize = 0;
+    pub var host_bytes: usize = 0;
+
+    pub fn byte() ?u8 {
+        var s = @atomicLoad(u16, &state, .acquire);
+        if (s == 0x100) {
+            s = 0x200;
+            if (std.c.getenv("TF_DEV_FILL")) |z| {
+                const v = std.mem.span(z);
+                if (v.len == 2) {
+                    if (std.fmt.parseInt(u8, v, 16)) |b| s = b else |_| {}
+                }
+                if (s == 0x200) std.log.err("TF_DEV_FILL must be two hex digits; the fill is off", .{});
+            }
+            @atomicStore(u16, &state, s, .release);
+        }
+        return if (s < 0x100) @intCast(s) else null;
+    }
+
+    pub fn noteDevice(n: usize) void {
+        _ = @atomicRmw(usize, &dev_n, .Add, 1, .monotonic);
+        _ = @atomicRmw(usize, &dev_bytes, .Add, n, .monotonic);
+    }
+
+    /// Sets `n` host bytes at `p` to the byte, when the fill is on.
+    pub fn host(p: ?*anyopaque, n: usize) void {
+        const b = byte() orelse return;
+        const q = p orelse return;
+        if (n == 0) return;
+        const bytes: [*]u8 = @ptrCast(q);
+        @memset(bytes[0..n], b);
+        _ = @atomicRmw(usize, &host_n, .Add, 1, .monotonic);
+        _ = @atomicRmw(usize, &host_bytes, .Add, n, .monotonic);
+    }
+};
+
 /// A device allocation's handle for another process (ze_ipc_mem_handle_t): the Intel driver puts a dma-buf fd in
 /// the first four bytes, which the receiver replaces with the fd it got over a unix socket.
 pub const IpcHandle = extern struct { data: [64]u8 };
@@ -363,12 +407,23 @@ pub const Gpu = struct {
     pub fn deviceAlloc(g: *Gpu, size: usize) Error!*anyopaque {
         var p: ?*anyopaque = null;
         try check(g.api.zeMemAllocDevice(g.context, &.{}, size, 4096, g.device, &p));
+        if (fill.byte()) |v| if (size > 0) {
+            errdefer _ = g.api.zeMemFree(g.context, p);
+            // TF_DEV_FILL: on a list of its own, waited for, so the fill is complete before the caller has the buffer
+            var l: H = null;
+            try check(g.api.zeCommandListCreateImmediate(g.context, g.device, &.{ .ordinal = 0, .flags = queue_in_order, .mode = 2, .priority = 0 }, &l));
+            defer _ = g.api.zeCommandListDestroy(l);
+            try check(g.api.zeCommandListAppendMemoryFill(l, p, &v, 1, size, null, 0, null));
+            try check(g.api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)));
+            fill.noteDevice(size);
+        };
         return g.keepMem(p.?);
     }
 
     pub fn hostAlloc(g: *Gpu, size: usize) Error!*anyopaque {
         var p: ?*anyopaque = null;
         try check(g.api.zeMemAllocHost(g.context, &.{}, size, 4096, &p));
+        fill.host(p, size);
         return g.keepMem(p.?);
     }
 

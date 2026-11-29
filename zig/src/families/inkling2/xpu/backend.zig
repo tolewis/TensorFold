@@ -694,6 +694,7 @@ pub const Xpu = struct {
             cache.deinit();
             self.gpa.destroy(cache);
             if (self.room) |r| r.fit(r.ctx, self.options.budget - self.held, null, &.{});
+            @import("fill.zig").released(self.model.options.place.rank);
         }
     }
 
