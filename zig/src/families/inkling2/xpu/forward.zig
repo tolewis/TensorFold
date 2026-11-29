@@ -117,10 +117,12 @@ extern "c" fn close(fd: c_int) c_int;
 const rt = xpu.rt;
 
 /// P3 item 11 (p3-read-fix, `XPU_TP_HEAD_KEEP=1`, off by default): on a split placement the head's own slice ("tight")
-/// and the pulled slice ("peer") live for the process, one pair a rank of `state.max_rows` rows of this rank's slice.
-/// The base path allocs both each forward and frees them at the end of the head block, while queued copies still read
-/// them. With the switch, no free runs before such a copy. Both ranks read the switch. Off: main's allocs and frees.
-fn headKeep() bool {
+/// and the pulled slice ("peer") live as long as the scratch, one pair a scratch of `state.max_rows` rows of this rank's
+/// slice. The base path allocs both each forward and frees them at the end of the head block, while queued copies
+/// still read them. With the switch, no free runs before such a copy. Both ranks read the switch. Off: main's allocs
+/// and frees. Review H2: the pair is a field of the scratch (made on its runtime, freed by Scratch.deinit), not a
+/// process global, so a second model or runtime never gets the pointers of another context.
+pub fn headKeep() bool {
     const S = struct {
         var v: ?bool = null;
     };
@@ -131,22 +133,27 @@ fn headKeep() bool {
     return S.v.?;
 }
 
-var head_keep: ?[2]rt.Buffer = null;
+/// Bytes of the kept pair for a rank's slice of `vocab_n` logits (review H4: the budget counts them).
+pub fn headKeepBytes(vocab_n: usize) usize {
+    return 2 * state.max_rows * vocab_n * 4;
+}
 
-/// The process pair for a split head of `rows` rows, or null (switch off, or more rows than the pair holds).
-pub fn headBufs(m: *const Model, rows: usize) !?[2]Ptr {
+/// The scratch's pair for a split head of `rows` rows, or null (switch off, or more rows than the pair holds).
+pub fn headBufs(m: *const Model, s: *state.Scratch, rows: usize) !?[2]Ptr {
     if (!headKeep() or rows > state.max_rows) return null;
-    if (head_keep == null) {
-        const bytes = state.max_rows * @as(usize, m.options.place.vocabCount()) * 4;
+    const bytes = headKeepBytes(m.options.place.vocabCount()) / 2;
+    if (s.head_keep) |k| {
+        if (k[0].rt != m.r or k[0].len < bytes) return error.Inkling2Tp;
+    } else {
         var a = try m.r.alloc(bytes);
         const b2 = m.r.alloc(bytes) catch |e| {
             a.free();
             return e;
         };
-        head_keep = .{ a, b2 };
-        std.log.info("tp head keep: XPU_TP_HEAD_KEEP on, rank {d}, 2 buffers of {d} bytes for the process", .{ m.options.place.rank, bytes });
+        s.head_keep = .{ a, b2 };
+        std.log.info("tp head keep: XPU_TP_HEAD_KEEP on, rank {d}, 2 buffers of {d} bytes for the scratch", .{ m.options.place.rank, bytes });
     }
-    return .{ head_keep.?[0].ptr, head_keep.?[1].ptr };
+    return .{ s.head_keep.?[0].ptr, s.head_keep.?[1].ptr };
 }
 
 /// A device address, offset already applied.
@@ -1199,7 +1206,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         const vocab_n = m.options.place.vocabCount();
         const n_rows: usize = final.logits_rows;
         const tight_bytes = n_rows * @as(usize, vocab_n) * 4;
-        const kept = try headBufs(m, n_rows);
+        const kept = try headBufs(m, s, n_rows);
         var tight = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[0], .len = tight_bytes } else try m.r.alloc(tight_bytes);
         defer if (kept == null) tight.free();
         var peer = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[1], .len = tight_bytes } else try m.r.alloc(tight_bytes);
