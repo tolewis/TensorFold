@@ -1195,7 +1195,9 @@ pub const Group = struct {
         // before the peer gets the handle
         const zero_byte: u8 = 0;
         try ze.check(d.g.api.zeCommandListAppendMemoryFill(d.list, blk, @ptrCast(&zero_byte), 1, blk_n, null, 0, null));
-        try d.sync();
+        // join review F6: d.sync() is settle(), which returns no error (lost is not yet hooked here): a fill that did
+        // not complete must not export the handle
+        try ze.check(d.g.api.zeCommandListHostSynchronize(d.list, dev.settle_ns));
         var handle: ze.IpcHandle = undefined;
         try ze.check(d.g.api.zeMemGetIpcHandle(d.g.context, blk, &handle));
         var fds = [1]i32{std.mem.readInt(i32, handle.data[0..4], .little)};

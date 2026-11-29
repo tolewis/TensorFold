@@ -601,12 +601,13 @@ fn head(m: *const Model, s: *state.Scratch, p: *const model_file.Pipelines, stre
             const tight_bytes = rows * @as(usize, vocab_n) * 4;
             // XPU_TP_HEAD_KEEP=1 (P3 item 11, off by default): the scratch pair of forward.headBufs.
             const kept = try forward.headBufs(m, s, rows);
+            // join review F5: KEEP off (or kept null) frees tight and peer only after the synchronize at the end. On an
+            // error before it, both leak: no free under a queued copy, and no wait on a peer that may be gone.
+            var head_drained = false;
             var tight = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[0], .len = tight_bytes } else try m.r.alloc(tight_bytes);
-            defer if (kept == null) tight.free();
+            defer if (kept == null and head_drained) tight.free();
             var peer = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[1], .len = tight_bytes } else try m.r.alloc(tight_bytes);
-            defer if (kept == null) peer.free();
-            // on an error the defers free tight and peer: the queue must finish with them first (this runs before them)
-            errdefer stream.synchronize() catch {};
+            defer if (kept == null and head_drained) peer.free();
             if (m.weights.unembed_q8) |h| {
                 try dense_q8_kernels.head(&p.dense_q8, stream, tensor(h), input, tight.ptr, @intCast(rows), vocab_n);
             } else try glue.logits(&p.glue, stream, input, tensor(m.weights.unembed), tight.ptr, @intCast(rows), vocab_n);
@@ -624,6 +625,7 @@ fn head(m: *const Model, s: *state.Scratch, p: *const model_file.Pipelines, stre
             }
             // the copies read tight and peer: wait for them before the defers free both
             try stream.synchronize();
+            head_drained = true;
             return;
         }
     }

@@ -486,7 +486,8 @@ pub const Group = struct {
         const head = try g.r.alloc(head_bytes);
         // the flag words (ready at blk_flag + 16, consumed at + 24) are read before the owner first writes them: zero
         // both blocks, and wait, before the peer gets the handle
-        // the fill reads its pattern by address, so the pattern lives in this frame until the sync
+        // the driver copies the 1-byte pattern at the append (compute-runtime 26.40.40196.8, appendMemoryFill and
+        // appendBlitFill), so the pattern need not outlive the call; the sync is for the flag words
         const zero_byte: u8 = 0;
         const d = g.ctx.d;
         try d.check(d.x.zeCommandListAppendMemoryFill(g.r.list, blk.ptr, &zero_byte, 1, blk_bytes, null, 0, null), "zeCommandListAppendMemoryFill");
