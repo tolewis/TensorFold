@@ -1189,7 +1189,13 @@ pub const Group = struct {
     fn openDirect(g: *Group, d: *Dev, conn: linux.fd_t) !void {
         if (g.tp != 2) return error.DirectNeedsTwoRanks;
         const want_flag = devflag;
-        const blk = try d.g.deviceAlloc(if (want_flag) devflagBytes() else blk_legacy_bytes);
+        const blk_n: usize = if (want_flag) devflagBytes() else blk_legacy_bytes;
+        const blk = try d.g.deviceAlloc(blk_n);
+        // the two data slots and the timeout word are read before this rank writes them: zero the block, and wait,
+        // before the peer gets the handle
+        const zero_byte: u8 = 0;
+        try ze.check(d.g.api.zeCommandListAppendMemoryFill(d.list, blk, @ptrCast(&zero_byte), 1, blk_n, null, 0, null));
+        try d.sync();
         var handle: ze.IpcHandle = undefined;
         try ze.check(d.g.api.zeMemGetIpcHandle(d.g.context, blk, &handle));
         var fds = [1]i32{std.mem.readInt(i32, handle.data[0..4], .little)};

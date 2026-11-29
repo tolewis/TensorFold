@@ -605,6 +605,8 @@ fn head(m: *const Model, s: *state.Scratch, p: *const model_file.Pipelines, stre
             defer if (kept == null) tight.free();
             var peer = if (kept) |k| rt.Buffer{ .rt = m.r, .ptr = k[1], .len = tight_bytes } else try m.r.alloc(tight_bytes);
             defer if (kept == null) peer.free();
+            // on an error the defers free tight and peer: the queue must finish with them first (this runs before them)
+            errdefer stream.synchronize() catch {};
             if (m.weights.unembed_q8) |h| {
                 try dense_q8_kernels.head(&p.dense_q8, stream, tensor(h), input, tight.ptr, @intCast(rows), vocab_n);
             } else try glue.logits(&p.glue, stream, input, tensor(m.weights.unembed), tight.ptr, @intCast(rows), vocab_n);
@@ -620,6 +622,8 @@ fn head(m: *const Model, s: *state.Scratch, p: *const model_file.Pipelines, stre
                     try m.r.copy(.{ .rt = m.r, .ptr = plus(logits, (r * full + other) * 4), .len = vocab_n * 4 }, .{ .rt = m.r, .ptr = plus(peer.ptr, off), .len = vocab_n * 4 }, vocab_n * 4);
                 }
             }
+            // the copies read tight and peer: wait for them before the defers free both
+            try stream.synchronize();
             return;
         }
     }
