@@ -228,7 +228,18 @@ fn differ(r: *rt.Runtime, a: Ptr, b: Ptr, n: usize, elem: usize) !u64 {
 fn keepFold(pl: place_mod.Place) ?fuse.Keep {
     if (!launch_switch.on(.keep_fold) and !launch_switch.on(.fold_check)) return null;
     if (!pl.split() or group.live == null or route_trace != null or !fuse.routerWide()) return null;
+    // tp2-even: the even pick, with the rank as its half; the group loads it with the switch (none: the no-fold keep)
+    if (pl.evenSplit()) {
+        const ke = group.live.?.pick_even orelse return null;
+        return .{ .counts = null, .base = pl.rank, .nlocal = pl.expertCount(), .even = ke };
+    }
     return .{ .counts = null, .base = pl.expertBase(), .nlocal = pl.expertCount() };
+}
+
+/// The fold check's name of kernel `which`: with tp2-even, the router keep is tf_ink2_router_pick_even.
+fn foldName(which: usize) []const u8 {
+    if (which == 2 and launch_switch.on(.expert_even)) return "tf_ink2_router_pick_even";
+    return fold_names[which];
 }
 
 /// The C5 check's scratch (ids, weights and counts of the folded pick), apart from the C4 scratch.
@@ -262,14 +273,15 @@ fn foldNote(which: usize, rank: u32, outputs: u64, d: u64, w: u3) void {
         if (w & 4 != 0) x.blocks += 1;
     }
     const st = &fold_stats[which];
-    if (d > 0 or st.calls % 96 == 0) std.log.info("inkling2: fold check {s} rank {d} calls {d} outputs {d} differ {d} (this call {d} of {d})", .{ fold_names[which], rank, st.calls, st.outputs, st.differ, d, outputs });
+    if (d > 0 or st.calls % 96 == 0) std.log.info("inkling2: fold check {s} rank {d} calls {d} outputs {d} differ {d} (this call {d} of {d})", .{ foldName(which), rank, st.calls, st.outputs, st.differ, d, outputs });
 }
 /// Review K1: the check totals of one request, logged at each slot release on both ranks (rank 0 backend.releaseFn,
 /// rank 1 the follower's release action), with zero checks logged as such, so silence never reads as 0 differ. A
 /// block row needs `checks` above 0 for each kernel it names.
 pub fn foldReport(rank: u32) void {
     if (!launch_switch.on(.fold_check)) return;
-    for (&fold_req, fold_names, fold_stats) |*q, name, t| {
+    for (&fold_req, fold_stats, 0..) |*q, t, which| {
+        const name = foldName(which);
         std.log.info("inkling2: fold check request {s} rank {d} checks {d} outputs {d} differ {d} wrote history {d} taps {d} blocks {d} (all requests: checks {d} differ {d})", .{ name, rank, q.calls, q.outputs, q.differ, q.hist, q.taps, q.blocks, t.calls, t.differ });
         q.* = .{};
     }
@@ -722,7 +734,13 @@ fn routedExperts(g: Run, layer: usize, rows: usize) !void {
             const counts = at(s.members, 0);
             if (group.live) |gp| {
                 // C5: the pick kept this rank's experts already, unless the check mode serves the base kernels
-                if (keepServe(pl, s) == null) try xpu.launch.dispatch(gp.zero, g.s, .{ @intCast(rows), 1, 1 }, .{ ids, at(s.route_weights, 0), counts, @as(u32, @intCast(rows)), pl.expertBase(), pl.expertCount() });
+                if (keepServe(pl, s) == null) {
+                    // tp2-even: the even keep (4 of the 8 picks a row, global ids) in place of tp_keep_local
+                    if (pl.evenSplit()) {
+                        const ke = gp.keep_even orelse return error.Inkling2EvenKernels;
+                        try xpu.launch.dispatch(ke, g.s, .{ @intCast(rows), 1, 1 }, .{ ids, at(s.route_weights, 0), counts, @as(u32, @intCast(rows)), pl.rank, pl.expertCount() });
+                    } else try xpu.launch.dispatch(gp.zero, g.s, .{ @intCast(rows), 1, 1 }, .{ ids, at(s.route_weights, 0), counts, @as(u32, @intCast(rows)), pl.expertBase(), pl.expertCount() });
+                }
                 if (keepFold(pl) != null and launch_switch.on(.fold_check)) {
                     const sc = keep_buf.?.ptr;
                     var d = try differ(g.m.r, sc, ids, rows * 8, 4);

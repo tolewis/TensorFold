@@ -23,9 +23,12 @@ pub const Switch = enum(u3) {
     /// no wait inside the head. The prefill row is not hashed (prefill.zig keeps its head with the waits). A server
     /// with the head waits and one without them, on the same requests, must log the same hashes in order.
     head_hash = 5,
+    /// tp2-even (XPU_TP_EXPERT_EVEN): each rank loads all 128 experts and the decode-path keep gives it 4 of the 8 picks of
+    /// each row (tf_ink2_router_pick_even, tp_keep_even). The prefill chunk keeps the half rule.
+    expert_even = 6,
 };
 
-pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD", "XPU_TP_HEAD_NOWAIT", "XPU_TP_HEAD_KEEP", "XPU_TP_HEAD_HASH" };
+pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK", "XPU_TP_KEEP_FOLD", "XPU_TP_HEAD_NOWAIT", "XPU_TP_HEAD_KEEP", "XPU_TP_HEAD_HASH", "XPU_TP_EXPERT_EVEN" };
 
 var bits: u8 = 0;
 var read_done = false;
@@ -102,4 +105,10 @@ test "TP 2 part 4: the switches that differ between two sets" {
     const d = differ(0b01, 0b11);
     try std.testing.expectEqual(@as(u8, 1) << @intFromEnum(Switch.fold_check), d);
     try std.testing.expectEqual(@as(u8, 0b110000), differ(1 << @intFromEnum(Switch.head_keep), 1 << @intFromEnum(Switch.head_hash)));
+}
+
+test "tp2-even: the expert even switch is bit 6 of the agreed byte" {
+    try std.testing.expectEqualStrings("XPU_TP_EXPERT_EVEN", names[@intFromEnum(Switch.expert_even)]);
+    try std.testing.expectEqual(@as(u8, 0x40), differ(0x15, 0x55));
+    try std.testing.expectEqual(names.len, std.enums.values(Switch).len);
 }

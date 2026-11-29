@@ -682,8 +682,9 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
         l.mlp_conv = try s.get("model.llm.layers.{d}.mlp_sconv.weight", .{layer}, .bf16, &.{ 2304, 1, 4 });
         l.router_weight = try s.get("model.llm.layers.{d}.mlp.gate.weight", .{layer}, .bf16, &.{ 128, 2304 });
         l.router_bias = try s.get("model.llm.layers.{d}.mlp.gate.bias", .{layer}, .f32, &.{128});
-        l.gu = if (pl.split()) try matrixAt(s, layer, "w13", p.precision, 2304, 2304, pl.expertBase(), pl.expertCount()) else try matrix(s, layer, "w13", p.precision, 2304, 2304);
-        l.down = if (pl.split()) try matrixAt(s, layer, "w2", p.precision, 2304, 1152, pl.expertBase(), pl.expertCount()) else try matrix(s, layer, "w2", p.precision, 2304, 1152);
+        // tp2-even: with the switch a split rank loads all 128 experts, as TP 1 does
+        l.gu = if (pl.split() and !pl.even) try matrixAt(s, layer, "w13", p.precision, 2304, 2304, pl.expertBase(), pl.expertCount()) else try matrix(s, layer, "w13", p.precision, 2304, 2304);
+        l.down = if (pl.split() and !pl.even) try matrixAt(s, layer, "w2", p.precision, 2304, 1152, pl.expertBase(), pl.expertCount()) else try matrix(s, layer, "w2", p.precision, 2304, 1152);
         l.controllers = null;
         if (config.text.loop) |lp| if (layer >= lp.core_start and layer < lp.core_end) {
             var controllers: [4]Controller = undefined;
@@ -695,6 +696,8 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
             l.controllers = controllers;
         };
     }
+    // tp2-even: one start line on each rank of a split place, with the switch and the experts it holds
+    if (pl.split()) std.log.info("inkling2: TP rank {d}: expert even {d}, experts held {d} a layer (ids {d} to {d})", .{ pl.rank, @intFromBool(pl.even), pl.expertCount(), pl.expertBase(), pl.expertBase() + pl.expertCount() - 1 });
     return w;
 }
 
