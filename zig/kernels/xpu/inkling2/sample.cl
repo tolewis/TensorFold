@@ -266,3 +266,76 @@ KERNEL(SMP_W) void tf_ink2_sample_race(global const float *logits, global const 
   }
   if (t == 0) tok[row] = best_i[0];
 }
+
+// R3 (p3-small-fix section 13, XPU_RACE_SPLIT=1, off by default): tf_ink2_sample_race over the 108 groups of
+// tf_ink2_argmax_part, for one row. Group g takes the ids of part g (lo = g * chunk, as tf_ink2_argmax_part). The row's
+// max comes from the parts' maxes: max(l) * inv_t is max(l * inv_t) for inv_t > 0 (rounding keeps the order), so the
+// cut, the noise, the score and the order are those of tf_ink2_sample_race. The order (score, key, lower id) is total,
+// so the winner does not depend on the parts. Each group writes its best (score, key, id). No group waits on another.
+KERNEL(SMP_W) void tf_ink2_sample_race_part(global const float *logits, global const float *part_v, global const uint *pos,
+                                            global float *out_s, global uint *out_k, global uint *out_i, uint vocab,
+                                            uint chunk, uint parts, uint seed_lo, uint seed_hi, float inv_t) {
+  local float mx[SMP_W];
+  local float best_s[SMP_W];
+  local uint best_k[SMP_W];
+  local uint best_i[SMP_W];
+  const uint t = get_local_id(0);
+  const uint g = get_group_id(0);
+  mx[t] = t < parts ? part_v[t] : -INFINITY;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint n = SMP_W >> 1; n > 0; n >>= 1) {
+    if (t < n) mx[t] = fmax(mx[t], mx[t + n]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  const float lo = mx[0] * inv_t - 24.0f;
+  const ulong seed = ((ulong)seed_hi << 32) | seed_lo;
+  const ulong base = race_mix(race_mix(seed + 0x9E3779B97F4A7C15UL) ^ ((ulong)pos[0] * 0xD1B54A32D192ED03UL));
+  const uint a = g * chunk, b = min(vocab, a + chunk);
+  float bs = -INFINITY;
+  uint bk = 0, bi = 0xFFFFFFFFu;
+  for (uint i = a + t; i < b; i += SMP_W) {
+    const float v = logits[i] * inv_t;
+    if (!(v >= lo)) continue;
+    const ulong x = race_mix(base ^ (ulong)i);
+    const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));
+    const float score = v - log(-log(u));
+    const uint k = order_key(v);
+    const bool win = score > bs || (score == bs && (k > bk || (k == bk && i < bi)));
+    if (win) { bs = score; bk = k; bi = i; }
+  }
+  best_s[t] = bs; best_k[t] = bk; best_i[t] = bi;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint n = SMP_W >> 1; n > 0; n >>= 1) {
+    if (t < n) {
+      const float os = best_s[t + n];
+      const uint ok = best_k[t + n], oi = best_i[t + n];
+      const bool take = os > best_s[t] || (os == best_s[t] && (ok > best_k[t] || (ok == best_k[t] && oi < best_i[t])));
+      if (take) { best_s[t] = os; best_k[t] = ok; best_i[t] = oi; }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (t == 0) { out_s[g] = best_s[0]; out_k[g] = best_k[0]; out_i[g] = best_i[0]; }
+}
+
+// R3: one group, the parts of tf_ink2_sample_race_part to the token, in the same order. parts <= SMP_W.
+KERNEL(SMP_W) void tf_ink2_sample_race_final(global const float *in_s, global const uint *in_k, global const uint *in_i,
+                                             global uint *tok, uint parts) {
+  local float best_s[SMP_W];
+  local uint best_k[SMP_W];
+  local uint best_i[SMP_W];
+  const uint t = get_local_id(0);
+  best_s[t] = t < parts ? in_s[t] : -INFINITY;
+  best_k[t] = t < parts ? in_k[t] : 0u;
+  best_i[t] = t < parts ? in_i[t] : 0xFFFFFFFFu;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint n = SMP_W >> 1; n > 0; n >>= 1) {
+    if (t < n) {
+      const float os = best_s[t + n];
+      const uint ok = best_k[t + n], oi = best_i[t + n];
+      const bool take = os > best_s[t] || (os == best_s[t] && (ok > best_k[t] || (ok == best_k[t] && oi < best_i[t])));
+      if (take) { best_s[t] = os; best_k[t] = ok; best_i[t] = oi; }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (t == 0) tok[0] = best_i[0];
+}

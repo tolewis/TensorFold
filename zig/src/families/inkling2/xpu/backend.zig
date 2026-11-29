@@ -426,6 +426,15 @@ pub const Xpu = struct {
 
     var pick_checks: u64 = 0;
     var pick_diffs: u64 = 0;
+    var race_checks: u64 = 0;
+    var race_diffs: u64 = 0;
+    var race_missed = std.atomic.Value(bool).init(false);
+
+    /// R3: one log line a process when the split race is on and a window keeps the base race.
+    fn raceSplitMissed(reason: []const u8) void {
+        if (race_missed.swap(true, .monotonic)) return;
+        std.log.info("race split not taken: {s}; the base race draws the token", .{reason});
+    }
 
     fn envOn(name: [*:0]const u8) bool {
         const p = std.c.getenv(name) orelse return false;
@@ -532,7 +541,31 @@ pub const Xpu = struct {
                         npos += 1;
                     }
                 }
-                raced = try self.sampler.raceRows(self.scratch.logits_all.ptr, @intCast(v), pos[0..npos], t0.seed, @floatCast(1.0 / @max(t0.temperature, 1e-6)));
+                const inv_t: f32 = @floatCast(1.0 / @max(t0.temperature, 1e-6));
+                // R3 (XPU_RACE_SPLIT=1, off by default, p3-small-fix section 13): the same race over the 108 groups of
+                // argmax_part, for one row only. The gate above (top-k 0, top-p 1, min-p 0, one seed and temperature)
+                // is the base race's gate, and R3 takes the same seed, position and inv_t. A window of more than one
+                // row, a split placement or a scratch that does not fit keeps the base race, with one log line.
+                const split_base = std.mem.alignForward(usize, v * 4, 256);
+                const split_on = self.sampler.race_part != null;
+                const split_fits = split_base + sampler.race_split_bytes <= self.scratch.logits_all.len;
+                if (split_on and npos == 1 and !self.model.options.place.split() and split_fits) {
+                    const scratch: ?*anyopaque = @ptrFromInt(@intFromPtr(self.scratch.logits_all.ptr.?) + split_base);
+                    const check = sampler.raceSplitCheck();
+                    const got = try self.sampler.raceSplit(&self.model.pipelines.?.fuse, self.scratch.logits_all.ptr, @intCast(v), scratch, pos[0], t0.seed, inv_t, check);
+                    if (check) {
+                        race_checks += 1;
+                        if (got[0] != got[1]) {
+                            race_diffs += 1;
+                            std.log.warn("race split check: position {d} split {d} base {d}", .{ pos[0], got[0], got[1] });
+                        }
+                        if (race_checks % 256 == 0 or got[0] != got[1]) std.log.info("race split check: {d} tokens, {d} differ", .{ race_checks, race_diffs });
+                    }
+                    raced = got[0..1];
+                } else {
+                    if (split_on) raceSplitMissed(if (npos != 1) "more than one row" else if (self.model.options.place.split()) "split placement" else "the race scratch does not fit after the row in logits_all");
+                    raced = try self.sampler.raceRows(self.scratch.logits_all.ptr, @intCast(v), pos[0..npos], t0.seed, inv_t);
+                }
             }
         }
         const set = if (raced == null and any) try self.sampler.select(self.scratch.logits_all.ptr, @intCast(v), picks[0..total]) else undefined;

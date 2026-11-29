@@ -240,6 +240,14 @@ pub fn argmax(p: *const Pipelines, s: xpu.Stream, logits: Ref, scratch: Ref, out
     try xpu.launch.dispatch(p.argmax_final, s, .{ 1, 1, 1 }, .{ scratch, ids, out, argmax_parts });
 }
 
+/// The parts of `argmax` only (R3 of the race, XPU_RACE_SPLIT): part_v[g] is the largest value of part g's chunk (a
+/// NaN ranks as -inf), part_id[g] its id. `scratch` holds 2 * 108 words. The kernel and its grid are those of `argmax`.
+pub fn argmaxParts(p: *const Pipelines, s: xpu.Stream, logits: Ref, scratch: Ref, n: u32) !void {
+    const chunk = (n + argmax_parts - 1) / argmax_parts;
+    const ids: Ref = @ptrFromInt(@intFromPtr(scratch.?) + argmax_parts * 4);
+    try xpu.launch.dispatch(p.argmax_part, s, .{ argmax_parts, 1, 1 }, .{ logits, scratch, ids, n, chunk });
+}
+
 /// `XPU_GREEDY_HOST=1` keeps the greedy draw on the host (the 800 KB logit download and a second wait).
 pub fn greedyDevice() bool {
     if (std.c.getenv("XPU_GREEDY_HOST")) |p| {
