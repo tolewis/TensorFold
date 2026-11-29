@@ -454,8 +454,13 @@ pub const Xpu = struct {
             begun += 1;
         }
         const generation = if (self.prepared) self.nextTapGeneration() else 0;
+        // The greedy token of a one-row window with no mask and no logprobs is drawn on the device inside the forward
+        // (the V7 pick of queueFn): no 800 KB row download, no host argmax. XPU_GREEDY_HOST=1 keeps the host draw.
+        const greedy = tok and sampled(windows[0].stream.sampling) == null and windows[0].masks.len < words and out[0].rows.len != 1 and @import("fuse.zig").greedyDevice();
+        var pick: u32 = std.math.maxInt(u32);
         const t_fwd = verifyNow();
-        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = self.tapPtr(), .txn = true });
+        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = self.tapPtr(), .txn = true, .pick = if (greedy) &pick else null });
+        const picked = greedy and pick < self.vocab();
         xpu.profile.tokMark(.fret);
         const t_sel = verifyNow();
         const v = self.vocab();
@@ -478,6 +483,7 @@ pub const Xpu = struct {
             }
             at += w.rows();
         }
+        if (picked) whole = false;
         var raced: ?[]const u32 = null;
         if (any and !whole and total > 0 and oneSampling(windows)) {
             const t0 = sampled(windows[0].stream.sampling).?;
@@ -507,7 +513,9 @@ pub const Xpu = struct {
             for (0..seg.rows) |k| {
                 const l = all[(base + k) * v ..][0..v];
                 const mask = if (w.masks.len >= (k + 1) * words) w.masks[k * words ..][0..words] else &.{};
-                if (raced) |toks| {
+                if (picked) {
+                    o.sampled[k] = pick;
+                } else if (raced) |toks| {
                     o.sampled[k] = toks[base + k];
                 } else if (device[base + k]) {
                     const t = sampled(w.stream.sampling).?;
