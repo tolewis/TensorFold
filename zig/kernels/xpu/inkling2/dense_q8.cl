@@ -211,6 +211,150 @@ static void q8_sink_bf16(global const ushort *x, global const ushort *w, global 
   if (lane == 0) y[j] = q8_f2bf(s);
 }
 
+// kv8-fix Part 7: access-pattern variants and split forms of dense_q8_seg1, each behind a build switch that is off by
+// default. With every switch at 0 the kernel below the #else is the shipped kernel, text unchanged. The variants keep the
+// lane order and the order of every sum of Q8_DOT(1); only the order and the count of the loads of a plane group change.
+//   Q8S_ORDER=1 (W2): the codes of every plane of the group first, then the activation words, then the scales.
+//   Q8S_ORDER=2 (W3): the scales and the activation words first, the codes last.
+//   Q8S_SC=1 (W1): the scales of a nine-plane group (144 bytes) in three loads (64, 64 and 16 bytes) in place of nine.
+//   Q8S_XW=1 (W4): the activation words of a plane in one block read of 512 bytes (block_read8) in place of two of 256.
+//   Q8S_SPLIT (time-only forms, wrong output bits, no sink): 1 the grid and the store with no load and no arithmetic
+//     (the fixed time of the launch). 2 the codes and scales only, folded by XOR into the store. 3 the codes, the scales
+//     and the activation words, folded by XOR into the store.
+#ifndef Q8S_ORDER
+#define Q8S_ORDER 0
+#endif
+#ifndef Q8S_SC
+#define Q8S_SC 0
+#endif
+#ifndef Q8S_XW
+#define Q8S_XW 0
+#endif
+#ifndef Q8S_SPLIT
+#define Q8S_SPLIT 0
+#endif
+
+#if Q8S_ORDER || Q8S_SC || Q8S_XW || Q8S_SPLIT
+#if Q8S_XW
+#define Q8S_XREAD(u, p)                                                                                            \
+  {                                                                                                                \
+    const uint8 xx = intel_sub_group_block_read8(xw + ((p) + (u)) * 128);                                          \
+    xa[u] = xx.s0123;                                                                                              \
+    xb[u] = xx.s4567;                                                                                              \
+  }
+#else
+#define Q8S_XREAD(u, p)                                                                                            \
+  {                                                                                                                \
+    xa[u] = intel_sub_group_block_read4(xw + ((p) + (u)) * 128);                                                   \
+    xb[u] = intel_sub_group_block_read4(xw + ((p) + (u)) * 128 + 64);                                              \
+  }
+#endif
+#define Q8S_CODES(U, p) _Pragma("unroll") for (uint u = 0; u < (U); ++u) wv[u] = wr[((p) + u) * 16 + lane];
+#define Q8S_XS(U, p) _Pragma("unroll") for (uint u = 0; u < (U); ++u) Q8S_XREAD(u, p)
+#if Q8S_SC
+#define Q8S_SCS(U, p)                                                                                              \
+  if ((U) == 9) {                                                                                                  \
+    global const uint *sw = (global const uint *)(sr + (p));                                                       \
+    const uint16 s0 = vload16(0, sw), s1 = vload16(0, sw + 16);                                                    \
+    const uint4 s2 = vload4(0, sw + 32);                                                                           \
+    sc[0] = s0.s0123; sc[1] = s0.s4567; sc[2] = s0.s89ab; sc[3] = s0.scdef;                                        \
+    sc[4] = s1.s0123; sc[5] = s1.s4567; sc[6] = s1.s89ab; sc[7] = s1.scdef; sc[8] = s2;                      \
+  } else {                                                                                                         \
+    _Pragma("unroll") for (uint u = 0; u < (U); ++u) sc[u] = sr[(p) + u];                                          \
+  }
+#else
+#define Q8S_SCS(U, p) _Pragma("unroll") for (uint u = 0; u < (U); ++u) sc[u] = sr[(p) + u];
+#endif
+// W1 fills nine scale slots whatever the group's plane count, so the scale array has nine slots there
+#define Q8S_SCN(U) (Q8S_SC ? 9 : (U))
+
+// The loads of U planes in the order of Q8S_ORDER, then the sums of Q8_GROUP(1, U, p) in its order.
+#if Q8S_ORDER == 1
+#define Q8S_LOADS(U, p) Q8S_CODES(U, p) Q8S_XS(U, p) Q8S_SCS(U, p)
+#elif Q8S_ORDER == 2
+#define Q8S_LOADS(U, p) Q8S_SCS(U, p) Q8S_XS(U, p) Q8S_CODES(U, p)
+#else
+#define Q8S_LOADS(U, p)                                                                                            \
+  _Pragma("unroll") for (uint u = 0; u < (U); ++u) {                                                               \
+    wv[u] = wr[((p) + u) * 16 + lane];                                                                             \
+  }                                                                                                                \
+  Q8S_SCS(U, p) Q8S_XS(U, p)
+#endif
+
+#if Q8S_SPLIT == 2 || Q8S_SPLIT == 3
+#if Q8S_SPLIT == 3
+#define Q8S_FOLDX _Pragma("unroll") for (uint u = 0; u < (U_); ++u) fold ^= xa[u].x ^ xa[u].y ^ xa[u].z ^ xa[u].w ^ xb[u].x ^ xb[u].y ^ xb[u].z ^ xb[u].w;
+#else
+#define Q8S_FOLDX
+#endif
+#define Q8S_GROUP(U, p)                                                                                            \
+  {                                                                                                                \
+    enum { U_ = (U) };                                                                                             \
+    uint4 wv[U], sc[Q8S_SCN(U)], xa[U], xb[U];                                                                              \
+    _Pragma("unroll") for (uint u = 0; u < (U); ++u) wv[u] = wr[((p) + u) * 16 + lane];                            \
+    Q8S_SCS(U, p)                                                                                                  \
+    if (Q8S_SPLIT == 3) { Q8S_XS(U, p) }                                                                           \
+    _Pragma("unroll") for (uint u = 0; u < (U); ++u) fold ^= wv[u].x ^ wv[u].y ^ wv[u].z ^ wv[u].w ^ sc[u].x ^ sc[u].y ^ sc[u].z ^ sc[u].w; \
+    Q8S_FOLDX                                                                                                      \
+    (p) += (U);                                                                                                    \
+  }
+#else
+#define Q8S_GROUP(U, p)                                                                                            \
+  {                                                                                                                \
+    uint4 wv[U], sc[Q8S_SCN(U)], xa[U], xb[U];                                                                              \
+    Q8S_LOADS(U, p)                                                                                                \
+    _Pragma("unroll") for (uint u = 0; u < (U); ++u) {                                                             \
+      Q8_SCALES(s, sc[u])                                                                                          \
+      Q8_PLANE_ROW(acc, wv[u], s, xa[u], xb[u])                                                                    \
+    }                                                                                                              \
+    (p) += (U);                                                                                                    \
+  }
+#endif
+
+Q8_KERNEL(Q8_WG) void Q8_NAME(dense_q8_seg1)(
+    global const ushort *x0, global const ushort *x1, global const ushort *x2, global const ushort *x3, global const ushort *x4,
+    global const uchar *w0, global const uchar *w1, global const uchar *w2, global const uchar *w3, global const uchar *w4,
+    global ushort *y0, global ushort *y1, global ushort *y2, global ushort *y3, global ushort *y4,
+    uint n0, uint n1, uint n2, uint n3, uint n4, uint k,
+    global const uchar *sink_w, global ushort *sink_y, uint sink_n, uint sink_on) {
+  const uint cpg = Q8_WG / 16;
+  uint g = get_group_id(0), seg = 0;
+  uint n = n0;
+  global const ushort *x = x0;
+  global const uchar *w = w0;
+  global ushort *y = y0;
+  const uint g0 = (n0 + cpg - 1) / cpg, g1 = (n1 + cpg - 1) / cpg, g2 = (n2 + cpg - 1) / cpg, g3 = (n3 + cpg - 1) / cpg;
+  if (g >= g0) { g -= g0; seg = 1; n = n1; x = x1; w = w1; y = y1;
+    if (g >= g1) { g -= g1; seg = 2; n = n2; x = x2; w = w2; y = y2;
+      if (g >= g2) { g -= g2; seg = 3; n = n3; x = x3; w = w3; y = y3;
+        if (g >= g3) { g -= g3; seg = 4; n = n4; x = x4; w = w4; y = y4; } } } }
+  const uint j = g * cpg + get_sub_group_id();
+  if (j >= n) return;
+#if Q8S_SPLIT == 1
+  if (get_sub_group_local_id() == 0) y[j] = (ushort)seg;
+#else
+  global const uchar *codes = w;
+  global const half *scales = (global const half *)(w + (ulong)n * k);
+  const uint planes = k / 256, lane = get_sub_group_local_id();
+  global const uint4 *wr = (global const uint4 *)(codes + (ulong)j * k);
+  global const uint4 *sr = (global const uint4 *)(scales + (ulong)j * (k / 32));
+  global const uint *xw = (global const uint *)(x);
+  float acc = 0.0f;
+  uint fold = 0;
+  uint p = 0;
+  for (; p + Q8_UNROLL <= planes;) Q8S_GROUP(Q8_UNROLL, p)
+  for (; p + Q8_TAIL <= planes;) Q8S_GROUP(Q8_TAIL, p)
+  for (; p < planes;) Q8S_GROUP(1, p)
+#if Q8S_SPLIT
+  if (lane == 0) y[j] = (ushort)sub_group_reduce_add(fold);
+#else
+  const float s = sub_group_reduce_add(acc);
+  if (get_sub_group_local_id() == 0) y[j] = Q8_STORE(s);
+  if (sink_on && seg == 0 && j < sink_n) q8_sink_bf16(x0, (global const ushort *)sink_w, sink_y, j, k);
+#endif
+#endif
+}
+#else
 Q8_KERNEL(Q8_WG) void Q8_NAME(dense_q8_seg1)(
     global const ushort *x0, global const ushort *x1, global const ushort *x2, global const ushort *x3, global const ushort *x4,
     global const uchar *w0, global const uchar *w1, global const uchar *w2, global const uchar *w3, global const uchar *w4,
@@ -240,6 +384,7 @@ Q8_KERNEL(Q8_WG) void Q8_NAME(dense_q8_seg1)(
   if (get_sub_group_local_id() == 0) y[j] = Q8_STORE(s);
   if (sink_on && seg == 0 && j < sink_n) q8_sink_bf16(x0, (global const ushort *)sink_w, sink_y, j, k);
 }
+#endif
 
 // The same five projections for a window: one launch, five segments, four rows of x each (a verify window's rows).
 // The dot is Q8_DOT(4), the lane order of dense_q8_4, so a row's bytes do not depend on the launch it came from.
