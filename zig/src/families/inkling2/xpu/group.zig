@@ -458,8 +458,11 @@ pub const Group = struct {
         const head = try g.r.alloc(head_bytes);
         // the flag words (ready at blk_flag + 16, consumed at + 24) are read before the owner first writes them: zero
         // both blocks, and wait, before the peer gets the handle
-        try g.r.stream(g.ctx).fill8(blk.ptr, 0, blk_bytes);
-        try g.r.stream(g.ctx).fill8(head.ptr, 0, head_bytes);
+        // the fill reads its pattern by address, so the pattern lives in this frame until the sync
+        const zero_byte: u8 = 0;
+        const d = g.ctx.d;
+        try d.check(d.x.zeCommandListAppendMemoryFill(g.r.list, blk.ptr, &zero_byte, 1, blk_bytes, null, 0, null), "zeCommandListAppendMemoryFill");
+        try d.check(d.x.zeCommandListAppendMemoryFill(g.r.list, head.ptr, &zero_byte, 1, head_bytes, null, 0, null), "zeCommandListAppendMemoryFill");
         try g.r.sync();
         g.blk = blk.ptr;
         g.head = head.ptr;
