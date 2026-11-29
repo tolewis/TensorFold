@@ -383,7 +383,15 @@ const TokRec = struct {
     /// Host waits on the stream and bytes downloaded to the host, while the token is open.
     syncs: u32 = 0,
     dl_bytes: u64 = 0,
+    /// The wall clock (CLOCK_REALTIME) at the token's entry, to join the log to a sampler of the card's sysfs files.
+    wall_ns: u64 = 0,
 };
+
+fn wallNs() u64 {
+    var ts: platform.c.timespec = undefined;
+    _ = platform.c.clock_gettime(platform.c.CLOCK.REALTIME, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
 
 pub fn tokSync() void {
     tok_recs[tok_k % tok_ring].syncs += 1;
@@ -429,7 +437,7 @@ pub fn tokEntry(path: u8) void {
     if (!tok_on) return;
     tok_k += 1;
     const r = &tok_recs[tok_k % tok_ring];
-    r.* = .{ .path = path, .gen = tok_gen };
+    r.* = .{ .path = path, .gen = tok_gen, .wall_ns = wallNs() };
     r.t[@intFromEnum(Tok.entry)] = nowNs();
     tok_live = true;
 }
@@ -495,6 +503,19 @@ pub fn tokEvEnd() Error!void {
     r.ev_busy = p.device_busy_ns;
     r.ev_span = p.device_span_ns;
     r.ev_gap = p.device_gap_ns;
+    // J6: the token's kernels, one line: KER k gen g | label:name calls device_ns | ... (the TOK line of k has its busy)
+    var kbuf: [8192]u8 = undefined;
+    var n = (std.fmt.bufPrint(&kbuf, "KER {d} gen {d}", .{ tok_k, r.gen }) catch return).len;
+    for (p.rows.items) |row| {
+        const name = std.mem.sliceTo(&row.name, 0);
+        const s = std.fmt.bufPrint(kbuf[n..], " | {s}{s}{s} {d} {d}", .{ row.label, if (row.label.len > 0) ":" else "", name, row.calls, row.device_ns }) catch break;
+        n += s.len;
+    }
+    if (n < kbuf.len) {
+        kbuf[n] = '\n';
+        n += 1;
+    }
+    tokWrite(kbuf[0..n]);
     p.reset();
 }
 
@@ -586,4 +607,8 @@ pub fn tokEmit(ctx: *const Context) void {
         o.cal_ns,
     }) catch return;
     tokWrite(buf[0 .. head.len + tail.len]);
+    // The token's wall clock at its entry, in ms since the epoch (J6: the join to the sysfs sampler).
+    var wbuf: [80]u8 = undefined;
+    const wl = std.fmt.bufPrint(&wbuf, "TW {d} gen {d} wall_ms {d}.{d:0>3}\n", .{ tok_k - 2, o.gen, o.wall_ns / 1_000_000, (o.wall_ns / 1000) % 1000 }) catch return;
+    tokWrite(wl);
 }
