@@ -167,7 +167,54 @@ static inline float q8_cap(float x, float c) { return c * tanh(x / c); }
     }                                                                                                              \
   }
 
+// p3-read-fix section 15: time-only split forms of dense_q8_1 (the wo projection), a build switch that is off by
+// default; with Q81_SPLIT at 0 the kernel is Q8_MATVEC(1), text unchanged. The forms give wrong output bits:
+//   Q81_SPLIT=1 (F0): the grid and the store, no load, no arithmetic (the fixed time of the launch).
+//   Q81_SPLIT=2 (F1): the code and scale loads of Q8_GROUP(1, U, p) in its order, folded by XOR into the store.
+//   Q81_SPLIT=3 (F2): also the two activation block reads of each plane, folded by XOR into the store.
+#ifndef Q81_SPLIT
+#define Q81_SPLIT 0
+#endif
+#if Q81_SPLIT
+#define Q81_GROUP(U, p)                                                                                            \
+  {                                                                                                                \
+    uint4 wv[U], sc[U];                                                                                            \
+    _Pragma("unroll") for (uint u = 0; u < (U); ++u) {                                                             \
+      wv[u] = wr[((p) + u) * 16 + lane];                                                                           \
+      sc[u] = sr[(p) + u];                                                                                         \
+    }                                                                                                              \
+    _Pragma("unroll") for (uint u = 0; u < (U); ++u) {                                                             \
+      fold ^= wv[u].x ^ wv[u].y ^ wv[u].z ^ wv[u].w ^ sc[u].x ^ sc[u].y ^ sc[u].z ^ sc[u].w;                       \
+      if (Q81_SPLIT == 3) {                                                                                        \
+        const uint4 xa = intel_sub_group_block_read4(xw + ((p) + u) * 128);                                        \
+        const uint4 xb = intel_sub_group_block_read4(xw + ((p) + u) * 128 + 64);                                   \
+        fold ^= xa.x ^ xa.y ^ xa.z ^ xa.w ^ xb.x ^ xb.y ^ xb.z ^ xb.w;                                             \
+      }                                                                                                            \
+    }                                                                                                              \
+    (p) += (U);                                                                                                    \
+  }
+Q8_KERNEL(Q8_WG) void Q8_NAME(dense_q8_1)(global const ushort *x, global const uchar *w, global ushort *y,
+                                           global float *wide, uint rows, uint n, uint k, uint ldy) {
+  const uint j = get_group_id(0) * (Q8_WG / 16) + get_sub_group_id();
+  if (j >= n) return;
+#if Q81_SPLIT == 1
+  if (get_sub_group_local_id() == 0 && rows > 0) y[j] = (ushort)j;
+#else
+  const uint planes = k / 256, lane = get_sub_group_local_id();
+  global const uint4 *wr = (global const uint4 *)(w + (ulong)j * k);
+  global const uint4 *sr = (global const uint4 *)((global const half *)(w + (ulong)n * k) + (ulong)j * (k / 32));
+  global const uint *xw = (global const uint *)(x);
+  uint fold = 0, p = 0;
+  for (; p + Q8_UNROLL <= planes;) Q81_GROUP(Q8_UNROLL, p)
+  for (; p + Q8_TAIL <= planes;) Q81_GROUP(Q8_TAIL, p)
+  for (; p < planes;) Q81_GROUP(1, p)
+  const uint s = sub_group_reduce_add(fold);
+  if (get_sub_group_local_id() == 0 && rows > 0) y[j] = (ushort)s;
+#endif
+}
+#else
 Q8_MATVEC(1)
+#endif
 
 // One launch, five projections, one row of x each. Grid (ceil(max_n / (Q8_WG/16)), 5). A group whose column is past its n returns.
 // The dot is Q8_DOT, the same lane order as dense_q8_1.

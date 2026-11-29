@@ -9,6 +9,13 @@
 //!
 //!   tf-xpu-inkling2-dense-q8-bench IMAGE.bin|- seg1 [RUNS]
 //!
+//!   tf-xpu-inkling2-dense-q8-bench IMAGE.bin|- wo [RUNS]
+//!
+//! `wo` (p3-read-fix section 15) times only `dense_q8_1` at the served wo shape: n 2,304 columns of k 3,072, one
+//! activation row, no wide output (as forward.zig sends it). Weights rotate over copies past the L2. Each run: the
+//! median of 56 timestamped launches (8 more untimed first), in order on one list. Then the sha256 of the output of one
+//! launch on the first copy, output zeroed first.
+//!
 //! `seg1` (kv8-fix Part 7) times only `dense_q8_seg1` at the served decode shapes: wq 3,072, wk 1,024, wv 1,024,
 //! wr 384 and gate 3,072 columns of k = 2,304, three activation rows as the forward sends them (q, k, v norms), the
 //! bf16 sink of 24 columns on. Weights rotate over copies past the L2. Each run: the median of 56 timestamped launches
@@ -229,6 +236,12 @@ pub fn main(init: std.process.Init) !u8 {
         try dev.addImage("inkling2_dense_q8", bin);
     } else try dev.addImage("inkling2_dense_q8", &images.inkling2_dense_q8);
     quick = args.len > 2 and std.mem.eql(u8, args[2], "quick");
+    if (args.len > 2 and std.mem.eql(u8, args[2], "wo")) {
+        var kk = try host.Kernels.loadAt(dev.named("inkling2_dense_q8").?.*, false, host.group_threads);
+        defer kk.deinit();
+        const runs: usize = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 3;
+        return woBench(init, &dev, &kk, runs);
+    }
     if (args.len > 2 and std.mem.eql(u8, args[2], "seg1")) {
         var kk = try host.Kernels.loadAt(dev.named("inkling2_dense_q8").?.*, false, host.group_threads);
         defer kk.deinit();
@@ -421,5 +434,101 @@ fn seg1Bench(init: std.process.Init, dev: *rig_.Dev, kk: *host.Kernels, runs: us
     var dg: [32]u8 = undefined;
     h.final(&dg);
     std.debug.print("SEG1 DIGEST {x}\n", .{dg[0..16]});
+    return 0;
+}
+
+/// p3-read-fix section 15: one `dense_q8_1` launch at the served wo shape, by its kernel timestamp, and its output sha.
+fn woBench(init: std.process.Init, dev: *rig_.Dev, kk: *host.Kernels, runs: usize) !u8 {
+    const a = init.gpa;
+    const n: u32 = 2304;
+    const k: u32 = 3072;
+    var bufs: std.ArrayList(xpu.DeviceBuffer) = .empty;
+    defer {
+        for (bufs.items) |*d| d.free();
+        bufs.deinit(a);
+    }
+    var prng = std.Random.DefaultPrng.init(0x30b70);
+    const rng = prng.random();
+    const codes = try a.alloc(u8, 16 << 20);
+    defer a.free(codes);
+    rng.bytes(codes);
+    for (codes) |*c| c.* = if (c.* == 0x80) 0 else c.*;
+    const scales = try a.alloc(u16, 1 << 20);
+    defer a.free(scales);
+    for (scales) |*v| v.* = @bitCast(@as(f16, @floatCast(rng.float(f32) * 0.01)));
+    const wbytes = q8.bytes(n, k);
+    const copies = @max(2, (pool_bytes + wbytes - 1) / wbytes);
+    const ws = try a.alloc(host.Ref, copies);
+    defer a.free(ws);
+    for (ws) |*c| {
+        const d = try xpu.DeviceBuffer.alloc(&dev.ctx, wbytes);
+        try bufs.append(a, d);
+        const plane = @as(usize, n) * k;
+        var at: usize = 0;
+        while (at < plane) : (at += @min(codes.len, plane - at)) try d.upload(dev.s, at, codes[0..@min(codes.len, plane - at)]);
+        const sb = @as(usize, n) * (k / 32) * 2;
+        at = 0;
+        while (at < sb) : (at += @min(scales.len * 2, sb - at)) try d.upload(dev.s, plane + at, std.mem.sliceAsBytes(scales)[0..@min(scales.len * 2, sb - at)]);
+        c.* = try d.at(0);
+    }
+    const xv = try a.alloc(u16, k);
+    defer a.free(xv);
+    for (xv) |*e| e.* = bf(rng.float(f32) * 0.5 - 0.25);
+    const xd = try xpu.DeviceBuffer.alloc(&dev.ctx, k * 2);
+    try bufs.append(a, xd);
+    try xd.upload(dev.s, 0, std.mem.sliceAsBytes(xv));
+    const x = try xd.at(0);
+    var yd = try xpu.DeviceBuffer.alloc(&dev.ctx, n * 2);
+    try bufs.append(a, yd);
+    const y = try yd.at(0);
+    try dev.s.synchronize();
+    const kern = kk.dense[host.variantOf(1)];
+    const groups: u32 = (n + kk.columns - 1) / kk.columns;
+    const bytes: f64 = @floatFromInt(wbytes);
+    const p = try dev.properties(kern);
+    std.debug.print("WO grid {d} groups of {d}, {d} spill bytes, {d} private bytes, {d:.0} bytes of weights a launch, {d} copies\n", .{ groups, host.group_threads, p.spillMemSize, p.privateMemSize, bytes, copies });
+    const set = struct {
+        fn f(kn: xpu.Kernel, x_: host.Ref, w_: host.Ref, y_: host.Ref, n_: u32, k_: u32) !void {
+            try kn.setPtr(0, x_);
+            try kn.setPtr(1, w_);
+            try kn.setPtr(2, y_);
+            try kn.setPtr(3, null); // wide: no second output (as forward.zig sends wo)
+            try kn.setU32(4, 1);
+            try kn.setU32(5, n_);
+            try kn.setU32(6, k_);
+            try kn.setU32(7, n_);
+        }
+    }.f;
+    const count = 64;
+    var gpu = &dev.ctx.gpu;
+    const d = dev.ctx.d;
+    const gc: ze.GroupCount = .{ .x = groups, .y = 1, .z = 1 };
+    for (0..runs) |run| {
+        const events = try gpu.events(count);
+        for (0..count + 8) |i| {
+            const timed = i >= 8;
+            try set(kern, x, ws[i % ws.len], y, n, k);
+            try d.check(d.api.zeCommandListAppendLaunchKernel(dev.s.list, kern.handle, &gc, if (timed) events[i - 8] else null, 0, null), "launch");
+        }
+        try dev.s.synchronize();
+        var ts: [count]ze.KernelTimestampResult = undefined;
+        for (events, &ts) |ev, *t| try d.check(d.api.zeEventQueryKernelTimestamp(ev, t), "timestamp");
+        const hz: f64 = @floatFromInt(gpu.props.timerResolution);
+        var durs: [count - 8]f64 = undefined;
+        for (ts[8..], 0..) |t, i| durs[i] = @as(f64, @floatFromInt(t.global_end -% t.global_start)) / hz;
+        std.mem.sort(f64, &durs, {}, std.sort.asc(f64));
+        const med = (durs[(count - 8) / 2 - 1] + durs[(count - 8) / 2]) / 2;
+        std.debug.print("WO run {d}: {d:.2} us a launch, median of {d} (least {d:.2}, most {d:.2}), {d:.1} GB/s at the median\n", .{ run + 1, med * 1e6, count - 8, durs[0] * 1e6, durs[count - 9] * 1e6, bytes / med / 1e9 });
+    }
+    try yd.fill8(dev.s, 0);
+    try set(kern, x, ws[0], y, n, k);
+    try d.check(d.api.zeCommandListAppendLaunchKernel(dev.s.list, kern.handle, &gc, null, 0, null), "launch");
+    try dev.s.synchronize();
+    const out = try a.alloc(u8, n * 2);
+    defer a.free(out);
+    try yd.download(dev.s, 0, out);
+    var dg: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(out, &dg, .{});
+    std.debug.print("WO DIGEST {x}\n", .{dg[0..16]});
     return 0;
 }
