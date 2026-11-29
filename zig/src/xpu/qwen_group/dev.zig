@@ -8,6 +8,15 @@ pub var lost: *const fn (u32) void = struct {
     fn f(_: u32) void {}
 }.f;
 
+/// The event-log hook (TF_TOKLOG_EV=1 on an Inkling TP rank, set by the Inkling group at open; null otherwise). `begin`
+/// gives the timestamp event the next append signals (or null) and `done` files the append in the token's profile:
+/// `k` is the kernel, null for a copy.
+pub const Hook = struct {
+    begin: *const fn () ze.H,
+    done: *const fn (k: ze.H, args: usize) void,
+};
+pub var hook: ?Hook = null;
+
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
     return @ptrFromInt(@intFromPtr(p) + bytes);
 }
@@ -67,6 +76,11 @@ pub const Dev = struct {
 
     pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
         inline for (args, 0..) |a, i| try d.g.arg(k, i, a);
+        if (hook) |h| {
+            try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, h.begin(), 0, null));
+            h.done(k, args.len);
+            return;
+        }
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
     }
 
@@ -79,6 +93,11 @@ pub const Dev = struct {
 
 pub fn copy(d: *Dev, dst: *anyopaque, src: *anyopaque, n: usize) !void {
     if (q.stat.on) q.stat.copies += 1;
+    if (hook) |h| {
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dst, src, n, h.begin(), 0, null));
+        h.done(null, 0);
+        return;
+    }
     try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dst, src, n, null, 0, null));
 }
 
