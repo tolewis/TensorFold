@@ -36,6 +36,7 @@ pub fn armFault(r: *xpu.rt.Runtime) !void {
     try r.upload(buf, &zero);
     // `zero` is on this frame's stack: wait for the copy before the return
     try r.sync();
+    @import("scribble.zig").write(7, &zero); // TF_SRC_SCRIBBLE site 7: after the wait, before the frame of `zero` ends
     fault_ptr = buf.ptr;
 }
 

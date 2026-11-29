@@ -7,6 +7,7 @@ const ze = xpu.ze;
 const images = @import("inkling2_xpu_images");
 const place = @import("place.zig");
 const kv_switch = @import("kv_switch.zig");
+const scribble = @import("scribble.zig");
 const rt = xpu.rt;
 const qg = @import("qwen_group");
 const st = @import("state.zig");
@@ -456,6 +457,14 @@ pub const Group = struct {
     fn handshake(g: *Group, name: []const u8) !void {
         const blk = try g.r.allocAlign(blk_bytes, 4096);
         const head = try g.r.alloc(head_bytes);
+        // TF_SRC_SCRIBBLE site 9 (with TF_SRC_SCRIBBLE_FLAG): the word value into the ready and consumed words of this
+        // rank's block, with a wait. The zero fill and wait below then come after it, before the peer gets the handle.
+        if (scribble.flag()) |v| {
+            var words = [2]u64{ v, v };
+            try g.r.upload(.{ .rt = g.r, .ptr = off(blk.ptr.?, blk_flag + 16), .len = 16 }, std.mem.asBytes(&words));
+            try g.r.sync();
+            scribble.noteFlag(16);
+        }
         // the flag words (ready at blk_flag + 16, consumed at + 24) are read before the owner first writes them: zero
         // both blocks, and wait, before the peer gets the handle
         try g.r.stream(g.ctx).fill8(blk.ptr, 0, blk_bytes);
@@ -505,6 +514,9 @@ pub const Group = struct {
         try sendByte(g.conn, mode);
         try recvByte(g.conn, &peer_mode);
         if (mode == 5 and peer_mode == 5) g.ex = 3;
+        scribble.group_mode = mode;
+        scribble.group_peer_mode = peer_mode;
+        scribble.group_ex = g.ex;
         var peer_kv: []const u8 = "";
         kv_switch.agree(g.conn, kv_switch.get(), &peer_kv) catch |e| {
             if (e == error.Inkling2KvMismatch) std.log.err("inkling2: kv {s} on rank {d}, {s} on its peer: both ranks need the same XPU_KV_INT8; refusing to start", .{ @tagName(kv_switch.get()), g.rank, peer_kv });

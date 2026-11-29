@@ -10,6 +10,7 @@ const attention = @import("attention.zig");
 const attention_plan = @import("attention_plan.zig");
 const glue = @import("glue.zig");
 const experts = @import("experts.zig");
+const scribble = @import("scribble.zig");
 const loop = @import("loop.zig");
 const fuse = @import("fuse.zig");
 const runtime = @import("runtime.zig");
@@ -365,6 +366,7 @@ const Source = struct {
         try s.l.r.upload(t.buf, host);
         // the copy reads `host` until a wait covers it (stream.zig): wait before the defer frees it
         try s.l.r.sync();
+        scribble.write(1, host); // TF_SRC_SCRIBBLE site 1: after the wait, before the defer frees `host`
         s.owned.appendAssumeCapacity(t.buf);
         return t;
     }
@@ -464,6 +466,7 @@ fn getCols(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const us
         }
         try s.l.r.upload(t.buf, std.mem.sliceAsBytes(out));
         try s.l.r.sync();
+        scribble.write(2, std.mem.sliceAsBytes(out)); // TF_SRC_SCRIBBLE site 2: after the wait, before the defer frees `out`
         s.owned.appendAssumeCapacity(t.buf);
         return t;
     }
@@ -493,6 +496,7 @@ fn getCols(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const us
     }
     try s.l.r.upload(t.buf, image);
     try s.l.r.sync();
+    scribble.write(3, image); // TF_SRC_SCRIBBLE site 3: after the wait, before the defer frees `image`
     s.owned.appendAssumeCapacity(t.buf);
     return t;
 }
@@ -514,6 +518,7 @@ fn expertAt(s: *Source, comptime fmt: []const u8, args: anytype, dtype: DType, d
     try loader.readExact(inf.fd, host, inf.off + @as(u64, e0) * one);
     try s.l.r.upload(t.buf, host);
     try s.l.r.sync();
+    scribble.write(4, host); // TF_SRC_SCRIBBLE site 4: after the wait, before the defer frees `host`
     s.owned.appendAssumeCapacity(t.buf);
     return t;
 }
@@ -588,6 +593,7 @@ fn byteSlice(s: *Source, comptime fmt: []const u8, args: anytype, dtype: DType, 
     try loader.readExact(inf.fd, host, inf.off + off);
     try s.l.r.upload(t.buf, host);
     try s.l.r.sync();
+    scribble.write(5, host); // TF_SRC_SCRIBBLE site 5: after the wait, before the defer frees `host`
     s.owned.appendAssumeCapacity(t.buf);
     return t;
 }
@@ -614,6 +620,7 @@ fn colSlice(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const u
     }
     try s.l.r.upload(t.buf, std.mem.sliceAsBytes(out));
     try s.l.r.sync();
+    scribble.write(6, std.mem.sliceAsBytes(out)); // TF_SRC_SCRIBBLE site 6: after the wait, before the defer frees `out`
     s.owned.appendAssumeCapacity(t.buf);
     return t;
 }
