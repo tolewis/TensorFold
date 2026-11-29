@@ -1,0 +1,75 @@
+//! TP 2 part 4 switches (Recipe lanes/inkspeed/briefs/tp2.md, "Part 4, the build"). Each is off by default, is read
+//! once at the group open and is set by "1". Both ranks must run the same set: `agree` at the handshake stops a pair
+//! whose sets differ, on both ranks.
+const std = @import("std");
+const linux = std.os.linux;
+
+pub const Switch = enum(u3) {
+    /// C4: tp_add folded into the next consumer (tf_ink2_conv_attn_partial_tp after wo, tf_ink2_conv_mlp_partial_tp
+    /// after the expert combine).
+    add_fold = 0,
+    /// The check mode of C4 and C5: the base kernels run and serve, the folded kernels run on the same inputs into
+    /// scratch, and each call counts the outputs that differ by bits.
+    fold_check = 1,
+};
+
+pub const names = [_][:0]const u8{ "XPU_TP_ADD_FOLD", "XPU_TP_FOLD_CHECK" };
+
+var bits: u8 = 0;
+var read_done = false;
+
+pub fn mask() u8 {
+    if (!read_done) {
+        read_done = true;
+        for (names, 0..) |n, i| if (std.c.getenv(n)) |v| {
+            if (v[0] == '1') bits |= @as(u8, 1) << @intCast(i);
+        };
+    }
+    return bits;
+}
+
+pub fn on(s: Switch) bool {
+    return mask() & (@as(u8, 1) << @intFromEnum(s)) != 0;
+}
+
+/// One byte each way on the pair socket. A difference stops both ranks with the names of the switches that differ.
+pub fn agree(sock: linux.fd_t, rank: u32) !void {
+    var out = [1]u8{mask()};
+    if (linux.errno(linux.write(sock, &out, 1)) != .SUCCESS) return error.ByteSend;
+    var in = [1]u8{0};
+    const n = linux.read(sock, &in, 1);
+    if (linux.errno(n) != .SUCCESS or n != 1) return error.ByteRecv;
+    if (in[0] != out[0]) {
+        const diff = in[0] ^ out[0];
+        for (names, 0..) |name, i| if (diff & (@as(u8, 1) << @intCast(i)) != 0) {
+            std.log.err("inkling2: TP rank {d}: {s} is {d} here and {d} on the peer; both ranks need the same part 4 switches, refusing to start", .{ rank, name, (out[0] >> @intCast(i)) & 1, (in[0] >> @intCast(i)) & 1 });
+        };
+        return error.Inkling2TpSwitchMismatch;
+    }
+    std.log.info("inkling2: TP rank {d}: part 4 switches 0x{x:0>2} on both ranks", .{ rank, out[0] });
+}
+
+fn pair() ![2]linux.fd_t {
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &fds)) != .SUCCESS) return error.SocketPair;
+    return .{ fds[0], fds[1] };
+}
+
+test "TP 2 part 4: equal switch sets agree, a difference refuses on both ranks" {
+    const fds = try pair();
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    read_done = true;
+    bits = 0b01;
+    var peer_byte = [1]u8{0b01};
+    _ = linux.write(fds[1], &peer_byte, 1);
+    try agree(fds[0], 0);
+    var got = [1]u8{0};
+    _ = linux.read(fds[1], &got, 1);
+    try std.testing.expectEqual(@as(u8, 0b01), got[0]);
+    peer_byte[0] = 0b11;
+    _ = linux.write(fds[1], &peer_byte, 1);
+    try std.testing.expectError(error.Inkling2TpSwitchMismatch, agree(fds[0], 0));
+    bits = 0;
+    read_done = false;
+}

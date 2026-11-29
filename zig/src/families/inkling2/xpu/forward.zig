@@ -158,6 +158,62 @@ pub fn headBufs(m: *const Model, s: *state.Scratch, rows: usize) !?[2]Ptr {
 
 /// A device address, offset already applied.
 pub const Ptr = ?*anyopaque;
+
+const launch_switch = @import("launch_switch.zig");
+
+/// TP 2 part 4 C4 (XPU_TP_ADD_FOLD, or its check XPU_TP_FOLD_CHECK): tp_add folds into the conv partial of a
+/// one-segment visit (the convFold branch, the one that reads the reduced row next). Off while a dump reads the reduced
+/// row before the conv (TF_TP_VDUMP, TF_TP_DUMP), so a dump sees what it sees without the switch.
+fn addFold(segments_n: usize) bool {
+    if (!launch_switch.on(.add_fold) and !launch_switch.on(.fold_check)) return false;
+    if (!fuse.convFold() or segments_n != 1) return false;
+    return std.c.getenv("TF_TP_VDUMP") == null and std.c.getenv("TF_TP_DUMP") == null;
+}
+
+/// The check mode's scratch, one buffer that grows, for the folded kernels' outputs.
+var fold_buf: ?rt.Buffer = null;
+const FoldStat = struct { calls: u64 = 0, outputs: u64 = 0, differ: u64 = 0 };
+var fold_stats: [3]FoldStat = @splat(.{});
+const fold_names = [3][]const u8{ "tf_ink2_conv_attn_partial_tp", "tf_ink2_conv_mlp_partial_tp", "tf_ink2_router_pick_keep" };
+
+fn foldScratch(r: *rt.Runtime, bytes: usize) !Ptr {
+    if (fold_buf) |b| if (b.len >= bytes) return b.ptr;
+    if (fold_buf) |*b| {
+        try r.sync();
+        b.free();
+        fold_buf = null;
+    }
+    fold_buf = try r.alloc(bytes);
+    return fold_buf.?.ptr;
+}
+
+/// The count of the `n` elements of `elem` bytes that differ by bits between device `a` and `b`, after the list's work
+/// before this call (two downloads, then a host wait).
+fn differ(r: *rt.Runtime, a: Ptr, b: Ptr, n: usize, elem: usize) !u64 {
+    const bytes = n * elem;
+    const ha = try std.heap.page_allocator.alloc(u8, bytes);
+    defer std.heap.page_allocator.free(ha);
+    const hb = try std.heap.page_allocator.alloc(u8, bytes);
+    defer std.heap.page_allocator.free(hb);
+    try r.download(ha, .{ .rt = r, .ptr = a, .len = bytes });
+    try r.download(hb, .{ .rt = r, .ptr = b, .len = bytes });
+    try r.sync();
+    var d: u64 = 0;
+    var i: usize = 0;
+    while (i < bytes) : (i += elem) {
+        if (!std.mem.eql(u8, ha[i..][0..elem], hb[i..][0..elem])) d += 1;
+    }
+    return d;
+}
+
+/// One check call: the totals of the kernel, logged at a difference and every 96 calls.
+fn foldNote(which: usize, rank: u32, outputs: u64, d: u64) void {
+    const st = &fold_stats[which];
+    st.calls += 1;
+    st.outputs += outputs;
+    st.differ += d;
+    if (d > 0 or st.calls % 96 == 0) std.log.info("inkling2: fold check {s} rank {d} calls {d} outputs {d} differ {d} (this call {d} of {d})", .{ fold_names[which], rank, st.calls, st.outputs, st.differ, d, outputs });
+}
 pub const Segment = struct { cache: *state.Cache, rows: usize };
 pub const Options = struct {
     /// Logits for every row (teacher forcing) in `Scratch.logits_all`; otherwise the last row's go to the cache.
@@ -714,10 +770,12 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
         xpu.profile.label = "wo";
         try g.dense(w.attn.wo, at(s.att, 0), at(s.attn_dense, 0), null, rows);
         xpu.profile.label = "";
+        var attn_peer: Ptr = null; // C4: the peer's push, added by the conv partial (null: tp_add ran)
         if (g.m.options.place.split()) {
             if (group.live) |gp| {
                 xpu.profile.last_kernel = "tf_ink2_dense_q8 wo";
-                try gp.allReduce(at(s.attn_dense, 0).?, @intCast(rows));
+                if (addFold(segments.len)) attn_peer = try gp.reducePush(at(s.attn_dense, 0).?, @intCast(rows));
+                if (attn_peer == null) try gp.allReduce(at(s.attn_dense, 0).?, @intCast(rows));
             }
         }
         if (std.c.getenv("TF_TP_VDUMP") != null and visit_i == 0) {
@@ -753,7 +811,28 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             if (commit1 != 0) if (g.wrote) |mask| {
                 mask[v.cache_slot] = mask[v.cache_slot] | 0x4;
             };
-            try fuse.convAttnPartial(&g.p.fuse, g.s, seg.cache.history(v.cache_slot, 2).ptr(), at(s.attn_dense, 0), seg.cache.staged(v.cache_slot, 2, 0).ptr(), tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, if (lp.boundary) lp.blocks_in + 1 else 0, commit1);
+            const boundary: u32 = if (lp.boundary) lp.blocks_in + 1 else 0;
+            const hist = seg.cache.history(v.cache_slot, 2).ptr();
+            const staged_w = seg.cache.staged(v.cache_slot, 2, 0).ptr();
+            if (attn_peer) |pr| {
+                if (launch_switch.on(.fold_check)) {
+                    // the folded kernel into scratch (no history commit, every tap row), then tp_add and the base
+                    // kernel, which serve; then the bits of the conv output, the partial and the sums
+                    const n = rows * channels;
+                    const sc = try foldScratch(g.m.r, n * 2 + n * 4 + (rows + 3) * channels * 2);
+                    const sc_conv = sc;
+                    const sc_part = plus(sc, n * 2);
+                    const sc_taps = plus(sc, n * 6);
+                    try fuse.convAttnPartialTp(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), pr, sc_taps, tensor(w.attn_conv), sc_conv, at(s.p, 0), at(s.blocks, 0), sc_part, @intCast(rows), channels, boundary, commit1 & ~@as(u32, 3));
+                    const gp = group.live.?;
+                    try gp.reduceAdd(at(s.attn_dense, 0).?, pr, @intCast(rows));
+                    try fuse.convAttnPartial(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
+                    var d = try differ(g.m.r, sc_conv, at(s.attn_conv, 0), n, 2);
+                    d += try differ(g.m.r, sc_part, at(s.partial, 0), n, 4);
+                    d += try differ(g.m.r, plus(sc_taps, 3 * channels * 2), at(s.attn_dense, 0), n, 2);
+                    foldNote(0, g.m.options.place.rank, 4 * n, d);
+                } else try fuse.convAttnPartialTp(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), pr, staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
+            } else try fuse.convAttnPartial(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
         } else {
             for (segments) |seg| {
                 try g.staticPostConv(seg.cache, v.cache_slot, 2, s.attn_dense, w.attn_conv, s.attn_conv, base, seg.rows);
@@ -790,10 +869,12 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
         } else try glue.router(&g.p.glue, g.s, at(s.mlp_normed, 0), tensor(w.router_weight), tensor(w.router_bias), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows));
         if (route_trace) |tb| try g.s.copy(plus(tb.ptr, v.cache_slot * rows * 32), at(s.route_ids, 0), rows * 32);
         try g.routedExperts(v.layer, rows);
+        var mlp_peer: Ptr = null; // C4: the peer's push, added by the conv partial (null: tp_add ran)
         if (g.m.options.place.split()) if (group.live) |gp| {
             xpu.profile.last_kernel = "tf_ink2_combine";
             const t0 = xpu.profile.nowNs();
-            try gp.allReduce(at(s.mlp_out, 0).?, @intCast(rows));
+            if (addFold(segments.len) and std.c.getenv("TF_TP_ROUTELOG") == null) mlp_peer = try gp.reducePush(at(s.mlp_out, 0).?, @intCast(rows));
+            if (mlp_peer == null) try gp.allReduce(at(s.mlp_out, 0).?, @intCast(rows));
             if (std.c.getenv("TF_TP_ROUTELOG") != null and rows == 1) {
                 try g.m.r.sync();
                 const us = (xpu.profile.nowNs() - t0) / 1000;
@@ -824,7 +905,26 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             if (commit1 != 0) if (g.wrote) |mask| {
                 mask[v.cache_slot] = mask[v.cache_slot] | 0x8;
             };
-            try fuse.convMlpPartial(&g.p.fuse, g.s, seg.cache.history(v.cache_slot, 3).ptr(), at(s.mlp_out, 0), seg.cache.staged(v.cache_slot, 3, 0).ptr(), tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
+            const hist = seg.cache.history(v.cache_slot, 3).ptr();
+            const staged_w = seg.cache.staged(v.cache_slot, 3, 0).ptr();
+            if (mlp_peer) |pr| {
+                if (launch_switch.on(.fold_check)) {
+                    // as the attention check: folded into scratch, then tp_add and the base kernel, which serve
+                    const n = rows * channels;
+                    const sc = try foldScratch(g.m.r, n * 2 + n * 2 + (rows + 3) * channels * 2);
+                    const sc_conv = sc;
+                    const sc_p = plus(sc, n * 2);
+                    const sc_taps = plus(sc, n * 4);
+                    try fuse.convMlpPartialTp(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), pr, sc_taps, tensor(w.mlp_conv), sc_conv, at(s.partial, 0), sc_p, @intCast(rows), channels, commit1 & ~@as(u32, 3));
+                    const gp = group.live.?;
+                    try gp.reduceAdd(at(s.mlp_out, 0).?, pr, @intCast(rows));
+                    try fuse.convMlpPartial(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
+                    var d = try differ(g.m.r, sc_conv, at(s.mlp_conv, 0), n, 2);
+                    d += try differ(g.m.r, sc_p, at(s.p, 0), n, 2);
+                    d += try differ(g.m.r, plus(sc_taps, 3 * channels * 2), at(s.mlp_out, 0), n, 2);
+                    foldNote(1, g.m.options.place.rank, 3 * n, d);
+                } else try fuse.convMlpPartialTp(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), pr, staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
+            } else try fuse.convMlpPartial(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
         } else {
             for (segments) |seg| {
                 try g.staticPostConv(seg.cache, v.cache_slot, 3, s.mlp_out, w.mlp_conv, s.mlp_conv, base, seg.rows);

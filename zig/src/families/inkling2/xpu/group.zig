@@ -7,6 +7,7 @@ const ze = xpu.ze;
 const images = @import("inkling2_xpu_images");
 const place = @import("place.zig");
 const kv_switch = @import("kv_switch.zig");
+const launch_switch = @import("launch_switch.zig");
 const rt = xpu.rt;
 const qg = @import("qwen_group");
 const st = @import("state.zig");
@@ -298,6 +299,25 @@ pub const Group = struct {
         return g.qgroup.?.allReduce(&g.qdev, partial, rows);
     }
 
+    /// TP 2 part 4 C4: allReduce without its add (qg.tp.Group.pushOnly); the consumer adds the slot this returns. Null,
+    /// with nothing appended, where the fold does not apply (no exchange slot, or TF_TP_AR1 with rows > 1): the caller
+    /// then runs allReduce.
+    pub fn reducePush(g: *Group, partial: *anyopaque, rows: u32) !?*anyopaque {
+        if (rows == 0 or rows > 2048) return error.Inkling2Tp;
+        const qgg = &(g.qgroup orelse return error.Inkling2Tp);
+        if (rows > 1 and std.c.getenv("TF_TP_AR1") != null) return null;
+        if (!qgg.devflag or qgg.ex == 0) return null;
+        qg.dev.noteKernel(xpu.profile.last_kernel);
+        if (std.c.getenv("TF_TP_LAUNCHLOG") != null) std.log.info("inkling2: reduce rank {d} rows {d} seq {d} (fold)", .{ g.rank, rows, qgg.seq + 1 });
+        return qgg.pushOnly(&g.qdev, partial, rows);
+    }
+
+    /// The add reducePush left out, on its slot (the C4 check mode).
+    pub fn reduceAdd(g: *Group, partial: *anyopaque, peer: *anyopaque, rows: u32) !void {
+        const qgg = &(g.qgroup orelse return error.Inkling2Tp);
+        return qgg.addPeer(&g.qdev, partial, peer, rows);
+    }
+
     /// TF_TP_SEQPAR: rank r keeps rows [r*half, (r+1)*half) summed and leaves the other half summed as well, which the
     /// gather overwrites. Each rank pushes the half the other rank owns, so the bytes are half an all-reduce's.
     pub fn reduceScatterRows(g: *Group, partial: *anyopaque, rows: u32, row_bytes: usize) !void {
@@ -509,6 +529,7 @@ pub const Group = struct {
             if (e == error.Inkling2KvMismatch) std.log.err("inkling2: kv {s} on rank {d}, {s} on its peer: both ranks need the same XPU_KV_INT8; refusing to start", .{ @tagName(kv_switch.get()), g.rank, peer_kv });
             return e;
         };
+        try launch_switch.agree(g.conn, g.rank);
     }
 
     fn rangeOff(g: *Group, ptr: *anyopaque) u64 {
