@@ -411,7 +411,8 @@ KERNEL(16) void tf_ink2_attn_decode(global const ushort *q, global const ushort 
 //     where A1 holds one whole tile (64 GRF) more.
 //   INK2_ATT_SPLIT (time-only forms, wrong output bits): 1 the loads only (K codes, V codes, scales), folded by XOR into
 //     the partials so that no load is removed. 2 the K side only (K codes, K scale, the dot, the running top and sum, no V
-//     load). 3 every load and the K side, no V arithmetic (the V codes and scale folded by XOR).
+//     load). 3 every load and the K side, no V arithmetic (the V codes and scale folded by XOR). 4 the grid, the early
+//     return and the store of the partials (start values), no K/V load and no arithmetic: the fixed time of a launch.
 #ifndef INK2_ATT_AHEAD
 #define INK2_ATT_AHEAD 0
 #endif
@@ -516,6 +517,16 @@ KERNEL(16) void tf_ink2_attn_decode8(global const ushort *q, global const char *
   global const float *ks = ksc + (size_t)kvh * ring;
   global const float *vs = vsc + (size_t)kvh * ring;
   const size_t rh0 = (size_t)row * heads + kvh * GROUP;
+#if INK2_ATT_SPLIT == 4
+  UNROLL
+  for (uint g = 0; g < GROUP; ++g) {
+    const size_t slot = (rh0 + g) * chunks + get_group_id(1);
+    if (lane == 0) part_ml[slot] = (float2)(-INFINITY, 0.0f);
+    UNROLL
+    for (uint j = 0; j < D / 16; ++j) part_o[slot * D + j * 16 + lane] = 0.0f;
+  }
+  return;
+#endif
   local float qs[GROUP][D];
   UNROLL
   for (uint g = 0; g < GROUP; ++g)
