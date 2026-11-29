@@ -761,6 +761,9 @@ pub const Model = struct {
         if (!attention_plan.flash_user_set) attention_plan.flash_splits = 128;
         m.pipelines = try Pipelines.load(ctx);
         m.ctx = ctx;
+        // the fault word and its one sync here, with nothing queued: the first expert visit's call (forward.zig) then
+        // returns at once and never waits mid-stream with exchange waits queued
+        try experts.armFault(m.r);
     }
 
     fn freeBuffers(m: *Model) void {

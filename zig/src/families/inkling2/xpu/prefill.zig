@@ -609,6 +609,8 @@ fn head(m: *const Model, p: *const model_file.Pipelines, stream: xpu.Stream, inp
             defer tight.free();
             var peer = try m.r.alloc(tight_bytes);
             defer peer.free();
+            // on an error the defers free tight and peer: the queue must finish with them first (this runs before them)
+            errdefer stream.synchronize() catch {};
             if (m.weights.unembed_q8) |h| {
                 try dense_q8_kernels.head(&p.dense_q8, stream, tensor(h), input, tight.ptr, @intCast(rows), vocab_n);
             } else try glue.logits(&p.glue, stream, input, tensor(m.weights.unembed), tight.ptr, @intCast(rows), vocab_n);
