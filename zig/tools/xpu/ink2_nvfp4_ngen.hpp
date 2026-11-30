@@ -132,7 +132,44 @@ class Nvfp4Decode : public ELFCodeGenerator<hw> {
     void outIndex(bool gu, const GRF &oidx, const Subregister &tile, const Subregister &n, const Subregister &t0) {
         shl(1, t0, tile, gu ? 3 : 4);
         add(16, oidx.ud(), GRF(rLANE).ud(), t0);
-        if (gu) mov(8, oidx.ud(8)(1), n);
+        if (gu) {
+            cmp(16 | lt | f1[0], GRF(rLANE).ud(), 8);
+            sel(16 | f1[0], oidx.ud(), oidx.ud(), n);
+        }
+    }
+
+    // x = bf16(x) back to FP32, SIMD8 from subregister 0.
+    void roundBf16(const GRF &x, const GRF &q) {
+        mov(8, q.bf(0)(1), x.f());
+        mov(8, x.ud(), q.uw(0)(1));
+        shl(8, x.ud(), x.ud(), 16);
+    }
+
+    // dst = C * tanh(x / C), SIMD8 from subregister 0. e = 2^(-2|x| / (C ln 2)) in (0, 1] never overflows and
+    // tanh = (1 - e) / (1 + e); below |x / C| = 1/16 the odd series y (1 - y^2/3 + 2 y^4/15) keeps the relative error
+    // under 2^-26. The sign of x is put back last.
+    void softCap(const GRF &dst, const GRF &x, double C, const GRF (&t)[10]) {
+        const GRF &ax = t[0], &ay = t[1], &ex = t[2], &num = t[3], &den = t[4], &tb = t[5], &y2 = t[6], &pl = t[7],
+                  &ts = t[8], &sgn = t[9];
+        mov(8, ax.f(), abs(x.f()));
+        mul(8, ay.f(), ax.f(), float(1.0 / C));
+        mul(8, ex.f(), ax.f(), float(-2.8853900817779268 / C));
+        math(8, MathFunction::exp, ex.f(), ex.f());
+        add(8, num.f(), -ex.f(), 1.0f);
+        add(8, den.f(), ex.f(), 1.0f);
+        math(8, MathFunction::inv, den.f(), den.f());
+        mul(8, tb.f(), num.f(), den.f());
+        mul(8, y2.f(), ay.f(), ay.f());
+        mul(8, pl.f(), y2.f(), float(2.0 / 15.0));
+        add(8, pl.f(), pl.f(), float(-1.0 / 3.0));
+        mul(8, pl.f(), pl.f(), y2.f());
+        add(8, pl.f(), pl.f(), 1.0f);
+        mul(8, ts.f(), pl.f(), ay.f());
+        cmp(8 | lt | f0[1], ay.f(), 0.0625f);
+        sel(8 | f0[1], dst.f(), ts.f(), tb.f());
+        mul(8, dst.f(), dst.f(), float(C));
+        and_(8, sgn.ud(), x.ud(), 0x80000000u);
+        or_(8, dst.ud(), dst.ud(), sgn.ud());
     }
 
 public:
@@ -313,55 +350,30 @@ public:
         // Epilogue registers: the decode buffers are free now.
         const GRF oidx = GRF(rB0), data = GRF(rB0 + 1), qb = GRF(rB0 + 2), rr = GRF(rB0 + 3);
         if (gu) {
-            // Even lanes are gate rows, odd lanes up rows. Both round to BF16; the soft caps run once for the 16 values
-            // (lanes 0-7 gate with C = 4, lanes 8-15 up with C = 25), the sigmoid on the 8 gates.
-            const GRF cv = GRF(rB1), kv = GRF(rB1 + 1), iv = GRF(rB1 + 2), ax = GRF(rB1 + 3), ay = GRF(rB1 + 4),
-                      ex = GRF(rB1 + 5), num = GRF(rB1 + 6), den = GRF(rB1 + 7), tb = GRF(rD), y2 = GRF(rD + 1),
-                      pl = GRF(rD + 2), ts = GRF(rD + 3), tc = GRF(rD + 4), sgn = GRF(rD + 5), sig = GRF(rD + 6),
-                      out = GRF(rD + 7);
-            mov(8, rr.f(0)(1), sum.f(0)(2));               // gate rows to lanes 0-7, up rows to lanes 8-15
-            mov(8, rr.f(8)(1), sum.f(1)(2));
-            mov(16, qb.bf(0)(1), rr.f());                    // both to BF16 (nearest even) and back
-            mov(16, rr.ud(), qb.uw(0)(1));
-            shl(16, rr.ud(), rr.ud(), 16);
-            mov(8, cv.f(0)(1), 4.0f);
-            mov(8, cv.f(8)(1), 25.0f);
-            mov(8, kv.f(0)(1), float(-2.8853900817779268 / 4.0));
-            mov(8, kv.f(8)(1), float(-2.8853900817779268 / 25.0));
-            mov(8, iv.f(0)(1), 0.25f);
-            mov(8, iv.f(8)(1), float(1.0 / 25.0));
-            // cap(x, C) = C * tanh(x / C): e = 2^(-2|x| / (C ln 2)) in (0, 1] never overflows, tanh = (1 - e) / (1 + e);
-            // below |x / C| = 1/16 the odd series y (1 - y^2/3 + 2 y^4/15) keeps the relative error under 2^-26.
-            mov(16, ax.f(), abs(rr.f()));
-            mul(16, ay.f(), ax.f(), iv.f());
-            mul(16, ex.f(), ax.f(), kv.f());
-            math(16, MathFunction::exp, ex.f(), ex.f());
-            add(16, num.f(), -ex.f(), 1.0f);
-            add(16, den.f(), ex.f(), 1.0f);
-            math(16, MathFunction::inv, den.f(), den.f());
-            mul(16, tb.f(), num.f(), den.f());
-            mul(16, y2.f(), ay.f(), ay.f());
-            mul(16, pl.f(), y2.f(), float(2.0 / 15.0));
-            add(16, pl.f(), pl.f(), float(-1.0 / 3.0));
-            mul(16, pl.f(), pl.f(), y2.f());
-            add(16, pl.f(), pl.f(), 1.0f);
-            mul(16, ts.f(), pl.f(), ay.f());
-            cmp(16 | lt | f0[1], ay.f(), 0.0625f);
-            sel(16 | f0[1], tc.f(), ts.f(), tb.f());
-            mul(16, tc.f(), tc.f(), cv.f());
-            and_(16, sgn.ud(), rr.ud(), 0x80000000u);
-            or_(16, tc.ud(), tc.ud(), sgn.ud());
+            // Even lanes are gate rows, odd lanes up rows. Gate and up each take their own GRF from subregister 0, SIMD8:
+            // no operand starts at the upper half of a GRF (B70 read r61.8 SIMD8 as r61.0, see the receipt). Both round
+            // to BF16, the soft caps (C = 4 gate, C = 25 up) and the sigmoid on the gate follow.
+            const GRF g = GRF(rB1), u = GRF(rB1 + 1), cg = GRF(rB1 + 2), cu = GRF(rB1 + 3), sig = GRF(rB1 + 4),
+                      out = GRF(rB1 + 5);
+            const GRF tmps[10] = {GRF(rB1 + 6), GRF(rB1 + 7), GRF(rD), GRF(rD + 1), GRF(rD + 2),
+                                  GRF(rD + 3), GRF(rD + 4), GRF(rD + 5), GRF(rD + 6), GRF(rD + 7)};
+            mov(8, g.f(), sum.f(0)(2));
+            mov(8, u.f(), sum.f(1)(2));
+            roundBf16(g, qb);
+            roundBf16(u, qb);
+            softCap(cg, g, 4.0, tmps);
+            softCap(cu, u, 25.0, tmps);
             // sigmoid(g) = 1 / (1 + 2^(-g log2 e)), g clamped at -80 so no infinity forms.
-            sel(8 | ge, sig.f(), rr.f(0)(1), -80.0f);
+            sel(8 | ge, sig.f(), g.f(), -80.0f);
             mul(8, sig.f(), sig.f(), float(-1.4426950408889634));
             math(8, MathFunction::exp, sig.f(), sig.f());
             add(8, sig.f(), sig.f(), 1.0f);
             math(8, MathFunction::inv, sig.f(), sig.f());
-            mul(8, out.f(), tc.f(0)(1), sig.f());
-            mul(8, out.f(), out.f(), tc.f(8)(1));
+            mul(8, out.f(), cg.f(), sig.f());
+            mul(8, out.f(), out.f(), cu.f());
+            mov(16, data.ud(), 0u);
             mov(8, qb.bf(0)(1), out.f());
-            mov(8, data.ud(0)(1), qb.uw(0)(1));
-            mov(8, data.ud(8)(1), 0u);
+            mov(8, data.ud(), qb.uw(0)(1));
         } else {
             mov(16, qb.bf(0)(1), sum.f());
             mov(16, data.ud(), qb.uw(0)(1));
