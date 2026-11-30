@@ -104,6 +104,9 @@ const production_images = [_]Production{
     // the prompt chunk's row-batched glue, grouped expert GEMMs, DPAS projections and attention
     .{ .name = "prefill", .path = "zig/kernels/xpu/inkling2/prefill.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     .{ .name = "prefill_experts", .path = "zig/kernels/xpu/inkling2/prefill_experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
+    // XPU_HEAD_LAZY=1: the 4-bit proxy head's candidate selection, the bf16 rescore and the one-work-group pick. 128 GRF
+    // a thread (never the 256 the other images take) and no correctly rounded divide, so the proxy loop keeps FMA.
+    .{ .name = "head_lazy", .path = "zig/kernels/xpu/inkling2/head_lazy.cl", .grf = "-cl-intel-128-GRF-per-thread" },
 };
 
 /// The nGEN NVFP4 one-row decode kernels (XPU_NVFP4_FAST=3), `ngen_names` order: the generator built for the host with
