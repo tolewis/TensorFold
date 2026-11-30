@@ -6,11 +6,13 @@
 // memory_scope_device software barrier to cost more than the 1-work-group launch).
 //
 // A candidate is a row the proxy puts in its top two of a work-group: 128 work-groups of eight sub-groups, each
-// sub-group keeping its two best rows of a strided slice, merged to two a work-group. The proxy read is 259.28 MB, the
-// rescore 256 rows of 2,304 bf16 (1.18 MB), and no 800 KB logits row is written.
+// work-group keeping its two best rows of its own contiguous slice of the vocabulary, merged to two a work-group. A
+// slice is 1,563 rows, so a work-group reads about 1.8 MB of contiguous codes and 225 KB of contiguous scales and the
+// rows it reads share a page range; the strided form jumped 1.18 MB a row and paid the cold TLB on every one. The proxy
+// read is 259.28 MB, the rescore 256 rows of 2,304 bf16 (1.18 MB), and no 800 KB logits row is written.
 //
-// Build at 128 GRF a thread, with FMA contraction on and without -cl-fp32-correctly-rounded-divide-sqrt (the cap's
-// divide is a reciprocal multiply here, as the build's options say).
+// Build at 256 GRF a thread, the mode of every other decode image, with FMA contraction on and without
+// -cl-fp32-correctly-rounded-divide-sqrt (the cap's divide is a reciprocal multiply here, as the build's options say).
 //
 // The proxy row layout is proxy4.zig's: plane p of a row is 128 bytes, lane l owns bytes 8l to 8l + 7, byte q of which
 // holds values 2l and 2l + 1 of block 8p + q as its low and high nibble. A value is (nibble - 8) * scale, no sign
@@ -23,7 +25,6 @@
 #define HL_LANES 16
 #define HL_WG 128
 #define HL_SG 8
-#define HL_STRIDE (HL_WG * HL_SG) // rows between one sub-group's candidates: 1,024
 #define HL_CAND 256
 #define HL_ROWBYTES 1152 // a row's code bytes (2,304 / 2)
 #define HL_NB 72 // blocks a row
@@ -133,11 +134,15 @@ HL_KERNEL(HL_WG) void tf_ink2_head_q4_cand(global const ushort *h, global const 
   const uint lane = get_sub_group_local_id();
   for (uint i = t; i < HL_HIDDEN; i += HL_WG) hs[i] = hl_bf2f(h[i]);
   barrier(CLK_LOCAL_MEM_FENCE);
-  const uint sg = get_group_id(0) * HL_SG + get_sub_group_id();
+  // One contiguous slice a work-group, one row a sub-group: 1,563 rows, no 1.18 MB jump between rows.
+  const uint chunk = (vocab + HL_WG - 1u) / HL_WG;
+  const uint j0 = get_group_id(0) * chunk;
+  const uint j1 = min(j0 + chunk, vocab);
+  const uint sg = get_sub_group_id();
   global const ushort *scales = (global const ushort *)(w4 + (ulong)vocab * HL_ROWBYTES);
   float b0 = -INFINITY, b1 = -INFINITY;
   uint i0 = HL_NONE, i1 = HL_NONE;
-  for (uint j = sg; j < vocab; j += HL_STRIDE) {
+  for (uint j = j0 + sg; j < j1; j += HL_SG) {
     global const uchar *codes = w4 + (ulong)j * HL_ROWBYTES;
     global const ushort *sc = scales + (ulong)j * HL_NB;
     float acc = 0.0f;
@@ -173,11 +178,15 @@ HL_KERNEL(HL_WG) void tf_ink2_head_q4_cand_race(global const ushort *h, global c
   barrier(CLK_LOCAL_MEM_FENCE);
   const ulong seed = ((ulong)seed_hi << 32) | seed_lo;
   const ulong base = hl_mix(hl_mix(seed + 0x9E3779B97F4A7C15UL) ^ ((ulong)pos * 0xD1B54A32D192ED03UL));
-  const uint sg = get_group_id(0) * HL_SG + get_sub_group_id();
+  // The same contiguous slice a work-group as tf_ink2_head_q4_cand.
+  const uint chunk = (vocab + HL_WG - 1u) / HL_WG;
+  const uint j0 = get_group_id(0) * chunk;
+  const uint j1 = min(j0 + chunk, vocab);
+  const uint sg = get_sub_group_id();
   global const ushort *scales = (global const ushort *)(w4 + (ulong)vocab * HL_ROWBYTES);
   float b0 = -INFINITY, b1 = -INFINITY;
   uint k0 = 0, k1 = 0, i0 = HL_NONE, i1 = HL_NONE;
-  for (uint j = sg; j < vocab; j += HL_STRIDE) {
+  for (uint j = j0 + sg; j < j1; j += HL_SG) {
     global const uchar *codes = w4 + (ulong)j * HL_ROWBYTES;
     global const ushort *sc = scales + (ulong)j * HL_NB;
     float acc = 0.0f;

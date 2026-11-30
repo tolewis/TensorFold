@@ -89,7 +89,7 @@ const names = struct {
     const slide_decode8_rel: Entry = .{ .name = "tf_ink2_slide_decode8_rel", .threads = planning.decode_threads };
 };
 
-/// The kernels of `attention_fast` (128 GRF, FMA on): the fused sliding visits and the fast global decode. The engine loads
+/// The kernels of `attention_fast` (256 GRF, FMA on): the fused sliding visits and the fast global decode. The engine loads
 /// this image always and launches from it only with `XPU_SLIDE_FUSE` or `XPU_ATTN_FAST`.
 pub const FastKernels = struct {
     slide_fused8: xpu.Kernel,
