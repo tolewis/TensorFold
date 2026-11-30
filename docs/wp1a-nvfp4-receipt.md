@@ -71,3 +71,99 @@ e46061583c1251b7b51f0c302bfd6e539608359b1488fe59f83e5ec699c31076  zig-out/bin/tf
 Latency and the error against the baseline come from `tf-xpu-inkling2-experts-bench --mode all` on a card. This gate
 built the bench only. With `XPU_NVFP4_FAST` unset every call takes the baseline kernel, and the baseline image is
 unchanged.
+
+# WP-1A receipt: the nGEN NVFP4 one-row decode, v3
+
+Date: 2026-11-30. Branch: `wp1a-nvfp4`. Built on `inference1` from the CPU only. No GPU ran.
+
+## Why v3
+
+The v2 disassembly showed two limits that OpenCL C cannot remove. IGC issues 8 separate 32-byte X loads inside the
+loop, and it does not prefetch the W and S of the next chunk. v3 writes the kernel in Xe2 assembly with nGEN, so the
+schedule is fixed by the generator.
+
+## What v3 adds
+
+- `zig/tools/xpu/ink2_nvfp4_ngen.hpp`: the generator, `ink2::Nvfp4Decode<HW::Xe2>`. It uses the `w4_prompt.hpp`
+  idioms: `ELFCodeGenerator`, `GenericXe2`, SIMD16, GRF 128, auto SWSB, `prologue()`, and
+  `or_(1, cr0, cr0, 0x14C0)` so FP16 and FP32 denormals stay.
+  - Arguments, grid and work-group are the same as `tf_ink2_nvfp4_{gu,down}_fp16`: 3 sub-groups of 16 lanes over
+    one 16-row tile of one route.
+  - The weights reach the DPAS with no multiply. Each B register takes three integer instructions: a SIMD32 word
+    shift, an arithmetic shift right by 3, and a mask with `0x8E00`. The FP16 result is `e2m1(n) * 2^-14`. The
+    `2^14` goes back in the per-expert factor, once a row.
+  - Two register buffers hold W (16 GRF), S (2 GRF) and X (4 GRF) each: buffer 0 is r73 to r94, buffer 1 is r95 to
+    r116. The loads of chunk `c + 3` go into the other buffer before the decode of chunk `c` starts.
+  - X is one uniform 256-byte block load a chunk (`d32x64t`).
+  - The three slices meet in 192 bytes of local memory after the loop. Then the gu kernel does the cap and SiLU on
+    the even (gate) and odd (up) rows, and the down kernel writes the row.
+  - An id at or past `experts` writes zero and reads no weight, before the barrier.
+- `zig/tools/xpu/ink2_nvfp4_ngen.cpp`: the command `gen gu|down OUT.zebin`.
+- `zig/build/xpu_inkling2.zig`: `ngenImages` builds the generator with
+  `c++ -std=c++17 -O1 -fno-operator-names -I<ngen-include>` and runs it once a kernel. `productionModule` embeds
+  `ink2_nvfp4_gu_ngen` and `ink2_nvfp4_down_ngen`, or empty arrays without ocloc.
+- `zig/build/xpu_contract.zig`: the same two zebins in `xpu_contract_images`, with and without `-Dxpu-images`.
+- `zig/build/xpu.zig`: passes `-Dngen-include` to both.
+- `zig/src/families/inkling2/xpu/experts.zig`: `XPU_NVFP4_FAST=3` picks the nGEN pair. `loadNgen` loads them.
+  `ngenFits` sends any shape the kernels do not take to the baseline: more than one row, `k` not a multiple of
+  128, `k / 2`, the route count or the expert count at 2^16 or more, or `rows_total * k / 2` at 2^32 or more.
+  Mode 0 is unchanged.
+- `zig/src/families/inkling2/xpu/model.zig`: images 14 and 15, and the startup line names `ngen` for mode 3.
+- `zig/tests/xpu/inkling2_experts_bench.zig`: `--mode ngen`. `--mode all` now times bf16, fp16 and ngen, each with
+  its error against the baseline output.
+
+## Differences from the spec
+
+- Two zebins, not one `ink2_nvfp4_ngen.zebin`. The nGEN ELF writer emits one kernel a file.
+- `requireSLM(192)`, not 256. The reduction needs `3 * 16 * 4` bytes. The spec accepts any size up to 256.
+
+## Gate
+
+Build on `inference1` CPU, `~/b70/inkling2/v2/wp1a/src`:
+
+```
+zig build test-inkling2-xpu-host test-inkling2-xpu-experts-host test-inkling2-xpu-controls \
+  -Dxpu=true -Dxpu-contract=true -Dngen-include=$HOME/b70/stack/oneDNN/third_party/ngen   -> exit 0, 12/12 steps
+zig build tf-xpu-inkling2-experts-bench xpu-inkling2-tests xpu-native \
+  -Doptimize=ReleaseFast -Dcpu=skylake_avx512 -Dxpu=true -Dxpu-contract=true \
+  -Dngen-include=$HOME/b70/stack/oneDNN/third_party/ngen                                  -> exit 0
+```
+
+`ocloc disasm -device bmg` of the two zebins the build wrote:
+
+| kernel | asm lines | grf_count | spill_mem_size | slm_size | barrier_count | dpas | send.slm |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `tf_ink2_nvfp4_gu_ngen` | 671 | 128 | absent (0) | 192 | 1 | 16, all `dpas.8x1 :f :hf` | 4, all after the loop |
+| `tf_ink2_nvfp4_down_ngen` | 620 | 128 | absent (0) | 192 | 1 | 16, all `dpas.8x1 :f :hf` | 4, all after the loop |
+
+Against the baseline (9135 and 7073 lines) and v2 fp16 (1871 and 1519 lines).
+
+- Line 18 of each kernel is `or (1|M0) cr0.0 cr0.0 0x14C0:uw`.
+- The loop body (two chunks, unrolled for the two buffers) is 454 instructions in both kernels: 8 `send.ugm`,
+  16 `dpas`, 128 word shifts, 128 `asr`, 64 masks, 8 FP32 `mad`, 0 `send.slm`.
+- Each half of the loop issues the 4 loads of chunk `c + 3` into the other buffer first: W twice `d32x8`, S once
+  `d32x2`, X once `d32x64t` (SIMD1, uniform). The decode of chunk `c` then waits only on its own buffer's tokens.
+- In the gu kernel the prefetch into buffer 1 is lines 121 to 124 and the decode of buffer 0 starts at line 130.
+  The prefetch into buffer 0 is lines 351 to 354 and the decode of buffer 1 starts at line 360.
+
+Two more checks, without a GPU:
+
+- IGA (`libiga64.so.2`, Xe2, all warnings on) assembles both `.asm` dumps with 0 errors and 0 warnings. IGC's own
+  `tf_ink2_nvfp4_down_fp16` gets 6 warnings from the same check. A bad region in a control file gets an error.
+- A CPU model of the nibble path matches `e2m1(n) * 2^-14` for all 4 byte positions of 20000 random dwords. The
+  scale path matches E4M3 for all 127 codes at all 4 byte positions.
+
+## Binaries (sha256, built on inference1, 2026-11-30T20:48Z)
+
+```
+a2338ba019da1cccafa2e52f656e5280ea58f953d4cf5961e8f4565eaf29044d  ink2_nvfp4_gu_ngen.zebin
+402d41abd610ea71eeb68a153f3e068ce4da860d199663a5405635855a85b65b  ink2_nvfp4_down_ngen.zebin
+06f4dc4440b3fdbba30a4d141f41863388e4c7e3cb366ad357c7bcab66e8dff3  zig-out/bin/tf-xpu-inkling2-experts-bench
+660a6dda7f2e02ac80c74dc8d6ba3504580d05d4026071399fe15347414dff90  zig-out/bin/tf-xpu-inkling2-logits
+6cc42c2f32030ba3b54e6436ca5a75fcbe39c8502167b53c179c38fcd2c0ff02  zig-out/xpu/bin/tensorfold-native
+```
+
+## Not measured here
+
+Latency and the error against the baseline come from `tf-xpu-inkling2-experts-bench --mode ngen` (or `--mode all`)
+on a card. With `XPU_NVFP4_FAST` unset every call takes the baseline kernel.

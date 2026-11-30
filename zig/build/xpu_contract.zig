@@ -4,7 +4,7 @@ const kernel_contract = @import("kernel_contract.zig");
 const inkling2 = @import("xpu_inkling2.zig");
 
 /// `-Dxpu-contract=true`: tf-xpu-kernel-contract, the objects it reads, and the no-GPU audit.
-pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ocloc: []const u8, device: []const u8, prebuilt: ?[]const u8) void {
+pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ocloc: []const u8, device: []const u8, prebuilt: ?[]const u8, ngen_include: []const u8) void {
     const core = kernel_contract.module(b, target, optimize);
     const exe = b.addExecutable(.{ .name = "tf-xpu-kernel-contract", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/xpu/contract_main.zig"),
@@ -53,11 +53,11 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     audit.addArg("limits");
     audit.addDirectoryArg(files.getDirectory());
     b.step("xpu-kernel-contract-limits", "Every registered XPU launch against the BMG card and its compiled images (no GPU)").dependOn(&audit.step);
-    runner(b, target, optimize, ocloc, device, prebuilt);
+    runner(b, target, optimize, ocloc, device, prebuilt, ngen_include);
 }
 
 /// The device runner: gates 1 to 4 and gate 5 live on a card, with the images linked in; `prebuilt` is -Dxpu-images.
-pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ocloc: []const u8, device: []const u8, prebuilt: ?[]const u8) void {
+pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ocloc: []const u8, device: []const u8, prebuilt: ?[]const u8, ngen_include: []const u8) void {
     const core = kernel_contract.module(b, target, optimize);
     const ze = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/ze.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const options = b.addOptions();
@@ -128,6 +128,8 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         _ = files.addCopyFile(fast_dir.path(b, "inkling2_experts_fast.bin"), "inkling2_experts_fast.bin");
         for (inkling2.names, inkling2.images(b, ocloc, device)) |name, image| _ = files.addCopyFile(image, b.fmt("{s}.bin", .{name}));
     }
+    // The nGEN NVFP4 decode kernels need the nGEN headers and a host C++ compiler, not ocloc: built in both branches.
+    for (inkling2.ngen_names, inkling2.ngenImages(b, ngen_include)) |name, image| _ = files.addCopyFile(image, b.fmt("{s}.zebin", .{name}));
     const images = b.createModule(.{ .root_source_file = files.add("xpu_contract_images.zig",
         \\pub const glue align(8) = @embedFile("glue.bin").*;
         \\pub const tp align(8) = @embedFile("tp.bin").*;
@@ -159,6 +161,8 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         \\pub const ink2_prompt_ctl6 align(8) = @embedFile("inkling2_prompt_ctl6.bin").*;
         \\pub const inkling2_experts align(8) = @embedFile("contract_inkling2_experts.bin").*;
         \\pub const inkling2_experts_fast align(8) = @embedFile("inkling2_experts_fast.bin").*;
+        \\pub const ink2_nvfp4_gu_ngen align(8) = @embedFile("ink2_nvfp4_gu_ngen.zebin").*;
+        \\pub const ink2_nvfp4_down_ngen align(8) = @embedFile("ink2_nvfp4_down_ngen.zebin").*;
         \\pub const inkling2_controls align(8) = @embedFile("contract_inkling2_controls.bin").*;
         \\pub const inkling2_dense align(8) = @embedFile("inkling2_dense.bin").*;
         \\pub const contract_inkling2_dense_store align(8) = @embedFile("contract_inkling2_dense_store.bin").*;
