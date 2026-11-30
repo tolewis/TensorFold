@@ -119,7 +119,7 @@ pub const Pipelines = struct {
     prefill: prefill_kernels.Kernels,
     prefill_experts: prefill_experts.Kernels,
 
-    const image_count = 12;
+    const image_count = 13;
 
     fn native(ctx: *const xpu.Context, comptime name: []const u8) !xpu.Module {
         return xpu.Module.loadNative(ctx, &@field(images, name));
@@ -129,12 +129,14 @@ pub const Pipelines = struct {
         var p: Pipelines = undefined;
         var loaded: usize = 0;
         errdefer for (p.modules[0..loaded]) |*mod| mod.unload();
-        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow" }, 0..) |name, i| {
+        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "attention_fast" }, 0..) |name, i| {
             p.modules[i] = try native(ctx, name);
             loaded += 1;
         }
         p.attention = try attention.Kernels.init(p.modules[0], p.modules[1]);
         errdefer p.attention.deinit();
+        p.attention.fast = try attention.FastKernels.init(p.modules[12]);
+        errdefer if (p.attention.fast) |*f| f.deinit();
         p.glue = try glue.Pipelines.load(p.modules[2], false);
         errdefer p.glue.deinit();
         p.experts = try experts.Kernels.load(&p.modules[3], experts.default_prefix, null);
