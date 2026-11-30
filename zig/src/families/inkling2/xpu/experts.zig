@@ -86,6 +86,7 @@ pub const NgenOp = enum(u1) {
 pub fn ngenFits(c: Call, is_gu: bool) bool {
     if (c.format != .nvfp4 or c.rows != 1 or c.k % 128 != 0 or c.k / 2 >= 1 << 16) return false;
     if (routes(c) >= 1 << 16 or c.experts >= 1 << 16) return false;
+    if (is_gu and routes(c) > c.topk) return false; // gu reads X row 0: one token's routes only
     const rows_total: u64 = if (is_gu) 2 * @as(u64, c.n) else c.n;
     return rows_total * (c.k / 2) < 1 << 32;
 }

@@ -216,6 +216,7 @@ pub fn main(init: std.process.Init) !u8 {
                     std.debug.print("{s} {s} rows 1 mode {s}: {d:.1} us a call, {d:.1} GB/s, {d:.3} of {d:.1}; vs base max_abs_err {e:.6}, mean_abs_err {e:.6}, cosine_sim {d:.9}\n", .{
                         @tagName(fmt), if (gu) "gu  " else "down", modeName(m), @as(f64, @floatFromInt(vbest)) / reps / 1e3, vgbs, vgbs / peak_gbs, peak_gbs, e.max, e.mean, e.cos,
                     });
+                    if (e.cos < 0.999) diagRoutes(got, vgot, routes, n);
                 }
             }
         }
@@ -237,6 +238,23 @@ fn launchMode(ks: *const host.Kernels, s: xpu.Stream, gu: bool, mode: u8, x: ?*a
 }
 
 const ErrStats = struct { max: f64, mean: f64, cos: f64 };
+
+/// A failed variant: each route's cosine and largest error, and the first 16 BF16 values of routes 0 and 5.
+fn diagRoutes(base: []const u8, got: []const u8, routes: u32, n: u32) void {
+    const row = @as(usize, n) * 2;
+    for (0..routes) |r| {
+        const st = errStats(base[r * row ..][0..row], got[r * row ..][0..row]);
+        std.debug.print("  route {d}: cosine_sim {d:.9}, max_abs_err {e:.6}\n", .{ r, st.cos, st.max });
+    }
+    for ([_]usize{ 0, 5 }) |r| {
+        if (r >= routes) continue;
+        std.debug.print("  route {d} first 16 base:", .{r});
+        for (0..16) |i| std.debug.print(" {d:.4}", .{bfToF(std.mem.readInt(u16, base[r * row + 2 * i ..][0..2], .little))});
+        std.debug.print("\n  route {d} first 16 ngen:", .{r});
+        for (0..16) |i| std.debug.print(" {d:.4}", .{bfToF(std.mem.readInt(u16, got[r * row + 2 * i ..][0..2], .little))});
+        std.debug.print("\n", .{});
+    }
+}
 
 fn bfToF(v: u16) f32 {
     return @bitCast(@as(u32, v) << 16);
