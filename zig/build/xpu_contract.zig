@@ -86,7 +86,7 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 
     const files = b.addWriteFiles();
     if (prebuilt) |dir| {
-        for ([_][]const u8{ "glue", "tp", "contract_controls", "contract_gate_controls", "decode", "contract_attn_upstream", "contract_merge_upstream", "contract_inkling2_loop", "contract_inkling2_loop_controls", "contract_inkling2_fuse", "contract_inkling2_fuse_controls", "inkling2_dspark", "contract_inkling2_dspark_controls", "inkling2_dflash2", "contract_inkling2_dflash2_controls", "contract_inkling2_experts", "contract_inkling2_controls", "inkling2_dense", "contract_inkling2_dense_store", "contract_inkling2_dense_sums", "inkling2_dense_q8", "contract_inkling2_dense_q8_store", "contract_inkling2_dense_q8_sums", "contract_inkling2_dense_q8_scale", "inkling2_prefill_experts", "contract_inkling2_prefill_experts_controls" } ++ inkling2.names) |name| {
+        for ([_][]const u8{ "glue", "tp", "contract_controls", "contract_gate_controls", "decode", "contract_attn_upstream", "contract_merge_upstream", "contract_inkling2_loop", "contract_inkling2_loop_controls", "contract_inkling2_fuse", "contract_inkling2_fuse_controls", "inkling2_dspark", "contract_inkling2_dspark_controls", "inkling2_dflash2", "contract_inkling2_dflash2_controls", "contract_inkling2_experts", "contract_inkling2_controls", "inkling2_experts_fast", "inkling2_dense", "contract_inkling2_dense_store", "contract_inkling2_dense_sums", "inkling2_dense_q8", "contract_inkling2_dense_q8_store", "contract_inkling2_dense_q8_sums", "contract_inkling2_dense_q8_scale", "inkling2_prefill_experts", "contract_inkling2_prefill_experts_controls" } ++ inkling2.names) |name| {
             _ = files.addCopyFile(.{ .cwd_relative = b.fmt("{s}/{s}.bin", .{ dir, name }) }, b.fmt("{s}.bin", .{name}));
         }
         for (ink2_attn_images ++ ink2_attn_controls) |src| {
@@ -119,6 +119,13 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         for (contract_images[0..3] ++ contract_images[4..] ++ inkling2_images ++ ink2_dense_images ++ ink2_attn_images ++ ink2_attn_controls) |src| {
             _ = files.addCopyFile(object(b, ocloc, device, src), b.fmt("{s}.bin", .{src.name}));
         }
+        // The factored one-row NVFP4 decode: GRF 128 and no correctly rounded divide, as the production image builds it
+        const fast = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
+        fast.addFileArg(b.path("zig/kernels/xpu/inkling2/experts_fast.cl"));
+        fast.addArgs(&.{ "-device", device, "-options", "-cl-std=CL3.0 -cl-intel-128-GRF-per-thread -I zig/kernels/xpu/inkling2", "-output_no_suffix", "-output", "inkling2_experts_fast", "-out_dir" });
+        fast.setCwd(b.path("."));
+        const fast_dir = fast.addOutputDirectoryArg("ocloc-inkling2-experts-fast-run");
+        _ = files.addCopyFile(fast_dir.path(b, "inkling2_experts_fast.bin"), "inkling2_experts_fast.bin");
         for (inkling2.names, inkling2.images(b, ocloc, device)) |name, image| _ = files.addCopyFile(image, b.fmt("{s}.bin", .{name}));
     }
     const images = b.createModule(.{ .root_source_file = files.add("xpu_contract_images.zig",
@@ -151,6 +158,7 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         \\pub const ink2_attention_ctl7 align(8) = @embedFile("inkling2_attention_ctl7.bin").*;
         \\pub const ink2_prompt_ctl6 align(8) = @embedFile("inkling2_prompt_ctl6.bin").*;
         \\pub const inkling2_experts align(8) = @embedFile("contract_inkling2_experts.bin").*;
+        \\pub const inkling2_experts_fast align(8) = @embedFile("inkling2_experts_fast.bin").*;
         \\pub const inkling2_controls align(8) = @embedFile("contract_inkling2_controls.bin").*;
         \\pub const inkling2_dense align(8) = @embedFile("inkling2_dense.bin").*;
         \\pub const contract_inkling2_dense_store align(8) = @embedFile("contract_inkling2_dense_store.bin").*;

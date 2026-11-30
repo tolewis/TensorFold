@@ -119,7 +119,7 @@ pub const Pipelines = struct {
     prefill: prefill_kernels.Kernels,
     prefill_experts: prefill_experts.Kernels,
 
-    const image_count = 12;
+    const image_count = 13;
 
     fn native(ctx: *const xpu.Context, comptime name: []const u8) !xpu.Module {
         return xpu.Module.loadNative(ctx, &@field(images, name));
@@ -129,7 +129,7 @@ pub const Pipelines = struct {
         var p: Pipelines = undefined;
         var loaded: usize = 0;
         errdefer for (p.modules[0..loaded]) |*mod| mod.unload();
-        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow" }, 0..) |name, i| {
+        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "experts_fast" }, 0..) |name, i| {
             p.modules[i] = try native(ctx, name);
             loaded += 1;
         }
@@ -141,6 +141,10 @@ pub const Pipelines = struct {
         errdefer p.experts.deinit();
         p.experts_mrow = try experts.Kernels.load(&p.modules[11], experts.default_prefix, null);
         errdefer p.experts_mrow.deinit();
+        // The factored one-row NVFP4 decode: the switch picks its kernels, 0 leaves them unused (the baseline runs).
+        try p.experts.loadFast(&p.modules[12], experts.default_prefix);
+        const fast_mode = experts.nvfp4FastMode();
+        if (fast_mode != 0) std.log.info("inkling2: XPU_NVFP4_FAST={d}: one-row NVFP4 decode takes the factored kernels ({s})", .{ fast_mode, if (fast_mode == 1) "lut" else "shuf" });
         p.loop = try loop.Pipelines.load(p.modules[4]);
         errdefer p.loop.deinit();
         p.fuse = try fuse.Pipelines.load(p.modules[5]);

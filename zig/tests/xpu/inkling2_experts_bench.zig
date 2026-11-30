@@ -20,17 +20,26 @@ fn ms(io: std.Io) i96 {
 
 const Case = struct { fmt: host.Format, gu: bool, rows: u32 };
 
+/// `--mode`: which NVFP4 one-row decode kernels to time. `base` is the baseline image (the default, so the old
+/// scripts keep their numbers), `lut` and `shuf` the factored `experts_fast` variants, `all` the three in a row on
+/// the same random weights, scales and activations, with each variant's error against the baseline output.
+const Mode = enum { base, lut, shuf, all };
+
 pub fn main(init: std.process.Init) !u8 {
     const a = init.gpa;
     // --down-n <n>: the down calls write n rows (default the hidden size). An n that is not a multiple of 16 leaves the
     // last tile part empty (p3-review R3).
     var down_n: u32 = HID;
+    var mode: Mode = .base;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     var ai: usize = 1;
     while (ai < argv.len) : (ai += 1) {
         if (std.mem.eql(u8, argv[ai], "--down-n") and ai + 1 < argv.len) {
             ai += 1;
             down_n = try std.fmt.parseInt(u32, argv[ai], 10);
+        } else if (std.mem.eql(u8, argv[ai], "--mode") and ai + 1 < argv.len) {
+            ai += 1;
+            mode = std.meta.stringToEnum(Mode, argv[ai]) orelse return error.UnknownArgument;
         } else return error.UnknownArgument;
     }
     var drv = try xpu.Driver.open();
@@ -43,6 +52,9 @@ pub fn main(init: std.process.Init) !u8 {
     defer module.unload();
     var ks = try host.Kernels.load(&module, host.default_prefix, null);
     defer ks.deinit();
+    var fast_module = try xpu.Module.loadNative(&ctx, &images.inkling2_experts_fast);
+    defer fast_module.unload();
+    try ks.loadFast(&fast_module, host.default_prefix);
 
     var prng = std.Random.DefaultPrng.init(0xb70);
     const rng = prng.random();
@@ -142,6 +154,49 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("{s} {s} rows {d}: {d} experts a call, {d:.1} MB a call, {d:.1} us a call, {d:.1} GB/s, {d:.3} of {d:.1}\n", .{
                 @tagName(fmt), if (gu) "gu  " else "down", rows, unique, bytes / reps / 1e6, @as(f64, @floatFromInt(best_ns)) / reps / 1e3, gbs, gbs / peak_gbs, peak_gbs,
             });
+            // The factored variants, only where they apply (a one-row NVFP4 call), against the baseline's output.
+            if (fmt == .nvfp4 and rows == 1 and mode != .base) {
+                var variants: [2]u8 = undefined;
+                var count: usize = 0;
+                switch (mode) {
+                    .lut => {
+                        variants[0] = 1;
+                        count = 1;
+                    },
+                    .shuf => {
+                        variants[0] = 2;
+                        count = 1;
+                    },
+                    .all => {
+                        variants[0] = 1;
+                        variants[1] = 2;
+                        count = 2;
+                    },
+                    .base => {},
+                }
+                for (variants[0..count]) |m| {
+                    var vbest: i96 = std.math.maxInt(i96);
+                    var vround: usize = 0;
+                    while (vround < 5) : (vround += 1) {
+                        try s.synchronize();
+                        const t0 = ms(init.io);
+                        for (0..reps) |r| {
+                            const idp = try idb.at(r * routes * 4);
+                            try launchMode(&ks, s, gu, m, xb.ptr, wbuf.ptr, sbuf.ptr, amax.ptr, den.ptr, idp, ob.ptr, cl);
+                        }
+                        try s.synchronize();
+                        vbest = @min(vbest, ms(init.io) - t0);
+                    }
+                    const vgot = try a.alloc(u8, ob.len);
+                    defer a.free(vgot);
+                    try ob.download(s, 0, vgot);
+                    const e = errStats(got, vgot);
+                    const vgbs = bytes / @as(f64, @floatFromInt(vbest));
+                    std.debug.print("{s} {s} rows 1 mode {s}: {d:.1} us a call, {d:.1} GB/s, {d:.3} of {d:.1}; vs base max_abs_err {e:.6}, mean_abs_err {e:.6}, cosine_sim {d:.9}\n", .{
+                        @tagName(fmt), if (gu) "gu  " else "down", if (m == 1) "lut " else "shuf", @as(f64, @floatFromInt(vbest)) / reps / 1e3, vgbs, vgbs / peak_gbs, peak_gbs, e.max, e.mean, e.cos,
+                    });
+                }
+            }
         }
     };
     std.debug.print("decode, 8 experts a token: {d:.1} to {d:.1} GB/s ({d:.3} to {d:.3} of {d:.1})\n", .{ worst, best, worst / peak_gbs, best / peak_gbs, peak_gbs });
@@ -150,7 +205,42 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn launchOne(ks: *const host.Kernels, s: xpu.Stream, fmt: host.Format, gu: bool, x: ?*anyopaque, w: ?*anyopaque, sc: ?*anyopaque, amax: ?*anyopaque, den: ?*anyopaque, ids: ?*anyopaque, out: ?*anyopaque, cl: host.Call) !void {
     switch (fmt) {
-        .nvfp4 => if (gu) try ks.nvfp4Gu(s, x, w, sc, amax, den, ids, out, cl) else try ks.nvfp4Down(s, x, w, sc, amax, den, ids, out, cl),
+        // mode 0 is the baseline kernel itself: the bench's base never follows XPU_NVFP4_FAST
+        .nvfp4 => try launchMode(ks, s, gu, 0, x, w, sc, amax, den, ids, out, cl),
         .mxfp8 => if (gu) try ks.mxfp8Gu(s, x, w, sc, ids, out, cl) else try ks.mxfp8Down(s, x, w, sc, ids, out, cl),
     }
+}
+
+fn launchMode(ks: *const host.Kernels, s: xpu.Stream, gu: bool, mode: u8, x: ?*anyopaque, w: ?*anyopaque, sc: ?*anyopaque, amax: ?*anyopaque, den: ?*anyopaque, ids: ?*anyopaque, out: ?*anyopaque, cl: host.Call) !void {
+    if (gu) try ks.nvfp4GuMode(s, x, w, sc, amax, den, ids, out, cl, mode) else try ks.nvfp4DownMode(s, x, w, sc, amax, den, ids, out, cl, mode);
+}
+
+const ErrStats = struct { max: f64, mean: f64, cos: f64 };
+
+fn bfToF(v: u16) f32 {
+    return @bitCast(@as(u32, v) << 16);
+}
+
+/// The variant's BF16 rows against the baseline's: the largest and the mean of the absolute differences, and the
+/// cosine of the two vectors (1 when the direction matches).
+fn errStats(base: []const u8, got: []const u8) ErrStats {
+    std.debug.assert(base.len == got.len and base.len % 2 == 0);
+    var max: f64 = 0;
+    var sum: f64 = 0;
+    var dot: f64 = 0;
+    var na: f64 = 0;
+    var nb: f64 = 0;
+    const count = base.len / 2;
+    for (0..count) |i| {
+        const av: f64 = @floatCast(bfToF(std.mem.readInt(u16, base[2 * i..][0..2], .little)));
+        const bv: f64 = @floatCast(bfToF(std.mem.readInt(u16, got[2 * i..][0..2], .little)));
+        const d = @abs(av - bv);
+        max = @max(max, d);
+        sum += d;
+        dot += av * bv;
+        na += av * av;
+        nb += bv * bv;
+    }
+    const len: f64 = @floatFromInt(count);
+    return .{ .max = max, .mean = sum / len, .cos = dot / @sqrt(na * nb) };
 }
