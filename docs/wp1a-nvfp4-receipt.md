@@ -218,4 +218,54 @@ e3d499d36a4d6f3474e2505e98360128eb2f76ae00b84df1e11f9f0cbba9e88f  zig-out/bin/tf
 b69d4f0d17f2c5f6db6e84541fb9c2423069ebee631fea7ba1d8eb1fe581bf79  zig-out/xpu/bin/tensorfold-native
 ```
 
+Card result (ink-arch, jubiku, 2026-11-30T21:35Z): route 5 output 4 went from 15.8125 to 42.7500, so the C = 25
+cap now applies. All printed outputs were still 0 or more: up still had the gate's values. See v5.
+
+# v5: gate and up apart through SLM, not through a strided register read
+
+## Root cause
+
+The v4 card run showed that up still equalled gate in every lane: route 5 output 4 = cap(11.65, 4) * sigmoid(11.65)
+* cap(11.65, 25) = 42.75, with no negative output. The down kernel uses the same loop and reduction and is exact, so
+the 16 sums in r29 are distinct. The two v4 instructions that split them were:
+
+```
+579  mov (8|M0) r49.0<1>:f r29.0<8;4,2>:f   61010c80a00a0531061d440000000000
+580  mov (8|M0) r50.0<1>:f r29.1<8;4,2>:f   61000c80a00a0532161d440000000000
+```
+
+The only difference in the src0 bytes is the subregister byte, `0x06` against `0x16` (byte offset 0 against 4).
+IGA decodes them as `r29.0` and `r29.1`. The B70 output fits a read of r29.0 for both. IGC's v2 kernel does not
+use this form: it pairs gate and up with `sub_group_shuffle_xor`.
+
+Rule for nGEN kernels on Xe2: do not read a 32-bit vector through a strided region (`<8;4,2>`), an odd
+subregister, or the upper half of a GRF. Move the data through SLM, or give each vector its own GRF from
+subregister 0.
+
+## Change
+
+Sub-group 0 stores its 16 sums by lane to its own SLM bytes 0-63, which no other sub-group writes. Then come an SLM
+fence and a wait on it. Lanes 0-7 then load bytes 8 i (gate) and 8 i + 4 (up) into two GRFs, and lanes 8-15 load a
+copy. The kernel has no `<8;4,2>` region left. The SLM stays at 192 bytes.
+
+## Checks without a GPU
+
+- Host tests: 12/12 steps.
+- `ocloc disasm`: gu 684 lines, down 620 (unchanged, same sha256). grf_count 128, no spill, slm 192. The fence
+  load is waited on (`{$5.dst}`) before the two SLM loads.
+- CPU interpreter, 128 experts and bench ids: gu cosine 0.999998946, down 0.999998775. With 4 experts: gu 0.999999428,
+  down 0.999998880.
+- Dynamic SWSB check: 0 register hazards. One note: the last `store.ugm` sets token $6, and the SLM store also set
+  $6, with no explicit wait between them. The fence that is waited on comes after that SLM store.
+
+## Binaries (sha256, built on inference1, 2026-11-30T21:40Z)
+
+```
+4729ed63fd663ac2a48a66f029be8a6ae2bdf33f71723f3d2e6a21e667e375df  ink2_nvfp4_gu_ngen.zebin
+402d41abd610ea71eeb68a153f3e068ce4da860d199663a5405635855a85b65b  ink2_nvfp4_down_ngen.zebin
+088b300425fd581851da7e3e3aa22cdfb2578c437986ba61ef1f638f45198773  zig-out/bin/tf-xpu-inkling2-experts-bench
+0cb7577b04dad101e4f244989c241ee6da39aa1d5cd2f11bf6998898ac138761  zig-out/bin/tf-xpu-inkling2-logits
+558bbf75bf5cfb52f2201d6e10a39320a7e9b9ac85c9a3c38217183952486343  zig-out/xpu/bin/tensorfold-native
+```
+
 Not measured here: the card result of this build. Run `tf-xpu-inkling2-experts-bench --mode ngen` on a B70.
