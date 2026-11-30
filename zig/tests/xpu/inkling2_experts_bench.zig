@@ -21,9 +21,19 @@ fn ms(io: std.Io) i96 {
 const Case = struct { fmt: host.Format, gu: bool, rows: u32 };
 
 /// `--mode`: which NVFP4 one-row decode kernels to time. `base` is the baseline image (the default, so the old
-/// scripts keep their numbers), `bf16` and `fp16` the factored `experts_fast` variants, `all` the three in a row on
-/// the same random weights, scales and activations, with each variant's error against the baseline output.
-const Mode = enum { base, bf16, fp16, all };
+/// scripts keep their numbers), `bf16` and `fp16` the factored `experts_fast` variants, `ngen` the nGEN kernel pair,
+/// `all` the four in a row on the same random weights, scales and activations, with each variant's error against the
+/// baseline output.
+const Mode = enum { base, bf16, fp16, ngen, all };
+
+fn modeName(m: u8) []const u8 {
+    return switch (m) {
+        1 => "bf16",
+        2 => "fp16",
+        3 => "ngen",
+        else => "base",
+    };
+}
 
 pub fn main(init: std.process.Init) !u8 {
     const a = init.gpa;
@@ -55,6 +65,11 @@ pub fn main(init: std.process.Init) !u8 {
     var fast_module = try xpu.Module.loadNative(&ctx, &images.inkling2_experts_fast);
     defer fast_module.unload();
     try ks.loadFast(&fast_module, host.default_prefix);
+    var ngen_gu_module = try xpu.Module.loadNative(&ctx, &images.ink2_nvfp4_gu_ngen);
+    defer ngen_gu_module.unload();
+    var ngen_down_module = try xpu.Module.loadNative(&ctx, &images.ink2_nvfp4_down_ngen);
+    defer ngen_down_module.unload();
+    try ks.loadNgen(&ngen_gu_module, &ngen_down_module);
 
     var prng = std.Random.DefaultPrng.init(0xb70);
     const rng = prng.random();
@@ -159,7 +174,7 @@ pub fn main(init: std.process.Init) !u8 {
             });
             // The factored variants, only where they apply (a one-row NVFP4 call), against the baseline's output.
             if (fmt == .nvfp4 and rows == 1 and mode != .base) {
-                var variants: [2]u8 = undefined;
+                var variants: [3]u8 = undefined;
                 var count: usize = 0;
                 switch (mode) {
                     .bf16 => {
@@ -170,10 +185,13 @@ pub fn main(init: std.process.Init) !u8 {
                         variants[0] = 2;
                         count = 1;
                     },
+                    .ngen => {
+                        variants[0] = 3;
+                        count = 1;
+                    },
                     .all => {
-                        variants[0] = 1;
-                        variants[1] = 2;
-                        count = 2;
+                        variants = .{ 1, 2, 3 };
+                        count = 3;
                     },
                     .base => {},
                 }
@@ -196,7 +214,7 @@ pub fn main(init: std.process.Init) !u8 {
                     const e = errStats(got, vgot);
                     const vgbs = bytes / @as(f64, @floatFromInt(vbest));
                     std.debug.print("{s} {s} rows 1 mode {s}: {d:.1} us a call, {d:.1} GB/s, {d:.3} of {d:.1}; vs base max_abs_err {e:.6}, mean_abs_err {e:.6}, cosine_sim {d:.9}\n", .{
-                        @tagName(fmt), if (gu) "gu  " else "down", if (m == 1) "bf16" else "fp16", @as(f64, @floatFromInt(vbest)) / reps / 1e3, vgbs, vgbs / peak_gbs, peak_gbs, e.max, e.mean, e.cos,
+                        @tagName(fmt), if (gu) "gu  " else "down", modeName(m), @as(f64, @floatFromInt(vbest)) / reps / 1e3, vgbs, vgbs / peak_gbs, peak_gbs, e.max, e.mean, e.cos,
                     });
                 }
             }
