@@ -34,6 +34,7 @@ fn imageOf(name: []const u8) ?rig_.Image {
     if (std.mem.eql(u8, name, "inkling2_runtime_ctl")) return .ink2_runtime_ctl;
     if (std.mem.eql(u8, name, "inkling2_attention")) return .ink2_attention;
     if (std.mem.eql(u8, name, "inkling2_prompt")) return .ink2_prompt;
+    if (std.mem.eql(u8, name, "inkling2_attention_fast")) return .ink2_attention_fast;
     if (std.mem.eql(u8, name, "contract_inkling2_experts")) return .inkling2;
     if (std.mem.eql(u8, name, "contract_inkling2_controls")) return .inkling2_ctl;
     return null;
@@ -99,6 +100,10 @@ fn argsOf(planted: []const u8) u32 {
         .{ "tf_ink2_merge", 12 },
         .{ "tf_ink2_merge_split", 12 },
         .{ "tf_ink2_attn_prompt", 14 },
+        .{ "tf_ink2_slide_fused8", 30 },
+        .{ "tf_ink2_conv_prep8_slide", 26 },
+        .{ "tf_ink2_slide_attn8_24wg", 16 },
+        .{ "tf_ink2_attn_decode8_fast", 19 },
     };
     for (table) |e| if (std.mem.eql(u8, e[0], symbol)) return e[1];
     if (dspark.argsOf(symbol)) |n| return n;

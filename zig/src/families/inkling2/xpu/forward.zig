@@ -599,6 +599,49 @@ const Run = struct {
                 try g.convInputForAttention(cache, v, base, rows, false);
             }
             const k = &g.p.attention;
+            // XPU_SLIDE_FUSE: a one-row sliding visit of an int8 cache with a static K and V convolution runs the whole
+            // chain in the fast image. Mode 1 is one launch a K/V head (`tf_ink2_slide_fused8`): the convolution, the
+            // codes, the query prep, the bias table, the window scan and the merge. Mode 2 is the convolution folded
+            // into prep (`tf_ink2_conv_prep8_slide`) and one query head a work-group for the scan and the merge.
+            const fuse_mode = attention.slideFuse();
+            const fused = fuse_mode != 0 and rows == 1 and kv.int8 and layer.window > 0 and both_static and fuse.kvConv();
+            if (fused) {
+                const channels: u32 = pl.kvWidth();
+                const wk = switch (w.attn.k_conv) {
+                    .static => |weight| weight,
+                    .dynamic => unreachable,
+                };
+                const wv = switch (w.attn.v_conv) {
+                    .static => |weight| weight,
+                    .dynamic => unreachable,
+                };
+                const commit1: u32 = g.commitArg(rows);
+                if (commit1 != 0) if (g.wrote) |mask| {
+                    mask[v.cache_slot] = mask[v.cache_slot] | 0x3;
+                };
+                const conv = attention.Conv{
+                    .hk = sref(cache.history(v.cache_slot, 0)),
+                    .ck = aref(s.k_raw, base * channels * 2),
+                    .tk = sref(cache.staged(v.cache_slot, 0, 0)),
+                    .wk = aref(wk.buf, 0),
+                    .hv = sref(cache.history(v.cache_slot, 1)),
+                    .cv = aref(s.v_raw, base * channels * 2),
+                    .tv = sref(cache.staged(v.cache_slot, 1, 0)),
+                    .wv = aref(wv.buf, 0),
+                };
+                const q_at = base * pl.qWidth() * 2;
+                const tab_at = base * pl.qHeads() * ap.extent * 2;
+                xpu.profile.label = "slide-fused";
+                defer xpu.profile.label = "";
+                if (fuse_mode == 1) {
+                    try attention.slideFused8(k, g.s, rr, layer, prep, meta, aref(s.q_raw, q_at), aref(s.rel_raw, base * pl.relWidth() * 2), .{ aref(w.attn.q_scale.buf, 0), aref(w.attn.rel_scale.buf, 0) }, conv, aref(w.attn.rel_projection.buf, 0), kv, aref(s.sink, base * pl.qHeads() * 2), aref(s.gate, q_at), aref(s.att, q_at), commit1);
+                } else {
+                    try attention.convPrep8Slide(k, g.s, rr, layer, prep, meta, aref(s.q_raw, q_at), aref(s.rel_raw, base * pl.relWidth() * 2), .{ aref(w.attn.q_scale.buf, 0), aref(w.attn.rel_scale.buf, 0) }, aref(s.q_prep, q_at), aref(s.rel_prep, tab_at), conv, kv, commit1);
+                    try attention.slideAttn24wg(k, g.s, rr, layer, meta, aref(s.q_prep, q_at), aref(s.rel_prep, tab_at), aref(w.attn.rel_projection.buf, 0), kv, aref(s.sink, base * pl.qHeads() * 2), aref(s.gate, q_at), aref(s.att, q_at));
+                }
+                base += rows;
+                continue;
+            }
             // one profile row a visit kind for prep, the relative table, decode and the merge (p3-review R14)
             xpu.profile.label = if (layer.window > 0) "slide" else "global";
             defer xpu.profile.label = "";
