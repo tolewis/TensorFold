@@ -52,6 +52,57 @@ pub const run_routes: u32 = 32;
 /// The most experts the plan kernel counts (INK2_MAX_EXPERTS in the source).
 pub const max_experts: u32 = 512;
 
+/// The factored decode kernels the `XPU_NVFP4_FAST` switch picks: 0 keeps the baseline kernels. 1 is the BF16
+/// nibble-to-DPAS variant and 2 the packed FP16 one (experts_fast.cl). 3 is the nGEN kernel pair
+/// (zig/tools/xpu/ink2_nvfp4_ngen.hpp). Only the one-row NVFP4 decode path takes them.
+pub fn nvfp4FastMode() u8 {
+    const v = std.c.getenv("XPU_NVFP4_FAST") orelse return 0;
+    const s = std.mem.span(v);
+    if (std.mem.eql(u8, s, "1")) return 1;
+    if (std.mem.eql(u8, s, "2")) return 2;
+    if (std.mem.eql(u8, s, "3")) return 3;
+    return 0;
+}
+
+/// The nGEN decode kernels, one a zebin, and the work-group they are built for (3 sub-groups of 16).
+pub const NgenOp = enum(u1) {
+    gu,
+    down,
+
+    pub fn symbol(op: NgenOp) [:0]const u8 {
+        return switch (op) {
+            .gu => "tf_ink2_nvfp4_gu_ngen",
+            .down => "tf_ink2_nvfp4_down_ngen",
+        };
+    }
+
+    pub fn threads(_: NgenOp) [3]u32 {
+        return .{ 16 * 3, 1, 1 };
+    }
+};
+
+/// The shapes the nGEN kernels take: k in whole chunks of 128, and every 32x16 multiply operand (k / 2, the route,
+/// the expert) under 2^16. The lane's row offset `row * k / 2` must fit 32 bits.
+pub fn ngenFits(c: Call, is_gu: bool) bool {
+    if (c.format != .nvfp4 or c.rows != 1 or c.k % 128 != 0 or c.k / 2 >= 1 << 16) return false;
+    if (routes(c) >= 1 << 16 or c.experts >= 1 << 16) return false;
+    if (is_gu and routes(c) > c.topk) return false; // gu reads X row 0: one token's routes only
+    const rows_total: u64 = if (is_gu) 2 * @as(u64, c.n) else c.n;
+    return rows_total * (c.k / 2) < 1 << 32;
+}
+
+/// The factored kernels' names, and the work-group they are built for (INK2_FAST_KS sub-groups of 16).
+pub const FastOp = enum(u2) {
+    nvfp4_gu_bf16,
+    nvfp4_down_bf16,
+    nvfp4_gu_fp16,
+    nvfp4_down_fp16,
+
+    pub fn threads(_: FastOp) [3]u32 {
+        return .{ 16 * 3, 1, 1 };
+    }
+};
+
 pub const Format = enum {
     nvfp4,
     mxfp8,
@@ -144,6 +195,10 @@ pub const Ptr = ?*anyopaque;
 
 pub const Kernels = struct {
     k: [std.enums.values(Op).len]?xpu.Kernel = @splat(null),
+    /// The factored decode kernels of the `experts_fast` image, when it was loaded: `XPU_NVFP4_FAST` 1 and 2 pick them.
+    fast: [std.enums.values(FastOp).len]?xpu.Kernel = @splat(null),
+    /// The nGEN decode kernels, when their two modules were loaded: `XPU_NVFP4_FAST` 3 picks them.
+    ngen: [std.enums.values(NgenOp).len]?xpu.Kernel = @splat(null),
     /// The kernels of `module` named `<prefix><op>`; `only` loads one (a control image holds one a prefix).
     pub fn load(module: *xpu.Module, prefix: []const u8, only: ?Op) !Kernels {
         var out: Kernels = .{};
@@ -157,11 +212,62 @@ pub const Kernels = struct {
         return out;
     }
 
+    /// The four factored decode kernels of an `experts_fast` module. Call it after `load` for a one-row NVFP4 decode.
+    pub fn loadFast(self: *Kernels, module: *xpu.Module, prefix: []const u8) !void {
+        errdefer self.deinitFast();
+        inline for (std.enums.values(FastOp)) |op| {
+            var buf: [96]u8 = undefined;
+            const sym = try std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ prefix, @tagName(op) }, 0);
+            self.fast[@intFromEnum(op)] = try module.kernel(sym, op.threads());
+        }
+    }
+
+    /// The two nGEN decode kernels, each in its own module (nGEN writes one kernel a zebin). Call it after `load`.
+    pub fn loadNgen(self: *Kernels, gu_module: *xpu.Module, down_module: *xpu.Module) !void {
+        errdefer self.deinitNgen();
+        self.ngen[@intFromEnum(NgenOp.gu)] = try gu_module.kernel(NgenOp.gu.symbol(), NgenOp.gu.threads());
+        self.ngen[@intFromEnum(NgenOp.down)] = try down_module.kernel(NgenOp.down.symbol(), NgenOp.down.threads());
+    }
+
     pub fn deinit(self: *Kernels) void {
+        self.deinitFast();
+        self.deinitNgen();
         for (&self.k) |*slot| if (slot.*) |*k| {
             k.deinit();
             slot.* = null;
         };
+    }
+
+    fn deinitFast(self: *Kernels) void {
+        for (&self.fast) |*slot| if (slot.*) |*k| {
+            k.deinit();
+            slot.* = null;
+        };
+    }
+
+    fn deinitNgen(self: *Kernels) void {
+        for (&self.ngen) |*slot| if (slot.*) |*k| {
+            k.deinit();
+            slot.* = null;
+        };
+    }
+
+    fn fastKernel(self: *const Kernels, op: FastOp) !xpu.Kernel {
+        return self.fast[@intFromEnum(op)] orelse error.KernelNotLoaded;
+    }
+
+    fn ngenKernel(self: *const Kernels, is_gu: bool) !xpu.Kernel {
+        return self.ngen[@intFromEnum(if (is_gu) NgenOp.gu else NgenOp.down)] orelse error.KernelNotLoaded;
+    }
+
+    /// The factored kernel a one-row NVFP4 call takes, or null for the baseline: the switch off, more than one row,
+    /// a shape the nGEN kernels do not take (mode 3), or the image not loaded.
+    fn fastFor(self: *const Kernels, c: Call, is_gu: bool) ?xpu.Kernel {
+        const mode = nvfp4FastMode();
+        if (mode == 0 or c.rows != 1) return null;
+        if (mode == 3) return if (ngenFits(c, is_gu)) self.ngen[@intFromEnum(if (is_gu) NgenOp.gu else NgenOp.down)] else null;
+        const op: FastOp = if (mode == 1) (if (is_gu) .nvfp4_gu_bf16 else .nvfp4_down_bf16) else (if (is_gu) .nvfp4_gu_fp16 else .nvfp4_down_fp16);
+        return self.fast[@intFromEnum(op)];
     }
 
     fn get(self: *const Kernels, op: Op) !xpu.Kernel {
@@ -202,9 +308,32 @@ pub const Kernels = struct {
     }
 
     /// Packed NVFP4 GU: X [rows,k] BF16, ids [rows,topk] i32, Y [rows*topk,n] BF16 (the activation).
+    /// `XPU_NVFP4_FAST` 1, 2 or 3 takes the factored kernels for a one-row call; 0 keeps the baseline.
     pub fn nvfp4Gu(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (self.fastFor(c, true)) |k| return xpu.launch.dispatch(k, s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        return self.nvfp4GuBase(s, x, w, scales, amax, den, ids, out, c);
+    }
+
+    /// One NVFP4 GU call through a chosen variant, for the bench: 0 baseline, 1 the BF16 kernels, 2 the FP16 ones,
+    /// 3 the nGEN one.
+    pub fn nvfp4GuMode(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, mode: u8) !void {
+        if (c.format != .nvfp4) return error.WrongExpertFormat;
+        try check(c);
+        if (mode == 3) {
+            if (!ngenFits(c, true)) return error.BadExpertShape;
+            return xpu.launch.dispatch(try self.ngenKernel(true), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        }
+        if (mode == 1 or mode == 2) {
+            if (c.rows != 1) return error.BadExpertShape;
+            const op: FastOp = if (mode == 1) .nvfp4_gu_bf16 else .nvfp4_gu_fp16;
+            return xpu.launch.dispatch(try self.fastKernel(op), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        }
+        return self.nvfp4GuBase(s, x, w, scales, amax, den, ids, out, c);
+    }
+
+    fn nvfp4GuBase(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         try xpu.launch.dispatch(try self.get(.nvfp4_gu), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts, faultWord() });
     }
 
@@ -215,10 +344,32 @@ pub const Kernels = struct {
         try xpu.launch.dispatch(try self.get(.mxfp8_gu), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, ids, out, c.k, c.n, c.topk, c.experts });
     }
 
-    /// NVFP4 down: act [rows*topk,k] BF16, Y [rows*topk,n] BF16.
+    /// NVFP4 down: act [rows*topk,k] BF16, Y [rows*topk,n] BF16. The switch takes the factored kernels for one row.
     pub fn nvfp4Down(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (self.fastFor(c, false)) |k| return xpu.launch.dispatch(k, s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        return self.nvfp4DownBase(s, act, w, scales, amax, den, ids, out, c);
+    }
+
+    /// One NVFP4 down call through a chosen variant, for the bench: 0 baseline, 1 the BF16 kernels, 2 the FP16 ones,
+    /// 3 the nGEN one.
+    pub fn nvfp4DownMode(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, mode: u8) !void {
+        if (c.format != .nvfp4) return error.WrongExpertFormat;
+        try check(c);
+        if (mode == 3) {
+            if (!ngenFits(c, false)) return error.BadExpertShape;
+            return xpu.launch.dispatch(try self.ngenKernel(false), s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        }
+        if (mode == 1 or mode == 2) {
+            if (c.rows != 1) return error.BadExpertShape;
+            const op: FastOp = if (mode == 1) .nvfp4_down_bf16 else .nvfp4_down_fp16;
+            return xpu.launch.dispatch(try self.fastKernel(op), s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        }
+        return self.nvfp4DownBase(s, act, w, scales, amax, den, ids, out, c);
+    }
+
+    fn nvfp4DownBase(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         try xpu.launch.dispatch(try self.get(.nvfp4_down), s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts, faultWord() });
     }
 
@@ -347,6 +498,15 @@ test "one-row NVFP4 grids fill 32 cores, but a route's tile tail does not" {
     try std.testing.expectEqual(@as(u32, 1152), down.groups);
     try std.testing.expect(down.full);
     try std.testing.expectEqual(@as(u32, 16), down.x_tail);
+}
+
+test "the nGEN decode kernels take both one-row model shapes and refuse the others" {
+    try std.testing.expect(ngenFits(.{ .rows = 1, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
+    try std.testing.expect(ngenFits(.{ .rows = 1, .k = intermediate, .n = hidden, .format = .nvfp4 }, false));
+    try std.testing.expect(!ngenFits(.{ .rows = 2, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
+    try std.testing.expect(!ngenFits(.{ .rows = 1, .k = 64, .n = 8, .format = .nvfp4 }, true));
+    try std.testing.expect(!ngenFits(.{ .rows = 1, .k = 1 << 17, .n = 8, .format = .nvfp4 }, false));
+    try std.testing.expect(!ngenFits(.{ .rows = 1, .k = hidden, .n = intermediate, .format = .mxfp8 }, true));
 }
 
 test "calls are checked" {
