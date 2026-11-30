@@ -1,4 +1,4 @@
-// Inkling 2 Mini's fused attention on Intel Xe2 (XPU_SLIDE_FUSE, XPU_ATTN_FAST). This image is built at 128 GRF with FMA
+// Inkling 2 Mini's fused attention on Intel Xe2 (XPU_SLIDE_FUSE, XPU_ATTN_FAST). This image is built at 256 GRF with FMA
 // contraction on (no `FP_CONTRACT OFF`, no correctly rounded divide or sqrt), so Q.K and P.V run as `mad` instructions.
 // The formulas are attention.cl's: the bf16 roundings, the int8 scale rule and the online softmax are the same, and the
 // result is the same to within the rounding of a reassociated fold. The launches are fewer:
@@ -444,7 +444,7 @@ KERNEL(256) void tf_ink2_slide_attn8_24wg(global const ushort *q, global const u
   }
 }
 // XPU_ATTN_FAST=1. tf_ink2_attn_decode8 with explicit FMA in the Q.K and P.V loops and the V rows in batches of four, so
-// the image compiles at 128 GRF with no spill. The grid, the chunk partials and the merge are decode8's.
+// the image compiles at 256 GRF with no spill. The grid, the chunk partials and the merge are decode8's.
 KERNEL(16) void tf_ink2_attn_decode8_fast(global const ushort *q, global const char *kc, global const float *ksc,
                                           global const char *vc, global const float *vsc, global const ushort *tab,
                                           global const InkSeg *segs, global float *part_o, global float2 *part_ml,

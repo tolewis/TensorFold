@@ -187,7 +187,9 @@ public:
         newArgument("experts", DataType::ud);
         externalName(gu ? "tf_ink2_nvfp4_gu_ngen" : "tf_ink2_nvfp4_down_ngen");
         requireSIMD(16);
-        requireGRF(128);
+        // 256 GRF a thread, the mode every other decode image runs at: the kernel uses r0 to r127 and spills nothing,
+        // so the mode costs no register and the driver never switches STATE_COMPUTE_MODE between it and its neighbours.
+        requireGRF(256);
         requireLocalID(1);
         requireDPAS();
         requireSLM(KS * 16 * 4);

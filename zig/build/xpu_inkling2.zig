@@ -76,10 +76,10 @@ const Production = struct { name: []const u8, path: []const u8, extra: []const u
 const production_images = [_]Production{
     .{ .name = "attention", .path = "zig/kernels/xpu/inkling2/attention.cl" },
     .{ .name = "prompt", .path = "zig/kernels/xpu/inkling2/prompt_attention.cl" },
-    // XPU_SLIDE_FUSE and XPU_ATTN_FAST: the fused sliding visits and the fast global decode, at GRF 128 with FMA on (no
-    // FP_CONTRACT OFF, no correctly rounded divide or sqrt). The engine loads this image always and launches from it only
-    // with a switch; the shipped `attention` image is unchanged.
-    .{ .name = "attention_fast", .path = "zig/kernels/xpu/inkling2/attention_fast.cl", .grf = "-cl-intel-128-GRF-per-thread" },
+    // XPU_SLIDE_FUSE and XPU_ATTN_FAST: the fused sliding visits and the fast global decode, at GRF 256 like every other
+    // decode image with FMA on (no FP_CONTRACT OFF, no correctly rounded divide or sqrt). The engine loads this image always
+    // and launches from it only with a switch; the shipped `attention` image is unchanged.
+    .{ .name = "attention_fast", .path = "zig/kernels/xpu/inkling2/attention_fast.cl" },
     .{ .name = "glue", .path = "zig/kernels/xpu/inkling2/glue.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
     .{ .name = "experts", .path = "zig/kernels/xpu/inkling2/experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     // Multi-row verify only. Same source, GRF 128. The one-row launch keeps `experts`.
@@ -104,9 +104,9 @@ const production_images = [_]Production{
     // the prompt chunk's row-batched glue, grouped expert GEMMs, DPAS projections and attention
     .{ .name = "prefill", .path = "zig/kernels/xpu/inkling2/prefill.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     .{ .name = "prefill_experts", .path = "zig/kernels/xpu/inkling2/prefill_experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
-    // XPU_HEAD_LAZY=1: the 4-bit proxy head's candidate selection, the bf16 rescore and the one-work-group pick. 128 GRF
-    // a thread (never the 256 the other images take) and no correctly rounded divide, so the proxy loop keeps FMA.
-    .{ .name = "head_lazy", .path = "zig/kernels/xpu/inkling2/head_lazy.cl", .grf = "-cl-intel-128-GRF-per-thread" },
+    // XPU_HEAD_LAZY=1: the 4-bit proxy head's candidate selection, the bf16 rescore and the one-work-group pick. GRF 256
+    // a thread like every other decode image, and no correctly rounded divide, so the proxy loop keeps FMA.
+    .{ .name = "head_lazy", .path = "zig/kernels/xpu/inkling2/head_lazy.cl" },
 };
 
 /// The nGEN NVFP4 one-row decode kernels (XPU_NVFP4_FAST=3), `ngen_names` order: the generator built for the host with

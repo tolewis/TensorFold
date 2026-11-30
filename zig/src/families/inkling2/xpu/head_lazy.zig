@@ -13,7 +13,7 @@ const proxy4 = @import("proxy4.zig");
 pub const hidden: u32 = 2304;
 /// Candidate ids the proxy names: two a work-group of the candidate kernel's 128.
 pub const candidates: u32 = 256;
-/// Work-groups of the candidate kernel (a sub-group takes every 1,024th row).
+/// Work-groups of the candidate kernel (a work-group takes one contiguous slice of the vocabulary).
 pub const groups: u32 = 128;
 /// Work-groups of the rescore: 32 * 8 sub-groups, one a candidate.
 pub const rescore_groups: u32 = 32;
@@ -49,7 +49,7 @@ pub const Kernels = struct {
     pick: xpu.Kernel,
     race_pick: xpu.Kernel,
 
-    /// The kernels of a loaded image (the `head_lazy` production image, at 128 GRF a thread).
+    /// The kernels of a loaded image (the `head_lazy` production image, at 256 GRF a thread).
     pub fn loadModule(module: xpu.Module) !Kernels {
         var out: Kernels = undefined;
         out.cand = try module.kernel("tf_ink2_head_q4_cand", .{ groups, 1, 1 });
