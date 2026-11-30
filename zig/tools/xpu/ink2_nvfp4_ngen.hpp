@@ -351,14 +351,24 @@ public:
         const GRF oidx = GRF(rB0), data = GRF(rB0 + 1), qb = GRF(rB0 + 2), rr = GRF(rB0 + 3);
         if (gu) {
             // Even lanes are gate rows, odd lanes up rows. Gate and up each take their own GRF from subregister 0, SIMD8:
-            // no operand starts at the upper half of a GRF (B70 read r61.8 SIMD8 as r61.0, see the receipt). Both round
-            // to BF16, the soft caps (C = 4 gate, C = 25 up) and the sigmoid on the gate follow.
+            // no 32-bit operand starts at the upper half of a GRF (B70 read r61.8 SIMD8 as r61.0, see the receipt). Both
+            // round to BF16, the soft caps (C = 4 gate, C = 25 up) and the sigmoid on the gate follow.
             const GRF g = GRF(rB1), u = GRF(rB1 + 1), cg = GRF(rB1 + 2), cu = GRF(rB1 + 3), sig = GRF(rB1 + 4),
                       out = GRF(rB1 + 5);
             const GRF tmps[10] = {GRF(rB1 + 6), GRF(rB1 + 7), GRF(rD), GRF(rD + 1), GRF(rD + 2),
                                   GRF(rD + 3), GRF(rD + 4), GRF(rD + 5), GRF(rD + 6), GRF(rD + 7)};
-            mov(8, g.f(), sum.f(0)(2));
-            mov(8, u.f(), sum.f(1)(2));
+            // Gate and up apart through sg 0's own 64 bytes of SLM (bytes 0-63, which no other sub-group writes): store
+            // the 16 sums by lane, then lanes 0-7 load bytes 8 i (gate) and 8 i + 4 (up). No strided or odd-subregister
+            // register read (B70 read r29.1<8;4,2>:f as r29.0, see the receipt). Lanes 8-15 load a copy of lanes 0-7.
+            shl(16, tmp.ud(), lane.ud(), 2);
+            store.slm(16, scattered(DataSizeLSC::D32, 1), SLM, tmp, sum);
+            slmfence(GRF(rFENCE), r0);
+            wrdep(GRF(rFENCE));
+            and_(16, a2.ud(), lane.ud(), 7);
+            shl(16, a2.ud(), a2.ud(), 3);
+            add(16, p1.ud(), a2.ud(), 4);
+            load.slm(16, g, scattered(DataSizeLSC::D32, 1), SLM, a2);
+            load.slm(16, u, scattered(DataSizeLSC::D32, 1), SLM, p1);
             roundBf16(g, qb);
             roundBf16(u, qb);
             softCap(cg, g, 4.0, tmps);
