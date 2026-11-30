@@ -571,7 +571,18 @@ const Run = struct {
                 },
                 .dynamic => false,
             };
-            if (fuse.kvConv() and both_static) {
+            // XPU_SLIDE_FUSE: a one-row sliding visit of an int8 cache with a static K and V convolution takes the fast chain,
+            // whose first launch (`tf_ink2_conv_prep8_slide`) runs the K and V convolution itself, from the history, and
+            // commits it. The decision comes before the convolution below: a convolution launched first would commit the
+            // history, the fused launch would convolve the next row against it and the K and V would be convolved twice.
+            // Mode 2 is that launch then `tf_ink2_slide_attn8_24wg`, one query head a work-group for the scan and the merge.
+            // Mode 3 is that launch, `tf_ink2_slide_decode8_rel` (one sub-group a K/V head and a 128-key chunk, the bias from
+            // `rel_prep`, K and V read once for the three query heads) and the stock merge.
+            const fuse_mode = attention.slideFuse();
+            const fused = fuse_mode != 0 and rows == 1 and kv.int8 and layer.window > 0 and both_static and fuse.kvConv();
+            if (fused) {
+                // no convolution launch here; the fused launch below makes it
+            } else if (fuse.kvConv() and both_static) {
                 // A split rank convolves its own KV channels. The full width here staged the taps and read k_raw and
                 // v_raw at the wrong stride, so the follower's convolution differed from the leader's.
                 const channels: u32 = pl.kvWidth();
@@ -599,12 +610,6 @@ const Run = struct {
                 try g.convInputForAttention(cache, v, base, rows, false);
             }
             const k = &g.p.attention;
-            // XPU_SLIDE_FUSE: a one-row sliding visit of an int8 cache with a static K and V convolution runs the whole
-            // chain in the fast image. Mode 1 is one launch a K/V head (`tf_ink2_slide_fused8`): the convolution, the
-            // codes, the query prep, the bias table, the window scan and the merge. Mode 2 is the convolution folded
-            // into prep (`tf_ink2_conv_prep8_slide`) and one query head a work-group for the scan and the merge.
-            const fuse_mode = attention.slideFuse();
-            const fused = fuse_mode != 0 and rows == 1 and kv.int8 and layer.window > 0 and both_static and fuse.kvConv();
             if (fused) {
                 const channels: u32 = pl.kvWidth();
                 const wk = switch (w.attn.k_conv) {
@@ -633,12 +638,12 @@ const Run = struct {
                 const tab_at = base * pl.qHeads() * ap.extent * 2;
                 xpu.profile.label = "slide-fused";
                 defer xpu.profile.label = "";
-                if (fuse_mode == 1) {
-                    try attention.slideFused8(k, g.s, rr, layer, prep, meta, aref(s.q_raw, q_at), aref(s.rel_raw, base * pl.relWidth() * 2), .{ aref(w.attn.q_scale.buf, 0), aref(w.attn.rel_scale.buf, 0) }, conv, aref(w.attn.rel_projection.buf, 0), kv, aref(s.sink, base * pl.qHeads() * 2), aref(s.gate, q_at), aref(s.att, q_at), commit1);
-                } else {
-                    try attention.convPrep8Slide(k, g.s, rr, layer, prep, meta, aref(s.q_raw, q_at), aref(s.rel_raw, base * pl.relWidth() * 2), .{ aref(w.attn.q_scale.buf, 0), aref(w.attn.rel_scale.buf, 0) }, aref(s.q_prep, q_at), aref(s.rel_prep, tab_at), conv, kv, commit1);
-                    try attention.slideAttn24wg(k, g.s, rr, layer, meta, aref(s.q_prep, q_at), aref(s.rel_prep, tab_at), aref(w.attn.rel_projection.buf, 0), kv, aref(s.sink, base * pl.qHeads() * 2), aref(s.gate, q_at), aref(s.att, q_at));
-                }
+                try attention.convPrep8Slide(k, g.s, rr, layer, prep, meta, aref(s.q_raw, q_at), aref(s.rel_raw, base * pl.relWidth() * 2), .{ aref(w.attn.q_scale.buf, 0), aref(w.attn.rel_scale.buf, 0) }, aref(s.q_prep, q_at), aref(s.rel_prep, tab_at), conv, kv, commit1);
+                if (fuse_mode == 3) {
+                    const part = base * pl.qHeads() * s.stride * ap.head_dim * 4;
+                    const part_ml = base * pl.qHeads() * s.stride * 8;
+                    try attention.slideDecode8Rel(k, g.s, rr, layer, s.stride, meta, aref(s.q_prep, q_at), aref(s.rel_prep, tab_at), aref(w.attn.rel_projection.buf, 0), kv, aref(s.part_o, part), aref(s.part_ml, part_ml), aref(s.sink, base * pl.qHeads() * 2), aref(s.gate, q_at), aref(s.att, q_at));
+                } else try attention.slideAttn24wg(k, g.s, rr, layer, meta, aref(s.q_prep, q_at), aref(s.rel_prep, tab_at), aref(w.attn.rel_projection.buf, 0), kv, aref(s.sink, base * pl.qHeads() * 2), aref(s.gate, q_at), aref(s.att, q_at));
                 base += rows;
                 continue;
             }

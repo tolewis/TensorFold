@@ -638,7 +638,18 @@ fn median(v: []i96) f64 {
     return @as(f64, @floatFromInt(v[v.len / 2])) / 1000.0;
 }
 
-/// `--bench-slide-fuse`: XPU_SLIDE_FUSE=1 and =2 against the five-launch chain, and XPU_ATTN_FAST=1 against decode8.
+/// One launch set of the fused sliding chain: mode 0 is XPU_SLIDE_FUSE=2 (conv_prep8_slide, slide_attn8_24wg), mode 1 is
+/// XPU_SLIDE_FUSE=3 (conv_prep8_slide, slide_decode8_rel, merge).
+fn slideLaunch(k: *const attn.Kernels, dev: *rig_.Dev, mode: usize, r: plan.Rows, layer: plan.Layer, stride: u32, meta: attn.RowMeta, qR: attn.Ref, relRawR: attn.Ref, scales: [2]attn.Ref, conv: attn.Conv, projR: attn.Ref, i8c: attn.Cache, sinkR: attn.Ref, gateR: attn.Ref, q_out: attn.Ref, rel_out: attn.Ref, po: attn.Ref, pml: attn.Ref, out: attn.Ref, commit1: u32) !void {
+    try attn.convPrep8Slide(k, dev.s, r, layer, .{}, meta, qR, relRawR, scales, q_out, rel_out, conv, i8c, commit1);
+    if (mode == 0) {
+        try attn.slideAttn24wg(k, dev.s, r, layer, meta, q_out, rel_out, projR, i8c, sinkR, gateR, out);
+    } else {
+        try attn.slideDecode8Rel(k, dev.s, r, layer, stride, meta, q_out, rel_out, projR, i8c, po, pml, sinkR, gateR, out);
+    }
+}
+
+/// `--bench-slide-fuse`: XPU_SLIDE_FUSE=2 and =3 against the five-launch chain, and XPU_ATTN_FAST=1 against decode8.
 /// A one-row sliding visit at position 511 (inside the first window) and at 40,000 (the ring wrapped, a full window): the
 /// convolution, the int8 codes and scales it writes, the committed history and the staged taps, and the output.
 fn benchSlideFuse(a: std.mem.Allocator, dev: *rig_.Dev, k: *const attn.Kernels, io: std.Io, rng: std.Random) !usize {
@@ -819,12 +830,7 @@ fn benchSlideFuse(a: std.mem.Allocator, dev: *rig_.Dev, k: *const attn.Kernels, 
             // the repeats commit nothing, so the history stays where the checked launch finds it
             for (0..reps) |i| {
                 const t0 = ms(io);
-                if (mode == 0) {
-                    try attn.slideFused8(k, dev.s, r, layer, .{}, meta, qR, relRawR, scales, conv, projR, i8c, sinkR, gateR, .{ .ptr = out1 }, 0);
-                } else {
-                    try attn.convPrep8Slide(k, dev.s, r, layer, .{}, meta, qR, relRawR, scales, .{ .ptr = q_out2 }, .{ .ptr = rel_out2 }, conv, i8c, 0);
-                    try attn.slideAttn24wg(k, dev.s, r, layer, meta, .{ .ptr = q_out2 }, .{ .ptr = rel_out2 }, projR, i8c, sinkR, gateR, .{ .ptr = out2 });
-                }
+                try slideLaunch(k, dev, mode, r, layer, stride, meta, qR, relRawR, scales, conv, projR, i8c, sinkR, gateR, .{ .ptr = q_out2 }, .{ .ptr = rel_out2 }, .{ .ptr = po }, .{ .ptr = pml }, .{ .ptr = if (mode == 0) out1 else out2 }, 0);
                 try dev.s.synchronize();
                 times[mode][i] = ms(io) - t0;
             }
@@ -833,12 +839,7 @@ fn benchSlideFuse(a: std.mem.Allocator, dev: *rig_.Dev, k: *const attn.Kernels, 
             try rig.put(vd, pre_vcodes);
             try rig.put(hkd, std.mem.sliceAsBytes(kc_hist));
             try rig.put(hvd, std.mem.sliceAsBytes(vc_hist));
-            if (mode == 0) {
-                try attn.slideFused8(k, dev.s, r, layer, .{}, meta, qR, relRawR, scales, conv, projR, i8c, sinkR, gateR, .{ .ptr = out1 }, 1);
-            } else {
-                try attn.convPrep8Slide(k, dev.s, r, layer, .{}, meta, qR, relRawR, scales, .{ .ptr = q_out2 }, .{ .ptr = rel_out2 }, conv, i8c, 1);
-                try attn.slideAttn24wg(k, dev.s, r, layer, meta, .{ .ptr = q_out2 }, .{ .ptr = rel_out2 }, projR, i8c, sinkR, gateR, .{ .ptr = out2 });
-            }
+            try slideLaunch(k, dev, mode, r, layer, stride, meta, qR, relRawR, scales, conv, projR, i8c, sinkR, gateR, .{ .ptr = q_out2 }, .{ .ptr = rel_out2 }, .{ .ptr = po }, .{ .ptr = pml }, .{ .ptr = if (mode == 0) out1 else out2 }, 1);
             outs[mode] = try a.dupe(u16, @alignCast(std.mem.bytesAsSlice(u16, try rig.bytes(if (mode == 0) out1 else out2, outn))));
             {
                 const c = try rig.bytes(kd, KV * ring * D);
@@ -872,7 +873,7 @@ fn benchSlideFuse(a: std.mem.Allocator, dev: *rig_.Dev, k: *const attn.Kernels, 
                 const c = try rig.bytes(tvd, 4 * channels * 2);
                 for (std.mem.bytesAsSlice(u16, c), v_taps) |x, y| tap_bad[mode] += @intFromBool(x != y);
             }
-            if (mode == 1) {
+            {
                 const q2 = try a.dupe(u8, try rig.bytes(q_out2, qn));
                 defer a.free(q2);
                 const r2 = try a.dupe(u8, try rig.bytes(rel_out2, reln));
@@ -890,13 +891,13 @@ fn benchSlideFuse(a: std.mem.Allocator, dev: *rig_.Dev, k: *const attn.Kernels, 
             try dev.s.synchronize();
             times[2][i] = ms(io) - t0;
         }
-        const d1 = Diff.of(outs[0], base_out);
-        const d2 = Diff.of(outs[1], base_out);
+        const d1 = Diff.of(outs[0], base_out); // XPU_SLIDE_FUSE=2
+        const d2 = Diff.of(outs[1], base_out); // XPU_SLIDE_FUSE=3
         const ok = d1.max_abs < 0.015 and d1.cos > 0.9999 and d2.max_abs < 0.015 and d2.cos > 0.9999 and hist_bad[0] == 0 and hist_bad[1] == 0;
-        std.debug.print("BENCH-SLIDE pos {d} ring {d}: chain {d:.1} us, fuse1 {d:.1} us, fuse2 {d:.1} us; fuse1 vs chain max_abs {e:.4} cos {d:.7}, fuse2 max_abs {e:.4} cos {d:.7}; codes differ fuse1 {d} fuse2 {d} of {d}, scales {d} {d} of {d}, history differ {d} {d} of {d}, taps {d} {d} of {d}, fuse2 q and rel {d} of 2{s}\n", .{
+        std.debug.print("BENCH-SLIDE pos {d} ring {d}: base {d:.1} us, fuse2 {d:.1} us, fuse3 {d:.1} us; fuse2 vs base max_abs {e:.4} cos {d:.7}, fuse3 max_abs {e:.4} cos {d:.7}; codes differ fuse2 {d} fuse3 {d} of {d}, scales {d} {d} of {d}, history differ {d} {d} of {d}, taps {d} {d} of {d}, q and rel differ {d} {d} of 2{s}\n", .{
             pos, ring, median(&times[2]), median(&times[0]), median(&times[1]), d1.max_abs, d1.cos, d2.max_abs, d2.cos,
             code_bad[0][0], code_bad[1][0], 2 * KV * ring * D, code_bad[0][1], code_bad[1][1], 2 * KV * ring,
-            hist_bad[0], hist_bad[1], 2 * 3 * channels, tap_bad[0], tap_bad[1], 2 * 4 * channels, qr_bad[1],
+            hist_bad[0], hist_bad[1], 2 * 3 * channels, tap_bad[0], tap_bad[1], 2 * 4 * channels, qr_bad[0], qr_bad[1],
             if (ok) "" else ", FAIL",
         });
         if (!ok) failed += 1;

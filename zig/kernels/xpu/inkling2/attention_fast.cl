@@ -5,6 +5,8 @@
 //   tf_ink2_slide_fused8        one launch for conv_kv, prep8, rel_table, attn_decode8 and merge (sliding visits)
 //   tf_ink2_conv_prep8_slide    the convolution folded into prep8 (sliding visits, two-launch mode)
 //   tf_ink2_slide_attn8_24wg    one query head a work-group: the relative table, the key scan and the merge (two-launch mode)
+//   tf_ink2_slide_decode8_rel   tf_ink2_attn_decode8 for a sliding visit with the bias taken from rel_prep and the projection
+//                               in registers, no table (XPU_SLIDE_FUSE=3); its partials go to the stock tf_ink2_merge
 //   tf_ink2_attn_decode8_fast   tf_ink2_attn_decode8 with FMA and V in smaller batches (the global visits)
 // A one-row sliding visit owns its own K/V head, so the whole window fits in one work-group: the K/V codes it writes and
 // the bias table it builds stay in SLM, and no grid barrier is needed.
@@ -492,6 +494,92 @@ KERNEL(16) void tf_ink2_attn_decode8_fast(global const ushort *q, global const c
     for (uint g = 0; g < GROUP; ++g) {
       const float bias = distance < EXTENT ? bf2f(tab[(rh0 + g) * EXTENT + distance]) : 0.0f;
       const float score = live ? (dot[g] * ksf + bias) * LOG2E : -INFINITY;
+      const float next = fmax(top[g], sub_group_reduce_max(score));
+      const float keep = exp2(top[g] - next);
+      p[g] = live ? bf_round(exp2(score - next)) : 0.0f;
+      total[g] = total[g] * keep + sub_group_reduce_add(p[g]);
+      top[g] = next;
+      UNROLL
+      for (uint j = 0; j < D / 16; ++j) acc[g][j] *= keep;
+    }
+    pv_tile(vh, slot, kp0, from, to, lane, vs, GROUP, p, acc);
+    t0 += 16;
+    if (t0 == ring) t0 = 0;
+  }
+  UNROLL
+  for (uint g = 0; g < GROUP; ++g) {
+    const size_t slot = (rh0 + g) * chunks + get_group_id(1);
+    if (lane == 0) part_ml[slot] = (float2)(top[g], total[g]);
+    UNROLL
+    for (uint j = 0; j < D / 16; ++j) part_o[slot * D + j * 16 + lane] = acc[g][j];
+  }
+}
+
+// XPU_SLIDE_FUSE=3, launch 2. tf_ink2_attn_decode8_fast for a one-row sliding visit, without the bias table. One sub-group a
+// (K/V head, key chunk) shares every K tile and V row across the three query heads of the group, as decode8 does, so the K/V
+// codes are read once and not once a query head. The bias of a key is the table's value: the 16 taps of the head (`rel`, the
+// bf16 conv_prep8_slide wrote, held in SLM) dotted with column `distance` of the projection (`proj[j * EXTENT + distance]`),
+// accumulated in tap order and rounded once to bf16. A lane owns key `kp0 + lane`, so a tile's 16 lanes read 16 consecutive
+// distances of each tap row, and the 32 KB projection stays in cache. No segment table: an int8 cache takes no segment offset.
+// The partials are decode8's: slot (row * heads + head) * chunks + (chunk - first chunk), for tf_ink2_merge at the same chunk.
+KERNEL(16) void tf_ink2_slide_decode8_rel(global const ushort *q, global const ushort *rel, global const ushort *proj,
+                                          global const char *kc, global const float *ksc, global const char *vc,
+                                          global const float *vsc, global float *part_o, global float2 *part_ml,
+                                          global const int *rpos, uint heads, uint kv_heads, uint ring, uint window,
+                                          uint chunk, uint chunks, float scale) {
+  const uint kvh = get_group_id(0), lane = get_sub_group_local_id();
+  const uint pos = (uint)rpos[0];
+  const uint lo = window && pos + 1 > window ? pos + 1 - window : 0;
+  const uint c = lo / chunk + get_group_id(1);
+  if (c > pos / chunk) return;
+  const uint from = max(lo, c * chunk), to = min(pos + 1, (c + 1) * chunk);
+  global const char *kh = kc + (size_t)kvh * ring * D;
+  global const char *vh = vc + (size_t)kvh * ring * D;
+  global const float *ks = ksc + (size_t)kvh * ring;
+  global const float *vs = vsc + (size_t)kvh * ring;
+  const size_t rh0 = (size_t)kvh * GROUP;
+  local float qs[GROUP][D];
+  local float rqs[GROUP][REL];
+  UNROLL
+  for (uint g = 0; g < GROUP; ++g) {
+    UNROLL
+    for (uint j = 0; j < D / 16; ++j) qs[g][j * 16 + lane] = bf2f(q[(rh0 + g) * D + j * 16 + lane]);
+    rqs[g][lane] = bf2f(rel[(rh0 + g) * REL + lane]);
+  }
+  sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+  float top[GROUP], total[GROUP], acc[GROUP][D / 16];
+  UNROLL
+  for (uint g = 0; g < GROUP; ++g) {
+    top[g] = -INFINITY;
+    total[g] = 0.0f;
+    UNROLL
+    for (uint j = 0; j < D / 16; ++j) acc[g][j] = 0.0f;
+  }
+  uint t0 = (from & ~15u) % ring;
+  for (uint kp0 = from & ~15u; kp0 < to; kp0 += 16) {
+    const uint slot = t0;
+    uint kr[4][8];
+    k_tile(kh, slot, kr);
+    const float ksf = ks[slot + lane] * scale;
+    const bool live = kp0 + lane >= from && kp0 + lane < to;
+    const uint distance = pos - (kp0 + lane);
+    float dot[GROUP];
+    qk_tile(&qs[0][0], GROUP, kr, dot);
+    float bias[GROUP];
+    UNROLL
+    for (uint g = 0; g < GROUP; ++g) bias[g] = 0.0f;
+    if (live && distance < EXTENT) {
+      #pragma unroll 4
+      for (uint j = 0; j < REL; ++j) {
+        const float pj = bf2f(proj[(size_t)j * EXTENT + distance]);
+        UNROLL
+        for (uint g = 0; g < GROUP; ++g) bias[g] = fma(rqs[g][j], pj, bias[g]);
+      }
+    }
+    float p[GROUP];
+    UNROLL
+    for (uint g = 0; g < GROUP; ++g) {
+      const float score = live ? (dot[g] * ksf + bf_round(bias[g])) * LOG2E : -INFINITY;
       const float next = fmax(top[g], sub_group_reduce_max(score));
       const float keep = exp2(top[g] - next);
       p[g] = live ? bf_round(exp2(score - next)) : 0.0f;
