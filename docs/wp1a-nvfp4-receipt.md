@@ -167,3 +167,55 @@ a2338ba019da1cccafa2e52f656e5280ea58f953d4cf5961e8f4565eaf29044d  ink2_nvfp4_gu_
 
 Latency and the error against the baseline come from `tf-xpu-inkling2-experts-bench --mode ngen` (or `--mode all`)
 on a card. With `XPU_NVFP4_FAST` unset every call takes the baseline kernel.
+
+# v3 fix: the gu epilogue read the up caps from the wrong half of a GRF
+
+## Root cause
+
+On a B70 (jubiku, 2026-11-30T21:24Z, bench per-route print), gu had a cosine near 0 on all 8 routes. Every one of
+the 32 printed outputs was in [0, 16). 16 is 4 * 4, the gate cap squared. The up cap (C = 25) never got into the
+product.
+
+- The v3 gu epilogue kept the 8 gate caps in lanes 0-7 and the 8 up caps in lanes 8-15 of one GRF (r61). It then
+  multiplied by the up half with `mul(8, out, out, tc.f(8)(1))`.
+- nGEN emitted `mul (8|M0) r64.0<1>:f r64.0<8;8,1>:f r61.8<8;8,1>:f`, bytes `41010c80a00a05400540460a853d4600`.
+  The src1 subregister byte is `0x85` (byte offset 32). IGA decodes it as `r61.8`.
+- The B70 output fits a read of r61.0-7 (the gate caps) for that operand: cap(g, 4) * sigmoid(g) * cap(g, 4).
+- The CPU interpreter follows the IGA decode, so it read r61.8-15 and gave the right answer (cosine 0.999998946 at
+  128 experts). That is why the CPU checks did not show the bug.
+
+Rule for nGEN kernels on Xe2: do not use a SIMD8 32-bit operand that starts at the upper half of a GRF (`.8` and
+up). Give each 8-lane vector its own GRF from subregister 0.
+
+## Changes
+
+- gu epilogue: gate and up each go to their own GRF at subregister 0, SIMD8. `softCap` and `roundBf16` run once
+  for each. The kernel has no SIMD8 or SIMD16 32-bit operand at `.8` or above. The only upper-half reads left are the
+  16-bit `r91.16<16;16,1>:uw` X reads, which the down kernel also uses and which are exact on the card.
+- The store data is zeroed with `mov(16, data, 0)` and then lanes 0-7 are written. `outIndex` sets lanes 8-15 to
+  `n` with `cmp` on lane < 8 and `sel`, not with `mov(8, oidx.ud(8)(1), n)`.
+- gu X row is 0 (one token). `ngenFits` refuses gu when the call has more routes than `topk`. The FP32 route / topk
+  divide is gone.
+- The experts bench prints the cosine and largest error of each route, and the first 16 values of routes 0 and 5,
+  when a variant's cosine is under 0.999.
+
+## Checks without a GPU
+
+- Host tests: 12/12 steps, 50/50 tests.
+- `ocloc disasm`: gu 678 lines (was 671), down 620 (unchanged, same sha256). grf_count 128, no spill, slm 192,
+  line 18 `or cr0 0x14C0`.
+- CPU interpreter on the exact disasm against the v2 fp16 model, 128 experts, bench ids: gu cosine 0.999998946, down
+  0.999998775. With 4 experts: gu 0.999999428, down 0.999998880.
+- Dynamic SWSB check of the same trace (nGEN and IGC pipe rules): 0 hazards in both kernels.
+
+## Binaries (sha256, built on inference1, 2026-11-30T21:30Z)
+
+```
+710b4f13133ee75a17c0d5b8a9154b7c526ad0cb6578e4c86baae25df2e36c2a  ink2_nvfp4_gu_ngen.zebin
+402d41abd610ea71eeb68a153f3e068ce4da860d199663a5405635855a85b65b  ink2_nvfp4_down_ngen.zebin
+01f1a8bd2be0266d3a6397465144bf6ed2aa3af8a2cf4538b0286f7c24873561  zig-out/bin/tf-xpu-inkling2-experts-bench
+e3d499d36a4d6f3474e2505e98360128eb2f76ae00b84df1e11f9f0cbba9e88f  zig-out/bin/tf-xpu-inkling2-logits
+b69d4f0d17f2c5f6db6e84541fb9c2423069ebee631fea7ba1d8eb1fe581bf79  zig-out/xpu/bin/tensorfold-native
+```
+
+Not measured here: the card result of this build. Run `tf-xpu-inkling2-experts-bench --mode ngen` on a B70.
