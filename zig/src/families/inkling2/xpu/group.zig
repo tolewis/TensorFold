@@ -21,7 +21,7 @@ const blk_flag = blk_slots;
 const blk_bytes = blk_flag + 64;
 const head_bytes = 100029 * 4;
 const shm_default = "/dev/shm/tf-tp-inkling2";
-const magic: u64 = 0x494E_4B32_5450_0002; // INK2TP, not the Qwen magic; 0002 carries the segment table
+const magic: u64 = 0x494E_4B32_5450_0003; // INK2TP, not the Qwen magic; 0003 carries the segment table and WP-2A's race fields
 /// The magic's byte in the map: the first 128 bytes hold the done word and nothing else.
 const magic_at: usize = 8;
 
@@ -68,8 +68,42 @@ pub const Op = enum(u32) { forward = 1, close = 2, keep = 3, release = 4, save =
 pub const Seg = extern struct { slot: u32 = 0, rows: u32 = 0, base: u32 = 0, capacity: u32 = 0, accepted: u32 = 0 };
 pub const max_segs: u32 = 32;
 /// `n` is the rows of `ids` for a forward or a chunk. For `save`, `restore` and `drop` it is the snapshot id and `base`
-/// is the position a save takes.
-pub const Rec = extern struct { seq: u64, op: Op, n: u32, flags: u32, base: u32, nseg: u32, segs: [max_segs]Seg, ids: [2048]u32 };
+/// is the position a save takes. WP-2A (TP 2): `race_seed`, `race_pos` and `race_inv_t` carry the lazy head's Gumbel race
+/// to rank 1, so both ranks draw the same noise. They are 0 unless a lazy race flag is set.
+pub const Rec = extern struct { seq: u64, op: Op, n: u32, flags: u32, base: u32, nseg: u32, segs: [max_segs]Seg, ids: [2048]u32, race_seed: u64 = 0, race_pos: u32 = 0, race_inv_t: f32 = 0 };
+
+/// The record's flag bits. 1 is logits for every row, 2 the prompt's deferred head, 4 a prompt chunk, 8 a verify
+/// transaction; WP-2A adds 16 (the lazy head draws the greedy token) and 32 (it draws the Gumbel race).
+pub const flag_all: u32 = 1;
+pub const flag_defer_head: u32 = 2;
+pub const flag_prefill: u32 = 4;
+pub const flag_txn: u32 = 8;
+pub const flag_lazy_greedy: u32 = 16;
+pub const flag_lazy_race: u32 = 32;
+
+/// WP-2A: the lazy head's decision for one forward, the same on both ranks. Rank 0 builds it from its options and sends
+/// it in the record; rank 1 rebuilds its options from the record. `greedy` and `race` are never both set.
+pub const Lazy = struct {
+    greedy: bool = false,
+    race: bool = false,
+    seed: u64 = 0,
+    pos: u32 = 0,
+    inv_t: f32 = 0,
+
+    /// The record's flag bit for this decision: the race wins when both are set, so the record never carries both.
+    pub fn flags(l: Lazy) u32 {
+        if (l.race) return flag_lazy_race;
+        return if (l.greedy) flag_lazy_greedy else 0;
+    }
+};
+
+/// WP-2A: the lazy decision a follower reads from a record. Rank 1 passes matching options from it, so both ranks take
+/// the same head path and never wait on a peer that took the other.
+pub fn lazyOf(rec: Rec) Lazy {
+    const greedy = rec.flags & flag_lazy_greedy != 0;
+    const race = rec.flags & flag_lazy_race != 0;
+    return .{ .greedy = greedy and !race, .race = race, .seed = rec.race_seed, .pos = rec.race_pos, .inv_t = rec.race_inv_t };
+}
 
 /// What rank 1 must do to its caches for one record, in the order it must do it. A pure function: the host test checks it
 /// without a device. `run_forward` and `run_prefill` run the record's own segment table, so they carry no slot.
@@ -383,10 +417,10 @@ pub const Group = struct {
     /// `save`, `restore` and `drop` put the snapshot id in `n` (`snap`) with a save's position in `base`. The ring holds
     /// eight records, so this waits while eight are unread; a release or a drop has no all-reduce to keep the ranks
     /// together, so the wait is the only brake there.
-    pub fn note(g: *Group, op: Op, ids: []const u32, flags: u32, segs: []const Seg, snap: u32) !void {
+    pub fn note(g: *Group, op: Op, ids: []const u32, flags: u32, segs: []const Seg, snap: u32, lazy: Lazy) !void {
         if (g.rank != 0) return;
         if (ids.len > 2048 or segs.len > max_segs) return error.Inkling2Tp;
-        var rec: Rec = .{ .seq = 0, .op = op, .n = @intCast(ids.len), .flags = flags, .base = 0, .nseg = @intCast(segs.len), .segs = @splat(.{ .slot = 0, .rows = 0, .base = 0, .capacity = 0, .accepted = 0 }), .ids = @splat(0) };
+        var rec: Rec = .{ .seq = 0, .op = op, .n = @intCast(ids.len), .flags = flags | lazy.flags(), .base = 0, .nseg = @intCast(segs.len), .segs = @splat(.{ .slot = 0, .rows = 0, .base = 0, .capacity = 0, .accepted = 0 }), .ids = @splat(0), .race_seed = lazy.seed, .race_pos = lazy.pos, .race_inv_t = lazy.inv_t };
         if (op == .save or op == .restore or op == .drop) rec.n = snap;
         if (segs.len > 0) rec.base = segs[0].base;
         @memcpy(rec.segs[0..segs.len], segs);
@@ -728,6 +762,44 @@ fn recOf(op: Op, flags: u32, n: u32, segs: []const Seg) Rec {
     @memcpy(r.segs[0..segs.len], segs);
     if (segs.len > 0) r.base = segs[0].base;
     return r;
+}
+
+test "WP-2A: the lazy flags round-trip between rank 0 and rank 1, and do not collide with the base bits" {
+    const t = std.testing;
+    // Every base flag keeps its meaning beside the two new bits.
+    const base = flag_all | flag_defer_head | flag_prefill | flag_txn;
+    try t.expectEqual(@as(u32, 0b1111), base);
+    try t.expectEqual(@as(u32, 0b100000), (Lazy{ .race = true, .seed = 7, .pos = 99, .inv_t = 0.5 }).flags());
+    try t.expectEqual(@as(u32, 0b010000), (Lazy{ .greedy = true }).flags());
+    try t.expectEqual(@as(u32, 0), (Lazy{}).flags());
+    // A forward's record carries no prompt-chunk bit (4).
+    const fwd_base = flag_all | flag_defer_head | flag_txn;
+    // Rank 0's decision is what rank 1 reads back from the record.
+    const greedy = Lazy{ .greedy = true };
+    const r0 = recOf(.forward, fwd_base | greedy.flags(), 1, &.{.{ .slot = 0, .rows = 1, .base = 3, .capacity = 64 }});
+    const back = lazyOf(r0);
+    try t.expect(back.greedy and !back.race and back.seed == 0);
+    const race = Lazy{ .race = true, .seed = 0xDEAD_BEEF_1234, .pos = 4242, .inv_t = 1.0 / 0.7 };
+    var r1 = recOf(.forward, fwd_base | race.flags(), 1, &.{.{ .slot = 0, .rows = 1, .base = 3, .capacity = 64 }});
+    r1.race_seed = race.seed;
+    r1.race_pos = race.pos;
+    r1.race_inv_t = race.inv_t;
+    const back1 = lazyOf(r1);
+    try t.expect(back1.race and !back1.greedy);
+    try t.expectEqual(race.seed, back1.seed);
+    try t.expectEqual(race.pos, back1.pos);
+    try t.expectEqual(race.inv_t, back1.inv_t);
+    // No flags: both ranks take the full head.
+    const plain = lazyOf(recOf(.forward, fwd_base, 1, &.{.{ .slot = 0, .rows = 1, .base = 0, .capacity = 64 }}));
+    try t.expect(!plain.greedy and !plain.race);
+    // Both bits set is the race: rank 1 must never take the greedy path there.
+    try t.expectEqual(@as(u32, flag_lazy_race), (Lazy{ .greedy = true, .race = true }).flags());
+    const both = lazyOf(recOf(.forward, flag_lazy_greedy | flag_lazy_race, 1, &.{.{ .slot = 0, .rows = 1, .base = 0, .capacity = 64 }}));
+    try t.expect(both.race and !both.greedy);
+    // A record with the lazy bits still plans as a forward of one row with a transaction.
+    var out: [40]Action = undefined;
+    const acts = try plan(r1, &out);
+    try t.expect(acts[acts.len - 1] == .run_forward);
 }
 
 test "the follower's plan: a cache a segment, a keep, a release, a save and a restore" {

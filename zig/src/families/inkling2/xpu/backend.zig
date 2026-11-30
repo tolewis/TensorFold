@@ -272,7 +272,7 @@ pub const Xpu = struct {
     /// One record to rank 1 for a cache control (a keep, a release, a save, a restore or a drop); rank 0 only.
     fn tell(self: *Xpu, op: group.Op, snap: u32, segs: []const group.Seg) !void {
         if (self.model.options.place.rank != 0) return;
-        if (group.live) |gp| try gp.note(op, &.{}, 0, segs, snap);
+        if (group.live) |gp| try gp.note(op, &.{}, 0, segs, snap, .{});
     }
 
     fn put(self: *Xpu, token: u32) u64 {

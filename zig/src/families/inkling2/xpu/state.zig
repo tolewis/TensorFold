@@ -403,7 +403,8 @@ fn sizes(rows: usize, capacity: usize) [fields.len]usize {
         r * experts_per_token * 4, items * 3 * 4,                      4,                                         r * 4 * 64 * fp,                (3 + r) * hidden * bf,
         r * experts_per_token * 4, r * experts_per_token * h * bf, r * 2 * h * bf,
         8 * stageRows(r) * ap.head_dim * bf, 8 * stageRows(r) * ap.head_dim * bf,
-        // XPU_HEAD_LAZY=1: the proxy head's candidate ids, rescored values, race keys and token (head_lazy.scratch_bytes)
+        // XPU_HEAD_LAZY=1: the proxy head's candidate ids, rescored values, race keys, token and WP-2A's two 16-byte
+        // winners (head_lazy.scratch_bytes)
         4 << 10,
     };
 }
@@ -485,7 +486,8 @@ pub const Scratch = struct {
     /// The sliding layers' K and V of the window before a chunk and of the chunk, in a ring of `stageRows(rows)` positions.
     kstage: rt.Buffer,
     vstage: rt.Buffer,
-    /// XPU_HEAD_LAZY=1: head_lazy.zig's 4 KiB scratch (candidate ids, rescored values, race keys, the token).
+    /// XPU_HEAD_LAZY=1: head_lazy.zig's 4 KiB scratch (candidate ids, rescored values, race keys, the token, and
+    /// WP-2A's two 16-byte winners).
     lazy: rt.Buffer,
     /// Opt-in DSpark features [row][tap][H], allocated by prepare_features.
     taps: ?rt.Buffer = null,

@@ -239,7 +239,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         sample.addImport("xpu", resident_xpu);
         sample.addImport("inkling2_xpu", inkling2);
         sample.addImport("lanes", lanes);
-        const tests = b.step("xpu-inkling2-tests", "Build the Inkling 2 Mini device tests (tf-xpu-inkling2-resident-test, tf-xpu-inkling2-logits, tf-xpu-inkling2-sample)");
+        const tests = b.step("xpu-inkling2-tests", "Build the Inkling 2 Mini device tests (tf-xpu-inkling2-resident-test, tf-xpu-inkling2-logits, tf-xpu-inkling2-sample) and the P2P probe");
         tests.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-xpu-inkling2-resident-test", .root_module = resident }), .{}).step);
         tests.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-xpu-inkling2-logits", .root_module = logits }), .{}).step);
         tests.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-xpu-inkling2-sample", .root_module = sample }), .{}).step);
@@ -250,6 +250,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         lazy_bench.addImport("inkling2_xpu_images", ink_images);
         b.step("xpu-inkling2-head-lazy-bench", "Build the Mini lazy proxy head bench: exactness against the full bf16 head and the timing")
             .dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-xpu-inkling2-head-lazy-bench", .root_module = lazy_bench }), .{}).step);
+        // WP-2C: the standalone peer-to-peer probe over two devices of one host (tf-xpu-p2p-probe)
+        tests.dependOn(&b.addInstallArtifact(xpu_inkling2.p2pProbe(b, target, optimize, ocloc, device, resident_xpu), .{}).step);
     }
     const with_contract = b.option(bool, "xpu-contract", "Build the XPU kernel contract's limits audit (needs ocloc for the objects)") orelse false;
     const images = b.option([]const u8, "xpu-images", "A directory of zebins made with xpu-kernel-contract-objects: glue, tp, decode, contract_attn_upstream, contract_merge_upstream, contract_controls, contract_gate_controls (.bin)");

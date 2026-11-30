@@ -107,6 +107,8 @@ const production_images = [_]Production{
     // XPU_HEAD_LAZY=1: the 4-bit proxy head's candidate selection, the bf16 rescore and the one-work-group pick. GRF 256
     // a thread like every other decode image, and no correctly rounded divide, so the proxy loop keeps FMA.
     .{ .name = "head_lazy", .path = "zig/kernels/xpu/inkling2/head_lazy.cl" },
+    // WP-2B: the slot-order expert combine (XPU_COMBINE_FAST=1), 256 GRF a thread like every other decode image.
+    .{ .name = "combine_fast", .path = "zig/kernels/xpu/inkling2/combine_fast.cl" },
 };
 
 /// The nGEN NVFP4 one-row decode kernels (XPU_NVFP4_FAST=3), `ngen_names` order: the generator built for the host with
@@ -157,6 +159,26 @@ pub fn productionModule(b: *std.Build, target: std.Build.ResolvedTarget, optimiz
         }
     } else for (ngen_names) |name| source.print(b.allocator, "pub const {s} align(8) = [_]u8{{}};\n", .{name}) catch @panic("OOM");
     return b.createModule(.{ .root_source_file = files.add("inkling2_xpu_images.zig", source.items), .target = target, .optimize = optimize });
+}
+
+/// WP-2C: the standalone P2P probe (`tf-xpu-p2p-probe`): its one-line write kernel is compiled here, embedded, and the
+/// binary links the XPU runtime. Built for the host, run on the XPU pair; a refused mapping is printed, not failed.
+pub fn p2pProbe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ocloc: []const u8, device: []const u8, xpu: *std.Build.Module) *std.Build.Step.Compile {
+    const run = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
+    run.addFileArg(b.path("zig/kernels/xpu/inkling2/p2p_probe.cl"));
+    run.addArgs(&.{ "-device", device, "-options", "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread", "-output_no_suffix", "-output", "p2p_probe", "-out_dir" });
+    run.setCwd(b.path("."));
+    const dir = run.addOutputDirectoryArg("ocloc-p2p-probe");
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(dir.path(b, "p2p_probe.bin"), "p2p_probe.bin");
+    const img = b.createModule(.{ .root_source_file = files.add("p2p_probe_image.zig", "pub const p2p_probe align(8) = @embedFile(\"p2p_probe.bin\").*;\n"), .target = target, .optimize = optimize });
+    return b.addExecutable(.{ .name = "tf-xpu-p2p-probe", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/xpu/inkling2_p2p_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "xpu", .module = xpu }, .{ .name = "p2p_probe_image", .module = img } },
+    }) });
 }
 
 /// The module `inkling2_xpu` and the pure launch plans it takes by name, over the xpu runtime `xpu`, `core` and the lane core.

@@ -575,7 +575,13 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                     std.log.err("inkling2_loop: rank 1 forward rows {d} n {d}", .{ rows, rec.n });
                     return false;
                 }
-                ink.forward.runShared(model, &scratch, segs[0..rec.nseg], rec.ids[0..rec.n], .{ .all = rec.flags & 1 != 0 }) catch |e| {
+                // WP-2A: rank 0's record says whether it takes the lazy head (bits 16 and 32) and with which race.
+                // This rank must take the same path, so it passes the matching options: a dummy pick, or the race.
+                const lazy = ink.group.lazyOf(rec);
+                var dummy_pick: u32 = std.math.maxInt(u32);
+                var dummy_race: u32 = std.math.maxInt(u32);
+                const race_opt: ?ink.forward.Race = if (lazy.race) .{ .seed = lazy.seed, .pos = lazy.pos, .inv_t = lazy.inv_t, .out = &dummy_race } else null;
+                ink.forward.runShared(model, &scratch, segs[0..rec.nseg], rec.ids[0..rec.n], .{ .all = rec.flags & 1 != 0, .pick = if (lazy.greedy) &dummy_pick else null, .race = race_opt }) catch |e| {
                     std.log.err("inkling2_loop: rank 1 forward ({s})", .{@errorName(e)});
                     return false;
                 };
