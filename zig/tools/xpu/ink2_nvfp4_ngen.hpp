@@ -228,21 +228,10 @@ public:
         add(16, tmp.ud(), tmp.ud(), t0);
         laneAddr(GRF(rSA), tmp, SE);
 
-        // X row: route / topk for gu (the token), route for down. The quotient from FP32, then corrected by one each way.
-        if (gu) {
-            mov(1, ph.f(0), route);
-            mov(1, ph.f(1), TOPK);
-            math(1, MathFunction::inv, ph.f(1), ph.f(1));
-            mul(1, ph.f(0), ph.f(0), ph.f(1));
-            mov(1, xrow, ph.f(0));
-            mul(1, t0, TOPK, xrow.uw(0));
-            cmp(1 | gt | f0[1], t0, route);
-            add(1 | f0[1], xrow, xrow, -1);
-            mul(1, t0, TOPK, xrow.uw(0));
-            add(1, t1, t0, TOPK);
-            cmp(1 | le | f0[1], t1, route);
-            add(1 | f0[1], xrow, xrow, 1);
-        } else
+        // X row: the one token's row (0) for gu, since the call has one row and routes <= topk; the route for down.
+        if (gu)
+            mov(1, xrow, 0);
+        else
             mov(1, xrow, route);
         shl(1, t2, K, 1);
         mul(1, t0, t2, xrow.uw(0));
