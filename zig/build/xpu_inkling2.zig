@@ -80,6 +80,9 @@ const production_images = [_]Production{
     .{ .name = "experts", .path = "zig/kernels/xpu/inkling2/experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     // Multi-row verify only. Same source, GRF 128. The one-row launch keeps `experts`.
     .{ .name = "experts_mrow", .path = "zig/kernels/xpu/inkling2/experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2", .grf = "-cl-intel-128-GRF-per-thread" },
+    // The factored one-row NVFP4 decode (XPU_NVFP4_FAST=1|2). GRF 128, no FP_CONTRACT OFF, no correctly rounded divide:
+    // one DPAS and one FMA a 16-weight block, the per-expert factor once a row.
+    .{ .name = "experts_fast", .path = "zig/kernels/xpu/inkling2/experts_fast.cl", .extra = " -I zig/kernels/xpu/inkling2", .grf = "-cl-intel-128-GRF-per-thread" },
     .{ .name = "loop", .path = "zig/kernels/xpu/inkling2/loop.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
     .{ .name = "fuse", .path = "zig/kernels/xpu/inkling2/fuse.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
     .{ .name = "runtime", .path = "zig/kernels/xpu/inkling2/runtime.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
@@ -99,9 +102,29 @@ const production_images = [_]Production{
     .{ .name = "prefill_experts", .path = "zig/kernels/xpu/inkling2/prefill_experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
 };
 
+/// The nGEN NVFP4 one-row decode kernels (XPU_NVFP4_FAST=3), `ngen_names` order: the generator built for the host with
+/// the nGEN headers in `ngen_include`, run once a kernel. nGEN's ELF writer emits one kernel a zebin.
+pub const ngen_names = [_][]const u8{ "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen" };
+
+pub fn ngenImages(b: *std.Build, ngen_include: []const u8) [2]std.Build.LazyPath {
+    const gen = b.addSystemCommand(&.{ "c++", "-std=c++17", "-O1", "-fno-operator-names", b.fmt("-I{s}", .{ngen_include}), "-o" });
+    const gen_bin = gen.addOutputFileArg("ink2_nvfp4_ngen");
+    gen.addFileArg(b.path("zig/tools/xpu/ink2_nvfp4_ngen.cpp"));
+    gen.addFileInput(b.path("zig/tools/xpu/ink2_nvfp4_ngen.hpp"));
+    var out: [2]std.Build.LazyPath = undefined;
+    for (ngen_names, [_][]const u8{ "gu", "down" }, 0..) |name, which, i| {
+        const run = std.Build.Step.Run.create(b, b.fmt("nGEN {s}", .{name}));
+        run.addFileArg(gen_bin);
+        run.addArg(which);
+        out[i] = run.addOutputFileArg(b.fmt("{s}.zebin", .{name}));
+    }
+    return out;
+}
+
 /// The module `inkling2_xpu_images`: every production kernel as a native zebin for `device`, one `align(8)` array each,
-/// named as in `production_images`. Pass `ocloc` null for a module of empty arrays (host tests build without a compiler).
-pub fn productionModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ocloc: ?[]const u8, device: []const u8) *std.Build.Module {
+/// named as in `production_images`, and the nGEN decode kernels named as in `ngen_names`. Pass `ocloc` null for a
+/// module of empty arrays (host tests build without a compiler); `ngen_include` is read only with `ocloc`.
+pub fn productionModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ocloc: ?[]const u8, device: []const u8, ngen_include: []const u8) *std.Build.Module {
     const files = b.addWriteFiles();
     var source: std.ArrayList(u8) = .empty;
     for (production_images) |img| {
@@ -120,6 +143,12 @@ pub fn productionModule(b: *std.Build, target: std.Build.ResolvedTarget, optimiz
             source.print(b.allocator, "pub const {s} align(8) = [_]u8{{}};\n", .{img.name}) catch @panic("OOM");
         }
     }
+    if (ocloc != null) {
+        for (ngen_names, ngenImages(b, ngen_include)) |name, image| {
+            _ = files.addCopyFile(image, b.fmt("{s}.zebin", .{name}));
+            source.print(b.allocator, "pub const {s} align(8) = @embedFile(\"{s}.zebin\").*;\n", .{ name, name }) catch @panic("OOM");
+        }
+    } else for (ngen_names) |name| source.print(b.allocator, "pub const {s} align(8) = [_]u8{{}};\n", .{name}) catch @panic("OOM");
     return b.createModule(.{ .root_source_file = files.add("inkling2_xpu_images.zig", source.items), .target = target, .optimize = optimize });
 }
 
