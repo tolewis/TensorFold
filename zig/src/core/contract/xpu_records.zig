@@ -227,6 +227,10 @@ const qwen27_records = [_]Record{
         .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 10944, .sub_group = 16, .grf = 128 }},
     },
     .{
+        .launch = .{ .name = "inkling2 sliding decode with relative bias", .symbol = "tf_ink2_slide_decode8_rel", .image = "inkling2_attention_fast", .format = glue, .threads = .{ 16, 1, 1 }, .slm = 1728, .sub_group = 16, .grf = 128 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .slm = 1728, .sub_group = 16, .grf = 128 }},
+    },
+    .{
         .launch = .{ .name = "inkling2 attention decode fast", .symbol = "tf_ink2_attn_decode8_fast", .image = "inkling2_attention_fast", .format = glue, .threads = .{ 16, 1, 1 }, .slm = 1536, .sub_group = 16, .grf = 128 },
         .usage = .{.{ .threads = .{ 16, 1, 1 }, .slm = 1536, .sub_group = 16, .grf = 128 }},
     },

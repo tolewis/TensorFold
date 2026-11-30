@@ -104,6 +104,7 @@ fn argsOf(planted: []const u8) u32 {
         .{ "tf_ink2_conv_prep8_slide", 26 },
         .{ "tf_ink2_slide_attn8_24wg", 16 },
         .{ "tf_ink2_attn_decode8_fast", 19 },
+        .{ "tf_ink2_slide_decode8_rel", 17 },
     };
     for (table) |e| if (std.mem.eql(u8, e[0], symbol)) return e[1];
     if (dspark.argsOf(symbol)) |n| return n;
