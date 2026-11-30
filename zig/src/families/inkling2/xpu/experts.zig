@@ -52,6 +52,28 @@ pub const run_routes: u32 = 32;
 /// The most experts the plan kernel counts (INK2_MAX_EXPERTS in the source).
 pub const max_experts: u32 = 512;
 
+/// The factored decode kernels (experts_fast.cl) the `XPU_NVFP4_FAST` switch picks: 0 keeps the baseline kernels.
+/// 1 is the byte-table variant, 2 the shuffle variant. Only the one-row NVFP4 decode path takes them.
+pub fn nvfp4FastMode() u8 {
+    const v = std.c.getenv("XPU_NVFP4_FAST") orelse return 0;
+    const s = std.mem.span(v);
+    if (std.mem.eql(u8, s, "1")) return 1;
+    if (std.mem.eql(u8, s, "2")) return 2;
+    return 0;
+}
+
+/// The factored kernels' names, and the work-group they are built for (INK2_FAST_KS sub-groups of 16).
+pub const FastOp = enum(u2) {
+    nvfp4_gu_lut,
+    nvfp4_down_lut,
+    nvfp4_gu_shuf,
+    nvfp4_down_shuf,
+
+    pub fn threads(_: FastOp) [3]u32 {
+        return .{ 16 * 3, 1, 1 };
+    }
+};
+
 pub const Format = enum {
     nvfp4,
     mxfp8,
@@ -144,6 +166,8 @@ pub const Ptr = ?*anyopaque;
 
 pub const Kernels = struct {
     k: [std.enums.values(Op).len]?xpu.Kernel = @splat(null),
+    /// The factored decode kernels of the `experts_fast` image, when it was loaded: `XPU_NVFP4_FAST` 1 and 2 pick them.
+    fast: [std.enums.values(FastOp).len]?xpu.Kernel = @splat(null),
     /// The kernels of `module` named `<prefix><op>`; `only` loads one (a control image holds one a prefix).
     pub fn load(module: *xpu.Module, prefix: []const u8, only: ?Op) !Kernels {
         var out: Kernels = .{};
@@ -157,11 +181,42 @@ pub const Kernels = struct {
         return out;
     }
 
+    /// The four factored decode kernels of an `experts_fast` module. Call it after `load` for a one-row NVFP4 decode.
+    pub fn loadFast(self: *Kernels, module: *xpu.Module, prefix: []const u8) !void {
+        errdefer self.deinitFast();
+        inline for (std.enums.values(FastOp)) |op| {
+            var buf: [96]u8 = undefined;
+            const sym = try std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ prefix, @tagName(op) }, 0);
+            self.fast[@intFromEnum(op)] = try module.kernel(sym, op.threads());
+        }
+    }
+
     pub fn deinit(self: *Kernels) void {
+        self.deinitFast();
         for (&self.k) |*slot| if (slot.*) |*k| {
             k.deinit();
             slot.* = null;
         };
+    }
+
+    fn deinitFast(self: *Kernels) void {
+        for (&self.fast) |*slot| if (slot.*) |*k| {
+            k.deinit();
+            slot.* = null;
+        };
+    }
+
+    fn fastKernel(self: *const Kernels, op: FastOp) !xpu.Kernel {
+        return self.fast[@intFromEnum(op)] orelse error.KernelNotLoaded;
+    }
+
+    /// The factored kernel a one-row NVFP4 call takes, or null for the baseline: the switch off, more than one row,
+    /// or the fast image not loaded.
+    fn fastFor(self: *const Kernels, c: Call, is_gu: bool) ?xpu.Kernel {
+        const mode = nvfp4FastMode();
+        if (mode == 0 or c.rows != 1) return null;
+        const op: FastOp = if (mode == 1) (if (is_gu) .nvfp4_gu_lut else .nvfp4_down_lut) else (if (is_gu) .nvfp4_gu_shuf else .nvfp4_down_shuf);
+        return self.fast[@intFromEnum(op)];
     }
 
     fn get(self: *const Kernels, op: Op) !xpu.Kernel {
@@ -202,9 +257,27 @@ pub const Kernels = struct {
     }
 
     /// Packed NVFP4 GU: X [rows,k] BF16, ids [rows,topk] i32, Y [rows*topk,n] BF16 (the activation).
+    /// `XPU_NVFP4_FAST` 1 or 2 takes the factored kernels for a one-row call; 0 keeps the baseline.
     pub fn nvfp4Gu(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (self.fastFor(c, true)) |k| return xpu.launch.dispatch(k, s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        return self.nvfp4GuBase(s, x, w, scales, amax, den, ids, out, c);
+    }
+
+    /// One NVFP4 GU call through a chosen variant, for the bench: 0 baseline, 1 the LUT kernels, 2 the shuffle ones.
+    pub fn nvfp4GuMode(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, mode: u8) !void {
+        if (c.format != .nvfp4) return error.WrongExpertFormat;
+        try check(c);
+        if (mode == 1 or mode == 2) {
+            if (c.rows != 1) return error.BadExpertShape;
+            const op: FastOp = if (mode == 1) .nvfp4_gu_lut else .nvfp4_gu_shuf;
+            return xpu.launch.dispatch(try self.fastKernel(op), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        }
+        return self.nvfp4GuBase(s, x, w, scales, amax, den, ids, out, c);
+    }
+
+    fn nvfp4GuBase(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         try xpu.launch.dispatch(try self.get(.nvfp4_gu), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts, faultWord() });
     }
 
@@ -215,10 +288,27 @@ pub const Kernels = struct {
         try xpu.launch.dispatch(try self.get(.mxfp8_gu), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, ids, out, c.k, c.n, c.topk, c.experts });
     }
 
-    /// NVFP4 down: act [rows*topk,k] BF16, Y [rows*topk,n] BF16.
+    /// NVFP4 down: act [rows*topk,k] BF16, Y [rows*topk,n] BF16. The switch takes the factored kernels for one row.
     pub fn nvfp4Down(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (self.fastFor(c, false)) |k| return xpu.launch.dispatch(k, s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        return self.nvfp4DownBase(s, act, w, scales, amax, den, ids, out, c);
+    }
+
+    /// One NVFP4 down call through a chosen variant, for the bench: 0 baseline, 1 the LUT kernels, 2 the shuffle ones.
+    pub fn nvfp4DownMode(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, mode: u8) !void {
+        if (c.format != .nvfp4) return error.WrongExpertFormat;
+        try check(c);
+        if (mode == 1 or mode == 2) {
+            if (c.rows != 1) return error.BadExpertShape;
+            const op: FastOp = if (mode == 1) .nvfp4_down_lut else .nvfp4_down_shuf;
+            return xpu.launch.dispatch(try self.fastKernel(op), s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
+        }
+        return self.nvfp4DownBase(s, act, w, scales, amax, den, ids, out, c);
+    }
+
+    fn nvfp4DownBase(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         try xpu.launch.dispatch(try self.get(.nvfp4_down), s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts, faultWord() });
     }
 

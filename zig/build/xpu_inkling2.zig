@@ -80,6 +80,9 @@ const production_images = [_]Production{
     .{ .name = "experts", .path = "zig/kernels/xpu/inkling2/experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     // Multi-row verify only. Same source, GRF 128. The one-row launch keeps `experts`.
     .{ .name = "experts_mrow", .path = "zig/kernels/xpu/inkling2/experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2", .grf = "-cl-intel-128-GRF-per-thread" },
+    // The factored one-row NVFP4 decode (XPU_NVFP4_FAST=1|2). GRF 128, no FP_CONTRACT OFF, no correctly rounded divide:
+    // one DPAS and one FMA a 16-weight block, the per-expert factor once a row.
+    .{ .name = "experts_fast", .path = "zig/kernels/xpu/inkling2/experts_fast.cl", .extra = " -I zig/kernels/xpu/inkling2", .grf = "-cl-intel-128-GRF-per-thread" },
     .{ .name = "loop", .path = "zig/kernels/xpu/inkling2/loop.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
     .{ .name = "fuse", .path = "zig/kernels/xpu/inkling2/fuse.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
     .{ .name = "runtime", .path = "zig/kernels/xpu/inkling2/runtime.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
