@@ -18,6 +18,8 @@ const dense_q8 = @import("dense_q8.zig");
 const prefill_kernels = @import("prefill_kernels.zig");
 const prefill_experts = @import("prefill_experts.zig");
 const q8 = @import("q8.zig");
+const proxy4 = @import("proxy4.zig");
+const head_lazy = @import("head_lazy.zig");
 const place_mod = @import("place.zig");
 
 const rt = xpu.rt;
@@ -94,6 +96,9 @@ pub const Weights = struct {
     unembed: Tensor,
     /// The head's first `unpadded_vocab` rows as Q8_0 blocks, when `Options.dense` is `.q8`.
     unembed_q8: ?Tensor,
+    /// The head's first `unpadded_vocab` rows as proxy4.zig's block-32 signed 4-bit proxy, when `XPU_HEAD_LAZY=1` keeps
+    /// the bf16 head on the device (the exact rescore reads it). The lazy head's candidate pass reads this.
+    unembed_q4: ?Tensor,
     output_query: Tensor,
     cross_queries: Tensor,
     cross_kv_queries: Tensor,
@@ -116,10 +121,12 @@ pub const Pipelines = struct {
     runtime: runtime.Pipelines,
     dense: dense.Kernels,
     dense_q8: dense_q8.Kernels,
+    /// XPU_HEAD_LAZY=1: the proxy head's candidate selection, the bf16 rescore and the pick.
+    head_lazy: head_lazy.Kernels,
     prefill: prefill_kernels.Kernels,
     prefill_experts: prefill_experts.Kernels,
 
-    const image_count = 12;
+    const image_count = 13;
 
     fn native(ctx: *const xpu.Context, comptime name: []const u8) !xpu.Module {
         return xpu.Module.loadNative(ctx, &@field(images, name));
@@ -129,7 +136,7 @@ pub const Pipelines = struct {
         var p: Pipelines = undefined;
         var loaded: usize = 0;
         errdefer for (p.modules[0..loaded]) |*mod| mod.unload();
-        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow" }, 0..) |name, i| {
+        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "head_lazy" }, 0..) |name, i| {
             p.modules[i] = try native(ctx, name);
             loaded += 1;
         }
@@ -153,12 +160,15 @@ pub const Pipelines = struct {
         errdefer p.dense_q8.deinit();
         p.prefill = try prefill_kernels.Kernels.load(p.modules[9]);
         errdefer p.prefill.deinit();
+        p.head_lazy = try head_lazy.Kernels.loadModule(p.modules[12]);
+        errdefer p.head_lazy.deinit();
         p.prefill_experts = try prefill_experts.Kernels.load(p.modules[10]);
         return p;
     }
 
     pub fn deinit(p: *Pipelines) void {
         p.prefill_experts.deinit();
+        p.head_lazy.deinit();
         p.prefill.deinit();
         p.dense_q8.deinit();
         p.dense.deinit();
@@ -415,6 +425,46 @@ const Source = struct {
         }
     }
 
+    /// Proxy4 of rows [0, n) of the bf16 head, when `XPU_HEAD_LAZY=1` keeps the bf16 head on the device. The stored shape
+    /// stays the checkpoint's; the device shape is the rows the head computes.
+    fn getDenseQ4(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const usize, rows: usize) !Tensor {
+        var buf: [256]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, fmt, args);
+        const inf = try s.require(name, .bf16, dims);
+        if (dims.len != 2 or !proxy4.admits(dims[1])) return error.UnexpectedInkling2Tensor;
+        const k = dims[1];
+        const n = rows;
+        var t: Tensor = .{ .buf = .{ .rt = s.l.r, .ptr = null, .len = 0 }, .bytes = proxy4.bytes(n, k), .dtype = .u8, .shape = inf.shape, .rank = inf.rank, .q8 = true };
+        t.shape[0] = n;
+        if (s.dry) return t;
+        try s.owned.ensureUnusedCapacity(s.gpa, 1);
+        t.buf = try s.l.empty(t.bytes);
+        errdefer t.buf.free();
+        try s.encodeRangeQ4(t.buf, inf, n, k);
+        s.owned.appendAssumeCapacity(t.buf);
+        return t;
+    }
+
+    /// The proxy's codes then scales, one chunk of rows at a time (half the codes of Q8, so twice the rows a chunk).
+    fn encodeRangeQ4(s: *Source, dst: rt.Buffer, inf: loader.Info, n: usize, k: usize) !void {
+        try s.ensureScratch();
+        const sc = s.scratch.?;
+        const nb = k / proxy4.block;
+        const half = k / 2;
+        const per = @max(1, Scratch.values / k);
+        const base: [*]u8 = @ptrCast(dst.ptr.?);
+        var row: usize = 0;
+        while (row < n) {
+            const m = @min(per, n - row);
+            try loader.readExact(inf.fd, std.mem.sliceAsBytes(sc.raw[0 .. m * k]), inf.off + @as(u64, row) * k * 2);
+            proxy4.encodeRows(sc.raw[0 .. m * k], m, k, sc.codes[0 .. m * half], sc.scales[0 .. m * nb]);
+            try s.l.r.upload(.{ .rt = dst.rt, .ptr = base + row * half, .len = m * half }, sc.codes[0 .. m * half]);
+            try s.l.r.upload(.{ .rt = dst.rt, .ptr = base + proxy4.scaleOffset(n, k) + row * nb * 2, .len = m * nb * 2 }, std.mem.sliceAsBytes(sc.scales[0 .. m * nb]));
+            try s.l.r.sync();
+            row += m;
+        }
+    }
+
     fn freeScratch(s: *Source) void {
         if (s.scratch) |sc| {
             s.gpa.free(sc.raw);
@@ -624,6 +674,7 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
     w.embed_norm = try s.get("model.llm.embed_norm.weight", .{}, .bf16, &.{2304});
     w.norm = try s.get("model.llm.norm.weight", .{}, .bf16, &.{2304});
     w.unembed_q8 = null;
+    w.unembed_q4 = null;
     const pl = s.options.place;
     if (s.options.dense == .q8) {
         w.unembed_q8 = if (pl.split())
@@ -638,6 +689,10 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
     } else if (pl.split()) {
         w.unembed = try s.getRows("model.llm.unembed.weight", .{}, .bf16, &.{ 201024, 2304 }, pl.vocabBase(), pl.vocabCount());
     } else w.unembed = try s.get("model.llm.unembed.weight", .{}, .bf16, &.{ 201024, 2304 });
+    // XPU_HEAD_LAZY=1: the proxy of the rows the head computes (the padding rows are never read). The exact rescore reads
+    // the bf16 head above, so the proxy comes only with it, and never on a split placement (TP 2 is WP-2A).
+    if (head_lazy.on() and s.options.keep_bf16_head and !pl.split())
+        w.unembed_q4 = try s.getDenseQ4("model.llm.unembed.weight", .{}, &.{ 201024, 2304 }, config.text.unpadded_vocab);
     w.output_query = try s.get("model.llm.attn_res.output_query", .{}, .f32, &.{2304});
     w.cross_queries = try s.get("model.llm.middle_cycle_cross_pass_queries", .{}, .f32, &.{ 24, 2304 });
     w.cross_kv_queries = try s.get("model.llm.middle_cycle_cross_pass_kv_queries", .{}, .f32, &.{ 24, 2304 });

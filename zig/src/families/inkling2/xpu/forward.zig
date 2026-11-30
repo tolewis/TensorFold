@@ -13,6 +13,7 @@ const fuse = @import("fuse.zig");
 const runtime = @import("runtime.zig");
 const dense_kernels = @import("dense.zig");
 const dense_q8_kernels = @import("dense_q8.zig");
+const head_lazy = @import("head_lazy.zig");
 const state = @import("state.zig");
 const model_file = @import("model.zig");
 const Model = model_file.Model;
@@ -304,7 +305,14 @@ pub const Options = struct {
     /// The greedy token of the last row, drawn on the device after the head and copied here before the one wait of
     /// the forward. Left as is when the forward cannot draw it (split head, all rows). The caller sets a sentinel.
     pick: ?*u32 = null,
+    /// XPU_HEAD_LAZY=1: the Gumbel race of a one-row decode drawn on the device with the lazy head (the same seed, position
+    /// and inverse temperature sample.cl's race takes). `out` gets the token before the forward's one wait; left at the
+    /// caller's sentinel when the forward keeps the base race.
+    race: ?Race = null,
 };
+
+/// The race a caller asks the forward to draw with the lazy head (`Options.race`).
+pub const Race = struct { seed: u64, pos: u32, inv_t: f32, out: *u32 };
 
 pub const FinalPlan = struct { work_rows: usize, logits_rows: usize, logits_row: usize, capture_rows: usize };
 
@@ -1313,6 +1321,28 @@ fn anyPending(segments: []const Segment) bool {
 
 var pick_missed = std.atomic.Value(bool).init(false);
 
+/// Whether the last forward wrote the full logits row. XPU_HEAD_LAZY=1's token path does not, so the caller's copy of
+/// the row into `cache.logits` is skipped and the cache keeps the previous row's logits.
+pub var logits_written: bool = true;
+var lazy_no_row_said = false;
+var lazy_pick_checks: u64 = 0;
+var lazy_pick_diffs: u64 = 0;
+
+/// One log line a process when the lazy head keeps the full row out of the logits buffer.
+fn lazyNoRow() void {
+    if (lazy_no_row_said) return;
+    lazy_no_row_said = true;
+    std.log.info("head lazy: the token path writes no logits row; cache.logits keeps the row before it", .{});
+}
+
+/// The full head into `logits` (Q8 blocks when the model loaded them, else the bf16 head): the path the lazy head
+/// replaces, run as well by XPU_HEAD_LAZY_CHECK.
+fn headLaunch(m: *const Model, p: *const model_file.Pipelines, stream: xpu.Stream, h: Ptr, logits: Ptr, rows: usize, vocab_n: u32) !void {
+    if (m.weights.unembed_q8) |head| {
+        try dense_q8_kernels.head(&p.dense_q8, stream, tensor(head), h, logits, @intCast(rows), vocab_n);
+    } else try glue.logits(&p.glue, stream, h, tensor(m.weights.unembed), logits, @intCast(rows), vocab_n);
+}
+
 /// The device token pick was asked for and not taken: the host draws the token. One log line a process.
 fn pickMissed(reason: []const u8) void {
     if (pick_missed.swap(true, .monotonic)) return;
@@ -1417,21 +1447,62 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (options.taps) |to| try g.captureTap(at(s.mlp_normed, 0), to, final.capture_rows, 3);
     const logits = if (options.all) at(s.logits_all, 0) else at(segments[0].cache.logits, 0);
     const head_input = at(s.mlp_normed, final.logits_row * state.hidden * 2);
+    // XPU_HEAD_LAZY=1: 128 work-groups read proxy4.zig's 4-bit proxy of the head and name 256 candidate rows, 32
+    // work-groups rescore exactly those rows against the resident bf16 head, and one work-group picks the token
+    // (head_lazy.cl). The 800 KB logits row is not written. The path takes a one-row call whose caller wants only the
+    // token (the greedy pick or the Gumbel race), on one card, with the bf16 head resident. TP 2 (WP-2A), many rows,
+    // taps, masks, logprobs and top_k/top_p keep the full head.
+    const lazy_row = final.logits_rows == 1 and (!options.all or rows == 1);
+    const lazy = head_lazy.on() and lazy_row and !m.options.place.split() and m.weights.unembed_q4 != null and
+        (options.pick != null or options.race != null) and (options.race == null or options.race.?.inv_t > 0);
+    var lazy_ran = false;
+    var lazy_check_pick = false;
+    logits_written = true;
     if (!m.options.place.split()) {
         const vocab_n: u32 = m.config.text.unpadded_vocab;
-        if (m.weights.unembed_q8) |head| {
-            try dense_q8_kernels.head(&p.dense_q8, stream, tensor(head), head_input, logits, @intCast(final.logits_rows), vocab_n);
-        } else try glue.logits(&p.glue, stream, head_input, tensor(m.weights.unembed), logits, @intCast(final.logits_rows), vocab_n);
-        // logits_all held the router scores of the last visit, which the stream has used by now. A one-row window with
-        // all rows (verifyFn, the served path) writes its row at offset 0, so the argmax scratch starts after that row.
-        const pick_base: usize = if (options.all) std.mem.alignForward(usize, @as(usize, vocab_n) * 4, 256) else 0;
-        const pick_end = pick_base + 2 * fuse.argmax_parts * 4 + 4;
-        if (options.pick != null and final.logits_rows == 1 and (!options.all or rows == 1) and pick_end <= s.logits_all.len) {
-            const out = at(s.logits_all, pick_base + 2 * fuse.argmax_parts * 4);
-            try fuse.argmax(&p.fuse, stream, logits, at(s.logits_all, pick_base), out, vocab_n);
+        if (lazy) {
+            const check = head_lazy.check();
+            // A diagnostic reads the full row: the check's own pick and XPU_SERVE_PICK_CHECK's host argmax.
+            const keep_row = head_lazy.keepRow();
+            if (keep_row) try headLaunch(m, p, stream, head_input, logits, final.logits_rows, vocab_n);
+            if (check and options.pick != null) {
+                const pick_base: usize = if (options.all) std.mem.alignForward(usize, @as(usize, vocab_n) * 4, 256) else 0;
+                const pick_end = pick_base + 2 * fuse.argmax_parts * 4 + 4;
+                if (pick_end <= s.logits_all.len) {
+                    const out = at(s.logits_all, pick_base + 2 * fuse.argmax_parts * 4);
+                    try fuse.argmax(&p.fuse, stream, logits, at(s.logits_all, pick_base), out, vocab_n);
+                    if (s.pick == null) s.pick = try m.r.allocHost(64);
+                    // the full head's token at offset 4 of the pick's host buffer, the lazy one at offset 0
+                    try m.r.copy(.{ .rt = m.r, .ptr = plus(s.pick.?.ptr, 4), .len = 4 }, .{ .rt = s.logits_all.rt, .ptr = out, .len = 4 }, 4);
+                    lazy_check_pick = true;
+                }
+            }
+            const sc = head_lazy.scratchOf(s.lazy.ptr);
+            const q4 = tensor(m.weights.unembed_q4.?);
+            if (options.race) |rc| {
+                try head_lazy.pickRace(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc, rc.seed, rc.pos, rc.inv_t);
+            } else try head_lazy.pickGreedy(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc);
             if (s.pick == null) s.pick = try m.r.allocHost(64);
-            try m.r.copy(s.pick.?, .{ .rt = s.logits_all.rt, .ptr = out, .len = 4 }, 4);
-            picked = true;
+            try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.out_tok, .len = 4 }, 4);
+            picked = options.pick != null;
+            lazy_ran = true;
+            logits_written = keep_row;
+            if (!logits_written) lazyNoRow();
+        } else {
+            if (m.weights.unembed_q8) |head| {
+                try dense_q8_kernels.head(&p.dense_q8, stream, tensor(head), head_input, logits, @intCast(final.logits_rows), vocab_n);
+            } else try glue.logits(&p.glue, stream, head_input, tensor(m.weights.unembed), logits, @intCast(final.logits_rows), vocab_n);
+            // logits_all held the router scores of the last visit, which the stream has used by now. A one-row window with
+            // all rows (verifyFn, the served path) writes its row at offset 0, so the argmax scratch starts after that row.
+            const pick_base: usize = if (options.all) std.mem.alignForward(usize, @as(usize, vocab_n) * 4, 256) else 0;
+            const pick_end = pick_base + 2 * fuse.argmax_parts * 4 + 4;
+            if (options.pick != null and final.logits_rows == 1 and (!options.all or rows == 1) and pick_end <= s.logits_all.len) {
+                const out = at(s.logits_all, pick_base + 2 * fuse.argmax_parts * 4);
+                try fuse.argmax(&p.fuse, stream, logits, at(s.logits_all, pick_base), out, vocab_n);
+                if (s.pick == null) s.pick = try m.r.allocHost(64);
+                try m.r.copy(s.pick.?, .{ .rt = s.logits_all.rt, .ptr = out, .len = 4 }, 4);
+                picked = true;
+            }
         }
     } else if (group.live) |gp| {
         // The head kernel stores [row][slice]. The logit buffer is [row][full vocab]. Write the slice aside, pull the
@@ -1535,6 +1606,20 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (xpu.profile.active) |prof| prof.waited();
     if (tok_ev) try xpu.profile.tokEvEnd();
     if (picked) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
+    if (lazy_ran) {
+        const tok: *const u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
+        if (options.race) |rc| rc.out.* = tok.*;
+        if (lazy_check_pick) {
+            const host: [*]const u8 = @ptrCast(s.pick.?.ptr.?);
+            const full: *const u32 = @ptrCast(@alignCast(host + 4));
+            lazy_pick_checks += 1;
+            if (tok.* != full.*) {
+                lazy_pick_diffs += 1;
+                std.log.warn("lazy check: position {d} lazy {d} full {d}", .{ pos[rows - 1], tok.*, full.* });
+            }
+            if (lazy_pick_checks % 256 == 0 or tok.* != full.*) std.log.info("lazy check: {d}/{d} diffs", .{ lazy_pick_diffs, lazy_pick_checks });
+        }
+    }
     if (group.live) |gp| gp.releaseEvents();
     if (m.options.place.rank == 0 and launch_switch.on(.head_hash)) try headHash(m.r, logits, final.logits_rows * @as(usize, m.config.text.unpadded_vocab));
 }
