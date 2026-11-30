@@ -76,6 +76,10 @@ const Production = struct { name: []const u8, path: []const u8, extra: []const u
 const production_images = [_]Production{
     .{ .name = "attention", .path = "zig/kernels/xpu/inkling2/attention.cl" },
     .{ .name = "prompt", .path = "zig/kernels/xpu/inkling2/prompt_attention.cl" },
+    // XPU_SLIDE_FUSE and XPU_ATTN_FAST: the fused sliding visits and the fast global decode, at GRF 128 with FMA on (no
+    // FP_CONTRACT OFF, no correctly rounded divide or sqrt). The engine loads this image always and launches from it only
+    // with a switch; the shipped `attention` image is unchanged.
+    .{ .name = "attention_fast", .path = "zig/kernels/xpu/inkling2/attention_fast.cl", .grf = "-cl-intel-128-GRF-per-thread" },
     .{ .name = "glue", .path = "zig/kernels/xpu/inkling2/glue.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
     .{ .name = "experts", .path = "zig/kernels/xpu/inkling2/experts.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     // Multi-row verify only. Same source, GRF 128. The one-row launch keeps `experts`.

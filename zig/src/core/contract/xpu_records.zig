@@ -213,6 +213,27 @@ const qwen27_records = [_]Record{
         .launch = .{ .name = "inkling2 prompt attention", .symbol = "tf_ink2_attn_prompt", .image = "inkling2_prompt", .format = glue, .threads = .{ 16, 1, 1 }, .slm = 512, .sub_group = 16, .grf = 256 },
         .usage = .{.{ .threads = .{ 16, 1, 1 }, .slm = 512, .sub_group = 16, .grf = 256 }},
     },
+    // attention_fast (XPU_SLIDE_FUSE and XPU_ATTN_FAST): GRF 128 with FMA on, so these records hold 128 too.
+    .{
+        .launch = .{ .name = "inkling2 fused sliding attention", .symbol = "tf_ink2_slide_fused8", .image = "inkling2_attention_fast", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 32832, .sub_group = 16, .grf = 128 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 32832, .sub_group = 16, .grf = 128 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 sliding convolution prep", .symbol = "tf_ink2_conv_prep8_slide", .image = "inkling2_attention_fast", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 128 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 128 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 sliding attention", .symbol = "tf_ink2_slide_attn8_24wg", .image = "inkling2_attention_fast", .format = glue, .threads = .{ 256, 1, 1 }, .slm = 10944, .sub_group = 16, .grf = 128 },
+        .usage = .{.{ .threads = .{ 256, 1, 1 }, .slm = 10944, .sub_group = 16, .grf = 128 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 sliding decode with relative bias", .symbol = "tf_ink2_slide_decode8_rel", .image = "inkling2_attention_fast", .format = glue, .threads = .{ 16, 1, 1 }, .slm = 1728, .sub_group = 16, .grf = 128 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .slm = 1728, .sub_group = 16, .grf = 128 }},
+    },
+    .{
+        .launch = .{ .name = "inkling2 attention decode fast", .symbol = "tf_ink2_attn_decode8_fast", .image = "inkling2_attention_fast", .format = glue, .threads = .{ 16, 1, 1 }, .slm = 1536, .sub_group = 16, .grf = 128 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .slm = 1536, .sub_group = 16, .grf = 128 }},
+    },
 } ++ dspark.records ++ dflash2.records;
 
 /// Every registered XPU launch: Qwen3.8-27B's, then Inkling 2 Mini's glue and runtime.
