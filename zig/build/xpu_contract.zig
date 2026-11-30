@@ -152,6 +152,7 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         \\pub const contract_inkling2_dflash2_controls align(8) = @embedFile("contract_inkling2_dflash2_controls.bin").*;
         \\pub const ink2_attention align(8) = @embedFile("inkling2_attention.bin").*;
         \\pub const ink2_prompt align(8) = @embedFile("inkling2_prompt.bin").*;
+        \\pub const ink2_attention_fast align(8) = @embedFile("inkling2_attention_fast.bin").*;
         \\pub const ink2_attention_ctl1 align(8) = @embedFile("inkling2_attention_ctl1.bin").*;
         \\pub const ink2_attention_ctl2 align(8) = @embedFile("inkling2_attention_ctl2.bin").*;
         \\pub const ink2_attention_ctl3 align(8) = @embedFile("inkling2_attention_ctl3.bin").*;
@@ -319,7 +320,8 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 const inkling2_options = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2";
 
 /// `extra` is appended to ocloc's options; `inputs` are files the source includes, so a change rebuilds the object.
-const Source = struct { name: []const u8, path: []const u8, extra: []const u8 = "", inputs: []const []const u8 = &.{} };
+/// `grf` is the register count the image is compiled at.
+const Source = struct { name: []const u8, path: []const u8, extra: []const u8 = "", inputs: []const []const u8 = &.{}, grf: []const u8 = "-cl-intel-256-GRF-per-thread" };
 const contract_images = [_]Source{
     .{ .name = "decode", .path = "zig/kernels/xpu/qwen27/decode.cl" },
     .{ .name = "contract_attn_upstream", .path = "zig/kernels/xpu/contract_attn_upstream.cl" },
@@ -374,10 +376,12 @@ const ink2_dense_images = [_]Source{
     .{ .name = "contract_inkling2_dense_q8_scale", .path = "zig/kernels/xpu/inkling2/contract_dense_q8_controls.cl", .extra = ink2_dense_options ++ " -DQ8_CTL=3", .inputs = &.{"zig/kernels/xpu/inkling2/dense_q8.cl"} },
 };
 
-/// Inkling 2 Mini attention (OpenCL C on bmg): the attention image and the prompt image.
+/// Inkling 2 Mini attention (OpenCL C on bmg): the attention image and the prompt image, then the fused image the
+/// XPU_SLIDE_FUSE and XPU_ATTN_FAST switches launch from (GRF 128, FMA on).
 const ink2_attn_images = [_]Source{
     .{ .name = "inkling2_attention", .path = "zig/kernels/xpu/inkling2/attention.cl" },
     .{ .name = "inkling2_prompt", .path = "zig/kernels/xpu/inkling2/prompt_attention.cl" },
+    .{ .name = "inkling2_attention_fast", .path = "zig/kernels/xpu/inkling2/attention_fast.cl", .grf = "-cl-intel-128-GRF-per-thread" },
 };
 /// The same sources with one planted fault each (-DINK2_CTL=n), for the contract's controls.
 const ink2_attn_controls = [_]Source{
@@ -393,7 +397,7 @@ const ink2_attn_controls = [_]Source{
 fn object(b: *std.Build, ocloc: []const u8, device: []const u8, src: Source) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
     run.addFileArg(b.path(src.path));
-    const opts = b.fmt("-cl-std=CL3.0 -cl-intel-256-GRF-per-thread -I zig/kernels/xpu/qwen27{s}", .{src.extra});
+    const opts = b.fmt("-cl-std=CL3.0 {s} -I zig/kernels/xpu/qwen27{s}", .{ src.grf, src.extra });
     run.addArgs(&.{ "-device", device, "-options", opts, "-output_no_suffix", "-output", src.name, "-out_dir" });
     run.setCwd(b.path("."));
     run.addFileInput(b.path("zig/kernels/xpu/qwen27/shape.h"));

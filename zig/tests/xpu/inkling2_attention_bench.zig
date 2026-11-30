@@ -13,6 +13,8 @@
 //! partial (top, weight sum, weighted mean of V) on the exact values `code * scale`, beside the bf16 kernels on
 //! `bf16(code * scale)`. The int8 prompt read must give the bits of the bf16 kernel on `bf16(code * scale)` (its design).
 //! Exit 1 on a difference or a decode8 error above the bounds of `real_bounds`.
+//! `--bench-slide-fuse` checks the fused image (XPU_SLIDE_FUSE=1 and 2, XPU_ATTN_FAST=1) against the five-launch chain and
+//! `tf_ink2_attn_decode8`, prints the largest output difference and the cosine similarity, and times 40 launches a case.
 const std = @import("std");
 const xpu = @import("xpu");
 const rig_ = @import("contract_rig.zig");
@@ -579,6 +581,420 @@ fn readAs(k: *const attn.Kernels, dev: anytype, c: attn.Cache, copy: attn.Cache,
     return copy;
 }
 
+/// fuse.cl's SQRT5 (0x1.1e377ap+1f), the divisor of the static convolution.
+const sqrt5: f32 = @bitCast(@as(u32, 0x401E377A));
+
+/// fuse.cl's static convolution at row 0 in the fused kernel's order: the current value, four taps of the history window,
+/// one bf16 round, then the history shift and the staged taps of `commit1` bit 0 and bit 1.
+fn convRow(history: []const u16, current: []const u16, weight: []const u16, channels: usize, out: []u16, taps: []u16) void {
+    for (0..channels) |c| {
+        const window = [4]f32{ bf2f(history[c]), bf2f(history[channels + c]), bf2f(history[2 * channels + c]), bf2f(current[c]) };
+        taps[c] = history[c];
+        taps[channels + c] = history[channels + c];
+        taps[2 * channels + c] = history[2 * channels + c];
+        taps[3 * channels + c] = current[c];
+        var sum: f32 = bf2f(current[c]);
+        for (0..4) |tap| sum = @mulAdd(f32, bf2f(weight[c * 4 + tap]), window[tap], sum);
+        out[c] = f2bf(sum / sqrt5);
+    }
+}
+
+/// The next history of a committed one-row convolution: history[1], history[2], current[0].
+fn convCommit(history: []const u16, current: []const u16, channels: usize, out: []u16) void {
+    for (0..channels) |c| {
+        out[c] = history[channels + c];
+        out[channels + c] = history[2 * channels + c];
+        out[2 * channels + c] = current[c];
+    }
+}
+
+const Diff = struct {
+    max_abs: f32 = 0,
+    cos: f64 = 0,
+    words: usize = 0,
+
+    /// The largest absolute difference of two bf16 outputs, and their cosine similarity.
+    fn of(a: []const u16, b: []const u16) Diff {
+        var d: Diff = .{};
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        for (a, b) |x, y| {
+            const fx: f64 = bf2f(x);
+            const fy: f64 = bf2f(y);
+            d.max_abs = @max(d.max_abs, @abs(@as(f32, @floatCast(fx - fy))));
+            dot += fx * fy;
+            na += fx * fx;
+            nb += fy * fy;
+            d.words += @intFromBool(x != y);
+        }
+        d.cos = if (na > 0 and nb > 0) dot / @sqrt(na * nb) else 1.0;
+        return d;
+    }
+};
+
+fn median(v: []i96) f64 {
+    std.mem.sort(i96, v, {}, std.sort.asc(i96));
+    return @as(f64, @floatFromInt(v[v.len / 2])) / 1000.0;
+}
+
+/// One launch set of the fused sliding chain: mode 0 is XPU_SLIDE_FUSE=2 (conv_prep8_slide, slide_attn8_24wg), mode 1 is
+/// XPU_SLIDE_FUSE=3 (conv_prep8_slide, slide_decode8_rel, merge).
+fn slideLaunch(k: *const attn.Kernels, dev: *rig_.Dev, mode: usize, r: plan.Rows, layer: plan.Layer, stride: u32, meta: attn.RowMeta, qR: attn.Ref, relRawR: attn.Ref, scales: [2]attn.Ref, conv: attn.Conv, projR: attn.Ref, i8c: attn.Cache, sinkR: attn.Ref, gateR: attn.Ref, q_out: attn.Ref, rel_out: attn.Ref, po: attn.Ref, pml: attn.Ref, out: attn.Ref, commit1: u32) !void {
+    try attn.convPrep8Slide(k, dev.s, r, layer, .{}, meta, qR, relRawR, scales, q_out, rel_out, conv, i8c, commit1);
+    if (mode == 0) {
+        try attn.slideAttn24wg(k, dev.s, r, layer, meta, q_out, rel_out, projR, i8c, sinkR, gateR, out);
+    } else {
+        try attn.slideDecode8Rel(k, dev.s, r, layer, stride, meta, q_out, rel_out, projR, i8c, po, pml, sinkR, gateR, out);
+    }
+}
+
+/// `--bench-slide-fuse`: XPU_SLIDE_FUSE=2 and =3 against the five-launch chain, and XPU_ATTN_FAST=1 against decode8.
+/// A one-row sliding visit at position 511 (inside the first window) and at 40,000 (the ring wrapped, a full window): the
+/// convolution, the int8 codes and scales it writes, the committed history and the staged taps, and the output.
+fn benchSlideFuse(a: std.mem.Allocator, dev: *rig_.Dev, k: *const attn.Kernels, io: std.Io, rng: std.Random) !usize {
+    if (k.fast == null) {
+        std.debug.print("BENCH-SLIDE no attention_fast image loaded\n", .{});
+        return 1;
+    }
+    plan.flash_splits = 0;
+    plan.flash_user_set = false;
+    var failed: usize = 0;
+    const channels: usize = KV * D;
+    for ([_]u32{ 511, 40000 }) |pos| {
+        var rig: rig_.Rig = .{ .a = a, .dev = dev };
+        defer rig.deinit();
+        const layer = plan.Layer.sliding(1024, 1);
+        const ring: usize = layer.ring;
+        const stride = plan.slotsFor(layer, @as(usize, pos) + 1);
+        const r: plan.Rows = .{ .rows = 1, .last_pos = pos };
+        // the ring's own codes and scales, from random bf16 rows quantized as prep8 does
+        const hk_codes = try a.alloc(u8, KV * ring * D);
+        defer a.free(hk_codes);
+        const hk_scale = try a.alloc(f32, KV * ring);
+        defer a.free(hk_scale);
+        const hv_codes = try a.alloc(u8, KV * ring * D);
+        defer a.free(hv_codes);
+        const hv_scale = try a.alloc(f32, KV * ring);
+        defer a.free(hv_scale);
+        var row: [D]u16 = undefined;
+        var cd: [D]u8 = undefined;
+        for (0..KV) |h| for (0..ring) |p| {
+            const f = std.math.pow(f32, 2, rng.float(f32) * 4 - 2);
+            for (&row) |*x| x.* = f2bf((rng.float(f32) - 0.5) * f);
+            hk_scale[h * ring + p] = quantize(&row, &cd);
+            for (0..D) |d| hk_codes[plan.kCodeOffset(h, p, d, ring)] = cd[d];
+            for (&row) |*x| x.* = f2bf((rng.float(f32) - 0.5) * f);
+            hv_scale[h * ring + p] = quantize(&row, &cd);
+            for (0..D) |d| hv_codes[plan.vCodeOffset(h, p, d, ring)] = cd[d];
+        };
+        // the convolution's own state: the history, the projected row and the tap weights
+        const kc_hist = try a.alloc(u16, 3 * channels);
+        defer a.free(kc_hist);
+        const kc_cur = try a.alloc(u16, channels);
+        defer a.free(kc_cur);
+        const kc_w = try a.alloc(u16, channels * 4);
+        defer a.free(kc_w);
+        const vc_hist = try a.alloc(u16, 3 * channels);
+        defer a.free(vc_hist);
+        const vc_cur = try a.alloc(u16, channels);
+        defer a.free(vc_cur);
+        const vc_w = try a.alloc(u16, channels * 4);
+        defer a.free(vc_w);
+        fillBf16(rng, kc_hist, 2);
+        fillBf16(rng, kc_cur, 2);
+        fillBf16(rng, vc_hist, 2);
+        fillBf16(rng, vc_cur, 2);
+        for (kc_w) |*x| x.* = f2bf(rng.float(f32) * 0.5 - 0.25);
+        for (vc_w) |*x| x.* = f2bf(rng.float(f32) * 0.5 - 0.25);
+        // the convolution's value and its committed state, on the host
+        const k_conv = try a.alloc(u16, channels);
+        defer a.free(k_conv);
+        const v_conv = try a.alloc(u16, channels);
+        defer a.free(v_conv);
+        const k_taps = try a.alloc(u16, 4 * channels);
+        defer a.free(k_taps);
+        const v_taps = try a.alloc(u16, 4 * channels);
+        defer a.free(v_taps);
+        const k_next = try a.alloc(u16, 3 * channels);
+        defer a.free(k_next);
+        const v_next = try a.alloc(u16, 3 * channels);
+        defer a.free(v_next);
+        convRow(kc_hist, kc_cur, kc_w, channels, k_conv, k_taps);
+        convRow(vc_hist, vc_cur, vc_w, channels, v_conv, v_taps);
+        convCommit(kc_hist, kc_cur, channels, k_next);
+        convCommit(vc_hist, vc_cur, channels, v_next);
+        // the query, the taps and the projection
+        const raw_q = try a.alloc(u16, H * D);
+        defer a.free(raw_q);
+        const raw_rel = try a.alloc(u16, H * 16);
+        defer a.free(raw_rel);
+        const q_scale = try a.alloc(u16, H * D);
+        defer a.free(q_scale);
+        const rel_scale = try a.alloc(u16, H * 16);
+        defer a.free(rel_scale);
+        const proj = try a.alloc(u16, 16 * EXTENT);
+        defer a.free(proj);
+        const sink = try a.alloc(u16, H);
+        defer a.free(sink);
+        const gate = try a.alloc(u16, H * D);
+        defer a.free(gate);
+        fillBf16(rng, raw_q, 4);
+        fillBf16(rng, raw_rel, 4);
+        fillBf16(rng, proj, 1);
+        fillBf16(rng, gate, 2);
+        @memset(sink, 0x4040);
+        for (q_scale) |*x| x.* = f2bf(0.5 + rng.float(f32));
+        for (rel_scale) |*x| x.* = f2bf(0.5 + rng.float(f32));
+        const posv = [1]i32{@intCast(pos)};
+        const seg_of = [1]i32{0};
+        const seg = [1]plan.Seg{.{ .row0 = 0, .n = 1, .p0 = @intCast(pos), .off = 0 }};
+        const posd = try rig.input(std.mem.sliceAsBytes(&posv));
+        const meta: attn.RowMeta = .{
+            .pos = .{ .ptr = posd },
+            .seg_of = .{ .ptr = try rig.input(std.mem.sliceAsBytes(&seg_of)) },
+            .segs = .{ .ptr = try rig.input(std.mem.sliceAsBytes(&seg)) },
+        };
+        const kd = try rig.input(std.mem.sliceAsBytes(hk_codes));
+        const ksd = try rig.input(std.mem.sliceAsBytes(hk_scale));
+        const vd = try rig.input(std.mem.sliceAsBytes(hv_codes));
+        const vsd = try rig.input(std.mem.sliceAsBytes(hv_scale));
+        const i8c: attn.Cache = .{ .k = .{ .ptr = kd }, .v = .{ .ptr = vd }, .int8 = true, .kscale = .{ .ptr = ksd }, .vscale = .{ .ptr = vsd } };
+        const hkd = try rig.input(std.mem.sliceAsBytes(kc_hist));
+        const ckd = try rig.input(std.mem.sliceAsBytes(kc_cur));
+        const wkd = try rig.input(std.mem.sliceAsBytes(kc_w));
+        const hvd = try rig.input(std.mem.sliceAsBytes(vc_hist));
+        const cvd = try rig.input(std.mem.sliceAsBytes(vc_cur));
+        const wvd = try rig.input(std.mem.sliceAsBytes(vc_w));
+        const tkd = try rig.scratch(4 * channels * 2);
+        const tvd = try rig.scratch(4 * channels * 2);
+        const conv: attn.Conv = .{
+            .hk = .{ .ptr = hkd }, .ck = .{ .ptr = ckd }, .tk = .{ .ptr = tkd }, .wk = .{ .ptr = wkd },
+            .hv = .{ .ptr = hvd }, .cv = .{ .ptr = cvd }, .tv = .{ .ptr = tvd }, .wv = .{ .ptr = wvd },
+        };
+        const qd = try rig.input(std.mem.sliceAsBytes(raw_q));
+        const reld = try rig.input(std.mem.sliceAsBytes(raw_rel));
+        const scales = [2]attn.Ref{ .{ .ptr = try rig.input(std.mem.sliceAsBytes(q_scale)) }, .{ .ptr = try rig.input(std.mem.sliceAsBytes(rel_scale)) } };
+        const projd = try rig.input(std.mem.sliceAsBytes(proj));
+        const sinkd = try rig.input(std.mem.sliceAsBytes(sink));
+        const gated = try rig.input(std.mem.sliceAsBytes(gate));
+        const kconvd = try rig.input(std.mem.sliceAsBytes(k_conv));
+        const vconvd = try rig.input(std.mem.sliceAsBytes(v_conv));
+        const qn = H * D * 2;
+        const reln = H * 16 * 2;
+        const outn = H * D * 2;
+        const po = try rig.scratch(@as(usize, H) * stride * D * 4);
+        const pml = try rig.scratch(@as(usize, H) * stride * 8);
+        const q_out = try rig.output(qn);
+        const rel_out = try rig.output(reln);
+        const tabd = try rig.output(H * EXTENT * 2);
+        const out_base = try rig.output(outn);
+        const q_out2 = try rig.output(qn);
+        const rel_out2 = try rig.output(reln);
+        const out1 = try rig.output(outn);
+        const out2 = try rig.output(outn);
+        const qR: attn.Ref = .{ .ptr = qd };
+        const relRawR: attn.Ref = .{ .ptr = reld };
+        const projR: attn.Ref = .{ .ptr = projd };
+        const sinkR: attn.Ref = .{ .ptr = sinkd };
+        const gateR: attn.Ref = .{ .ptr = gated };
+        const pre_codes = try a.dupe(u8, hk_codes);
+        defer a.free(pre_codes);
+        const pre_vcodes = try a.dupe(u8, hv_codes);
+        defer a.free(pre_vcodes);
+        // the five-launch chain, from the same ring the fused launches start from
+        try attn.prep(k, dev.s, r, layer, .{}, meta, .{ qR, .{ .ptr = kconvd }, .{ .ptr = vconvd }, relRawR }, scales, .{ .ptr = q_out }, .{ .ptr = rel_out }, i8c);
+        try attn.relTable(k, dev.s, r, .{ .ptr = rel_out }, projR, .{ .ptr = tabd });
+        try attn.attend(k, dev.s, r, layer, stride, meta, .{ .ptr = q_out }, i8c, .{ .ptr = tabd }, .{ .ptr = po }, .{ .ptr = pml }, sinkR, gateR, .{ .ptr = out_base });
+        const base_out = try a.dupe(u16, @alignCast(std.mem.bytesAsSlice(u16, try rig.bytes(out_base, outn))));
+        defer a.free(base_out);
+        const base_codes = try a.dupe(u8, try rig.bytes(kd, KV * ring * D));
+        defer a.free(base_codes);
+        const base_vcodes = try a.dupe(u8, try rig.bytes(vd, KV * ring * D));
+        defer a.free(base_vcodes);
+        const base_scale = try a.dupe(f32, @alignCast(std.mem.bytesAsSlice(f32, try rig.bytes(ksd, KV * ring * 4))));
+        defer a.free(base_scale);
+        const base_vscale = try a.dupe(f32, @alignCast(std.mem.bytesAsSlice(f32, try rig.bytes(vsd, KV * ring * 4))));
+        defer a.free(base_vscale);
+        const base_q = try a.dupe(u8, try rig.bytes(q_out, qn));
+        defer a.free(base_q);
+        const base_rel = try a.dupe(u8, try rig.bytes(rel_out, reln));
+        defer a.free(base_rel);
+        var times: [3][reps]i96 = undefined;
+        var outs: [2][]u16 = undefined;
+        var code_bad: [2][2]usize = .{ .{ 0, 0 }, .{ 0, 0 } }; // codes, then scales, against the chain
+        var hist_bad: [2]usize = .{ 0, 0 };
+        var tap_bad: [2]usize = .{ 0, 0 };
+        var qr_bad: [2]usize = .{ 0, 0 };
+        for (0..2) |mode| {
+            // the repeats commit nothing, so the history stays where the checked launch finds it
+            for (0..reps) |i| {
+                const t0 = ms(io);
+                try slideLaunch(k, dev, mode, r, layer, stride, meta, qR, relRawR, scales, conv, projR, i8c, sinkR, gateR, .{ .ptr = q_out2 }, .{ .ptr = rel_out2 }, .{ .ptr = po }, .{ .ptr = pml }, .{ .ptr = if (mode == 0) out1 else out2 }, 0);
+                try dev.s.synchronize();
+                times[mode][i] = ms(io) - t0;
+            }
+            // the checked launch: the ring, the history and the taps from where the chain started, and commit1 bit 0 set
+            try rig.put(kd, pre_codes);
+            try rig.put(vd, pre_vcodes);
+            try rig.put(hkd, std.mem.sliceAsBytes(kc_hist));
+            try rig.put(hvd, std.mem.sliceAsBytes(vc_hist));
+            try slideLaunch(k, dev, mode, r, layer, stride, meta, qR, relRawR, scales, conv, projR, i8c, sinkR, gateR, .{ .ptr = q_out2 }, .{ .ptr = rel_out2 }, .{ .ptr = po }, .{ .ptr = pml }, .{ .ptr = if (mode == 0) out1 else out2 }, 1);
+            outs[mode] = try a.dupe(u16, @alignCast(std.mem.bytesAsSlice(u16, try rig.bytes(if (mode == 0) out1 else out2, outn))));
+            {
+                const c = try rig.bytes(kd, KV * ring * D);
+                for (c, base_codes) |x, y| code_bad[mode][0] += @intFromBool(x != y);
+            }
+            {
+                const c = try rig.bytes(vd, KV * ring * D);
+                for (c, base_vcodes) |x, y| code_bad[mode][0] += @intFromBool(x != y);
+            }
+            {
+                const c = try rig.bytes(ksd, KV * ring * 4);
+                for (std.mem.bytesAsSlice(u32, c), std.mem.bytesAsSlice(u32, base_scale)) |x, y| code_bad[mode][1] += @intFromBool(x != y);
+            }
+            {
+                const c = try rig.bytes(vsd, KV * ring * 4);
+                for (std.mem.bytesAsSlice(u32, c), std.mem.bytesAsSlice(u32, base_vscale)) |x, y| code_bad[mode][1] += @intFromBool(x != y);
+            }
+            {
+                const c = try rig.bytes(hkd, 3 * channels * 2);
+                for (std.mem.bytesAsSlice(u16, c), k_next) |x, y| hist_bad[mode] += @intFromBool(x != y);
+            }
+            {
+                const c = try rig.bytes(hvd, 3 * channels * 2);
+                for (std.mem.bytesAsSlice(u16, c), v_next) |x, y| hist_bad[mode] += @intFromBool(x != y);
+            }
+            {
+                const c = try rig.bytes(tkd, 4 * channels * 2);
+                for (std.mem.bytesAsSlice(u16, c), k_taps) |x, y| tap_bad[mode] += @intFromBool(x != y);
+            }
+            {
+                const c = try rig.bytes(tvd, 4 * channels * 2);
+                for (std.mem.bytesAsSlice(u16, c), v_taps) |x, y| tap_bad[mode] += @intFromBool(x != y);
+            }
+            {
+                const q2 = try a.dupe(u8, try rig.bytes(q_out2, qn));
+                defer a.free(q2);
+                const r2 = try a.dupe(u8, try rig.bytes(rel_out2, reln));
+                defer a.free(r2);
+                qr_bad[mode] = @intFromBool(!std.mem.eql(u8, q2, base_q)) + @intFromBool(!std.mem.eql(u8, r2, base_rel));
+            }
+        }
+        defer for (outs) |o| a.free(o);
+        // the chain itself, for the timing it takes
+        for (0..reps) |i| {
+            const t0 = ms(io);
+            try attn.prep(k, dev.s, r, layer, .{}, meta, .{ qR, .{ .ptr = kconvd }, .{ .ptr = vconvd }, relRawR }, scales, .{ .ptr = q_out }, .{ .ptr = rel_out }, i8c);
+            try attn.relTable(k, dev.s, r, .{ .ptr = rel_out }, projR, .{ .ptr = tabd });
+            try attn.attend(k, dev.s, r, layer, stride, meta, .{ .ptr = q_out }, i8c, .{ .ptr = tabd }, .{ .ptr = po }, .{ .ptr = pml }, sinkR, gateR, .{ .ptr = out_base });
+            try dev.s.synchronize();
+            times[2][i] = ms(io) - t0;
+        }
+        const d1 = Diff.of(outs[0], base_out); // XPU_SLIDE_FUSE=2
+        const d2 = Diff.of(outs[1], base_out); // XPU_SLIDE_FUSE=3
+        const ok = d1.max_abs < 0.015 and d1.cos > 0.9999 and d2.max_abs < 0.015 and d2.cos > 0.9999 and hist_bad[0] == 0 and hist_bad[1] == 0;
+        std.debug.print("BENCH-SLIDE pos {d} ring {d}: base {d:.1} us, fuse2 {d:.1} us, fuse3 {d:.1} us; fuse2 vs base max_abs {e:.4} cos {d:.7}, fuse3 max_abs {e:.4} cos {d:.7}; codes differ fuse2 {d} fuse3 {d} of {d}, scales {d} {d} of {d}, history differ {d} {d} of {d}, taps {d} {d} of {d}, q and rel differ {d} {d} of 2{s}\n", .{
+            pos, ring, median(&times[2]), median(&times[0]), median(&times[1]), d1.max_abs, d1.cos, d2.max_abs, d2.cos,
+            code_bad[0][0], code_bad[1][0], 2 * KV * ring * D, code_bad[0][1], code_bad[1][1], 2 * KV * ring,
+            hist_bad[0], hist_bad[1], 2 * 3 * channels, tap_bad[0], tap_bad[1], 2 * 4 * channels, qr_bad[0], qr_bad[1],
+            if (ok) "" else ", FAIL",
+        });
+        if (!ok) failed += 1;
+    }
+    // the fast decode against decode8 on the global visits, at 40,000 and 125,000 keys
+    for ([_]u32{ 40000, 125000 }) |nkeys| {
+        var rig: rig_.Rig = .{ .a = a, .dev = dev };
+        defer rig.deinit();
+        const layer = plan.Layer.global(nkeys);
+        const ring: usize = layer.ring;
+        const stride = plan.slotsFor(layer, nkeys);
+        const r: plan.Rows = .{ .rows = 1, .last_pos = nkeys - 1 };
+        const kc = try a.alloc(u8, KV * ring * D);
+        defer a.free(kc);
+        const vc = try a.alloc(u8, KV * ring * D);
+        defer a.free(vc);
+        const ks = try a.alloc(f32, KV * ring);
+        defer a.free(ks);
+        const vs = try a.alloc(f32, KV * ring);
+        defer a.free(vs);
+        var row: [D]u16 = undefined;
+        var cd: [D]u8 = undefined;
+        for (0..KV) |h| for (0..ring) |p| {
+            const f = std.math.pow(f32, 2, rng.float(f32) * 4 - 2);
+            for (&row) |*x| x.* = f2bf((rng.float(f32) - 0.5) * f);
+            ks[h * ring + p] = quantize(&row, &cd);
+            for (0..D) |d| kc[plan.kCodeOffset(h, p, d, ring)] = cd[d];
+            for (&row) |*x| x.* = f2bf((rng.float(f32) - 0.5) * f);
+            vs[h * ring + p] = quantize(&row, &cd);
+            for (0..D) |d| vc[plan.vCodeOffset(h, p, d, ring)] = cd[d];
+        };
+        const raw_q = try a.alloc(u16, H * D);
+        defer a.free(raw_q);
+        const tab = try a.alloc(u16, H * EXTENT);
+        defer a.free(tab);
+        const sink = try a.alloc(u16, H);
+        defer a.free(sink);
+        const gate = try a.alloc(u16, H * D);
+        defer a.free(gate);
+        fillBf16(rng, raw_q, 4);
+        fillBf16(rng, tab, 0.5);
+        fillBf16(rng, gate, 2);
+        @memset(sink, 0x4040);
+        const posv = [1]i32{@intCast(nkeys - 1)};
+        const seg_of = [1]i32{0};
+        const seg = [1]plan.Seg{.{ .row0 = 0, .n = 1, .p0 = @intCast(nkeys - 1), .off = 0 }};
+        const meta: attn.RowMeta = .{
+            .pos = .{ .ptr = try rig.input(std.mem.sliceAsBytes(&posv)) },
+            .seg_of = .{ .ptr = try rig.input(std.mem.sliceAsBytes(&seg_of)) },
+            .segs = .{ .ptr = try rig.input(std.mem.sliceAsBytes(&seg)) },
+        };
+        const i8c: attn.Cache = .{
+            .k = .{ .ptr = try rig.input(kc) },
+            .v = .{ .ptr = try rig.input(vc) },
+            .int8 = true,
+            .kscale = .{ .ptr = try rig.input(std.mem.sliceAsBytes(ks)) },
+            .vscale = .{ .ptr = try rig.input(std.mem.sliceAsBytes(vs)) },
+        };
+        const qd = try rig.input(std.mem.sliceAsBytes(raw_q));
+        const tabd = try rig.input(std.mem.sliceAsBytes(tab));
+        const sinkd = try rig.input(std.mem.sliceAsBytes(sink));
+        const gated = try rig.input(std.mem.sliceAsBytes(gate));
+        const po = try rig.scratch(@as(usize, H) * stride * D * 4);
+        const pml = try rig.scratch(@as(usize, H) * stride * 8);
+        const outa = try rig.output(H * D * 2);
+        const outb = try rig.output(H * D * 2);
+        const launch = try plan.attendAs(r, layer, stride, .decode);
+        const sc: f32 = 1.0 / @sqrt(@as(f32, D));
+        var times: [2][reps]i96 = undefined;
+        var got: [2][]u16 = undefined;
+        for (0..2) |which| {
+            for (0..reps) |i| {
+                const t0 = ms(io);
+                try xpu.launch.dispatch(if (which == 0) k.decode8 else k.fast.?.decode8_fast, dev.s, launch.grid, .{
+                    qd, i8c.k.at(), i8c.kscale.at(), i8c.v.at(), i8c.vscale.at(), tabd, meta.segs.at(),
+                    po, pml, meta.pos.at(), meta.seg_of.at(), @as(u32, H), @as(u32, KV), layer.ring,
+                    layer.window, launch.chunk, @as(u32, 0), launch.partials_rh, sc,
+                });
+                try dev.s.synchronize();
+                times[which][i] = ms(io) - t0;
+            }
+            // the same merge over both partial sets
+            try xpu.launch.dispatch(k.merge, dev.s, launch.merge_grid, .{ po, pml, sinkd, gated, meta.pos.at(), if (which == 0) outa else outb, @as(u32, H), layer.window, launch.chunk, @as(u32, 0), launch.partials_rh, @as(u32, 1) });
+            got[which] = try a.dupe(u16, @alignCast(std.mem.bytesAsSlice(u16, try rig.bytes(if (which == 0) outa else outb, H * D * 2))));
+        }
+        defer for (got) |g| a.free(g);
+        const d = Diff.of(got[1], got[0]);
+        const ok = d.max_abs < 0.015 and d.cos > 0.9999;
+        std.debug.print("BENCH-SLIDE decode8 {d} keys: decode8 {d:.1} us, decode8_fast {d:.1} us; fast vs decode8 max_abs {e:.4} cos {d:.7}, words differ {d} of {d}{s}\n", .{
+            nkeys, median(&times[0]), median(&times[1]), d.max_abs, d.cos, d.words, H * D, if (ok) "" else ", FAIL",
+        });
+        if (!ok) failed += 1;
+    }
+    std.debug.print("BENCH-SLIDE {s}: {d} of 4 cases fail\n", .{ if (failed == 0) "PASS" else "FAIL", failed });
+    return failed;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const a = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -586,6 +1002,7 @@ pub fn main(init: std.process.Init) !u8 {
     var splits: u32 = 0;
     var do_check = false;
     var do_check_real = false;
+    var do_slide_fuse = false;
     var ai: usize = 1;
     while (ai < args.len) : (ai += 1) {
         const arg = args[ai];
@@ -605,6 +1022,8 @@ pub fn main(init: std.process.Init) !u8 {
             sync_each = true;
         } else if (std.mem.eql(u8, arg, "--check-real")) {
             do_check_real = true;
+        } else if (std.mem.eql(u8, arg, "--bench-slide-fuse")) {
+            do_slide_fuse = true;
         } else return error.BadArgument;
     }
     plan.flash_splits = splits;
@@ -614,6 +1033,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer dev.deinit();
     var k = try attn.Kernels.init(dev.ink2_attention, dev.ink2_prompt);
     defer k.deinit();
+    k.fast = try attn.FastKernels.init(dev.ink2_attention_fast);
     if (kv_int8) {
         const p8 = try dev.properties(k.prep8);
         const d8 = try dev.properties(k.decode8);
@@ -641,6 +1061,7 @@ pub fn main(init: std.process.Init) !u8 {
     const rng = prng.random();
     if (do_check) return if (try check(a, &dev, &k, rng) == 0) 0 else 1;
     if (do_check_real) return if (try checkReal(a, &dev, &k, rng) == 0) 0 else 1;
+    if (do_slide_fuse) return if (try benchSlideFuse(a, &dev, &k, init.io, rng) == 0) 0 else 1;
     std.debug.print("BENCH inkling2 attention on {s}, kv {s}, splits {d}, roof {d:.1} GB/s read\n", .{ "bmg-g31", if (kv_int8) "int8" else "bf16", splits, roof_gbs });
     for (cases) |cs| {
         var rig: rig_.Rig = .{ .a = a, .dev = &dev };
