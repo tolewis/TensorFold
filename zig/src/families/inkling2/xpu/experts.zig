@@ -53,7 +53,7 @@ pub const run_routes: u32 = 32;
 pub const max_experts: u32 = 512;
 
 /// The factored decode kernels (experts_fast.cl) the `XPU_NVFP4_FAST` switch picks: 0 keeps the baseline kernels.
-/// 1 is the byte-table variant, 2 the shuffle variant. Only the one-row NVFP4 decode path takes them.
+/// 1 is the BF16 nibble-to-DPAS variant, 2 the packed FP16 one. Only the one-row NVFP4 decode path takes them.
 pub fn nvfp4FastMode() u8 {
     const v = std.c.getenv("XPU_NVFP4_FAST") orelse return 0;
     const s = std.mem.span(v);
@@ -64,10 +64,10 @@ pub fn nvfp4FastMode() u8 {
 
 /// The factored kernels' names, and the work-group they are built for (INK2_FAST_KS sub-groups of 16).
 pub const FastOp = enum(u2) {
-    nvfp4_gu_lut,
-    nvfp4_down_lut,
-    nvfp4_gu_shuf,
-    nvfp4_down_shuf,
+    nvfp4_gu_bf16,
+    nvfp4_down_bf16,
+    nvfp4_gu_fp16,
+    nvfp4_down_fp16,
 
     pub fn threads(_: FastOp) [3]u32 {
         return .{ 16 * 3, 1, 1 };
@@ -215,7 +215,7 @@ pub const Kernels = struct {
     fn fastFor(self: *const Kernels, c: Call, is_gu: bool) ?xpu.Kernel {
         const mode = nvfp4FastMode();
         if (mode == 0 or c.rows != 1) return null;
-        const op: FastOp = if (mode == 1) (if (is_gu) .nvfp4_gu_lut else .nvfp4_down_lut) else (if (is_gu) .nvfp4_gu_shuf else .nvfp4_down_shuf);
+        const op: FastOp = if (mode == 1) (if (is_gu) .nvfp4_gu_bf16 else .nvfp4_down_bf16) else (if (is_gu) .nvfp4_gu_fp16 else .nvfp4_down_fp16);
         return self.fast[@intFromEnum(op)];
     }
 
@@ -265,13 +265,13 @@ pub const Kernels = struct {
         return self.nvfp4GuBase(s, x, w, scales, amax, den, ids, out, c);
     }
 
-    /// One NVFP4 GU call through a chosen variant, for the bench: 0 baseline, 1 the LUT kernels, 2 the shuffle ones.
+    /// One NVFP4 GU call through a chosen variant, for the bench: 0 baseline, 1 the BF16 kernels, 2 the FP16 ones.
     pub fn nvfp4GuMode(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, mode: u8) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
         if (mode == 1 or mode == 2) {
             if (c.rows != 1) return error.BadExpertShape;
-            const op: FastOp = if (mode == 1) .nvfp4_gu_lut else .nvfp4_gu_shuf;
+            const op: FastOp = if (mode == 1) .nvfp4_gu_bf16 else .nvfp4_gu_fp16;
             return xpu.launch.dispatch(try self.fastKernel(op), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
         }
         return self.nvfp4GuBase(s, x, w, scales, amax, den, ids, out, c);
@@ -296,13 +296,13 @@ pub const Kernels = struct {
         return self.nvfp4DownBase(s, act, w, scales, amax, den, ids, out, c);
     }
 
-    /// One NVFP4 down call through a chosen variant, for the bench: 0 baseline, 1 the LUT kernels, 2 the shuffle ones.
+    /// One NVFP4 down call through a chosen variant, for the bench: 0 baseline, 1 the BF16 kernels, 2 the FP16 ones.
     pub fn nvfp4DownMode(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, mode: u8) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
         if (mode == 1 or mode == 2) {
             if (c.rows != 1) return error.BadExpertShape;
-            const op: FastOp = if (mode == 1) .nvfp4_down_lut else .nvfp4_down_shuf;
+            const op: FastOp = if (mode == 1) .nvfp4_down_bf16 else .nvfp4_down_fp16;
             return xpu.launch.dispatch(try self.fastKernel(op), s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
         }
         return self.nvfp4DownBase(s, act, w, scales, amax, den, ids, out, c);

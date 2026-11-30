@@ -21,9 +21,9 @@ fn ms(io: std.Io) i96 {
 const Case = struct { fmt: host.Format, gu: bool, rows: u32 };
 
 /// `--mode`: which NVFP4 one-row decode kernels to time. `base` is the baseline image (the default, so the old
-/// scripts keep their numbers), `lut` and `shuf` the factored `experts_fast` variants, `all` the three in a row on
+/// scripts keep their numbers), `bf16` and `fp16` the factored `experts_fast` variants, `all` the three in a row on
 /// the same random weights, scales and activations, with each variant's error against the baseline output.
-const Mode = enum { base, lut, shuf, all };
+const Mode = enum { base, bf16, fp16, all };
 
 pub fn main(init: std.process.Init) !u8 {
     const a = init.gpa;
@@ -84,18 +84,21 @@ pub fn main(init: std.process.Init) !u8 {
         at = 0;
         while (at < sbuf.len) : (at += piece.len) {
             const n_bytes = @min(piece.len, sbuf.len - at);
-            for (piece[0..n_bytes]) |*v| v.* = if (fmt == .nvfp4) 0x30 + rng.uintLessThan(u8, 16) else 120 + rng.uintLessThan(u8, 5);
+            for (piece[0..n_bytes]) |*v| v.* = if (fmt == .nvfp4) 0x20 + rng.uintLessThan(u8, 0x28) else 120 + rng.uintLessThan(u8, 5);
             try sbuf.upload(s, at, piece[0..n_bytes]);
         }
         var amax = try xpu.DeviceBuffer.alloc(&ctx, E * 4);
         defer amax.free();
         var den = try xpu.DeviceBuffer.alloc(&ctx, 4);
         defer den.free();
+        // A realistic factor: bf16 globals with a mantissa, so phi is not a power of two (2688 for every expert would
+        // make it exactly 1 and hide a wrong placement of the factor).
         const ones = try a.alloc(f32, E);
         defer a.free(ones);
-        @memset(ones, 2688);
+        for (ones) |*v| v.* = 2000.0 + rng.float(f32) * 1000.0;
+        const den_v: f32 = 1800.0 + rng.float(f32) * 900.0;
         try amax.upload(s, 0, std.mem.sliceAsBytes(ones));
-        try den.upload(s, 0, std.mem.sliceAsBytes(ones[0..1]));
+        try den.upload(s, 0, std.mem.sliceAsBytes((&den_v)[0..1]));
         for ([_]u32{ 1, 4, 16 }) |rows| {
             if (!gu and down_n != HID and rows != 1) continue; // the one-row path only: the rows path assumes whole tiles
             const routes = rows * TOPK;
@@ -159,11 +162,11 @@ pub fn main(init: std.process.Init) !u8 {
                 var variants: [2]u8 = undefined;
                 var count: usize = 0;
                 switch (mode) {
-                    .lut => {
+                    .bf16 => {
                         variants[0] = 1;
                         count = 1;
                     },
-                    .shuf => {
+                    .fp16 => {
                         variants[0] = 2;
                         count = 1;
                     },
@@ -193,7 +196,7 @@ pub fn main(init: std.process.Init) !u8 {
                     const e = errStats(got, vgot);
                     const vgbs = bytes / @as(f64, @floatFromInt(vbest));
                     std.debug.print("{s} {s} rows 1 mode {s}: {d:.1} us a call, {d:.1} GB/s, {d:.3} of {d:.1}; vs base max_abs_err {e:.6}, mean_abs_err {e:.6}, cosine_sim {d:.9}\n", .{
-                        @tagName(fmt), if (gu) "gu  " else "down", if (m == 1) "lut " else "shuf", @as(f64, @floatFromInt(vbest)) / reps / 1e3, vgbs, vgbs / peak_gbs, peak_gbs, e.max, e.mean, e.cos,
+                        @tagName(fmt), if (gu) "gu  " else "down", if (m == 1) "bf16" else "fp16", @as(f64, @floatFromInt(vbest)) / reps / 1e3, vgbs, vgbs / peak_gbs, peak_gbs, e.max, e.mean, e.cos,
                     });
                 }
             }

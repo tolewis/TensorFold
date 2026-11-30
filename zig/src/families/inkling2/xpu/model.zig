@@ -144,7 +144,7 @@ pub const Pipelines = struct {
         // The factored one-row NVFP4 decode: the switch picks its kernels, 0 leaves them unused (the baseline runs).
         try p.experts.loadFast(&p.modules[12], experts.default_prefix);
         const fast_mode = experts.nvfp4FastMode();
-        if (fast_mode != 0) std.log.info("inkling2: XPU_NVFP4_FAST={d}: one-row NVFP4 decode takes the factored kernels ({s})", .{ fast_mode, if (fast_mode == 1) "lut" else "shuf" });
+        if (fast_mode != 0) std.log.info("inkling2: XPU_NVFP4_FAST={d}: one-row NVFP4 decode takes the factored kernels ({s})", .{ fast_mode, if (fast_mode == 1) "bf16" else "fp16" });
         p.loop = try loop.Pipelines.load(p.modules[4]);
         errdefer p.loop.deinit();
         p.fuse = try fuse.Pipelines.load(p.modules[5]);
