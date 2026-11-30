@@ -4,6 +4,7 @@ pub const model = @import("xpu/model.zig");
 pub const state = @import("xpu/state.zig");
 pub const snapshot = @import("xpu/snapshot.zig");
 pub const forward = @import("xpu/forward.zig");
+pub const glue = @import("xpu/glue.zig");
 pub const fuse = @import("xpu/fuse.zig");
 pub const attention = @import("xpu/attention.zig");
 pub const attention_plan = @import("xpu/attention_plan.zig");
@@ -13,6 +14,10 @@ pub const backend = @import("xpu/backend.zig");
 pub const dspark = @import("xpu/dspark.zig");
 pub const dflash2 = @import("xpu/dflash2.zig");
 pub const sampler = @import("xpu/sampler.zig");
+pub const dense_q8 = @import("xpu/dense_q8.zig");
+pub const q8 = @import("xpu/q8.zig");
+pub const proxy4 = @import("xpu/proxy4.zig");
+pub const head_lazy = @import("xpu/head_lazy.zig");
 pub const place = @import("xpu/place.zig");
 pub const group = @import("xpu/group.zig");
 pub const kv_switch = @import("xpu/kv_switch.zig");
@@ -38,4 +43,6 @@ test {
     _ = @import("xpu/dspark_weights.zig");
     _ = model;
     _ = group;
+    _ = @import("xpu/proxy4.zig");
+    _ = @import("xpu/head_lazy.zig");
 }

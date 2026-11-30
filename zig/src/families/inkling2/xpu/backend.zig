@@ -6,6 +6,7 @@ const xpu = @import("xpu");
 const lanes = @import("lanes");
 const st = @import("state.zig");
 const fwd = @import("forward.zig");
+const head_lazy = @import("head_lazy.zig");
 const prefill = @import("prefill.zig");
 const Model = @import("model.zig").Model;
 const snapshot = @import("snapshot.zig");
@@ -446,6 +447,8 @@ pub const Xpu = struct {
     var pick_diffs: u64 = 0;
     var race_checks: u64 = 0;
     var race_diffs: u64 = 0;
+    var lazy_race_checks: u64 = 0;
+    var lazy_race_diffs: u64 = 0;
     var race_missed = std.atomic.Value(bool).init(false);
 
     /// R3: one log line a process when the split race is on and a window keeps the base race.
@@ -521,8 +524,29 @@ pub const Xpu = struct {
         // index, a row of all NaN and a row of all -inf give the same token. Ties give the lowest index on both.
         const greedy = tok and sampled(windows[0].stream.sampling) == null and windows[0].masks.len < words and out[0].rows.len != 1 and servePick();
         var pick: u32 = std.math.maxInt(u32);
+        // XPU_HEAD_LAZY=1 (Task C): a one-row unmasked decode with top_k off, top_p 1 and min_p 0 has its Gumbel race drawn
+        // inside the forward by the lazy head's exact bf16 rescore, with the base race's seed, position and inverse
+        // temperature. The base race below draws the token when the forward keeps it (a gate of the lazy path fails).
+        var race_tok: u32 = std.math.maxInt(u32);
+        var race_on = false;
+        var race_seed: u64 = 0;
+        var race_pos: u32 = 0;
+        var race_inv: f32 = 1;
+        if (tok and head_lazy.on() and windows[0].masks.len < words and out[0].rows.len != 1) {
+            if (sampled(windows[0].stream.sampling)) |t0r| {
+                if (oneSampling(windows) and t0r.top_k == 0 and t0r.top_p >= 1.0 and t0r.min_p == 0.0) {
+                    const it: f32 = @floatCast(1.0 / @max(t0r.temperature, 1e-6));
+                    if (it > 0) {
+                        race_on = true;
+                        race_seed = t0r.seed;
+                        race_pos = @intCast(windows[0].positions[0]);
+                        race_inv = it;
+                    }
+                }
+            }
+        }
         const t_fwd = verifyNow();
-        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = self.tapPtr(), .txn = true, .pick = if (greedy) &pick else null });
+        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = self.tapPtr(), .txn = true, .pick = if (greedy) &pick else null, .race = if (race_on) fwd.Race{ .seed = race_seed, .pos = race_pos, .inv_t = race_inv, .out = &race_tok } else null });
         const picked = greedy and pick < self.vocab();
         xpu.profile.tokMark(.fret);
         const t_sel = verifyNow();
@@ -548,7 +572,24 @@ pub const Xpu = struct {
         }
         if (picked) whole = false;
         var raced: ?[]const u32 = null;
-        if (any and !whole and total > 0 and oneSampling(windows)) {
+        var race_one: [1]u32 = undefined;
+        if (race_on and race_tok < v) {
+            // The forward drew the race with the lazy head. XPU_HEAD_LAZY_CHECK=1 also draws it with the base race over the
+            // row the forward wrote (head_lazy.keepRow), and counts the differences.
+            race_one[0] = race_tok;
+            raced = &race_one;
+            if (head_lazy.check()) {
+                const t0c = sampled(windows[0].stream.sampling).?;
+                const itc: f32 = @floatCast(1.0 / @max(t0c.temperature, 1e-6));
+                const base = try self.sampler.raceRows(self.scratch.logits_all.ptr, @intCast(v), &[_]u32{race_pos}, t0c.seed, itc);
+                lazy_race_checks += 1;
+                if (base[0] != race_tok) {
+                    lazy_race_diffs += 1;
+                    std.log.warn("lazy race check: position {d} lazy {d} base {d}", .{ race_pos, race_tok, base[0] });
+                }
+                if (lazy_race_checks % 256 == 0 or base[0] != race_tok) std.log.info("lazy race check: {d}/{d} diffs", .{ lazy_race_diffs, lazy_race_checks });
+            }
+        } else if (any and !whole and total > 0 and oneSampling(windows)) {
             const t0 = sampled(windows[0].stream.sampling).?;
             if (t0.top_k == 0 and t0.top_p >= 1.0 and t0.min_p == 0.0) {
                 var pos: [st.batch_rows]u32 = undefined;
@@ -642,7 +683,7 @@ pub const Xpu = struct {
                 if (o.rows.len == seg.rows) o.rows[k] = logprobRow(l, o.sampled[k], w.stream.logprobs orelse 0);
             }
             xpu.profile.tokMark(.draw);
-            try r.copy(seg.cache.logits, st.view(self.scratch.logits_all, (base + seg.rows - 1) * v * 4, v * 4), v * 4);
+            if (fwd.logits_written) try r.copy(seg.cache.logits, st.view(self.scratch.logits_all, (base + seg.rows - 1) * v * 4, v * 4), v * 4);
             base += seg.rows;
         }
         const t_draw = verifyNow();

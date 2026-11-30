@@ -243,6 +243,13 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         tests.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-xpu-inkling2-resident-test", .root_module = resident }), .{}).step);
         tests.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-xpu-inkling2-logits", .root_module = logits }), .{}).step);
         tests.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-xpu-inkling2-sample", .root_module = sample }), .{}).step);
+        // XPU_HEAD_LAZY=1's proxy head: the exactness test against the full bf16 head and the race, then the timing
+        const lazy_bench = b.createModule(.{ .root_source_file = b.path("zig/tests/xpu/inkling2_head_lazy_bench.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        lazy_bench.addImport("xpu", resident_xpu);
+        lazy_bench.addImport("inkling2_xpu", inkling2);
+        lazy_bench.addImport("inkling2_xpu_images", ink_images);
+        b.step("xpu-inkling2-head-lazy-bench", "Build the Mini lazy proxy head bench: exactness against the full bf16 head and the timing")
+            .dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-xpu-inkling2-head-lazy-bench", .root_module = lazy_bench }), .{}).step);
     }
     const with_contract = b.option(bool, "xpu-contract", "Build the XPU kernel contract's limits audit (needs ocloc for the objects)") orelse false;
     const images = b.option([]const u8, "xpu-images", "A directory of zebins made with xpu-kernel-contract-objects: glue, tp, decode, contract_attn_upstream, contract_merge_upstream, contract_controls, contract_gate_controls (.bin)");

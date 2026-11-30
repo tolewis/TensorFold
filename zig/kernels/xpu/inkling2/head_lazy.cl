@@ -1,0 +1,338 @@
+// Inkling 2 Mini's exact lazy proxy head on Intel Xe2 (OpenCL C). A block-32 symmetric 4-bit proxy of the unembedding
+// head (zig/src/families/inkling2/xpu/proxy4.zig makes it from the checkpoint's bf16 at load) names 256 candidate ids,
+// then the resident bf16 head rescores exactly those rows and one work-group picks the token. Two launches for greedy
+// (T 0) and two for the Gumbel race (T above 0, top_k off, top_p 1), with no device-scope atomic and no barrier across
+// work-groups: the pick is one work-group, so the hardware sequences it behind the rescore (WP-1C measured a
+// memory_scope_device software barrier to cost more than the 1-work-group launch).
+//
+// A candidate is a row the proxy puts in its top two of a work-group: 128 work-groups of eight sub-groups, each
+// sub-group keeping its two best rows of a strided slice, merged to two a work-group. The proxy read is 259.28 MB, the
+// rescore 256 rows of 2,304 bf16 (1.18 MB), and no 800 KB logits row is written.
+//
+// Build at 128 GRF a thread, with FMA contraction on and without -cl-fp32-correctly-rounded-divide-sqrt (the cap's
+// divide is a reciprocal multiply here, as the build's options say).
+//
+// The proxy row layout is proxy4.zig's: plane p of a row is 128 bytes, lane l owns bytes 8l to 8l + 7, byte q of which
+// holds values 2l and 2l + 1 of block 8p + q as its low and high nibble. A value is (nibble - 8) * scale, no sign
+// extension. The scales are one fp16 a block, row major after the codes.
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+#define HL_HIDDEN 2304
+#define HL_PLANES 9 // 2,304 / 256
+#define HL_LANES 16
+#define HL_WG 128
+#define HL_SG 8
+#define HL_STRIDE (HL_WG * HL_SG) // rows between one sub-group's candidates: 1,024
+#define HL_CAND 256
+#define HL_ROWBYTES 1152 // a row's code bytes (2,304 / 2)
+#define HL_NB 72 // blocks a row
+#define HL_NONE 0xFFFFFFFFu
+
+#define HL_KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
+
+static inline float hl_bf2f(ushort h) { return as_float((uint)h << 16); }
+static inline ushort hl_f2bf(float f) { return intel_convert_bfloat16_as_ushort(f); } // round to nearest even
+static inline float hl_cap(float x, float c) { return c * tanh(x / c); }
+// Larger value, larger key: the sign bit flips for a positive float, and every bit flips for a negative one.
+static inline uint hl_key(float v) {
+  const uint b = as_uint(v);
+  return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+// sample.cl's race_mix, unchanged.
+static inline ulong hl_mix(ulong x) {
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9UL;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBUL;
+  return x ^ (x >> 31);
+}
+
+// The row's proxy dot over the nine planes. hs is the row of activations in local memory; the lane's eight code bytes
+// of a plane are one 8-byte load (16 lanes cover the plane's 128 bytes), and the plane's eight scales are the same in
+// every lane.
+#define HL_PLANE(acc, codes, sc, p, lane, hs)                                                                       \
+  {                                                                                                                 \
+    const uint2 cw = ((global const uint2 *)((codes) + (p) * 128))[(lane)];                                          \
+    const ushort8 sb = ((global const ushort8 *)((sc) + (p) * 8))[0];                                                \
+    float s[8];                                                                                                     \
+    s[0] = (float)as_half(sb.s0); s[1] = (float)as_half(sb.s1);                                                     \
+    s[2] = (float)as_half(sb.s2); s[3] = (float)as_half(sb.s3);                                                     \
+    s[4] = (float)as_half(sb.s4); s[5] = (float)as_half(sb.s5);                                                     \
+    s[6] = (float)as_half(sb.s6); s[7] = (float)as_half(sb.s7);                                                     \
+    _Pragma("unroll") for (uint u = 0; u < 2; ++u) {                                                                \
+      const uint w = (u == 0) ? cw.x : cw.y;                                                                        \
+      _Pragma("unroll") for (uint k = 0; k < 4; ++k) {                                                              \
+        const uint q = u * 4 + k;                                                                                   \
+        const uint byte = (w >> (8 * k)) & 0xFFu;                                                                   \
+        const uint base = (8 * (p) + q) * 32 + 2 * (lane);                                                          \
+        acc = fma(((float)(byte & 0xFu) - 8.0f) * s[q], (hs)[base], acc);                                           \
+        acc = fma(((float)(byte >> 4) - 8.0f) * s[q], (hs)[base + 1], acc);                                         \
+      }                                                                                                             \
+    }                                                                                                               \
+  }
+
+// The two best of one sub-group's rows, larger value first, ties to the lower id, a NaN as -inf.
+static inline void hl_take2(float v, uint id, float *b0, uint *i0, float *b1, uint *i1) {
+  if (isnan(v)) v = -INFINITY;
+  if (v > *b0 || (v == *b0 && id < *i0)) {
+    *b1 = *b0; *i1 = *i0;
+    *b0 = v; *i0 = id;
+  } else if (v > *b1 || (v == *b1 && id < *i1)) {
+    *b1 = v; *i1 = id;
+  }
+}
+
+// The two best of one sub-group's rows by (score, key, lower id), the order of sample.cl's race.
+static inline void hl_take2_race(float s, uint k, uint id, float *b0, uint *k0, uint *i0, float *b1, uint *k1, uint *i1) {
+  if (isnan(s)) s = -INFINITY;
+  const bool win = s > *b0 || (s == *b0 && (k > *k0 || (k == *k0 && id < *i0)));
+  if (win) {
+    *b1 = *b0; *k1 = *k0; *i1 = *i0;
+    *b0 = s; *k0 = k; *i0 = id;
+  } else if (s > *b1 || (s == *b1 && (k > *k1 || (k == *k1 && id < *i1)))) {
+    *b1 = s; *k1 = k; *i1 = id;
+  }
+}
+
+// The work-group's two best of its eight sub-groups' two, by value then lower id (greedy) or by score, key then lower
+// id (race). Only thread 0 runs it.
+static inline void hl_merge2(local const float *tv, local const uint *ti, local const uint *tk, uint n, uint race,
+                             float *b0, uint *i0, float *b1, uint *i1, uint *k0, uint *k1) {
+  for (uint e = 0; e < n; ++e) {
+    const float v = tv[e];
+    const uint id = ti[e];
+    if (id == HL_NONE) continue;
+    if (race) {
+      const uint key = tk[e];
+      if (isnan(v)) continue;
+      if (v > *b0 || (v == *b0 && (key > *k0 || (key == *k0 && id < *i0)))) {
+        *b1 = *b0; *k1 = *k0; *i1 = *i0;
+        *b0 = v; *k0 = key; *i0 = id;
+      } else if (v > *b1 || (v == *b1 && (key > *k1 || (key == *k1 && id < *i1)))) {
+        *b1 = v; *k1 = key; *i1 = id;
+      }
+    } else {
+      if (isnan(v)) continue;
+      if (v > *b0 || (v == *b0 && id < *i0)) {
+        *b1 = *b0; *i1 = *i0;
+        *b0 = v; *i0 = id;
+      } else if (v > *b1 || (v == *b1 && id < *i1)) {
+        *b1 = v; *i1 = id;
+      }
+    }
+  }
+}
+
+// Kernel 1A: the greedy proxy's 256 candidate ids, two a work-group (128 work-groups). Grid (128).
+HL_KERNEL(HL_WG) void tf_ink2_head_q4_cand(global const ushort *h, global const uchar *w4, global uint *cand_ids, uint vocab) {
+  local float hs[HL_HIDDEN];
+  local float top_v[2 * HL_SG];
+  local uint top_i[2 * HL_SG];
+  const uint t = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  for (uint i = t; i < HL_HIDDEN; i += HL_WG) hs[i] = hl_bf2f(h[i]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint sg = get_group_id(0) * HL_SG + get_sub_group_id();
+  global const ushort *scales = (global const ushort *)(w4 + (ulong)vocab * HL_ROWBYTES);
+  float b0 = -INFINITY, b1 = -INFINITY;
+  uint i0 = HL_NONE, i1 = HL_NONE;
+  for (uint j = sg; j < vocab; j += HL_STRIDE) {
+    global const uchar *codes = w4 + (ulong)j * HL_ROWBYTES;
+    global const ushort *sc = scales + (ulong)j * HL_NB;
+    float acc = 0.0f;
+    _Pragma("unroll") for (uint p = 0; p < HL_PLANES; ++p) HL_PLANE(acc, codes, sc, p, lane, hs)
+    const float dot = sub_group_reduce_add(acc);
+    if (lane == 0) hl_take2(dot, j, &b0, &i0, &b1, &i1);
+  }
+  const uint sl = get_sub_group_id();
+  if (lane == 0) {
+    top_v[2 * sl] = b0; top_i[2 * sl] = i0;
+    top_v[2 * sl + 1] = b1; top_i[2 * sl + 1] = i1;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (t == 0) {
+    float w0 = -INFINITY, w1 = -INFINITY;
+    uint wi0 = HL_NONE, wi1 = HL_NONE, wk0 = 0, wk1 = 0;
+    hl_merge2(top_v, top_i, top_i, 2 * HL_SG, 0, &w0, &wi0, &w1, &wi1, &wk0, &wk1);
+    cand_ids[get_group_id(0) * 2] = wi0;
+    cand_ids[get_group_id(0) * 2 + 1] = wi1;
+  }
+}
+
+// Kernel 1B: the Gumbel race's 256 candidate ids, the same proxy dot and the sample.cl race's noise and order.
+HL_KERNEL(HL_WG) void tf_ink2_head_q4_cand_race(global const ushort *h, global const uchar *w4, global uint *cand_ids, uint vocab,
+                                                uint seed_lo, uint seed_hi, uint pos, float inv_t) {
+  local float hs[HL_HIDDEN];
+  local float top_v[2 * HL_SG];
+  local uint top_i[2 * HL_SG];
+  local uint top_k[2 * HL_SG];
+  const uint t = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  for (uint i = t; i < HL_HIDDEN; i += HL_WG) hs[i] = hl_bf2f(h[i]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const ulong seed = ((ulong)seed_hi << 32) | seed_lo;
+  const ulong base = hl_mix(hl_mix(seed + 0x9E3779B97F4A7C15UL) ^ ((ulong)pos * 0xD1B54A32D192ED03UL));
+  const uint sg = get_group_id(0) * HL_SG + get_sub_group_id();
+  global const ushort *scales = (global const ushort *)(w4 + (ulong)vocab * HL_ROWBYTES);
+  float b0 = -INFINITY, b1 = -INFINITY;
+  uint k0 = 0, k1 = 0, i0 = HL_NONE, i1 = HL_NONE;
+  for (uint j = sg; j < vocab; j += HL_STRIDE) {
+    global const uchar *codes = w4 + (ulong)j * HL_ROWBYTES;
+    global const ushort *sc = scales + (ulong)j * HL_NB;
+    float acc = 0.0f;
+    _Pragma("unroll") for (uint p = 0; p < HL_PLANES; ++p) HL_PLANE(acc, codes, sc, p, lane, hs)
+    const float dot = sub_group_reduce_add(acc);
+    if (lane == 0) {
+      const float v = hl_cap(dot, 30.0f) * inv_t;
+      const ulong x = hl_mix(base ^ (ulong)j);
+      const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));
+      const float score = v - log(-log(u));
+      hl_take2_race(score, hl_key(v), j, &b0, &k0, &i0, &b1, &k1, &i1);
+    }
+  }
+  const uint sl = get_sub_group_id();
+  if (lane == 0) {
+    top_v[2 * sl] = b0; top_i[2 * sl] = i0; top_k[2 * sl] = k0;
+    top_v[2 * sl + 1] = b1; top_i[2 * sl + 1] = i1; top_k[2 * sl + 1] = k1;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (t == 0) {
+    float w0 = -INFINITY, w1 = -INFINITY;
+    uint wi0 = HL_NONE, wi1 = HL_NONE, wk0 = 0, wk1 = 0;
+    hl_merge2(top_v, top_i, top_k, 2 * HL_SG, 1, &w0, &wi0, &w1, &wi1, &wk0, &wk1);
+    cand_ids[get_group_id(0) * 2] = wi0;
+    cand_ids[get_group_id(0) * 2 + 1] = wi1;
+  }
+}
+
+// The exact FP32 dot of the candidate's bf16 head row with the activations in local memory: lane l takes the eight
+// values at 128 * it + 8 * l (one 16-byte load a lane, 128 values an iteration, 18 iterations), sums them in element
+// order, and the sub-group adds the 16 lanes.
+#define HL_RESCORE_ROW(unembed, hs, id, lane, s)                                                                    \
+  {                                                                                                                 \
+    global const uint4 *wr = (global const uint4 *)((unembed) + (ulong)(id) * HL_HIDDEN);                            \
+    float acc = 0.0f;                                                                                               \
+    _Pragma("unroll") for (uint it = 0; it < HL_HIDDEN / 128; ++it) {                                                \
+      const uint4 wv = wr[it * 16 + (lane)];                                                                        \
+      const uint base = it * 128 + (lane) * 8;                                                                      \
+      float part = hl_bf2f((ushort)(wv.x & 0xFFFFu)) * (hs)[base];                                                  \
+      part += hl_bf2f((ushort)(wv.x >> 16)) * (hs)[base + 1];                                                       \
+      part += hl_bf2f((ushort)(wv.y & 0xFFFFu)) * (hs)[base + 2];                                                   \
+      part += hl_bf2f((ushort)(wv.y >> 16)) * (hs)[base + 3];                                                       \
+      part += hl_bf2f((ushort)(wv.z & 0xFFFFu)) * (hs)[base + 4];                                                   \
+      part += hl_bf2f((ushort)(wv.z >> 16)) * (hs)[base + 5];                                                       \
+      part += hl_bf2f((ushort)(wv.w & 0xFFFFu)) * (hs)[base + 6];                                                   \
+      part += hl_bf2f((ushort)(wv.w >> 16)) * (hs)[base + 7];                                                       \
+      acc += part;                                                                                                  \
+    }                                                                                                               \
+    (s) = sub_group_reduce_add(acc);                                                                                \
+  }
+
+// Kernel 2A: the exact logit of every candidate row, the head epilogue of dense_q8.cl (bf16 round, soft cap 30).
+// Grid (32): 256 sub-groups, one a candidate.
+HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore(global const ushort *h, global const ushort *unembed,
+                                               global const uint *cand_ids, global float *cand_val, uint n_cand, uint vocab) {
+  local float hs[HL_HIDDEN];
+  const uint t = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  for (uint i = t; i < HL_HIDDEN; i += HL_WG) hs[i] = hl_bf2f(h[i]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint c = get_group_id(0) * HL_SG + get_sub_group_id();
+  if (c >= n_cand) return;
+  const uint id = cand_ids[c];
+  float logit = -INFINITY;
+  if (id < vocab) {
+    float s;
+    HL_RESCORE_ROW(unembed, hs, id, lane, s)
+    if (lane == 0) {
+      logit = hl_cap(hl_bf2f(hl_f2bf(s)), 30.0f);
+      if (isnan(logit)) logit = -INFINITY;
+    }
+  }
+  if (lane == 0) cand_val[c] = logit;
+}
+
+// Kernel 2B: the same dot, then the sample.cl race's exact score and order key of the row.
+HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore_race(global const ushort *h, global const ushort *unembed,
+                                                    global const uint *cand_ids, global float *cand_val, global uint *cand_key,
+                                                    uint n_cand, uint vocab, uint seed_lo, uint seed_hi, uint pos, float inv_t) {
+  local float hs[HL_HIDDEN];
+  const uint t = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  for (uint i = t; i < HL_HIDDEN; i += HL_WG) hs[i] = hl_bf2f(h[i]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const ulong seed = ((ulong)seed_hi << 32) | seed_lo;
+  const ulong base = hl_mix(hl_mix(seed + 0x9E3779B97F4A7C15UL) ^ ((ulong)pos * 0xD1B54A32D192ED03UL));
+  const uint c = get_group_id(0) * HL_SG + get_sub_group_id();
+  if (c >= n_cand) return;
+  const uint id = cand_ids[c];
+  float score = -INFINITY;
+  uint key = 0;
+  if (id < vocab) {
+    float s;
+    HL_RESCORE_ROW(unembed, hs, id, lane, s)
+    if (lane == 0) {
+      const float logit = hl_cap(hl_bf2f(hl_f2bf(s)), 30.0f);
+      const float v = logit * inv_t;
+      const ulong x = hl_mix(base ^ (ulong)id);
+      const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));
+      score = isnan(v) ? -INFINITY : v - log(-log(u));
+      key = hl_key(v);
+    }
+  }
+  if (lane == 0) {
+    cand_val[c] = score;
+    cand_key[c] = key;
+  }
+}
+
+// Kernel 3A: the greedy token of the 256 rescored candidates. One work-group, no atomics.
+HL_KERNEL(HL_CAND) void tf_ink2_head_rescore_pick(global const float *cand_val, global const uint *cand_ids,
+                                                 global uint *out_tok, uint n_cand) {
+  local float best_v[HL_CAND];
+  local uint best_i[HL_CAND];
+  const uint t = get_local_id(0);
+  float v = (t < n_cand) ? cand_val[t] : -INFINITY;
+  if (isnan(v)) v = -INFINITY;
+  best_v[t] = v;
+  best_i[t] = (t < n_cand) ? cand_ids[t] : HL_NONE;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint n = HL_CAND >> 1; n > 0; n >>= 1) {
+    if (t < n) {
+      const float ov = best_v[t + n];
+      const uint oi = best_i[t + n];
+      if (ov > best_v[t] || (ov == best_v[t] && oi < best_i[t])) {
+        best_v[t] = ov; best_i[t] = oi;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (t == 0) out_tok[0] = best_i[0];
+}
+
+// Kernel 3B: the race's token of the 256 rescored candidates, by (score, key, lower id) as sample.cl's final reduce.
+HL_KERNEL(HL_CAND) void tf_ink2_head_rescore_race_pick(global const float *cand_val, global const uint *cand_key,
+                                                      global const uint *cand_ids, global uint *out_tok, uint n_cand) {
+  local float best_s[HL_CAND];
+  local uint best_k[HL_CAND];
+  local uint best_i[HL_CAND];
+  const uint t = get_local_id(0);
+  float s = (t < n_cand) ? cand_val[t] : -INFINITY;
+  if (isnan(s)) s = -INFINITY;
+  best_s[t] = s;
+  best_k[t] = (t < n_cand) ? cand_key[t] : 0u;
+  best_i[t] = (t < n_cand) ? cand_ids[t] : HL_NONE;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint n = HL_CAND >> 1; n > 0; n >>= 1) {
+    if (t < n) {
+      const float os = best_s[t + n];
+      const uint ok = best_k[t + n], oi = best_i[t + n];
+      if (os > best_s[t] || (os == best_s[t] && (ok > best_k[t] || (ok == best_k[t] && oi < best_i[t])))) {
+        best_s[t] = os; best_k[t] = ok; best_i[t] = oi;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (t == 0) out_tok[0] = best_i[0];
+}
