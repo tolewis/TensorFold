@@ -126,7 +126,7 @@ pub const Pipelines = struct {
     prefill: prefill_kernels.Kernels,
     prefill_experts: prefill_experts.Kernels,
 
-    const image_count = 17;
+    const image_count = 18;
 
     fn native(ctx: *const xpu.Context, comptime name: []const u8) !xpu.Module {
         return xpu.Module.loadNative(ctx, &@field(images, name));
@@ -136,7 +136,7 @@ pub const Pipelines = struct {
         var p: Pipelines = undefined;
         var loaded: usize = 0;
         errdefer for (p.modules[0..loaded]) |*mod| mod.unload();
-        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "experts_fast", "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "attention_fast", "head_lazy" }, 0..) |name, i| {
+        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "experts_fast", "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "attention_fast", "head_lazy", "combine_fast" }, 0..) |name, i| {
             p.modules[i] = try native(ctx, name);
             loaded += 1;
         }
@@ -153,6 +153,8 @@ pub const Pipelines = struct {
         // The factored one-row NVFP4 decode: the switch picks its kernels, 0 leaves them unused (the baseline runs).
         try p.experts.loadFast(&p.modules[12], experts.default_prefix);
         try p.experts.loadNgen(&p.modules[13], &p.modules[14]);
+        // WP-2B: the slot-order combine pair (`XPU_COMBINE_FAST=1` picks it; 0 leaves it unused).
+        try p.experts.loadCombineFast(&p.modules[17]);
         const fast_mode = experts.nvfp4FastMode();
         const fast_name: []const u8 = switch (fast_mode) {
             1 => "bf16",
@@ -440,25 +442,30 @@ const Source = struct {
     /// Proxy4 of rows [0, n) of the bf16 head, when `XPU_HEAD_LAZY=1` keeps the bf16 head on the device. The stored shape
     /// stays the checkpoint's; the device shape is the rows the head computes.
     fn getDenseQ4(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const usize, rows: usize) !Tensor {
+        return s.getDenseQ4At(fmt, args, dims, 0, rows);
+    }
+
+    /// WP-2A (TP 2): Proxy4 of rows [row0, row0+n) of the bf16 head, so a split rank encodes only its vocabulary slice.
+    /// The stored shape stays the checkpoint's; the device shape is the slice (the kernels read it at an offset of 0).
+    fn getDenseQ4At(s: *Source, comptime fmt: []const u8, args: anytype, dims: []const usize, row0: usize, n: usize) !Tensor {
         var buf: [256]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, fmt, args);
         const inf = try s.require(name, .bf16, dims);
         if (dims.len != 2 or !proxy4.admits(dims[1])) return error.UnexpectedInkling2Tensor;
         const k = dims[1];
-        const n = rows;
         var t: Tensor = .{ .buf = .{ .rt = s.l.r, .ptr = null, .len = 0 }, .bytes = proxy4.bytes(n, k), .dtype = .u8, .shape = inf.shape, .rank = inf.rank, .q8 = true };
         t.shape[0] = n;
         if (s.dry) return t;
         try s.owned.ensureUnusedCapacity(s.gpa, 1);
         t.buf = try s.l.empty(t.bytes);
         errdefer t.buf.free();
-        try s.encodeRangeQ4(t.buf, inf, n, k);
+        try s.encodeRangeQ4(t.buf, inf, row0, n, k);
         s.owned.appendAssumeCapacity(t.buf);
         return t;
     }
 
     /// The proxy's codes then scales, one chunk of rows at a time (half the codes of Q8, so twice the rows a chunk).
-    fn encodeRangeQ4(s: *Source, dst: rt.Buffer, inf: loader.Info, n: usize, k: usize) !void {
+    fn encodeRangeQ4(s: *Source, dst: rt.Buffer, inf: loader.Info, row0: usize, n: usize, k: usize) !void {
         try s.ensureScratch();
         const sc = s.scratch.?;
         const nb = k / proxy4.block;
@@ -468,7 +475,7 @@ const Source = struct {
         var row: usize = 0;
         while (row < n) {
             const m = @min(per, n - row);
-            try loader.readExact(inf.fd, std.mem.sliceAsBytes(sc.raw[0 .. m * k]), inf.off + @as(u64, row) * k * 2);
+            try loader.readExact(inf.fd, std.mem.sliceAsBytes(sc.raw[0 .. m * k]), inf.off + @as(u64, row0 + row) * k * 2);
             proxy4.encodeRows(sc.raw[0 .. m * k], m, k, sc.codes[0 .. m * half], sc.scales[0 .. m * nb]);
             try s.l.r.upload(.{ .rt = dst.rt, .ptr = base + row * half, .len = m * half }, sc.codes[0 .. m * half]);
             try s.l.r.upload(.{ .rt = dst.rt, .ptr = base + proxy4.scaleOffset(n, k) + row * nb * 2, .len = m * nb * 2 }, std.mem.sliceAsBytes(sc.scales[0 .. m * nb]));
@@ -702,9 +709,14 @@ fn loadWeights(s: *Source, config: *const cfg.Config, wp: *const layer_plan.Plan
         w.unembed = try s.getRows("model.llm.unembed.weight", .{}, .bf16, &.{ 201024, 2304 }, pl.vocabBase(), pl.vocabCount());
     } else w.unembed = try s.get("model.llm.unembed.weight", .{}, .bf16, &.{ 201024, 2304 });
     // XPU_HEAD_LAZY=1: the proxy of the rows the head computes (the padding rows are never read). The exact rescore reads
-    // the bf16 head above, so the proxy comes only with it, and never on a split placement (TP 2 is WP-2A).
-    if (head_lazy.on() and s.options.keep_bf16_head and !pl.split())
-        w.unembed_q4 = try s.getDenseQ4("model.llm.unembed.weight", .{}, &.{ 201024, 2304 }, config.text.unpadded_vocab);
+    // the bf16 head above, so the proxy comes only with it. WP-2A (TP 2): a split rank encodes its own vocabulary slice
+    // (100,029 rows on rank 0, 100,029 on rank 1) and its kernels name candidates at a global id.
+    if (head_lazy.on() and s.options.keep_bf16_head) {
+        w.unembed_q4 = if (pl.split())
+            try s.getDenseQ4At("model.llm.unembed.weight", .{}, &.{ 201024, 2304 }, pl.vocabBase(), pl.vocabCount())
+        else
+            try s.getDenseQ4("model.llm.unembed.weight", .{}, &.{ 201024, 2304 }, config.text.unpadded_vocab);
+    }
     w.output_query = try s.get("model.llm.attn_res.output_query", .{}, .f32, &.{2304});
     w.cross_queries = try s.get("model.llm.middle_cycle_cross_pass_queries", .{}, .f32, &.{ 24, 2304 });
     w.cross_kv_queries = try s.get("model.llm.middle_cycle_cross_pass_kv_queries", .{}, .f32, &.{ 24, 2304 });

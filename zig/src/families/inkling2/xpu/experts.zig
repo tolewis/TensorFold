@@ -64,6 +64,14 @@ pub fn nvfp4FastMode() u8 {
     return 0;
 }
 
+/// WP-2B: `XPU_COMBINE_FAST=1` takes the slot-order combine of combine_fast.cl (256 GRF, no nested sort). 0 keeps
+/// experts.cl's combine unchanged. One row only, like the rest of the decode path.
+pub fn combineFastOn() bool {
+    const v = std.c.getenv("XPU_COMBINE_FAST") orelse return false;
+    const s = std.mem.span(v);
+    return s.len > 0 and s[0] == '1';
+}
+
 /// The nGEN decode kernels, one a zebin, and the work-group they are built for (3 sub-groups of 16).
 pub const NgenOp = enum(u1) {
     gu,
@@ -199,6 +207,8 @@ pub const Kernels = struct {
     fast: [std.enums.values(FastOp).len]?xpu.Kernel = @splat(null),
     /// The nGEN decode kernels, when their two modules were loaded: `XPU_NVFP4_FAST` 3 picks them.
     ngen: [std.enums.values(NgenOp).len]?xpu.Kernel = @splat(null),
+    /// WP-2B: the slot-order combine pair of the `combine_fast` image (bf16 and f32), when `XPU_COMBINE_FAST=1`.
+    combine_fast: [2]?xpu.Kernel = .{ null, null },
     /// The kernels of `module` named `<prefix><op>`; `only` loads one (a control image holds one a prefix).
     pub fn load(module: *xpu.Module, prefix: []const u8, only: ?Op) !Kernels {
         var out: Kernels = .{};
@@ -222,6 +232,20 @@ pub const Kernels = struct {
         }
     }
 
+    /// WP-2B: the two combine kernels of a `combine_fast` module (64 threads, sub-group 16). Call it after `load`.
+    pub fn loadCombineFast(self: *Kernels, module: *xpu.Module) !void {
+        errdefer self.deinitCombineFast();
+        self.combine_fast[0] = try module.kernel("tf_ink2_combine_fast", .{ 64, 1, 1 });
+        self.combine_fast[1] = try module.kernel("tf_ink2_combine_f32_fast", .{ 64, 1, 1 });
+    }
+
+    fn deinitCombineFast(self: *Kernels) void {
+        for (&self.combine_fast) |*slot| if (slot.*) |*k| {
+            k.deinit();
+            slot.* = null;
+        };
+    }
+
     /// The two nGEN decode kernels, each in its own module (nGEN writes one kernel a zebin). Call it after `load`.
     pub fn loadNgen(self: *Kernels, gu_module: *xpu.Module, down_module: *xpu.Module) !void {
         errdefer self.deinitNgen();
@@ -230,6 +254,7 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(self: *Kernels) void {
+        self.deinitCombineFast();
         self.deinitFast();
         self.deinitNgen();
         for (&self.k) |*slot| if (slot.*) |*k| {
@@ -393,14 +418,19 @@ pub const Kernels = struct {
     }
 
     /// Sums each token's route outputs in ascending expert order (slot order on ties) in FP32, rounds once to BF16.
+    /// WP-2B (`XPU_COMBINE_FAST=1`): one row takes the slot-order combine_fast kernel; the baseline is untouched at 0.
     pub fn combine(self: *const Kernels, s: xpu.Stream, down: Ptr, ids: Ptr, weights: Ptr, out: Ptr, wide: ?*anyopaque, c: Call) !void {
         try checkRoutes(c);
+        if (combineFastOn() and c.rows == 1) if (self.combine_fast[0]) |k|
+            return xpu.launch.dispatch(k, s, .{ (c.n + 63) / 64, 1, 1 }, .{ down, ids, weights, out, wide, c.n, c.topk, c.experts });
         try xpu.launch.dispatch(try self.get(.combine), s, .{ (c.n + 63) / 64, c.rows, 1 }, .{ down, ids, weights, out, wide, c.n, c.topk, c.experts });
     }
 
     /// Same sum, stored as f32, so a split rank can round once after the cross-rank add.
     pub fn combineF32(self: *const Kernels, s: xpu.Stream, down: Ptr, ids: Ptr, weights: Ptr, out: Ptr, c: Call) !void {
         try checkRoutes(c);
+        if (combineFastOn() and c.rows == 1) if (self.combine_fast[1]) |k|
+            return xpu.launch.dispatch(k, s, .{ (c.n + 63) / 64, 1, 1 }, .{ down, ids, weights, out, c.n, c.topk, c.experts });
         try xpu.launch.dispatch(try self.get(.combine_f32), s, .{ (c.n + 63) / 64, c.rows, 1 }, .{ down, ids, weights, out, c.n, c.topk, c.experts });
     }
 

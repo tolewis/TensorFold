@@ -30,6 +30,17 @@
 #define HL_NB 72 // blocks a row
 #define HL_NONE 0xFFFFFFFFu
 
+// WP-2A (TP 2): the 16-byte winner a rank's pick writes to sc.win16, so rank 0 merges the two ranks' winners over the
+// exchange and reads the global token id. `global_id` is vocab_base + the local id the pick chose; HL_NONE when the
+// rank chose nothing. `key` is the race's order key (0 for greedy), `pad` keeps the struct 16 bytes.
+typedef struct { float score; uint key; uint global_id; uint pad; } hl_win;
+static inline void hl_write_win(global hl_win *win16, float score, uint key, uint local_id, uint vocab_base) {
+  win16->score = score;
+  win16->key = key;
+  win16->global_id = (local_id == HL_NONE) ? HL_NONE : (vocab_base + local_id);
+  win16->pad = 0u;
+}
+
 #define HL_KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 
 static inline float hl_bf2f(ushort h) { return as_float((uint)h << 16); }
@@ -167,7 +178,7 @@ HL_KERNEL(HL_WG) void tf_ink2_head_q4_cand(global const ushort *h, global const 
 
 // Kernel 1B: the Gumbel race's 256 candidate ids, the same proxy dot and the sample.cl race's noise and order.
 HL_KERNEL(HL_WG) void tf_ink2_head_q4_cand_race(global const ushort *h, global const uchar *w4, global uint *cand_ids, uint vocab,
-                                                uint seed_lo, uint seed_hi, uint pos, float inv_t) {
+                                                uint seed_lo, uint seed_hi, uint pos, float inv_t, uint vocab_base) {
   local float hs[HL_HIDDEN];
   local float top_v[2 * HL_SG];
   local uint top_i[2 * HL_SG];
@@ -194,7 +205,8 @@ HL_KERNEL(HL_WG) void tf_ink2_head_q4_cand_race(global const ushort *h, global c
     const float dot = sub_group_reduce_add(acc);
     if (lane == 0) {
       const float v = hl_cap(dot, 30.0f) * inv_t;
-      const ulong x = hl_mix(base ^ (ulong)j);
+      // The noise hashes the GLOBAL token id, so a split rank's candidate scores are TP 1's bits for bits.
+      const ulong x = hl_mix(base ^ (ulong)(vocab_base + j));
       const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));
       const float score = v - log(-log(u));
       hl_take2_race(score, hl_key(v), j, &b0, &k0, &i0, &b1, &k1, &i1);
@@ -265,7 +277,8 @@ HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore(global const ushort *h, global c
 // Kernel 2B: the same dot, then the sample.cl race's exact score and order key of the row.
 HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore_race(global const ushort *h, global const ushort *unembed,
                                                     global const uint *cand_ids, global float *cand_val, global uint *cand_key,
-                                                    uint n_cand, uint vocab, uint seed_lo, uint seed_hi, uint pos, float inv_t) {
+                                                    uint n_cand, uint vocab, uint seed_lo, uint seed_hi, uint pos, float inv_t,
+                                                    uint vocab_base) {
   local float hs[HL_HIDDEN];
   const uint t = get_local_id(0);
   const uint lane = get_sub_group_local_id();
@@ -284,7 +297,8 @@ HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore_race(global const ushort *h, glo
     if (lane == 0) {
       const float logit = hl_cap(hl_bf2f(hl_f2bf(s)), 30.0f);
       const float v = logit * inv_t;
-      const ulong x = hl_mix(base ^ (ulong)id);
+      // The global token id, as the candidate kernel hashed it.
+      const ulong x = hl_mix(base ^ (ulong)(vocab_base + id));
       const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));
       score = isnan(v) ? -INFINITY : v - log(-log(u));
       key = hl_key(v);
@@ -298,7 +312,7 @@ HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore_race(global const ushort *h, glo
 
 // Kernel 3A: the greedy token of the 256 rescored candidates. One work-group, no atomics.
 HL_KERNEL(HL_CAND) void tf_ink2_head_rescore_pick(global const float *cand_val, global const uint *cand_ids,
-                                                 global uint *out_tok, uint n_cand) {
+                                                 global uint *out_tok, global hl_win *win16, uint n_cand, uint vocab_base) {
   local float best_v[HL_CAND];
   local uint best_i[HL_CAND];
   const uint t = get_local_id(0);
@@ -317,12 +331,16 @@ HL_KERNEL(HL_CAND) void tf_ink2_head_rescore_pick(global const float *cand_val, 
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  if (t == 0) out_tok[0] = best_i[0];
+  if (t == 0) {
+    out_tok[0] = best_i[0];
+    hl_write_win(win16, best_v[0], 0u, best_i[0], vocab_base);
+  }
 }
 
 // Kernel 3B: the race's token of the 256 rescored candidates, by (score, key, lower id) as sample.cl's final reduce.
 HL_KERNEL(HL_CAND) void tf_ink2_head_rescore_race_pick(global const float *cand_val, global const uint *cand_key,
-                                                      global const uint *cand_ids, global uint *out_tok, uint n_cand) {
+                                                      global const uint *cand_ids, global uint *out_tok, global hl_win *win16,
+                                                      uint n_cand, uint vocab_base) {
   local float best_s[HL_CAND];
   local uint best_k[HL_CAND];
   local uint best_i[HL_CAND];
@@ -343,5 +361,8 @@ HL_KERNEL(HL_CAND) void tf_ink2_head_rescore_race_pick(global const float *cand_
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  if (t == 0) out_tok[0] = best_i[0];
+  if (t == 0) {
+    out_tok[0] = best_i[0];
+    hl_write_win(win16, best_s[0], best_k[0], best_i[0], vocab_base);
+  }
 }

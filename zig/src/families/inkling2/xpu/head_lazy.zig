@@ -20,14 +20,18 @@ pub const rescore_groups: u32 = 32;
 /// A device address; offsets are already applied.
 pub const Ref = ?*anyopaque;
 
-/// The 4 KiB scratch the path needs, all in one buffer: the candidate ids, the rescored values, the race keys and the
-/// token. `state.Scratch.lazy` holds it, zeroed at allocation.
+/// The 4 KiB scratch the path needs, all in one buffer: the candidate ids, the rescored values, the race keys, the
+/// token, and WP-2A (TP 2)'s two 16-byte winners (this rank's and the peer's, merged on rank 0). `state.Scratch.lazy`
+/// holds it, zeroed at allocation.
 pub const scratch_bytes: usize = 4 << 10;
 pub const Scratch = struct {
     cand_ids: Ref,
     cand_val: Ref,
     cand_key: Ref,
     out_tok: Ref,
+    /// WP-2A: this rank's 16-byte winner (head_lazy.cl's hl_win) and the peer's, after headPull.
+    win16: Ref,
+    peer_win16: Ref,
 };
 
 /// The scratch of a buffer that holds `scratch_bytes`.
@@ -38,7 +42,40 @@ pub fn scratchOf(base: Ref) Scratch {
         .cand_val = @ptrFromInt(b + 1024),
         .cand_key = @ptrFromInt(b + 2048),
         .out_tok = @ptrFromInt(b + 3072),
+        .win16 = @ptrFromInt(b + 3076),
+        .peer_win16 = @ptrFromInt(b + 3092),
     };
+}
+
+/// The 16-byte winner a rank's pick writes (`hl_win` in head_lazy.cl): the exact score, the race's order key (0 for
+/// greedy) and the global token id (vocab_base + the local id the pick chose; `none` when it chose nothing).
+pub const Winner = extern struct {
+    score: f32 = -std.math.inf(f32),
+    key: u32 = 0,
+    global_id: u32 = none,
+    pad: u32 = 0,
+};
+
+/// No token: a rank that chose nothing, or two winners that both did.
+pub const none: u32 = 0xFFFFFFFF;
+
+/// WP-2A: the one token two ranks' winners name, by the exact order of head_lazy.cl's picks and sample.cl's race:
+/// higher score, then higher key for the race, then the lower global id. A NaN is -inf; an entry with no token loses
+/// to one with a token. Both ranks' winners cover disjoint vocabulary slices, so the merged winner is the full head's.
+pub fn pickWinner(a: Winner, b: Winner, race: bool) u32 {
+    var best: ?Winner = null;
+    for ([2]Winner{ a, b }) |w| {
+        if (w.global_id == none) continue;
+        var c = w;
+        c.score = if (std.math.isNan(c.score)) -std.math.inf(f32) else c.score;
+        const cur = best orelse {
+            best = c;
+            continue;
+        };
+        const better = if (c.score > cur.score) true else if (c.score < cur.score) false else if (race and c.key != cur.key) c.key > cur.key else c.global_id < cur.global_id;
+        if (better) best = c;
+    }
+    return if (best) |w| w.global_id else none;
 }
 
 pub const Kernels = struct {
@@ -100,10 +137,11 @@ pub fn cand(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, cand_ids: Ref, vo
     try xpu.launch.dispatch(p.cand, s, .{ groups, 1, 1 }, .{ h, w4, cand_ids, vocab });
 }
 
-/// Kernel 1B: the same with the Gumbel race's noise: `seed` is sample.cl's seed, `pos` the row's position.
-pub fn candRace(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, cand_ids: Ref, vocab: u32, seed: u64, pos: u32, inv_t: f32) !void {
+/// Kernel 1B: the same with the Gumbel race's noise: `seed` is sample.cl's seed, `pos` the row's position, and
+/// `vocab_base` the global id of this slice's first row, so the noise hashes the global token id.
+pub fn candRace(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, cand_ids: Ref, vocab: u32, vocab_base: u32, seed: u64, pos: u32, inv_t: f32) !void {
     std.debug.assert(vocab > 0 and inv_t > 0);
-    try xpu.launch.dispatch(p.cand_race, s, .{ groups, 1, 1 }, .{ h, w4, cand_ids, vocab, @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), pos, inv_t });
+    try xpu.launch.dispatch(p.cand_race, s, .{ groups, 1, 1 }, .{ h, w4, cand_ids, vocab, @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), pos, inv_t, vocab_base });
 }
 
 /// Kernel 2A: the exact bf16 logit of every candidate row, into `cand_val` (`n_cand` of them).
@@ -112,36 +150,52 @@ pub fn rescore(p: *const Kernels, s: xpu.Stream, h: Ref, unembed: Ref, cand_ids:
     try xpu.launch.dispatch(p.rescore, s, .{ rescore_groups, 1, 1 }, .{ h, unembed, cand_ids, cand_val, n_cand, vocab });
 }
 
-/// Kernel 2B: the exact race score and order key of every candidate row.
-pub fn rescoreRace(p: *const Kernels, s: xpu.Stream, h: Ref, unembed: Ref, cand_ids: Ref, cand_val: Ref, cand_key: Ref, n_cand: u32, vocab: u32, seed: u64, pos: u32, inv_t: f32) !void {
+/// Kernel 2B: the exact race score and order key of every candidate row, the noise hashed on the global token id.
+pub fn rescoreRace(p: *const Kernels, s: xpu.Stream, h: Ref, unembed: Ref, cand_ids: Ref, cand_val: Ref, cand_key: Ref, n_cand: u32, vocab: u32, vocab_base: u32, seed: u64, pos: u32, inv_t: f32) !void {
     std.debug.assert(n_cand > 0 and n_cand <= candidates and inv_t > 0);
-    try xpu.launch.dispatch(p.rescore_race, s, .{ rescore_groups, 1, 1 }, .{ h, unembed, cand_ids, cand_val, cand_key, n_cand, vocab, @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), pos, inv_t });
+    try xpu.launch.dispatch(p.rescore_race, s, .{ rescore_groups, 1, 1 }, .{ h, unembed, cand_ids, cand_val, cand_key, n_cand, vocab, @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), pos, inv_t, vocab_base });
 }
 
-/// Kernel 3A: the greedy token of the rescored candidates, one work-group, no atomics.
-pub fn pick(p: *const Kernels, s: xpu.Stream, cand_val: Ref, cand_ids: Ref, out_tok: Ref, n_cand: u32) !void {
+/// Kernel 3A: the greedy token of the rescored candidates, one work-group, no atomics. Also writes the 16-byte winner
+/// (the global id) to `win16`.
+pub fn pick(p: *const Kernels, s: xpu.Stream, cand_val: Ref, cand_ids: Ref, out_tok: Ref, win16: Ref, n_cand: u32, vocab_base: u32) !void {
     std.debug.assert(n_cand > 0 and n_cand <= candidates);
-    try xpu.launch.dispatch(p.pick, s, .{ candidates, 1, 1 }, .{ cand_val, cand_ids, out_tok, n_cand });
+    try xpu.launch.dispatch(p.pick, s, .{ candidates, 1, 1 }, .{ cand_val, cand_ids, out_tok, win16, n_cand, vocab_base });
 }
 
-/// Kernel 3B: the race's token of the rescored candidates, the order of sample.cl's final reduce.
-pub fn racePick(p: *const Kernels, s: xpu.Stream, cand_val: Ref, cand_key: Ref, cand_ids: Ref, out_tok: Ref, n_cand: u32) !void {
+/// Kernel 3B: the race's token of the rescored candidates, the order of sample.cl's final reduce. Also writes the
+/// 16-byte winner to `win16`.
+pub fn racePick(p: *const Kernels, s: xpu.Stream, cand_val: Ref, cand_key: Ref, cand_ids: Ref, out_tok: Ref, win16: Ref, n_cand: u32, vocab_base: u32) !void {
     std.debug.assert(n_cand > 0 and n_cand <= candidates);
-    try xpu.launch.dispatch(p.race_pick, s, .{ candidates, 1, 1 }, .{ cand_val, cand_key, cand_ids, out_tok, n_cand });
+    try xpu.launch.dispatch(p.race_pick, s, .{ candidates, 1, 1 }, .{ cand_val, cand_key, cand_ids, out_tok, win16, n_cand, vocab_base });
 }
 
 /// Greedy (T 0): the 256 proxy candidates, their exact bf16 logits, then the token into `sc.out_tok`.
 pub fn pickGreedy(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, sc: Scratch) !void {
     try cand(p, s, h, w4, sc.cand_ids, vocab);
     try rescore(p, s, h, unembed, sc.cand_ids, sc.cand_val, candidates, vocab);
-    try pick(p, s, sc.cand_val, sc.cand_ids, sc.out_tok, candidates);
+    try pick(p, s, sc.cand_val, sc.cand_ids, sc.out_tok, sc.win16, candidates, 0);
 }
 
 /// The Gumbel race (T above 0): the same two launches with the race's noise, key and order.
 pub fn pickRace(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, sc: Scratch, seed: u64, pos: u32, inv_t: f32) !void {
-    try candRace(p, s, h, w4, sc.cand_ids, vocab, seed, pos, inv_t);
-    try rescoreRace(p, s, h, unembed, sc.cand_ids, sc.cand_val, sc.cand_key, candidates, vocab, seed, pos, inv_t);
-    try racePick(p, s, sc.cand_val, sc.cand_key, sc.cand_ids, sc.out_tok, candidates);
+    try candRace(p, s, h, w4, sc.cand_ids, vocab, 0, seed, pos, inv_t);
+    try rescoreRace(p, s, h, unembed, sc.cand_ids, sc.cand_val, sc.cand_key, candidates, vocab, 0, seed, pos, inv_t);
+    try racePick(p, s, sc.cand_val, sc.cand_key, sc.cand_ids, sc.out_tok, sc.win16, candidates, 0);
+}
+
+/// WP-2A (TP 2): the same greedy path on one rank's slice of `vocab` rows at `vocab_base`, with the winner's global id.
+pub fn pickGreedySlice(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, vocab_base: u32, sc: Scratch) !void {
+    try cand(p, s, h, w4, sc.cand_ids, vocab);
+    try rescore(p, s, h, unembed, sc.cand_ids, sc.cand_val, candidates, vocab);
+    try pick(p, s, sc.cand_val, sc.cand_ids, sc.out_tok, sc.win16, candidates, vocab_base);
+}
+
+/// WP-2A (TP 2): the race on one rank's slice, its noise the global id's.
+pub fn pickRaceSlice(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, vocab_base: u32, sc: Scratch, seed: u64, pos: u32, inv_t: f32) !void {
+    try candRace(p, s, h, w4, sc.cand_ids, vocab, vocab_base, seed, pos, inv_t);
+    try rescoreRace(p, s, h, unembed, sc.cand_ids, sc.cand_val, sc.cand_key, candidates, vocab, vocab_base, seed, pos, inv_t);
+    try racePick(p, s, sc.cand_val, sc.cand_key, sc.cand_ids, sc.out_tok, sc.win16, candidates, vocab_base);
 }
 
 /// The proxy's bytes for `n` rows of `k` values (codes then scales).
@@ -193,7 +247,30 @@ test "scratch: the four regions fit the 4 KiB buffer, one apart" {
     try std.testing.expectEqual(b + 1024, @intFromPtr(sc.cand_val.?));
     try std.testing.expectEqual(b + 2048, @intFromPtr(sc.cand_key.?));
     try std.testing.expectEqual(b + 3072, @intFromPtr(sc.out_tok.?));
+    try std.testing.expectEqual(b + 3076, @intFromPtr(sc.win16.?));
+    try std.testing.expectEqual(b + 3092, @intFromPtr(sc.peer_win16.?));
     try std.testing.expect(scratch_bytes >= 3072 + candidates * 4);
+    try std.testing.expect(scratch_bytes >= 3092 + 2 * @sizeOf(Winner));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(Winner));
+}
+
+test "pickWinner: higher score, then the race's higher key, then the lower global id" {
+    const t = std.testing;
+    const a: Winner = .{ .score = 5.0, .key = 7, .global_id = 100 };
+    const b: Winner = .{ .score = 5.0, .key = 9, .global_id = 200 };
+    // greedy: the tie goes to the lower global id; race: to the higher key
+    try t.expectEqual(@as(u32, 100), pickWinner(a, b, false));
+    try t.expectEqual(@as(u32, 200), pickWinner(a, b, true));
+    try t.expectEqual(@as(u32, 200), pickWinner(b, a, true));
+    // a higher score wins whatever the key
+    try t.expectEqual(@as(u32, 100), pickWinner(.{ .score = 6.0, .key = 1, .global_id = 100 }, b, true));
+    // a NaN is -inf
+    try t.expectEqual(@as(u32, 200), pickWinner(.{ .score = std.math.nan(f32), .key = 9, .global_id = 3 }, b, false));
+    // no token loses to a token; two no-token winners name none
+    try t.expectEqual(@as(u32, 200), pickWinner(.{ .global_id = none }, b, false));
+    try t.expectEqual(none, pickWinner(.{ .global_id = none }, .{ .global_id = none }, true));
+    // equal score, key and id: the same token either way
+    try t.expectEqual(@as(u32, 100), pickWinner(a, a, true));
 }
 
 test "bytes: the proxy of the head's 200,058 rows" {

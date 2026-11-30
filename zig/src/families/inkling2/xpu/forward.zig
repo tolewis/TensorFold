@@ -1446,11 +1446,21 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     }
     var wrote: [state.visit_slots]u8 = @splat(0);
     const g = Run{ .m = m, .p = p, .s = stream, .sc = s, .wrote = if (fuse.roleConv() and rows == 1) &wrote else null, .keep_taps = options.txn or anyPending(segments) };
+    // WP-2A (TP 2): the head plan is fixed before the visit loop, so the lazy decision can go into rank 1's record.
+    const final = finalPlan(rows, options.all, options.taps != null);
+    const lazy_row = final.logits_rows == 1 and (!options.all or rows == 1);
+    const lazy_common = head_lazy.on() and lazy_row and m.weights.unembed_q4 != null and
+        (options.pick != null or options.race != null) and (options.race == null or options.race.?.inv_t > 0);
+    const lazy = lazy_common and !m.options.place.split();
+    // On a split placement the lazy path writes no logits row, so a diagnostic that reads the row
+    // (XPU_HEAD_LAZY_CHECK, XPU_SERVE_PICK_CHECK) keeps the full head there.
+    const lazy_split = lazy_common and m.options.place.split() and !head_lazy.keepRow();
+    const lazy_note: group.Lazy = if (!lazy_split) .{} else if (options.race) |rc| .{ .race = true, .seed = rc.seed, .pos = rc.pos, .inv_t = rc.inv_t } else .{ .greedy = true };
     if (m.options.place.rank == 0) if (group.live) |gp| {
         // Each stream's rows name their own slot, base and capacity: rank 1 runs a stream's state in a cache of its own.
         var table: [state.max_segments]group.Seg = undefined;
         for (segments, 0..) |seg, si| table[si] = .{ .slot = seg.cache.slot, .rows = @intCast(seg.rows), .base = @intCast(seg.cache.len), .capacity = @intCast(seg.cache.capacity), .accepted = 0 };
-        try gp.note(.forward, ids, (if (options.all) @as(u32, 1) else 0) | (if (options.txn) @as(u32, 8) else 0), table[0..segments.len], 0);
+        try gp.note(.forward, ids, (if (options.all) @as(u32, 1) else 0) | (if (options.txn) @as(u32, 8) else 0), table[0..segments.len], 0, lazy_note);
     };
     try glue.embedNorm(&p.glue, stream, at(s.ids, 0), tensor(m.weights.embed), tensor(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
     const vdump = std.c.getenv("TF_TP_VDUMP") != null and rows <= state.batch_rows;
@@ -1484,7 +1494,6 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (std.c.getenv("TF_TP_DUMP") != null) dump_fwd += 1;
     try g.widen(at(s.p, 0), at(s.partial, 0), rows);
     var picked = false;
-    const final = finalPlan(rows, options.all, options.taps != null);
     if (final.work_rows == rows) {
         try glue.arRows(&p.glue, stream, at(s.blocks, 0), at(s.partial, 0), tensor(m.weights.output_query), at(s.mlp_ar, 0), m.weight_plan.final_sources, 1, @intCast(rows), state.block_slots * state.hidden);
     } else {
@@ -1498,11 +1507,9 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     // XPU_HEAD_LAZY=1: 128 work-groups read proxy4.zig's 4-bit proxy of the head and name 256 candidate rows, 32
     // work-groups rescore exactly those rows against the resident bf16 head, and one work-group picks the token
     // (head_lazy.cl). The 800 KB logits row is not written. The path takes a one-row call whose caller wants only the
-    // token (the greedy pick or the Gumbel race), on one card, with the bf16 head resident. TP 2 (WP-2A), many rows,
-    // taps, masks, logprobs and top_k/top_p keep the full head.
-    const lazy_row = final.logits_rows == 1 and (!options.all or rows == 1);
-    const lazy = head_lazy.on() and lazy_row and !m.options.place.split() and m.weights.unembed_q4 != null and
-        (options.pick != null or options.race != null) and (options.race == null or options.race.?.inv_t > 0);
+    // token (the greedy pick or the Gumbel race), with the bf16 head resident. WP-2A (TP 2): both ranks run it on their
+    // own vocabulary slice and exchange 16-byte winners; rank 0 merges them into the global token. Many rows, taps,
+    // masks, logprobs and top_k/top_p keep the full head.
     var lazy_ran = false;
     var lazy_check_pick = false;
     logits_written = true;
@@ -1553,6 +1560,37 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
             }
         }
     } else if (group.live) |gp| {
+        if (lazy_split) {
+            // WP-2A: each rank runs the proxy head on its own vocabulary slice at a global id, writes its 16-byte
+            // winner to sc.win16, and the winners cross in 16 bytes. No 400 KB slice copy, no 800 KB scatter, no
+            // 200,058-wide argmax. Rank 0 merges the two and hands the token to the caller's one wait.
+            const pl = m.options.place;
+            const vocab_n: u32 = pl.vocabCount();
+            const vocab_base: u32 = pl.vocabBase();
+            const sc = head_lazy.scratchOf(s.lazy.ptr);
+            const q4 = tensor(m.weights.unembed_q4.?);
+            if (options.race) |rc| {
+                try head_lazy.pickRaceSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, rc.seed, rc.pos, rc.inv_t);
+            } else try head_lazy.pickGreedySlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc);
+            try gp.headPull(sc.win16.?, sc.peer_win16.?, 4, false);
+            if (pl.rank == 0) {
+                if (s.pick == null) s.pick = try m.r.allocHost(64);
+                try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.win16, .len = 32 }, 32);
+                try stream.synchronize();
+                const w: [*]const head_lazy.Winner = @ptrCast(@alignCast(s.pick.?.ptr.?));
+                const gid = head_lazy.pickWinner(w[0], w[1], options.race != null);
+                // the token at offset 0 of the host buffer, where the tail hands it to options.pick and options.race.out
+                @as(*u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).* = gid;
+                picked = options.pick != null;
+                lazy_ran = true;
+            } else {
+                try stream.synchronize();
+                // rank 1 draws nothing: rank 0's token is the answer, so no host-fallback line here
+                picked = true;
+            }
+            logits_written = false;
+            lazyNoRow();
+        } else {
         // The head kernel stores [row][slice]. The logit buffer is [row][full vocab]. Write the slice aside, pull the
         // other rank's slice, then place both at the full stride. The kernel itself is unchanged.
         const vocab_n = m.options.place.vocabCount();
@@ -1624,6 +1662,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         // a forward on each rank, KEEP off and the null fallback only)
         if (kept == null) try stream.synchronize();
         head_drained = true;
+        }
     }
     // F2 (review 2026-11-29): a pick that was asked for and not taken falls back to the host draw; say why, once.
     if (options.pick != null and !picked) pickMissed(if (m.options.place.split() and group.live == null) "split placement with no live group (no logits row)" else if (m.options.place.split() and m.options.place.rank != 0) "rank 1 of a split placement (no full row)" else if (final.logits_rows != 1 or (options.all and rows != 1)) "more than one logits row" else "the argmax scratch does not fit after the row in logits_all");
@@ -1653,7 +1692,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (rows == 1) xpu.profile.tokMark(.waited);
     if (xpu.profile.active) |prof| prof.waited();
     if (tok_ev) try xpu.profile.tokEvEnd();
-    if (picked) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
+    if (picked and s.pick != null) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
     if (lazy_ran) {
         const tok: *const u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
         if (options.race) |rc| rc.out.* = tok.*;
