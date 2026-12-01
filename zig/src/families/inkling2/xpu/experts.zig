@@ -64,6 +64,14 @@ pub fn nvfp4FastMode() u8 {
     return 0;
 }
 
+/// WP-3B-2: `XPU_NVFP4_MR=1` with `XPU_NVFP4_FAST=3` sends a 2 to 8 row NVFP4 decode call to the grouped nGEN pair
+/// (`tf_ink2_nvfp4_{gu,down}_ngen_mr`). Off by default; one row keeps the one-row nGEN pair either way.
+pub fn nvfp4Mr() bool {
+    const v = std.c.getenv("XPU_NVFP4_MR") orelse return false;
+    const s = std.mem.span(v);
+    return std.mem.eql(u8, s, "1");
+}
+
 /// WP-2B: `XPU_COMBINE_FAST=1` takes the slot-order combine of combine_fast.cl (256 GRF, no nested sort). 0 keeps
 /// experts.cl's combine unchanged. One row only, like the rest of the decode path.
 pub fn combineFastOn() bool {
@@ -72,15 +80,20 @@ pub fn combineFastOn() bool {
     return s.len > 0 and s[0] == '1';
 }
 
-/// The nGEN decode kernels, one a zebin, and the work-group they are built for (3 sub-groups of 16).
-pub const NgenOp = enum(u1) {
+/// The nGEN decode kernels, one a zebin, and the work-group they are built for (3 sub-groups of 16). `gu_mr` and
+/// `down_mr` take 2 to 8 rows and one more argument, the route count.
+pub const NgenOp = enum(u2) {
     gu,
     down,
+    gu_mr,
+    down_mr,
 
     pub fn symbol(op: NgenOp) [:0]const u8 {
         return switch (op) {
             .gu => "tf_ink2_nvfp4_gu_ngen",
             .down => "tf_ink2_nvfp4_down_ngen",
+            .gu_mr => "tf_ink2_nvfp4_gu_ngen_mr",
+            .down_mr => "tf_ink2_nvfp4_down_ngen_mr",
         };
     }
 
@@ -95,6 +108,19 @@ pub fn ngenFits(c: Call, is_gu: bool) bool {
     if (c.format != .nvfp4 or c.rows != 1 or c.k % 128 != 0 or c.k / 2 >= 1 << 16) return false;
     if (routes(c) >= 1 << 16 or c.experts >= 1 << 16) return false;
     if (is_gu and routes(c) > c.topk) return false; // gu reads X row 0: one token's routes only
+    const rows_total: u64 = if (is_gu) 2 * @as(u64, c.n) else c.n;
+    return rows_total * (c.k / 2) < 1 << 32;
+}
+
+/// The most routes the grouped nGEN kernels read (their route list is 4 registers of 16).
+pub const ngen_mr_max_routes: u32 = 64;
+
+/// The shapes the grouped nGEN kernels take: 2 to 8 rows, at most 64 routes, and the one-row kernels' k, expert and
+/// offset limits. The route count is the launch's grid height and the kernels' last argument.
+pub fn ngenMrFits(c: Call, is_gu: bool) bool {
+    if (c.format != .nvfp4 or c.rows < 2 or c.rows > 8 or c.k % 128 != 0 or c.k / 2 >= 1 << 16) return false;
+    const r = routes(c);
+    if (r == 0 or r > ngen_mr_max_routes or c.experts >= 1 << 16) return false;
     const rows_total: u64 = if (is_gu) 2 * @as(u64, c.n) else c.n;
     return rows_total * (c.k / 2) < 1 << 32;
 }
@@ -260,6 +286,13 @@ pub const Kernels = struct {
         self.ngen[@intFromEnum(NgenOp.down)] = try down_module.kernel(NgenOp.down.symbol(), NgenOp.down.threads());
     }
 
+    /// WP-3B-2: the two grouped (2 to 8 row) nGEN decode kernels, each in its own module. Call it after `loadNgen`.
+    pub fn loadNgenMr(self: *Kernels, gu_module: *xpu.Module, down_module: *xpu.Module) !void {
+        errdefer self.deinitNgen();
+        self.ngen[@intFromEnum(NgenOp.gu_mr)] = try gu_module.kernel(NgenOp.gu_mr.symbol(), NgenOp.gu_mr.threads());
+        self.ngen[@intFromEnum(NgenOp.down_mr)] = try down_module.kernel(NgenOp.down_mr.symbol(), NgenOp.down_mr.threads());
+    }
+
     pub fn deinit(self: *Kernels) void {
         self.deinitCombineFast();
         self.deinitFast();
@@ -290,6 +323,22 @@ pub const Kernels = struct {
 
     fn ngenKernel(self: *const Kernels, is_gu: bool) !xpu.Kernel {
         return self.ngen[@intFromEnum(if (is_gu) NgenOp.gu else NgenOp.down)] orelse error.KernelNotLoaded;
+    }
+
+    fn ngenMrKernel(self: *const Kernels, is_gu: bool) !xpu.Kernel {
+        return self.ngen[@intFromEnum(if (is_gu) NgenOp.gu_mr else NgenOp.down_mr)] orelse error.KernelNotLoaded;
+    }
+
+    /// The grouped nGEN kernel a 2 to 8 row NVFP4 call takes, or null: `XPU_NVFP4_FAST=3` and `XPU_NVFP4_MR=1` both
+    /// set, a shape `ngenMrFits` takes, and the kernel loaded.
+    fn mrFor(self: *const Kernels, c: Call, is_gu: bool) ?xpu.Kernel {
+        if (c.rows < 2 or nvfp4FastMode() != 3 or !nvfp4Mr() or !ngenMrFits(c, is_gu)) return null;
+        return self.ngen[@intFromEnum(if (is_gu) NgenOp.gu_mr else NgenOp.down_mr)];
+    }
+
+    /// One grouped nGEN launch: grid (tiles, routes), the one-row arguments and the route count.
+    fn dispatchMr(k: xpu.Kernel, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, is_gu: bool) !void {
+        return xpu.launch.dispatch(k, s, .{ tiles(c, is_gu), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts, routes(c) });
     }
 
     /// The factored kernel a one-row NVFP4 call takes, or null for the baseline: the switch off, more than one row,
@@ -344,15 +393,20 @@ pub const Kernels = struct {
     pub fn nvfp4Gu(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (self.mrFor(c, true)) |k| return dispatchMr(k, s, x, w, scales, amax, den, ids, out, c, true);
         if (self.fastFor(c, true)) |k| return xpu.launch.dispatch(k, s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
         return self.nvfp4GuBase(s, x, w, scales, amax, den, ids, out, c);
     }
 
     /// One NVFP4 GU call through a chosen variant, for the bench: 0 baseline, 1 the BF16 kernels, 2 the FP16 ones,
-    /// 3 the nGEN one.
+    /// 3 the nGEN one, 4 the grouped nGEN one (2 to 8 rows).
     pub fn nvfp4GuMode(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, mode: u8) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (mode == 4) {
+            if (!ngenMrFits(c, true)) return error.BadExpertShape;
+            return dispatchMr(try self.ngenMrKernel(true), s, x, w, scales, amax, den, ids, out, c, true);
+        }
         if (mode == 3) {
             if (!ngenFits(c, true)) return error.BadExpertShape;
             return xpu.launch.dispatch(try self.ngenKernel(true), s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
@@ -380,15 +434,20 @@ pub const Kernels = struct {
     pub fn nvfp4Down(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (self.mrFor(c, false)) |k| return dispatchMr(k, s, act, w, scales, amax, den, ids, out, c, false);
         if (self.fastFor(c, false)) |k| return xpu.launch.dispatch(k, s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
         return self.nvfp4DownBase(s, act, w, scales, amax, den, ids, out, c);
     }
 
     /// One NVFP4 down call through a chosen variant, for the bench: 0 baseline, 1 the BF16 kernels, 2 the FP16 ones,
-    /// 3 the nGEN one.
+    /// 3 the nGEN one, 4 the grouped nGEN one (2 to 8 rows).
     pub fn nvfp4DownMode(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call, mode: u8) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (mode == 4) {
+            if (!ngenMrFits(c, false)) return error.BadExpertShape;
+            return dispatchMr(try self.ngenMrKernel(false), s, act, w, scales, amax, den, ids, out, c, false);
+        }
         if (mode == 3) {
             if (!ngenFits(c, false)) return error.BadExpertShape;
             return xpu.launch.dispatch(try self.ngenKernel(false), s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
@@ -552,6 +611,20 @@ test "the nGEN decode kernels take both one-row model shapes and refuse the othe
     try std.testing.expect(!ngenFits(.{ .rows = 1, .k = 64, .n = 8, .format = .nvfp4 }, true));
     try std.testing.expect(!ngenFits(.{ .rows = 1, .k = 1 << 17, .n = 8, .format = .nvfp4 }, false));
     try std.testing.expect(!ngenFits(.{ .rows = 1, .k = hidden, .n = intermediate, .format = .mxfp8 }, true));
+}
+
+test "the grouped nGEN decode kernels take 2 to 8 model rows and refuse the others" {
+    for ([_]u32{ 2, 4, 8 }) |rows| {
+        try std.testing.expect(ngenMrFits(.{ .rows = rows, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
+        try std.testing.expect(ngenMrFits(.{ .rows = rows, .k = intermediate, .n = hidden, .format = .nvfp4 }, false));
+    }
+    try std.testing.expect(!ngenMrFits(.{ .rows = 1, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
+    try std.testing.expect(!ngenMrFits(.{ .rows = 9, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
+    try std.testing.expect(!ngenMrFits(.{ .rows = 4, .k = hidden, .n = intermediate, .format = .mxfp8 }, true));
+    try std.testing.expect(!ngenMrFits(.{ .rows = 4, .k = 64, .n = 8, .format = .nvfp4 }, false));
+    try std.testing.expect(!ngenMrFits(.{ .rows = 2, .k = hidden, .n = intermediate, .topk = 40, .experts = 128, .format = .nvfp4 }, true));
+    try std.testing.expectEqualStrings("tf_ink2_nvfp4_gu_ngen_mr", NgenOp.gu_mr.symbol());
+    try std.testing.expectEqualStrings("tf_ink2_nvfp4_down_ngen_mr", NgenOp.down_mr.symbol());
 }
 
 test "calls are checked" {

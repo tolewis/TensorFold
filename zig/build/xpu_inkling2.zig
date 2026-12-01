@@ -113,17 +113,19 @@ const production_images = [_]Production{
     .{ .name = "combine_fast", .path = "zig/kernels/xpu/inkling2/combine_fast.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
 };
 
-/// The nGEN NVFP4 one-row decode kernels (XPU_NVFP4_FAST=3), `ngen_names` order: the generator built for the host with
-/// the nGEN headers in `ngen_include`, run once a kernel. nGEN's ELF writer emits one kernel a zebin.
-pub const ngen_names = [_][]const u8{ "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen" };
+/// The nGEN NVFP4 decode kernels (XPU_NVFP4_FAST=3), `ngen_names` order: the one-row pair, then the 2 to 8 row pair
+/// (XPU_NVFP4_MR=1). The generator is built for the host with the nGEN headers in `ngen_include` and runs once a kernel.
+/// nGEN's ELF writer emits one kernel a zebin.
+pub const ngen_names = [_][]const u8{ "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "ink2_nvfp4_gu_ngen_mr", "ink2_nvfp4_down_ngen_mr" };
 
-pub fn ngenImages(b: *std.Build, ngen_include: []const u8) [2]std.Build.LazyPath {
+pub fn ngenImages(b: *std.Build, ngen_include: []const u8) [ngen_names.len]std.Build.LazyPath {
     const gen = b.addSystemCommand(&.{ "c++", "-std=c++17", "-O1", "-fno-operator-names", b.fmt("-I{s}", .{ngen_include}), "-o" });
     const gen_bin = gen.addOutputFileArg("ink2_nvfp4_ngen");
     gen.addFileArg(b.path("zig/tools/xpu/ink2_nvfp4_ngen.cpp"));
     gen.addFileInput(b.path("zig/tools/xpu/ink2_nvfp4_ngen.hpp"));
-    var out: [2]std.Build.LazyPath = undefined;
-    for (ngen_names, [_][]const u8{ "gu", "down" }, 0..) |name, which, i| {
+    gen.addFileInput(b.path("zig/tools/xpu/ink2_nvfp4_ngen_mr.hpp"));
+    var out: [ngen_names.len]std.Build.LazyPath = undefined;
+    for (ngen_names, [_][]const u8{ "gu", "down", "gu_mr", "down_mr" }, 0..) |name, which, i| {
         const run = std.Build.Step.Run.create(b, b.fmt("nGEN {s}", .{name}));
         run.addFileArg(gen_bin);
         run.addArg(which);

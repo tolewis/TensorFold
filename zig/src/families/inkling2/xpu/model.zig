@@ -126,7 +126,7 @@ pub const Pipelines = struct {
     prefill: prefill_kernels.Kernels,
     prefill_experts: prefill_experts.Kernels,
 
-    const image_count = 18;
+    const image_count = 20;
 
     fn native(ctx: *const xpu.Context, comptime name: []const u8) !xpu.Module {
         return xpu.Module.loadNative(ctx, &@field(images, name));
@@ -136,7 +136,7 @@ pub const Pipelines = struct {
         var p: Pipelines = undefined;
         var loaded: usize = 0;
         errdefer for (p.modules[0..loaded]) |*mod| mod.unload();
-        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "experts_fast", "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "attention_fast", "head_lazy", "combine_fast" }, 0..) |name, i| {
+        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "experts_fast", "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "attention_fast", "head_lazy", "combine_fast", "ink2_nvfp4_gu_ngen_mr", "ink2_nvfp4_down_ngen_mr" }, 0..) |name, i| {
             p.modules[i] = try native(ctx, name);
             loaded += 1;
         }
@@ -153,6 +153,8 @@ pub const Pipelines = struct {
         // The factored one-row NVFP4 decode: the switch picks its kernels, 0 leaves them unused (the baseline runs).
         try p.experts.loadFast(&p.modules[12], experts.default_prefix);
         try p.experts.loadNgen(&p.modules[13], &p.modules[14]);
+        // WP-3B-2: the grouped 2 to 8 row pair (`XPU_NVFP4_FAST=3` with `XPU_NVFP4_MR=1` picks it; off by default).
+        try p.experts.loadNgenMr(&p.modules[18], &p.modules[19]);
         // WP-2B: the slot-order combine pair (`XPU_COMBINE_FAST=1` picks it; 0 leaves it unused).
         try p.experts.loadCombineFast(&p.modules[17]);
         const fast_mode = experts.nvfp4FastMode();
@@ -162,6 +164,7 @@ pub const Pipelines = struct {
             else => "ngen",
         };
         if (fast_mode != 0) std.log.info("inkling2: XPU_NVFP4_FAST={d}: one-row NVFP4 decode takes the factored kernels ({s})", .{ fast_mode, fast_name });
+        if (fast_mode == 3 and experts.nvfp4Mr()) std.log.info("inkling2: XPU_NVFP4_MR=1: 2 to 8 row NVFP4 decode takes the grouped nGEN kernels", .{});
         p.loop = try loop.Pipelines.load(p.modules[4]);
         errdefer p.loop.deinit();
         p.fuse = try fuse.Pipelines.load(p.modules[5]);

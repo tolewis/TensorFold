@@ -23,14 +23,15 @@ const Case = struct { fmt: host.Format, gu: bool, rows: u32 };
 /// `--mode`: which NVFP4 one-row decode kernels to time. `base` is the baseline image (the default, so the old
 /// scripts keep their numbers), `bf16` and `fp16` the factored `experts_fast` variants, `ngen` the nGEN kernel pair,
 /// `all` the four in a row on the same random weights, scales and activations, with each variant's error against the
-/// baseline output.
-const Mode = enum { base, bf16, fp16, ngen, all };
+/// baseline output. `ngen_mr` (and `all`) also times the grouped nGEN pair on the 2, 4 and 8 row calls.
+const Mode = enum { base, bf16, fp16, ngen, ngen_mr, all };
 
 fn modeName(m: u8) []const u8 {
     return switch (m) {
         1 => "bf16",
         2 => "fp16",
         3 => "ngen",
+        4 => "ngen_mr",
         else => "base",
     };
 }
@@ -70,6 +71,11 @@ pub fn main(init: std.process.Init) !u8 {
     var ngen_down_module = try xpu.Module.loadNative(&ctx, &images.ink2_nvfp4_down_ngen);
     defer ngen_down_module.unload();
     try ks.loadNgen(&ngen_gu_module, &ngen_down_module);
+    var ngen_gu_mr_module = try xpu.Module.loadNative(&ctx, &images.ink2_nvfp4_gu_ngen_mr);
+    defer ngen_gu_mr_module.unload();
+    var ngen_down_mr_module = try xpu.Module.loadNative(&ctx, &images.ink2_nvfp4_down_ngen_mr);
+    defer ngen_down_mr_module.unload();
+    try ks.loadNgenMr(&ngen_gu_mr_module, &ngen_down_mr_module);
 
     var prng = std.Random.DefaultPrng.init(0xb70);
     const rng = prng.random();
@@ -114,7 +120,7 @@ pub fn main(init: std.process.Init) !u8 {
         const den_v: f32 = 1800.0 + rng.float(f32) * 900.0;
         try amax.upload(s, 0, std.mem.sliceAsBytes(ones));
         try den.upload(s, 0, std.mem.sliceAsBytes((&den_v)[0..1]));
-        for ([_]u32{ 1, 4, 16 }) |rows| {
+        for ([_]u32{ 1, 2, 4, 8, 16 }) |rows| {
             if (!gu and down_n != HID and rows != 1) continue; // the one-row path only: the rows path assumes whole tiles
             const routes = rows * TOPK;
             const ids = try a.alloc(i32, @as(usize, routes) * 64); // 64 distinct id sets, each calls reads its own
@@ -172,7 +178,11 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("{s} {s} rows {d}: {d} experts a call, {d:.1} MB a call, {d:.1} us a call, {d:.1} GB/s, {d:.3} of {d:.1}\n", .{
                 @tagName(fmt), if (gu) "gu  " else "down", rows, unique, bytes / reps / 1e6, @as(f64, @floatFromInt(best_ns)) / reps / 1e3, gbs, gbs / peak_gbs, peak_gbs,
             });
-            // The factored variants, only where they apply (a one-row NVFP4 call), against the baseline's output.
+            // The factored variants, only where they apply (a one-row NVFP4 call; the grouped nGEN pair at 2 to 8 rows),
+            // against the baseline's output.
+            if (fmt == .nvfp4 and rows >= 2 and rows <= 8 and (mode == .ngen_mr or mode == .all)) {
+                try timeVariant(&ks, s, init.io, a, gu, 4, xb.ptr, wbuf.ptr, sbuf.ptr, amax.ptr, den.ptr, &idb, &ob, cl, routes, n, reps, bytes, got);
+            }
             if (fmt == .nvfp4 and rows == 1 and mode != .base) {
                 var variants: [3]u8 = undefined;
                 var count: usize = 0;
@@ -193,7 +203,7 @@ pub fn main(init: std.process.Init) !u8 {
                         variants = .{ 1, 2, 3 };
                         count = 3;
                     },
-                    .base => {},
+                    .base, .ngen_mr => {},
                 }
                 for (variants[0..count]) |m| {
                     var vbest: i96 = std.math.maxInt(i96);
@@ -223,6 +233,31 @@ pub fn main(init: std.process.Init) !u8 {
     };
     std.debug.print("decode, 8 experts a token: {d:.1} to {d:.1} GB/s ({d:.3} to {d:.3} of {d:.1})\n", .{ worst, best, worst / peak_gbs, best / peak_gbs, peak_gbs });
     return 0;
+}
+
+/// One variant's best of 5 rounds of `reps` calls, and its output against the baseline's (`base`).
+fn timeVariant(ks: *const host.Kernels, s: xpu.Stream, io: std.Io, a: std.mem.Allocator, gu: bool, m: u8, x: ?*anyopaque, w: ?*anyopaque, sc: ?*anyopaque, amax: ?*anyopaque, den: ?*anyopaque, idb: *const xpu.DeviceBuffer, ob: *const xpu.DeviceBuffer, cl: host.Call, routes: u32, n: u32, reps: usize, bytes: f64, base: []const u8) !void {
+    var vbest: i96 = std.math.maxInt(i96);
+    var vround: usize = 0;
+    while (vround < 5) : (vround += 1) {
+        try s.synchronize();
+        const t0 = ms(io);
+        for (0..reps) |r| {
+            const idp = try idb.at(r * routes * 4);
+            try launchMode(ks, s, gu, m, x, w, sc, amax, den, idp, ob.ptr, cl);
+        }
+        try s.synchronize();
+        vbest = @min(vbest, ms(io) - t0);
+    }
+    const vgot = try a.alloc(u8, ob.len);
+    defer a.free(vgot);
+    try ob.download(s, 0, vgot);
+    const e = errStats(base, vgot);
+    const vgbs = bytes / @as(f64, @floatFromInt(vbest));
+    std.debug.print("nvfp4 {s} rows {d} mode {s}: {d:.1} us a call, {d:.1} GB/s, {d:.3} of {d:.1}; vs base max_abs_err {e:.6}, mean_abs_err {e:.6}, cosine_sim {d:.9}\n", .{
+        if (gu) "gu  " else "down", cl.rows, modeName(m), @as(f64, @floatFromInt(vbest)) / @as(f64, @floatFromInt(reps)) / 1e3, vgbs, vgbs / peak_gbs, peak_gbs, e.max, e.mean, e.cos,
+    });
+    if (e.cos < 0.999) diagRoutes(base, vgot, routes, n);
 }
 
 fn launchOne(ks: *const host.Kernels, s: xpu.Stream, fmt: host.Format, gu: bool, x: ?*anyopaque, w: ?*anyopaque, sc: ?*anyopaque, amax: ?*anyopaque, den: ?*anyopaque, ids: ?*anyopaque, out: ?*anyopaque, cl: host.Call) !void {
