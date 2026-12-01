@@ -12,8 +12,20 @@ const mini_vision = @import("mini_vision.zig");
 
 const DeviceBuffer = cuda.DeviceBuffer;
 
-/// Prompt rows a forward takes at most: one stream's chunk.
+/// Prompt rows a forward takes at most: one stream's chunk (TF_INKLING2_PROMPT_ROWS may take fewer, never more).
 pub const prompt_rows = 4096;
+
+/// TF_INKLING2_PROMPT_ROWS: a prompt chunk of 512 to 4096 rows, a multiple of 256 (smaller scratch, sliding rings and
+/// attention partials); unset, 0 or any other value keeps `prompt_rows`.
+pub fn promptRowsOf(value: ?[]const u8) usize {
+    const v = value orelse return prompt_rows;
+    const n = std.fmt.parseInt(usize, std.mem.trim(u8, v, " "), 10) catch return prompt_rows;
+    return if (n >= 512 and n <= prompt_rows and n % 256 == 0) n else prompt_rows;
+}
+
+pub fn promptRowsEnv() ?[]const u8 {
+    return if (std.c.getenv("TF_INKLING2_PROMPT_ROWS")) |v| std.mem.span(v) else null;
+}
 
 const WideGraphKey = struct {
     rows: u16,
@@ -189,6 +201,7 @@ pub const LoopCd = struct {
     /// The switches as given (null: unset); `passes`: the loop's pass count (h_k is a state before the last pass).
     pub fn parse(mode: ?[]const u8, w: ?[]const u8, pass: ?[]const u8, passes: u32) error{LoopCdSwitch}!LoopCd {
         var c: LoopCd = .{};
+        c.pass = @min(@as(u32, 1), passes -| 1); // a straight plan (one pass) defaults to pass 0, not a refusal
         if (mode) |m| c.mode = std.meta.stringToEnum(Mode, std.mem.trim(u8, m, " ")) orelse return error.LoopCdSwitch;
         if (w) |x| {
             c.w = std.fmt.parseFloat(f32, std.mem.trim(u8, x, " ")) catch return error.LoopCdSwitch;
@@ -277,6 +290,11 @@ pub const Model = struct {
     s: Scratch = undefined,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     planned: ?usize = null, // a plan: the bytes counted, nothing allocated
+    rows_prompt: usize = prompt_rows, // a prompt forward's rows at most (TF_INKLING2_PROMPT_ROWS)
+    /// A plan with ATTN_FP8 and VRAM_RECLAIM: the FP8 copies' bytes (built first, beside the bf16 weights: the load's
+    /// first peak) and the bf16 bytes reclaimAttn then frees before any cache or scratch is allocated.
+    plan_copies: usize = 0,
+    plan_freed: usize = 0,
     /// Decode forwards of n one-row windows as CUDA graphs, captured at first use ([n]); TF_INKLING2_GRAPHS=0: off.
     graphs: [round_rows + 1]?cuda.graph.Exec = @splat(null),
     /// The same forwards with the certified lazy head (`lazy_ok` set by the caller: every row greedy).
@@ -343,6 +361,7 @@ pub const Model = struct {
     }
 
     fn blank(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const wts.Weights, context: usize, slots: usize, kv8: bool) Model {
+        const rows = promptRowsOf(promptRowsEnv());
         return .{
             .kv8 = kv8,
             .gpa = gpa,
@@ -351,7 +370,8 @@ pub const Model = struct {
             .c = &w.config.text,
             .context = context,
             .slots = slots,
-            .sliding = attn.Layer.sliding(w.config.text.window, prompt_rows),
+            .rows_prompt = rows,
+            .sliding = attn.Layer.sliding(w.config.text.window, @intCast(rows)),
             .full = attn.Layer.global(@intCast(context)),
             .graphed = graphsOn(),
         };
@@ -371,12 +391,18 @@ pub const Model = struct {
         return m;
     }
 
-    /// The device bytes init would allocate.
+    /// The device bytes init needs past the loaded weights at its peak: with ATTN_FP8 and VRAM_RECLAIM, the FP8 copies
+    /// beside the bf16 weights, or everything once the bf16 attention is freed (build allocates the copies first).
     pub fn openBytes(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const wts.Weights, k: *const Kernels, context: usize, slots: usize, kv8: bool) !usize {
         var m = blank(gpa, d, w, context, slots, kv8);
         m.planned = 0;
         try m.build(s, k);
-        return m.planned.?;
+        return planPeak(m.planned.?, m.plan_copies, m.plan_freed);
+    }
+
+    /// The peak of a load that allocates `copies` first, frees `freed`, then allocates the rest of `total`.
+    fn planPeak(total: usize, copies: usize, freed: usize) usize {
+        return @max(copies, total -| freed);
     }
 
     /// One stream's caches: 40 sliding rings, 8 whole caches and 48 conv states (Mini).
@@ -404,6 +430,9 @@ pub const Model = struct {
     }
 
     fn build(m: *Model, s: cuda.Stream, k: *const Kernels) !void {
+        // ATTN_FP8 first: its copies are built and the bf16 projections freed (VRAM_RECLAIM) before any stream's cache
+        // or scratch, so the load never holds the caches beside both copies (openBytes plans the same order).
+        if (attnFp8On()) try m.buildAttn8(s, k);
         const t = m.c;
         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
         var widths: usize = 0; // fp32 columns of every site of every visit
@@ -425,7 +454,7 @@ pub const Model = struct {
         m.backup = try m.alloc(m.slots * m.backup_slot);
         m.n_sites = m.w.plan.visits.len * 4;
         m.sites = try m.alloc(m.n_sites * @sizeOf(ops.RewindSite));
-        m.taps = try m.alloc(prompt_rows * taps_n * @as(usize, t.hidden) * 2);
+        m.taps = try m.alloc(m.rows_prompt * taps_n * @as(usize, t.hidden) * 2);
         var table: [config.max_visits * 4]ops.RewindSite = undefined;
         var hist_off: usize = 0;
         var backup_off: usize = 0;
@@ -443,14 +472,13 @@ pub const Model = struct {
         m.cd = try LoopCd.env(m.w.plan.visits.loop.passes);
         if (lazyOn()) if (lazy4On()) try m.buildLazy4(s, k) else try m.buildLazy(s, k);
         try m.buildCd();
-        if (attnFp8On()) try m.buildAttn8(s, k);
     }
 
     /// LoopCD's buffers: none when off (no launch, no byte).
     fn buildCd(m: *Model) !void {
         if (!m.cd.active()) return;
         const h: usize = m.c.hidden;
-        if (m.cd.pass > 0) m.cd_plane = try m.alloc(prompt_rows * h * 2);
+        if (m.cd.pass > 0) m.cd_plane = try m.alloc(m.rows_prompt * h * 2);
         if (m.cd.mode != .logits) return;
         m.cd_x = try m.alloc(round_rows * h * 2);
         m.cd_hist = try m.alloc(round_rows * (LoopCd.bins + 1) * 4);
@@ -553,7 +581,22 @@ pub const Model = struct {
             try s.synchronize();
             m.attn8 = o;
             if (reclaimOn()) m.reclaimAttn();
+        } else if (reclaimOn()) {
+            m.plan_copies = m.planned.?;
+            m.plan_freed = reclaimableBytes(m.w);
         }
+    }
+
+    /// The bytes reclaimAttn frees: each layer's fused bf16 buffer (`all`'s) and its output projection's.
+    fn reclaimableBytes(w: *const wts.Weights) usize {
+        var n: usize = 0;
+        for (w.layers) |*L| for ([_]u64{ L.attn.all.codes, L.attn.wo.codes }) |ptr| {
+            for (w.buffers.items) |b| if (b.ptr == ptr and ptr != 0) {
+                n += b.len;
+                break;
+            };
+        };
+        return n;
     }
 
     /// ATTN_FP8's forwards read every attention projection from `attn8` (mini_visit visitOne: prompt and decode); the
@@ -716,7 +759,7 @@ pub const Model = struct {
 
     fn scratch(m: *Model, k: *const Kernels) !void {
         const t = m.c;
-        const r: usize = prompt_rows;
+        const r: usize = m.rows_prompt;
         const h: usize = t.hidden;
         const q: usize = @as(usize, t.local.q) * t.local.dim;
         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
@@ -823,7 +866,7 @@ pub const Model = struct {
             for (ch.tokens) |id| if (id >= m.c.vocab) return error.InvalidToken;
             rows += ch.tokens.len;
         }
-        if (rows == 0 or rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1)) return error.TooManyRows;
+        if (rows == 0 or rows > @as(usize, if (prompt) m.rows_prompt else round_rows) or (prompt and chains.len != 1)) return error.TooManyRows;
         if (chains.len > round_rows or heads > round_rows or head0 + heads > rows) return error.TooManyRows;
         for (chains) |ch| if (ch.p0 == 0) try m.clear(s, ch.slot);
         m.gen += 1;
@@ -1217,6 +1260,25 @@ test "the forward's launches type-check against the shared operators" {
     std.testing.refAllDecls(Kernels);
 }
 
+test "ATTN_FP8 with VRAM_RECLAIM: the plan's peak is the copies beside the bf16 weights, or the rest after the free" {
+    const g: usize = 1 << 30;
+    // RTX 5090 Mini: 0.61 GiB of FP8 copies, 1.21 GiB of bf16 freed, then the caches and scratch
+    try std.testing.expectEqual(10 * g - 1213 * (g / 1000), Model.planPeak(10 * g, 607 * (g / 1000), 1213 * (g / 1000)));
+    try std.testing.expectEqual(3 * g, Model.planPeak(3 * g + g / 2, 3 * g, g / 2)); // copies alone the higher
+    try std.testing.expectEqual(5 * g, Model.planPeak(5 * g, 0, 0)); // off: the sum, as before
+    try std.testing.expectEqual(g, Model.planPeak(g, g, 2 * g)); // never below the copies
+}
+
+test "TF_INKLING2_PROMPT_ROWS: 512 to 4096 in steps of 256; unset, 0 or anything else keeps 4096" {
+    try std.testing.expectEqual(@as(usize, 4096), promptRowsOf(null));
+    for ([_][]const u8{ "0", "", "x", "256", "511", "1000", "2049", "4352", "8192", "-2048" }) |v| try std.testing.expectEqual(@as(usize, 4096), promptRowsOf(v));
+    for ([_]usize{ 512, 768, 2048, 3840, 4096 }) |n| {
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(n, promptRowsOf(try std.fmt.bufPrint(&buf, "{d}", .{n})));
+    }
+    try std.testing.expectEqual(@as(usize, 2048), promptRowsOf(" 2048 "));
+}
+
 test "LoopCD switches: off by default, the three modes, a weight and the pass; bad values refused" {
     const L = LoopCd;
     const d = try L.parse(null, null, null, 3);
@@ -1232,4 +1294,7 @@ test "LoopCD switches: off by default, the three modes, a weight and the pass; b
     try std.testing.expectError(error.LoopCdSwitch, L.parse("hidden", "x", null, 3));
     try std.testing.expectError(error.LoopCdSwitch, L.parse("hidden", "nan", null, 3));
     try std.testing.expectError(error.LoopCdSwitch, L.parse("hidden", "1", "3", 3)); // the last pass is h_R itself
+    const one = try L.parse(null, null, null, 1); // a straight plan: no switch set loads
+    try std.testing.expect(one.pass == 0 and !one.active());
+    try std.testing.expectError(error.LoopCdSwitch, L.parse("hidden", "1", "1", 1));
 }

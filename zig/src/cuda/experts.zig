@@ -45,7 +45,8 @@ pub const Layer = struct {
 pub const Epi = enum { up, down_f32, down_bf16 };
 
 /// The rows in: bf16 `x` rows `stride` apart; `up` reads token rows (`slots` pairs a row), down reads pair rows.
-pub const Rows = struct { x: u64, stride: usize, slots: usize = 0 };
+/// `rows`: the call's token rows (decode: 1, or a verify round's), 0 when the caller does not say.
+pub const Rows = struct { x: u64, stride: usize, slots: usize = 0, rows: usize = 0 };
 
 /// The kernels of every format a family loaded; a layer whose format is not loaded is refused.
 pub const Grouped = struct {
@@ -488,7 +489,7 @@ pub const Nvfp4Experts = struct {
 
     /// One call of nvfp4/experts.py's _run on a plan of at most `items` items.
     pub fn run(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
-        if (e.fast) |f| if (epi != .up or l.caps[0] != 0)
+        if (e.fast) |f| if ((epi != .up or l.caps[0] != 0) and mx.Fast.takes(.nvfp4, epi, in.rows))
             return f.run(s, epi, in, l, p, out, items, skip, if (epi == .up) l.up_scale else l.down_scale);
         if (try e.runSplit(s, epi, in, l, p, out, items, skip)) |_| return;
         if (epi == .up and l.caps[0] != 0) return e.softcap.run(s, false, in, l, p, out, items, skip);

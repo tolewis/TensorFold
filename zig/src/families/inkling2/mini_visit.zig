@@ -312,8 +312,8 @@ fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const w
     const items = cuda.grouped.maxItems(pairs, t.experts, tile);
     try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
     const gx = k.experts();
-    const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk };
-    const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter };
+    const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk, .rows = n };
+    const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter, .rows = n };
     if (r.prompt) {
         if (cuda.experts_mx.prefillTcMode() != 0 and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0) {
             try k.nv.quantX(s, m.s.xm, h, n, h, m.s.x_tc_codes, m.s.x_tc_scales);

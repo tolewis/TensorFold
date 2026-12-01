@@ -10,7 +10,8 @@ const experts = @import("experts.zig");
 const Module = module.Module;
 const Function = module.Function;
 const Stream = stream_.Stream;
-const Plan = @import("grouped.zig").Plan;
+const cuda_grouped = @import("grouped.zig");
+const Plan = cuda_grouped.Plan;
 const Layer = experts.Layer;
 const Epi = experts.Epi;
 const Rows = experts.Rows;
@@ -106,6 +107,23 @@ pub const Fast = struct {
             r.* = @max(1, try func.occupancy(128, 0)) * sms;
         }
         return f;
+    }
+
+    /// The most token rows a call takes the tile entry at, by format and entry (gate-up, fp32 down, bf16 down).
+    /// RTX 5090 p1d_experts_parity (40/40 bit-exact): NVFP4 soft-capped gate-up wins at rows 1-8, its downs at 1-4
+    /// (0.76-0.87x at 6-8); MXFP8 gate-up wins at 1-6 (0.93x at 8), its downs at 1-3 (0.91-0.98x at 4-8).
+    pub const max_rows = struct {
+        pub const nvfp4 = [3]usize{ std.math.maxInt(usize), 4, 4 };
+        pub const mxfp8 = [3]usize{ 6, 3, 3 };
+    };
+
+    /// The tile entry at `rows` token rows, else the entries before it (same bits); 0 rows (not said) takes it.
+    pub fn takes(fmt: experts.Format, epi: Epi, rows: usize) bool {
+        const caps = switch (fmt) {
+            .mxfp8 => max_rows.mxfp8,
+            else => max_rows.nvfp4,
+        };
+        return rows <= caps[entry(epi)];
     }
 
     pub fn entry(epi: Epi) usize {
@@ -272,7 +290,7 @@ pub const Mxfp8Experts = struct {
         const n = if (gate) l.width else l.dims;
         const k = if (gate) l.dims else l.width;
         if (n % 32 != 0 or k % 32 != 0) return error.UnexpectedShape;
-        if (!prompt) if (e.fast) |f| return f.run(s, epi, in, l, p, out, items, skip, null);
+        if (!prompt) if (e.fast) |f| if (Fast.takes(.mxfp8, epi, in.rows)) return f.run(s, epi, in, l, p, out, items, skip, null);
         const nb = n / 32;
         const cw = prompt_cw[@intFromBool(!gate)];
         if (prompt and nb % cw != 0) return error.UnexpectedShape;
@@ -453,6 +471,63 @@ test "TF_INKLING2_EXPERTS_FAST: a decode call takes its format's tile entry, a C
     try f4.run(s, .up, in_up, mini, plan, 110, 68, -1, 40);
     try std.testing.expectEqual(@as(u32, 600), M.grid);
     try std.testing.expectEqual(@as(usize, 600), f4.grid(.up, mini, 68));
+}
+
+test "TF_INKLING2_EXPERTS_FAST row cutoffs: each format's entries take the tile kernel only at the rows it wins" {
+    const abi = @import("abi.zig");
+    const M = struct {
+        var selected: usize = 0;
+        fn launch(f: abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
+            selected = @intFromPtr(f.?);
+            return 0;
+        }
+    };
+    // the table: NVFP4 gate-up 1-8 (all rows), downs 1-4; MXFP8 gate-up 1-6, downs 1-3; 0 rows (not said) takes it
+    const want = [_]struct { fmt: experts.Format, epi: Epi, last: usize }{
+        .{ .fmt = .nvfp4, .epi = .up, .last = std.math.maxInt(usize) },
+        .{ .fmt = .nvfp4, .epi = .down_f32, .last = 4 },
+        .{ .fmt = .nvfp4, .epi = .down_bf16, .last = 4 },
+        .{ .fmt = .mxfp8, .epi = .up, .last = 6 },
+        .{ .fmt = .mxfp8, .epi = .down_f32, .last = 3 },
+        .{ .fmt = .mxfp8, .epi = .down_bf16, .last = 3 },
+    };
+    for (want) |w| for (0..17) |r| try std.testing.expectEqual(r <= w.last, Fast.takes(w.fmt, w.epi, r));
+
+    var d: driver.Driver = undefined;
+    d.api.cuLaunchKernel = M.launch;
+    const s: Stream = .{ .d = &d, .handle = null };
+    var f4: Fast = .{ .fns = undefined, .resident = @splat(600) };
+    var f8: Fast = .{ .fns = undefined, .resident = @splat(600) };
+    var k4: experts.Nvfp4Experts = undefined; // the decode entries (handles 1-7), tile entries 31-33
+    k4.split = null;
+    k4.warps = 4;
+    k4.resident = @splat(96);
+    for (&k4.fns, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(1 + i) };
+    var k8: Mxfp8Experts = .{ .mod = undefined, .fns = undefined, .resident = @splat(96) }; // 51-58, tile 41-43
+    for (&k8.fns, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(51 + i) };
+    for (&f4.fns, &f8.fns, 0..) |*a, *b, i| {
+        a.* = .{ .d = &d, .handle = @ptrFromInt(31 + i) };
+        b.* = .{ .d = &d, .handle = @ptrFromInt(41 + i) };
+    }
+    k4.fast = f4;
+    k8.fast = f8;
+    const plan: Plan = .{ .items = 60, .counts = 70, .members = 80, .rank = 90, .hist = 100 };
+    const l4: Layer = .{ .format = .nvfp4, .up = 20, .down = 30, .up_scale = 40, .down_scale = 50, .width = 1152, .dims = 2304, .experts = 128, .caps = .{ 4, 25 } };
+    var l8 = l4;
+    l8.format = .mxfp8;
+    for (1..9) |r| {
+        const items = cuda_grouped.maxItems(8 * r, 128, 16);
+        for (std.enums.values(Epi)) |epi| {
+            const in: Rows = if (epi == .up) .{ .x = 10, .stride = 2304, .slots = 8, .rows = r } else .{ .x = 11, .stride = 1152, .rows = r };
+            const e = Fast.entry(epi);
+            try k4.run(s, epi, in, l4, plan, 110, items, -1);
+            const nv: usize = if (epi == .up or r <= 4) 31 + e else 1 + e;
+            try std.testing.expectEqual(nv, M.selected);
+            try k8.run(s, false, epi, in, l8, plan, 110, items, -1);
+            const last: usize = if (epi == .up) 6 else 3;
+            try std.testing.expectEqual(if (r <= last) 41 + e else 51 + e, M.selected);
+        }
+    }
 }
 
 test {

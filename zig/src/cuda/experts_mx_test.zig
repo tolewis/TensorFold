@@ -37,7 +37,9 @@ const mini: experts.Layer = .{ .format = .nvfp4, .up = 20, .down = 30, .up_scale
 fn kernelsOn(d: *Driver) struct { k4: experts.Nvfp4Experts, k8: mx.Mxfp8Experts } {
     d.api.cuLaunchKernel = Mock.launch;
     var k4: experts.Nvfp4Experts = undefined; // only the soft-capped entries are reachable from the calls below
-    k4.softcap = .{ .fns = .{ .{ .d = d, .handle = @ptrFromInt(31) }, .{ .d = d, .handle = @ptrFromInt(32) } }, .resident = 96 };
+    k4.softcap = .{ .fns = .{ .{ .d = d, .handle = @ptrFromInt(31) }, .{ .d = d, .handle = @ptrFromInt(32) }, .{ .d = d, .handle = @ptrFromInt(33) } }, .resident = 96 };
+    k4.split = null;
+    k4.fast = null;
     var k8: mx.Mxfp8Experts = .{ .mod = undefined, .fns = undefined, .resident = @splat(96) };
     for (&k8.fns, 0..) |*f, i| f.* = .{ .d = d, .handle = @ptrFromInt(41 + i) };
     return .{ .k4 = k4, .k8 = k8 };

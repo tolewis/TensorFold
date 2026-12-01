@@ -115,10 +115,15 @@ pub const Cache = struct {
         const n = hostChunks(budget, memAvailable());
         for (0..n) |_| {
             var hb = cuda.HostBuffer.allocMapped(d, @as(usize, chunk_pages) * page) catch break; // fewer chunks: the shortfall is reported
-            errdefer hb.free();
-            const base = try hb.device();
-            try c.chunks.append(gpa, hb);
-            try c.pages.addChunk(base);
+            const base = hb.device() catch |e| {
+                hb.free();
+                return e;
+            };
+            c.chunks.append(gpa, hb) catch |e| {
+                hb.free();
+                return e;
+            };
+            try c.pages.addChunk(base); // the chunk is c.chunks' now: c.deinit alone frees it
         }
         return c;
     }

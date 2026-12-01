@@ -39,6 +39,8 @@ pub const Loaded = struct {
     deinit: *const fn (*anyopaque) void,
     target: *be.Mini,
     vision: ?*mini_vision.Images = null,
+    /// A prompt pass's rows at most (TF_INKLING2_PROMPT_ROWS, else 4096): the server's pass size and cache chunk.
+    prompt_rows: u32 = be.prompt_rows,
     /// TF_INKLING2_HOST_CACHE=1 (default): --prompt-cache-gib in pinned host pages, device memory first while it has
     /// room (mini_snap.Cache); =0: every kept state in device memory on the device budget, as before.
     host_snaps: bool = true,
@@ -126,6 +128,13 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         @intFromBool(mm.Model.reclaimOn()),         @intFromBool(own.m.attn8 != null),
         gib(own.m.reclaimed),
     });
+    if (mm.promptRowsEnv()) |v| {
+        if (own.m.rows_prompt != mm.prompt_rows) {
+            std.log.info("Inkling 2 Mini prompt rows: {d} a pass (TF_INKLING2_PROMPT_ROWS; default {d})", .{ own.m.rows_prompt, mm.prompt_rows });
+        } else if (!std.mem.eql(u8, std.mem.trim(u8, v, " "), "0") and std.mem.trim(u8, v, " ").len != 0) {
+            std.log.warn("Inkling 2 Mini prompt rows: TF_INKLING2_PROMPT_ROWS={s} is not 512 to 4096 in steps of 256; {d} a pass", .{ v, mm.prompt_rows });
+        }
+    }
     return .{
         .backend = own.b.backend(),
         .facts = own.b.facts(),
@@ -137,6 +146,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .target = &own.b,
         .vision = own.v,
         .host_snaps = hostCacheOn(),
+        .prompt_rows = @intCast(own.m.rows_prompt),
     };
 }
 
@@ -188,7 +198,7 @@ pub fn snap_bytes(ptr: *anyopaque, at: u32) u64 {
 
 /// The server made a prompt cache of `cache` bytes: with the host tier, its pinned pages now (a chunk at a time;
 /// the bytes host memory could not pin come back off the budget) and a device tier of the device's free bytes past
-/// the server's reserve.
+/// the server's reserve. No pinned page at all (host memory short, or no pin): the device tier's room is the budget.
 pub fn snap_ready(ptr: *anyopaque, cache: u64) !u64 {
     const x = mini(ptr);
     if (!hostCacheOn() or cache == 0) return 0;
@@ -201,7 +211,12 @@ pub fn snap_ready(ptr: *anyopaque, cache: u64) !u64 {
     const c = &x.snaps.?;
     const mib = 1 << 20;
     std.log.info("Inkling 2 Mini prompt cache: {d} MiB VRAM tier (device free past the reserve), {d} MiB pinned host tier of {d} MiB asked, {d} MiB pages", .{ room / mib, c.hostBytes() / mib, cache / mib, snap.page / mib });
-    return cache -| c.hostBytes();
+    return cache -| budgetOf(cache, c.hostBytes(), room);
+}
+
+/// The prompt cache's bytes: the pinned pages, else (none pinned) the device tier's room, at most what was asked.
+fn budgetOf(cache: u64, host: u64, device_room: u64) u64 {
+    return @min(cache, if (host == 0) device_room else host);
 }
 
 pub fn snap_charged(ptr: *anyopaque, saved: *anyopaque) u64 {
@@ -321,6 +336,14 @@ const Fake = struct {
         return f.fixed + n * f.stream;
     }
 };
+
+test "prompt cache budget: the pinned pages, else the device tier's room, at most the ask" {
+    const g: u64 = 1 << 30;
+    try std.testing.expectEqual(8 * g, budgetOf(16 * g, 8 * g, 4 * g));
+    try std.testing.expectEqual(4 * g, budgetOf(16 * g, 0, 4 * g)); // nothing pinned: the VRAM tier stays usable
+    try std.testing.expectEqual(2 * g, budgetOf(2 * g, 0, 4 * g));
+    try std.testing.expectEqual(0, budgetOf(16 * g, 0, 0));
+}
 
 test "the streams allocated at open fit the room: auto takes what fits, a fixed count refuses" {
     const g: u64 = 1 << 30;

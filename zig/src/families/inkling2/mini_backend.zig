@@ -182,7 +182,10 @@ pub const Mini = struct {
     }
 
     pub fn deinit(x: *Mini) void {
-        if (x.snaps) |*c| c.deinit();
+        if (x.snaps) |*c| {
+            x.s.synchronize() catch {}; // a restore's queued copy may still read a pinned chunk
+            c.deinit();
+        }
         if (x.held) |*h| h.free();
         var it = x.lanes.valueIterator();
         while (it.next()) |l| l.rows.deinit(x.gpa);
@@ -391,7 +394,8 @@ pub const Mini = struct {
         const p = s.prompt();
         const at = l.fill.?;
         if (s.isCancelled()) return error.Cancelled;
-        var end = @min(p.len, (at / prompt_rows + 1) * prompt_rows);
+        const rows = x.m.rows_prompt;
+        var end = @min(p.len, (at / rows + 1) * rows);
         for (s.reuse.marks) |mk| if (mk > at and mk < end) {
             end = mk;
         };
