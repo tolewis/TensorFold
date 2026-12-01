@@ -83,6 +83,58 @@ pub fn prefillTcMode() u8 {
     return S.v.?;
 }
 
+/// TF_INKLING2_EXPERTS_FAST=1: decode experts on the *_tile entries (a CTA a 32-column unit, a warp an n8 tile), so a
+/// decode row's 288 gate-up and 576 down units fill every SM. The bits are the 4-warp and half entries' (same tiles,
+/// scale words and k order), so plain and drafted rounds stay equal. Off (the default): the entries before it.
+pub fn fastOn() bool {
+    const v = std.c.getenv("TF_INKLING2_EXPERTS_FAST") orelse return false;
+    return v[0] == '1';
+}
+
+/// One format's tile entries: soft-capped gate-up, fp32 down, bf16 down (nvfp4_experts.cu, fp8_experts.cu).
+pub const Fast = struct {
+    fns: [3]Function,
+    resident: [3]usize, // CTAs a grid may hold: per SM times SMs
+
+    pub const nvfp4_symbols = [3][:0]const u8{ "tf_nvfp4_softcap_tile", "tf_nvfp4_down_f32_tile", "tf_nvfp4_down_bf16_tile" };
+    pub const mxfp8_symbols = [3][:0]const u8{ "tf_mxfp8_softcap_tile", "tf_mxfp8_down_f32_tile", "tf_mxfp8_down_bf16_tile" };
+
+    pub fn resolve(mod: Module, sms: usize, names: [3][:0]const u8) !Fast {
+        var f: Fast = undefined;
+        for (names, &f.fns, &f.resident) |name, *func, *r| {
+            func.* = try mod.function(name);
+            r.* = @max(1, try func.occupancy(128, 0)) * sms;
+        }
+        return f;
+    }
+
+    pub fn entry(epi: Epi) usize {
+        return switch (epi) {
+            .up => 0,
+            .down_f32 => 1,
+            .down_bf16 => 2,
+        };
+    }
+
+    /// A CTA a unit: the grid is the plan's units, at most the resident CTAs (each strides on).
+    pub fn grid(f: Fast, epi: Epi, l: Layer, items: usize) usize {
+        const n = if (epi == .up) l.width else l.dims;
+        return @min(items * (n / 32), f.resident[entry(epi)]);
+    }
+
+    /// One decode call on a plan of at most `items` items (16 pairs each); `scale` NVFP4's factors, null for MXFP8.
+    pub fn run(f: Fast, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32, scale: ?u64) !void {
+        const gate = epi == .up;
+        const n = if (gate) l.width else l.dims;
+        const k = if (gate) l.dims else l.width;
+        if (n % 32 != 0 or k % 32 != 0) return error.UnexpectedShape;
+        const g = f.grid(epi, l, items);
+        if (g < 1) return;
+        var a = argsOf(in, gate, if (gate) l.up else l.down, scale, k / 32, n / 32, p, out, n, kernelCaps(l), skip);
+        try launch_.launch(f.fns[entry(epi)], .{ .grid = .{ .x = @intCast(g), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+    }
+};
+
 /// nvfp4_experts.cu's soft-capped SwiGLU gate-up: decode units of 4 warps, and the prompt tiles of 4 warps.
 pub const Softcap = struct {
     fns: [3]Function = undefined, // decode, prompt, prompt_tc_q
@@ -140,6 +192,7 @@ pub const Mxfp8Experts = struct {
     mod: Module,
     fns: [8]Function, // decode: 0..2; prompt: 3..4; tc_q: 5..6; quant_x: 7
     resident: [3]usize, // the decode entries' blocks a grid may hold
+    fast: ?Fast = null, // TF_INKLING2_EXPERTS_FAST: the decode entries a CTA a unit
 
     pub const words = 264; // int32 a block: fp8g's 256 code words ([32 lanes][2][4]), then 32 E8M0 bytes
     pub const prompt_cw = [2]usize{ 2, 4 }; // column warps a prompt CTA: gate-up, down (64 pairs an item)
@@ -152,6 +205,7 @@ pub const Mxfp8Experts = struct {
         var e: Mxfp8Experts = .{ .mod = mod, .fns = undefined, .resident = undefined };
         for (symbols, &e.fns) |name, *f| f.* = try mod.function(name);
         for (&e.resident, 0..) |*r, i| r.* = @max(1, try e.fns[i].occupancy(128, 0)) * sms;
+        if (fastOn()) e.fast = try Fast.resolve(mod, sms, Fast.mxfp8_symbols);
         return e;
     }
 
@@ -213,6 +267,7 @@ pub const Mxfp8Experts = struct {
     /// One call on a plan of at most `items` items (16 pairs decode, 64 prompt); the layer's caps already checked.
     pub fn run(e: *const Mxfp8Experts, s: Stream, prompt: bool, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
         const fi = try entry(prompt, epi);
+        if (!prompt) if (e.fast) |f| return f.run(s, epi, in, l, p, out, items, skip, null);
         const gate = epi == .up;
         const n = if (gate) l.width else l.dims;
         const k = if (gate) l.dims else l.width;
@@ -333,6 +388,73 @@ test "packGateUp stacks gate then up per (column block, k32 group)" {
     for (0..one[0].len / w) |b| for (0..2) |m| {
         try std.testing.expectEqualSlices(u32, one[m][b * w ..][0..w], both[(2 * b + m) * w ..][0..w]);
     };
+}
+
+test "TF_INKLING2_EXPERTS_FAST: a decode call takes its format's tile entry, a CTA a unit, at most the resident CTAs" {
+    const abi = @import("abi.zig");
+    const M = struct {
+        var selected: usize = 0;
+        var grid: u32 = 0;
+        var threads: u32 = 0;
+        var n: usize = 0;
+        var w: [15]u64 = undefined;
+        fn launch(f: abi.Function, gx: c_uint, _: c_uint, _: c_uint, bx: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
+            selected = @intFromPtr(f.?);
+            grid = gx;
+            threads = bx;
+            // NVFP4's entries (handles below 40) take 15 arguments with the factors at 4, MXFP8's 14
+            const wide: []const usize = if (selected < 40) &.{ 0, 3, 4, 7, 8, 9, 10 } else &.{ 0, 3, 6, 7, 8, 9 };
+            n = if (selected < 40) 15 else 14;
+            for (0..n) |i| w[i] = if (std.mem.indexOfScalar(usize, wide, i) != null) @as(*const u64, @ptrCast(@alignCast(params.?[i].?))).* else @as(*const u32, @ptrCast(@alignCast(params.?[i].?))).*;
+            return 0;
+        }
+    };
+    var d: driver.Driver = undefined;
+    d.api.cuLaunchKernel = M.launch;
+    const s: Stream = .{ .d = &d, .handle = null };
+    var f4: Fast = .{ .fns = undefined, .resident = .{ 600, 900, 900 } };
+    var f8: Fast = .{ .fns = undefined, .resident = .{ 250, 250, 250 } };
+    for (&f4.fns, &f8.fns, 0..) |*a, *b, i| {
+        a.* = .{ .d = &d, .handle = @ptrFromInt(31 + i) };
+        b.* = .{ .d = &d, .handle = @ptrFromInt(41 + i) };
+    }
+    const plan: Plan = .{ .items = 60, .counts = 70, .members = 80, .rank = 90, .hist = 100 };
+    const in_up: Rows = .{ .x = 10, .stride = 2304, .slots = 8 };
+    const in_down: Rows = .{ .x = 11, .stride = 1152 };
+    const mini: Layer = .{ .format = .nvfp4, .up = 20, .down = 30, .up_scale = 40, .down_scale = 50, .width = 1152, .dims = 2304, .experts = 128, .caps = .{ 4, 25 } };
+    // one decode row: 8 items; gate-up 8 x 36 = 288 units, down 8 x 72 = 576 (each a CTA, resident allowing)
+    const cases = [_]struct { f: *const Fast, epi: Epi, scale: ?u64, want: usize, grid: u32, kg: u64, nb: u64 }{
+        .{ .f = &f4, .epi = .up, .scale = 40, .want = 31, .grid = 288, .kg = 72, .nb = 36 },
+        .{ .f = &f4, .epi = .down_f32, .scale = 50, .want = 32, .grid = 576, .kg = 36, .nb = 72 },
+        .{ .f = &f4, .epi = .down_bf16, .scale = 50, .want = 33, .grid = 576, .kg = 36, .nb = 72 },
+        .{ .f = &f8, .epi = .up, .scale = null, .want = 41, .grid = 250, .kg = 72, .nb = 36 },
+        .{ .f = &f8, .epi = .down_f32, .scale = null, .want = 42, .grid = 250, .kg = 36, .nb = 72 },
+    };
+    for (cases) |c| {
+        const up = c.epi == .up;
+        try c.f.run(s, c.epi, if (up) in_up else in_down, mini, plan, 110, 8, -1, c.scale);
+        try std.testing.expectEqual(c.want, M.selected);
+        try std.testing.expectEqual(c.grid, M.grid);
+        try std.testing.expectEqual(@as(u32, 128), M.threads);
+        try std.testing.expectEqual(@as(u64, if (up) 8 else 0), M.w[2]); // slots
+        try std.testing.expectEqual(@as(u64, if (up) 20 else 30), M.w[3]);
+        const o: usize = if (c.scale) |v| blk: {
+            try std.testing.expectEqual(v, M.w[4]);
+            break :blk 1;
+        } else 0;
+        try std.testing.expectEqual(c.kg, M.w[4 + o]);
+        try std.testing.expectEqual(c.nb, M.w[5 + o]);
+        try std.testing.expectEqual(@as(u64, 110), M.w[9 + o]);
+        try std.testing.expectEqual(@as(u64, if (up) 1152 else 2304), M.w[10 + o]);
+        try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 4))), @as(u32, @truncate(M.w[11 + o])));
+    }
+    // a verify round's 68 items: 2,448 gate-up units over 600 resident CTAs, each striding on
+    try f4.run(s, .up, in_up, mini, plan, 110, 68, -1, 40);
+    try std.testing.expectEqual(@as(u32, 600), M.grid);
+    try std.testing.expectEqual(@as(usize, 600), f4.grid(.up, mini, 68));
+    var bad = mini;
+    bad.width = 1144;
+    try std.testing.expectError(error.UnexpectedShape, f4.run(s, .up, in_up, bad, plan, 110, 8, -1, 40));
 }
 
 test {

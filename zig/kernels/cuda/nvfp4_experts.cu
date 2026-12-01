@@ -743,6 +743,131 @@ __device__ __forceinline__ void prompt_body_tc_q(const uint8_t* __restrict__ xc,
 #undef TF_TILES_TCQ
 }
 
+// TF_INKLING2_EXPERTS_FAST: the decode form a CTA a unit (32 columns of an item) and a warp an n8 tile. The CTA streams
+// the unit's k32 groups through TILE_D shared stages, 16 bytes a thread by cp.async, so one decode row's 288 gate-up and
+// 576 down units each hold a CTA with TILE_D - 1 groups in flight. Each output keeps unit_full's MMA tile, scale word,
+// k-ordered fmaf chain and global factor, so the bits equal tf_nvfp4_softcap's, the half entries' and
+// nvfp4_expert_kernel's for every row count.
+constexpr int TILE_D = 8;
+
+template <int M>
+struct TileStage {
+  uint4 w[M * BLOCK4];  // the group's M blocks: 32 lane words, then 4 scale words, each
+  uint2 x[16][8];       // 16 rows' 32 inputs
+};
+
+// experts.cuh's epilogue on one n8 tile (column col0 and col0 + 1 of rows pr0 and pr1).
+template <int EPI, int M>
+__device__ __forceinline__ void epilogue_tile(const float (&acc)[M][4], void* out, int N, int col, int pr0, int pr1,
+                                              bool v0, bool v1, float limit, float limit2) {
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    if (!(h ? v1 : v0)) continue;
+    const size_t row = (size_t)(h ? pr1 : pr0) * N;
+    const float a0 = acc[0][2 * h], a1 = acc[0][2 * h + 1];
+    if constexpr (EPI == 0) {
+      *reinterpret_cast<float2*>(reinterpret_cast<float*>(out) + row + col) = make_float2(a0, a1);
+    } else {
+      float o0, o1;
+      if constexpr (EPI == 4) {
+        if (limit2 < 0.f) {
+          o0 = softcap_swiglu(bf(a0), bf(acc[M - 1][2 * h]), limit, -limit2);
+          o1 = softcap_swiglu(bf(a1), bf(acc[M - 1][2 * h + 1]), limit, -limit2);
+        } else {
+          o0 = softcap_swiglu(a0, acc[M - 1][2 * h], limit, limit2);
+          o1 = softcap_swiglu(a1, acc[M - 1][2 * h + 1], limit, limit2);
+        }
+      } else {
+        static_assert(EPI == 3, "the tile entries are soft-capped gate-up, fp32 down and bf16 down");
+        o0 = a0;
+        o1 = a1;
+      }
+      *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + row + col) =
+          __floats2bfloat162_rn(o0, o1);
+    }
+  }
+}
+
+template <int M, int EPI>
+__device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                          const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
+                                          const int* __restrict__ items, const int* __restrict__ counts,
+                                          const int* __restrict__ members, void* __restrict__ out, int N, float limit,
+                                          int skip, float limit2) {
+  __shared__ TileStage<M> st[TILE_D];
+  const int tid = threadIdx.x, lane = tid & 31, gq = lane >> 2, t = lane & 3, j = tid >> 5;
+  const int xr = tid >> 3, xc = tid & 7;  // this thread's input copy: row xr's 4 inputs at 4 xc of a group
+  const int units = __ldg(counts) * NB;
+  for (int unit = blockIdx.x; unit < units; unit += gridDim.x) {
+    const int it = unit / NB, cb = unit - it * NB;
+    const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+    if (e == skip) continue;
+    const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (M * BLOCK4);
+    for (int r0 = 0; r0 < cnt; r0 += 16) {
+      const bool xv = r0 + xr < cnt;
+      const __nv_bfloat16* xsrc = X;
+      if (xv) {
+        const int p = __ldg(members + first + r0 + xr);
+        xsrc = X + (size_t)(slots ? p / slots : p) * x_stride + 4 * xc;
+      }
+      auto issue = [&](int g) {
+        TileStage<M>& s = st[g % TILE_D];
+        const uint4* b = blk + (size_t)g * (M * BLOCK4);
+        for (int q = tid; q < M * BLOCK4; q += 128) cp16(&s.w[q], b + q);
+        if (xv) tf_common::cp8(&s.x[xr][xc], xsrc + (size_t)g * 32);
+      };
+      const bool v0 = r0 + gq < cnt, v1 = r0 + gq + 8 < cnt;
+      const int pr0 = v0 ? __ldg(members + first + r0 + gq) : 0;
+      const int pr1 = v1 ? __ldg(members + first + r0 + gq + 8) : 0;
+      float acc[M][4];
+#pragma unroll
+      for (int m = 0; m < M; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+#pragma unroll
+      for (int d = 0; d < TILE_D - 1; ++d) {
+        if (d < KG) issue(d);
+        cp_commit();
+      }
+      const uint2 zero = make_uint2(0u, 0u);
+      for (int g = 0; g < KG; ++g) {
+        cp_wait<TILE_D - 2>();
+        __syncthreads();  // group g landed for every thread; every warp has summed group g - 1
+        if (g + TILE_D - 1 < KG) issue(g + TILE_D - 1);
+        cp_commit();
+        const TileStage<M>& s = st[g % TILE_D];
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(s.w);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+          const uint32_t word = w32[(m * BLOCK4 + lane) * 4 + j];
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const uint2 xa = v0 ? s.x[gq][4 * h + t] : zero, xb = v1 ? s.x[gq + 8][4 * h + t] : zero;
+            float p[4] = {0.f, 0.f, 0.f, 0.f};
+            mma(p, xa.x, xb.x, xa.y, xb.y, fp4pair(word, 8 * h), fp4pair(word, 8 * h + 4));
+            const uint32_t sw = w32[(m * BLOCK4 + 32 + t) * 4 + 2 * h + (j >> 1)];
+            const int sh = (j & 1) * 16;
+            const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+            float(&a)[4] = acc[m];
+            a[0] = fmaf(p[0], s0, a[0]);
+            a[1] = fmaf(p[1], s1, a[1]);
+            if (v1) {
+              a[2] = fmaf(p[2], s0, a[2]);
+              a[3] = fmaf(p[3], s1, a[3]);
+            }
+          }
+        }
+      }
+      __syncthreads();  // every warp has read the last stages before the next pass refills them
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const float gs = __ldg(scale + e * M + m);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) acc[m][q] *= gs;
+      }
+      epilogue_tile<EPI, M>(acc, out, N, cb * COLS + 8 * j + 2 * t, pr0, pr1, v0, v1, limit, limit2);
+    }
+  }
+}
+
 }  // namespace tf_nvfp4_experts
 
 // Pre-quantize BF16 rows [M, K] into NVFP4 codes [M, K/2] and UE4M3 scales [M, K/16] (one thread per 16-value block).
@@ -867,3 +992,18 @@ extern "C" __global__ void __launch_bounds__(128)
   tf_nvfp4_experts::half_body<1, 0, 4>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, limit,
                                        skip, 0.f);
 }
+
+// TF_INKLING2_EXPERTS_FAST's decode entries, a CTA a unit and a warp an n8 tile (tile_body): soft-capped gate-up, fp32
+// down and bf16 down, bit for bit tf_nvfp4_softcap's and nvfp4_expert_kernel<1, 0 or 3, 4>'s. The downs ignore the caps.
+#define TF_NVFP4_TILE(NAME, M, EPI)                                                                                   \
+  extern "C" __global__ void __launch_bounds__(128)                                                                  \
+      NAME(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,                \
+           const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,                           \
+           const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,           \
+           float gate_cap, float up_cap, int skip) {                                                                 \
+    tf_nvfp4_experts::tile_body<M, EPI>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,        \
+                                        gate_cap, skip, up_cap);                                                     \
+  }
+TF_NVFP4_TILE(tf_nvfp4_softcap_tile, 2, 4)
+TF_NVFP4_TILE(tf_nvfp4_down_f32_tile, 1, 0)
+TF_NVFP4_TILE(tf_nvfp4_down_bf16_tile, 1, 3)

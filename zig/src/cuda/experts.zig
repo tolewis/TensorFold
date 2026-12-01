@@ -358,6 +358,7 @@ pub const Nvfp4Experts = struct {
     softcap: mx.Softcap = .{}, // Inkling's soft-capped SwiGLU gate-up, decode and prompt (experts_mx.zig)
     warps: usize = 4,
     split: ?Split = null, // loadSplit: soft-capped gate-up and fp32 down decode units two warps each (same bits)
+    fast: ?mx.Fast = null, // TF_INKLING2_EXPERTS_FAST: soft-capped gate-up and the downs a CTA a unit (same bits)
 
     /// tf_nvfp4_softcap_half and tf_nvfp4_down_half: 16 columns a warp, so a decode row's few units fill the GPU.
     pub const Split = struct { fns: [2]Function, resident: [2]usize };
@@ -477,6 +478,7 @@ pub const Nvfp4Experts = struct {
             try f.allowDynamicShared(promptSmem(parts, wn));
         }
         e.softcap = try mx.Softcap.resolve(mod, sms);
+        if (mx.fastOn()) e.fast = try mx.Fast.resolve(mod, sms, mx.Fast.nvfp4_symbols);
         return e;
     }
 
@@ -486,6 +488,8 @@ pub const Nvfp4Experts = struct {
 
     /// One call of nvfp4/experts.py's _run on a plan of at most `items` items.
     pub fn run(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
+        if (e.fast) |f| if (epi != .up or l.caps[0] != 0)
+            return f.run(s, epi, in, l, p, out, items, skip, if (epi == .up) l.up_scale else l.down_scale);
         if (try e.runSplit(s, epi, in, l, p, out, items, skip)) |_| return;
         if (epi == .up and l.caps[0] != 0) return e.softcap.run(s, false, in, l, p, out, items, skip);
         const gate = epi == .up;
