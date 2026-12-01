@@ -121,6 +121,7 @@ pub const Kernels = struct {
     attn_slide8: cuda.Function,
     attn_db: cuda.Function, // tf_ink2_attn with the next K/V tile prefetched (bf16 caches, TF_INKLING2_ATTN_DB)
     attn8_db: cuda.Function, // tf_ink2_attn8 with the next tile's codes and scales prefetched (fp8 caches, TF_INKLING2_ATTN8_DB)
+    attn8_mw: cuda.Function, // fp8 decode rows (1..8) without a K/V tile in shared memory (TF_INKLING2_ATTN8_FAST)
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -140,7 +141,10 @@ pub const Kernels = struct {
         try attn_db.allowDynamicShared(db_shared);
         const attn8_db = try mod.function("tf_ink2_attn8_db");
         try attn8_db.allowDynamicShared(db8_shared);
+        const attn8_mw = try mod.function("tf_ink2_attn8_mw");
+        _ = fastMode(); // prints the mode once
         return .{
+            .attn8_mw = attn8_mw,
             .attn_db = attn_db,
             .attn8_db = attn8_db,
             .attn_slide = attn_slide,
@@ -236,6 +240,7 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
     for ([_]u64{ q, kv.k, kv.v, tab, r.segs, r.tiles, part_o, part_ml }) |v| a.add(v);
     var slots_rh = stride; // partials a row and head
     var per: u32 = 1; // partials a chunk: its sub-chunks' when split
+    var m_chunk = l.chunk; // the merge's chunk: 64 keys after a fast sliding call
     if (l.window > 0 and r.streams == 1 and r.rows >= slide_rows and slideOn() and S_check.on and std.c.getenv("TF_INKLING2_SLIDE_CHECK") != null) {
         // debug: the old path into `out`, kept aside, then the fused one, compared word for word
         const D = struct {
@@ -294,7 +299,13 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
         return goShared(if (kv.fp8()) k.attn_slide8 else k.attn_slide, s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, prompt_shared, &p);
     }
-    if (l.window > 0) {
+    const fl = fastSliding(l);
+    if (l.window > 0 and fastFor(r, kv, false) and @as(usize, r.rows) * r.heads * slotsFor(fl, 1) <= slots) {
+        // 64-key chunks, a block each: 18 z blocks a key head; the merge folds a row's 17 slots in order
+        m_chunk = fl.chunk;
+        slots_rh = slotsFor(fl, 1);
+        try fastGo(k, s, r, fl, slots_rh, false, fastSlideZ(r.heads / r.kv_heads, l), scale, q, kv, tab, part_o, part_ml);
+    } else if (l.window > 0) {
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk, 0, stride }) |v| a.add(int(v));
         a.add(scale);
         a.add(int(0));
@@ -304,11 +315,15 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
         // every sub-chunk of `stride` chunks (past the rows return at once), so graphs replay by stride
         per = subs;
         slots_rh = stride * subs;
-        for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, slots_rh }) |v| a.add(int(v));
-        a.add(scale);
-        a.add(int(1));
-        addScales(&a, kv);
-        try attnGo(k, s, kv, .{ .x = r.n_tiles, .y = r.kv_heads, .z = zBlocks(slots_rh, r.n_tiles * r.kv_heads) }, &a, true);
+        if (fastFor(r, kv, true)) {
+            try fastGo(k, s, r, l, slots_rh, true, zBlocks(slots_rh, r.n_tiles * r.kv_heads), scale, q, kv, tab, part_o, part_ml);
+        } else {
+            for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, slots_rh }) |v| a.add(int(v));
+            a.add(scale);
+            a.add(int(1));
+            addScales(&a, kv);
+            try attnGo(k, s, kv, .{ .x = r.n_tiles, .y = r.kv_heads, .z = zBlocks(slots_rh, r.n_tiles * r.kv_heads) }, &a, true);
+        }
     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
         var p: cuda.Args = .{};
         for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
@@ -325,7 +340,7 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
     }
     var b: cuda.Args = .{};
     for ([_]u64{ part_o, part_ml, sink, gate, r.pos, out }) |v| b.add(v);
-    for ([_]u32{ r.heads, l.window, l.chunk, 0, slots_rh, per }) |v| b.add(int(v));
+    for ([_]u32{ r.heads, l.window, m_chunk, 0, slots_rh, per }) |v| b.add(int(v));
     try go(k.merge, s, .{ .x = r.rows * r.heads }, head_dim, &b);
 }
 
@@ -405,6 +420,81 @@ fn addScales(a: *cuda.Args, kv: Cache) void {
     if (!kv.fp8()) return;
     a.add(kv.ks);
     a.add(kv.vs);
+}
+
+/// Most rows a call takes tf_ink2_attn8_mw for (DFlash2's verify rows), its pairs a block and its threads (4 warps).
+pub const fast_rows = 8;
+pub const fast_pairs = 8;
+pub const fast_threads = 128;
+/// A fast sliding call's chunk: a block reads 64 keys, so the 1,024-key window spreads over 17 blocks a key head.
+pub const fast_slide_chunk = 64;
+/// tf_ink2_attn8_mw's static shared memory: three warps' parked sums (12,288), their max and total (256), q (2,048).
+pub const fast_shared = 3 * 32 * 32 * 4 + 4 * fast_pairs * 8 + 4 * 32 * 16;
+
+/// TF_INKLING2_ATTN8_FAST: which fp8 decode calls (1..8 rows) take tf_ink2_attn8_mw. Unset or 0: none
+/// (tf_ink2_attn8 or attn8_db as before). 1: global and sliding. 2: global only. 3: sliding only. Read once; a test
+/// sets it directly.
+pub var fast_mode: ?u8 = null;
+
+pub fn parseFast(e: ?[*:0]const u8) u8 {
+    const v = std.fmt.parseInt(u8, std.mem.span(e orelse return 0), 10) catch return 0;
+    return if (v > 3) 0 else v;
+}
+
+pub fn fastMode() u8 {
+    if (fast_mode == null) {
+        const v = parseFast(std.c.getenv("TF_INKLING2_ATTN8_FAST"));
+        fast_mode = v;
+        const what = [_][]const u8{ "off (tf_ink2_attn8)", "global and sliding", "global only", "sliding only" };
+        std.debug.print("inkling2: TF_INKLING2_ATTN8_FAST={d}: tf_ink2_attn8_mw {s}\n", .{ v, what[v] });
+    }
+    return fast_mode.?;
+}
+
+/// Whether an fp8 call of 1..8 rows takes tf_ink2_attn8_mw (a split global call or a sliding call).
+pub fn fastFor(r: Rows, kv: Cache, global: bool) bool {
+    if (!kv.fp8() or r.rows == 0 or r.rows > fast_rows) return false;
+    const m = fastMode();
+    return m == 1 or (m == 2 and global) or (m == 3 and !global);
+}
+
+/// Blocks a tile's pairs take: 8 pairs each (Mini: 1 row, 1 block; 8 rows, 3 blocks).
+pub fn fastPairBlocks(rows: u32, group: u32) u32 {
+    return std.math.divCeil(u32, @min(rows * group, tile_pairs), fast_pairs) catch unreachable;
+}
+
+/// A sliding layer as a fast call cuts it: 64-key chunks, so `slotsFor` gives its partials a row and head (17).
+pub fn fastSliding(l: Layer) Layer {
+    var f = l;
+    if (l.window > 0) f.chunk = fast_slide_chunk;
+    return f;
+}
+
+/// z blocks of a fast sliding call: the chunks a block's keys span (8 pairs: rows up to ceil(7 / group) apart, plus
+/// the window before them), counted from its first key's chunk. Mini: 18.
+pub fn fastSlideZ(group: u32, l: Layer) u32 {
+    const span = std.math.divCeil(u32, fast_pairs - 1, group) catch unreachable;
+    return (span + l.window - 1) / fast_slide_chunk + 2;
+}
+
+/// The partial slot a fast block stores chunk `c` of a pair at `pos` in, as tf_ink2_attn8_mw computes it (sliding:
+/// partialSlot over 64-key chunks; split global: chunk c's sub-chunk `sub`); null when it stores nothing.
+pub fn fastSlot(l: Layer, c: usize, sub: usize, pos: usize) ?usize {
+    if (l.window > 0) return partialSlot(fastSliding(l), c, pos);
+    if (c > pos / l.chunk or c * l.chunk + sub * global_sub > pos) return null;
+    return c * subs + sub;
+}
+
+fn fastGo(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, slots_rh: u32, global: bool, z: u32, scale: f32, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64) !void {
+    const pgs = fastPairBlocks(r.rows, r.heads / r.kv_heads);
+    var a: cuda.Args = .{};
+    for ([_]u64{ q, kv.k, kv.v, tab, r.segs, r.tiles, part_o, part_ml }) |v| a.add(v);
+    for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk, slots_rh }) |v| a.add(int(v));
+    a.add(scale);
+    a.add(int(@intFromBool(global)));
+    a.add(int(pgs));
+    addScales(&a, kv);
+    try go(k.attn8_mw, s, .{ .x = r.n_tiles * pgs, .y = r.kv_heads, .z = z }, fast_threads, &a);
 }
 
 /// Whether a global call runs a block a sub-chunk: few rows, and partials for every row, head and sub-chunk.

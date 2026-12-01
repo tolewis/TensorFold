@@ -605,3 +605,290 @@ extern "C" __global__ void __launch_bounds__(128)
         attnTile<false, true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk,
                                     c0, chunks, scale, split, ks, vs, ksc, vsc, zb);
 }
+
+namespace ink2 {
+
+// tf_ink2_attn8_mw (TF_INKLING2_ATTN8_FAST): fp8 decode attention with no K/V tile in shared memory. A block holds 8
+// (row, head) pairs of one key head; its 4 warps take the block's 16-key steps in turn (warp w: steps w, w + 4, ...),
+// each with its own online softmax in registers, and fold once at the end. The K and V codes go from 16-byte loads to
+// f16 pairs in registers (e4m3 to f16 is exact); the scales multiply the scores and the probabilities instead.
+constexpr int kTilePairs = 64;  // a tile's pairs (kernels.zig tile_pairs)
+constexpr int kMwPairs = 8;    // pairs a block: the n8 of the score mma and of the transposed P.V mma
+constexpr int kMwWarps = 4;
+constexpr int kMwStep = 16;    // keys a warp step
+constexpr float kMwVs = 4096.0f;  // P times the V scale, times 2^12, stays above f16's subnormals; the store divides it out
+
+// d += a.b, f16 inputs and fp32 sums (m16n8k16).
+__device__ __forceinline__ void mmaH(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                     uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// The two e4m3 codes in the low (H = 0) or high (H = 1) half of x as an f16 pair: the lower byte in the lower half.
+template <int H>
+__device__ __forceinline__ uint32_t e4m3x2(uint32_t x) {
+    uint32_t r;
+    if constexpr (H == 0) {
+        asm("{\n .reg .b16 lo, hi;\n mov.b32 {lo, hi}, %1;\n cvt.rn.f16x2.e4m3x2 %0, lo;\n}\n" : "=r"(r) : "r"(x));
+    } else {
+        asm("{\n .reg .b16 lo, hi;\n mov.b32 {lo, hi}, %1;\n cvt.rn.f16x2.e4m3x2 %0, hi;\n}\n" : "=r"(r) : "r"(x));
+    }
+    return r;
+}
+
+// An f16 pair: lo in the lower half.
+__device__ __forceinline__ uint32_t h2(float lo, float hi) {
+    uint32_t r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+
+// A bf16 pair as an f16 pair.
+__device__ __forceinline__ uint32_t bf2h(uint32_t w) {
+    return h2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u));
+}
+
+// One block's sub-chunk (split global calls) or chunk (sliding calls) for its 8 pairs: the same keys, masks, bias and
+// partial slots as attnTile, so tf_ink2_merge folds the partials unchanged.
+__device__ __forceinline__ void mwBlock(const uint16_t* __restrict__ q, const uint8_t* __restrict__ kc,
+                                        const uint8_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+                                        const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+                                        float* __restrict__ part_o, float2* __restrict__ part_ml, int heads,
+                                        int kv_heads, int ring, int window, int chunk, int chunks, float scale,
+                                        int split, int pgs, const float* __restrict__ ksc,
+                                        const float* __restrict__ vsc, float* so, float2 (*sml)[kMwPairs], uint4* sq,
+                                        int zb) {
+    const int2 tile = tiles[blockIdx.x / pgs];
+    const Seg s = segs[tile.x];
+    const int group = heads / kv_heads;
+    const int end = min(s.n * group, tile.y + kTilePairs);  // past the tile's last pair
+    const int m0 = tile.y + static_cast<int>(blockIdx.x % pgs) * kMwPairs;
+    if (m0 >= end) return;
+    const int np = min(kMwPairs, end - m0);
+    const int tile_hi = s.p0 + (m0 + np - 1) / group;
+    const int tile_lo = window > 0 ? max(0, s.p0 + m0 / group - window + 1) : 0;
+    const int subs = chunk / kSub;
+    int c, sub = 0;
+    if (split) {
+        c = zb / subs;
+        sub = zb % subs;
+    } else {
+        c = tile_lo / chunk + zb;  // sliding layers count chunks from the block's first key
+    }
+    const int b_lo = c * chunk + sub * kSub, b_hi = b_lo + (split ? kSub : chunk) - 1;
+    if (b_lo > tile_hi || b_hi < tile_lo) return;
+    const int k_lo = max(b_lo, tile_lo), k_hi = min(b_hi, tile_hi);
+    const int kvh = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    // the lane's score row: pair g (its K keys are g and 8 + g of a step, its V keys 2t, 2t + 1, 2t + 8 and 2t + 9)
+    const bool ok = g < np;
+    const int lr = (m0 + (ok ? g : 0)) / group;
+    const int pos = ok ? s.p0 + lr : -1;
+    const int lo = window > 0 ? max(0, pos - window + 1) : 0;
+    const size_t prow = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (m0 + (ok ? g : 0)) % group;
+    // q as the score mma's A rows 0..7 (rows 8..15 zero). Its k slice j holds dims 32t + 4j .. 32t + 4j + 3 at the
+    // lane's columns 2t, 2t + 1, 2t + 8, 2t + 9; the K codes below take the same order, so the dot is unchanged. As
+    // f16 pairs in shared memory, written once by warp 0 (every warp's lanes take the same pairs) and read a slice pair
+    // a step: sq[u][lane] holds slices 2u (x: a0, y: a2) and 2u + 1 (z, w)
+    if (warp == 0) {
+        const uint4* src = reinterpret_cast<const uint4*>(q + prow * kDim + 32 * t);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint4 w = ok ? src[u] : make_uint4(0u, 0u, 0u, 0u);
+            sq[u * 32 + lane] = make_uint4(bf2h(w.x), bf2h(w.y), bf2h(w.z), bf2h(w.w));
+        }
+    }
+    __syncthreads();
+    const uint16_t* bias_row = tab + prow * kExtent;
+    const float kf = scale * kLog2e;
+    // the key head's first row: its codes at row * 128 bytes, its scales at row (one 32-bit index, not four base
+    // pointers: 2^32 rows of 128 bytes is past any device's caches)
+    const unsigned hrow = static_cast<unsigned>(s.off / kDim) + static_cast<unsigned>(kvh) * ring;
+    // o[mt]: the transposed P.V mma's C, pairs 2t (0, 2) and 2t + 1 (1, 3) at dims 16g + mt (0, 1) and 16g + 8 + mt
+    float o[8][4];
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) o[mt][0] = o[mt][1] = o[mt][2] = o[mt][3] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    int kt = (k_lo & ~(kMwStep - 1)) + warp * kMwStep;
+    int slot = kt % ring;  // a step's 16 slots never wrap: ring is a multiple of 64
+    for (; kt <= k_hi; kt += kMwWarps * kMwStep) {
+        // keys outside [k_lo, k_hi] load as zero codes and scales (their slots may hold anything)
+        uint4 kw[2][2];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int kp = kt + 8 * n + g;
+            const bool in = kp >= k_lo && kp <= k_hi;
+            const uint4* src = reinterpret_cast<const uint4*>(kc + static_cast<size_t>(hrow + slot + 8 * n + g) * kDim + 32 * t);
+            kw[n][0] = in ? __ldg(src) : zero;
+            kw[n][1] = in ? __ldg(src + 1) : zero;
+        }
+        float kss[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int at = 2 * t + (e & 1) + 8 * (e >> 1);
+            const bool in = kt + at >= k_lo && kt + at <= k_hi;
+            kss[e] = in ? __ldg(ksc + hrow + slot + at) * kf : 0.0f;
+        }
+        // V codes and scales, in flight with K: keys 2t, 2t + 1, 2t + 8, 2t + 9 at dims 16g .. 16g + 15
+        uint4 vw[4];
+        float vss[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int at = 2 * t + (e & 1) + 8 * (e >> 1);
+            const bool in = kt + at >= k_lo && kt + at <= k_hi;
+            vw[e] = in ? __ldg(reinterpret_cast<const uint4*>(vc + static_cast<size_t>(hrow + slot + at) * kDim + 16 * g)) : zero;
+            vss[e] = in ? __ldg(vsc + hrow + slot + at) * kMwVs : 0.0f;
+        }
+        // scores: sc[n][0..1] are pair g's keys kt + 8n + 2t and + 1 (2..3: the zero rows)
+        float sc[2][4];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint4 qq = sq[u * 32 + lane];
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const uint4 c = kw[n][u >> 1];
+                const uint32_t w0 = (u & 1) ? c.z : c.x, w1 = (u & 1) ? c.w : c.y;  // the codes of slices 2u, 2u + 1
+                mmaH(sc[n], qq.x, 0u, qq.y, 0u, e4m3x2<0>(w0), e4m3x2<1>(w0));
+                mmaH(sc[n], qq.z, 0u, qq.w, 0u, e4m3x2<0>(w1), e4m3x2<1>(w1));
+            }
+        }
+        float p[4];
+        float mx = -INFINITY;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int kp = kt + 2 * t + (e & 1) + 8 * (e >> 1);
+            // live keys lie in [k_lo, k_hi]: tile_lo <= lo and pos <= tile_hi
+            const bool live = ok && kp >= lo && kp <= pos;
+            const int d = pos - kp;
+            const float bias = live && d < kExtent ? bf(bias_row[d]) * kLog2e : 0.0f;
+            p[e] = live ? fmaf(sc[e >> 1][e & 1], kss[e], bias) : -INFINITY;
+            mx = fmaxf(mx, p[e]);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        const float mn = fmaxf(m, mx);
+        const float mu = mn == -INFINITY ? 0.0f : mn;
+        const float alpha = exp2f(m - mu);
+        m = mn;
+        l *= alpha;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            p[e] = exp2f(p[e] - mu);
+            l += p[e];
+        }
+        // P^T as the B of O^T += V^T . P^T: pair g's keys 2t, 2t + 1 (b0) and 2t + 8, 2t + 9 (b1), times their V scale
+        const uint32_t b0 = h2(p[0] * vss[0], p[1] * vss[1]), b1 = h2(p[2] * vss[2], p[3] * vss[3]);
+        const float a_lo = __shfl_sync(0xffffffffu, alpha, 8 * t), a_hi = __shfl_sync(0xffffffffu, alpha, 8 * t + 4);
+        // V^T as the A of O^T += V^T . P^T: rows dims 16g + mt (a0, a2) and 16g + 8 + mt (a1, a3), columns keys
+        // 2t, 2t + 1 (a0, a1) and 2t + 8, 2t + 9 (a2, a3); a byte permute pairs two keys' codes at one dim
+        uint32_t va[2][16];  // [key pair][dim]: the f16 pair of keys (2t, 2t + 1) or (2t + 8, 2t + 9) at dim 16g + dim
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t x[4] = {vw[2 * h].x, vw[2 * h].y, vw[2 * h].z, vw[2 * h].w};
+            const uint32_t y[4] = {vw[2 * h + 1].x, vw[2 * h + 1].y, vw[2 * h + 1].z, vw[2 * h + 1].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t d01 = __byte_perm(x[j], y[j], 0x5140), d23 = __byte_perm(x[j], y[j], 0x7362);
+                va[h][4 * j] = e4m3x2<0>(d01);
+                va[h][4 * j + 1] = e4m3x2<1>(d01);
+                va[h][4 * j + 2] = e4m3x2<0>(d23);
+                va[h][4 * j + 3] = e4m3x2<1>(d23);
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < 8; ++mt) {
+            o[mt][0] *= a_lo;
+            o[mt][1] *= a_hi;
+            o[mt][2] *= a_lo;
+            o[mt][3] *= a_hi;
+            mmaH(o[mt], va[0][mt], va[0][8 + mt], va[1][mt], va[1][8 + mt], b0, b1);
+        }
+        slot += kMwWarps * kMwStep;
+        if (slot >= ring) slot -= ring;
+    }
+    l += __shfl_xor_sync(0xffffffffu, l, 1);
+    l += __shfl_xor_sync(0xffffffffu, l, 2);
+    // the warps' partials into one: warps 1..3 park theirs, warp 0 folds and stores
+    if (warp > 0) {
+        float* dst = so + (warp - 1) * 32 * 32 + lane;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) dst[r * 32] = o[r >> 2][r & 3];
+    }
+    if (t == 0) sml[warp][g] = make_float2(m, l);
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int pp = 2 * t + h;  // this lane's output pair
+            float mw[kMwWarps], lw[kMwWarps], f[kMwWarps];
+            float M = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < kMwWarps; ++w) {
+                const float2 ml = sml[w][pp];
+                mw[w] = ml.x;
+                lw[w] = ml.y;
+                M = fmaxf(M, mw[w]);
+            }
+            float L = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kMwWarps; ++w) {
+                f[w] = mw[w] == -INFINITY ? 0.0f : exp2f(mw[w] - M);
+                L = fmaf(lw[w], f[w], L);
+                f[w] *= 1.0f / kMwVs;
+            }
+            // a chunk outside the pair's keys stores nothing (attnTile's rule: its slot is a neighbour's)
+            if (pp >= np) continue;
+            const int plr = (m0 + pp) / group;
+            const int ppos = s.p0 + plr;
+            const int plo = window > 0 ? max(0, ppos - window + 1) : 0;
+            if (c < plo / chunk || c > ppos / chunk || b_lo > ppos) continue;
+            const size_t pr = static_cast<size_t>(s.row0 + plr) * heads + kvh * group + (m0 + pp) % group;
+            const size_t at = split ? pr * chunks + c * subs + sub : pr * chunks + (c - plo / chunk);
+            if (g == 0) part_ml[at] = make_float2(M, L);
+            float4* dst = reinterpret_cast<float4*>(part_o + at * kDim + 16 * g);
+            const float* src = so + lane;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {  // dims 16g + 4u .. 16g + 4u + 3: mt 4u .. 4u + 3 of o[.][h] or o[.][2 + h]
+                float x[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int mt = 4 * (u & 1) + i, r = 4 * mt + 2 * (u >> 1) + h;
+                    float v = o[mt][2 * (u >> 1) + h] * f[0];
+#pragma unroll
+                    for (int w = 1; w < kMwWarps; ++w) v = fmaf(src[(w - 1) * 32 * 32 + r * 32], f[w], v);
+                    x[i] = v;
+                }
+                dst[u] = make_float4(x[0], x[1], x[2], x[3]);
+            }
+        }
+    }
+    __syncthreads();  // warp 0 has read the parked partials before the next sub-chunk parks its own
+}
+
+}  // namespace ink2
+
+// Decode rows (1..8 a call) over fp8 caches, split global calls and sliding calls (TF_INKLING2_ATTN8_FAST): grid
+// (tiles x pgs, key heads, z), block x % pgs taking pairs 8 (x % pgs) .. of its tile. Split calls take every
+// gridDim.z-th sub-chunk of `chunks` as tf_ink2_attn8; sliding calls a `chunk`-key chunk a z block, `chunks` slots a
+// (row, head). 14,592 bytes of static shared memory, no K/V tile.
+extern "C" __global__ void __launch_bounds__(128, 4)
+    tf_ink2_attn8_mw(const uint16_t* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+                     const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+                     float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                     int window, int chunk, int chunks, float scale, int split, int pgs,
+                     const float* __restrict__ ksc, const float* __restrict__ vsc) {
+    using namespace ink2;
+    __shared__ __align__(16) float so[(kMwWarps - 1) * 32 * 32];
+    __shared__ float2 sml[kMwWarps][kMwPairs];
+    __shared__ uint4 sq[4 * 32];
+    const int zn = split ? chunks : static_cast<int>(gridDim.z);
+    for (int zb = blockIdx.z; zb < zn; zb += gridDim.z)
+        mwBlock(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, chunks, scale,
+                split, pgs, ksc, vsc, so, sml, sq, zb);
+}
