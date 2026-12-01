@@ -86,6 +86,20 @@ pub fn parOne() bool {
     return !std.mem.eql(u8, std.mem.span(v), "0");
 }
 
+/// TF_DS_X3GM_PREFILL=1: a TP2 rank's prompt-chunk experts through x3gm (x3gm_prefill.cu, exl3_experts.X3gm), each
+/// layer the rank cache's widths admit; off (unset or anything else): the served kernels.
+pub fn x3gmPrefill() bool {
+    const v = std.c.getenv("TF_DS_X3GM_PREFILL") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
+/// TF_DS_RDMA_FUSE=1: the decode gathers' stage and collect kernels as one grid (rdma_gather.cu dsv41_rdma_fused);
+/// off (unset or anything else): the served pair.
+pub fn rdmaFuse() bool {
+    const v = std.c.getenv("TF_DS_RDMA_FUSE") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     host: std.heap.ArenaAllocator, // allocations that live as long as the model
@@ -274,7 +288,8 @@ pub const Model = struct {
             var devices: std.ArrayList([]const u8) = .empty;
             var it = std.mem.splitScalar(u8, list, ',');
             while (it.next()) |dev| try devices.append(a, dev);
-            m.ring = try openRing(gpa, d, try rdma.Kernels.load(m.rdma_mod.?), devices.items, o.rank, &m.comm, m.stream);
+            const rk = if (rdmaFuse()) try rdma.Kernels.loadFused(m.rdma_mod.?) else try rdma.Kernels.load(m.rdma_mod.?);
+            m.ring = try openRing(gpa, d, rk, devices.items, o.rank, &m.comm, m.stream);
         }
         errdefer if (m.ring) |r| r.destroy(gpa);
         errdefer if (m.rdma_mod) |*x| x.unload();
@@ -289,6 +304,13 @@ pub const Model = struct {
         m.exk = try exl3_experts.Kernels.load(d, try readKit(a, io, o.kit_dir, "experts.cubin"), try readKit(a, io, o.kit_dir, "experts_cb.cubin"), exl3_linear.codebook_mul1);
         errdefer m.exk.unload();
         if (!cuda.kernels.available) return error.NoKernelImages;
+        if (x3gmPrefill() and sp.pair == null) {
+            const ex0 = m.w.layers[0].experts;
+            const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
+            m.exk.x3 = try exl3_experts.X3gm.load(d, cuda.kernels.dsv41_x3gm, sms, chunk_rows * (c.top_k + 1), ex0.count);
+            for (m.w.layers) |lay| try m.exk.x3.?.admit(d, a, lay.experts);
+            std.log.info("TF_DS_X3GM_PREFILL=1: x3gm prompt experts in {d} of {d} layers", .{ m.exk.x3.?.n_layers, m.w.layers.len });
+        }
         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);
         errdefer m.ops.unload();
         m.ex = try exact.Exact.load(d, cuda.kernels.dsv41_torch);
@@ -468,7 +490,7 @@ pub const Model = struct {
     /// connected, and started once both are (an all-gather as the barrier).
     pub fn openRing(gpa: std.mem.Allocator, d: *const cuda.Driver, k: rdma.Kernels, devices: []const []const u8, rank: u32, comm: *const comm_mod.Comm, stream: cuda.Stream) !*rdma.Ring {
         if (comm.world != 2) return error.NotTwoRanks;
-        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = ring_bytes, .gid_index = try rdma_env.servedGidIndex(), .cpu = rdma_env.proxyCpus()[0] });
+        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = ring_bytes, .gid_index = try rdma_env.servedGidIndex(), .cpu = rdma_env.proxyCpus()[0], .fuse = k.fused != null });
         errdefer r.destroy(gpa);
         const per = @sizeOf(rdma.Info);
         const mine = [2]rdma.Info{ r.info(0), r.info(1) };
