@@ -382,6 +382,9 @@ pub const fields = [_][]const u8{
     "inv",      "xs",        "xp",        "kstage",    "vstage",    "lazy",
 };
 
+/// XPU_HEAD_LAZY=1's scratch (head_lazy.scratch_bytes): 32 KiB holds the multi-row layout of eight rows.
+pub const lazy_bytes: usize = 32 << 10;
+
 fn sizes(rows: usize, capacity: usize) [fields.len]usize {
     const r = rows;
     // the decode-style attention partials and the all-rows logits serve at most `max_rows` rows a launch
@@ -404,8 +407,8 @@ fn sizes(rows: usize, capacity: usize) [fields.len]usize {
         r * experts_per_token * 4, r * experts_per_token * h * bf, r * 2 * h * bf,
         8 * stageRows(r) * ap.head_dim * bf, 8 * stageRows(r) * ap.head_dim * bf,
         // XPU_HEAD_LAZY=1: the proxy head's candidate ids, rescored values, race keys, token and WP-2A's two 16-byte
-        // winners (head_lazy.scratch_bytes)
-        4 << 10,
+        // winners (head_lazy.scratch_bytes); WP-3A's multi-row layout needs 32 KiB for eight rows
+        lazy_bytes,
     };
 }
 
@@ -486,8 +489,8 @@ pub const Scratch = struct {
     /// The sliding layers' K and V of the window before a chunk and of the chunk, in a ring of `stageRows(rows)` positions.
     kstage: rt.Buffer,
     vstage: rt.Buffer,
-    /// XPU_HEAD_LAZY=1: head_lazy.zig's 4 KiB scratch (candidate ids, rescored values, race keys, the token, and
-    /// WP-2A's two 16-byte winners).
+    /// XPU_HEAD_LAZY=1: head_lazy.zig's scratch (candidate ids, rescored values, race keys, the token, and WP-2A's two
+    /// 16-byte winners); WP-3A's multi-row layout of eight rows takes 32 KiB.
     lazy: rt.Buffer,
     /// Opt-in DSpark features [row][tap][H], allocated by prepare_features.
     taps: ?rt.Buffer = null,

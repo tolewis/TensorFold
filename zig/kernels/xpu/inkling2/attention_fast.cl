@@ -600,3 +600,167 @@ KERNEL(16) void tf_ink2_slide_decode8_rel(global const ushort *q, global const u
     for (uint j = 0; j < D / 16; ++j) part_o[slot * D + j * 16 + lane] = acc[g][j];
   }
 }
+
+// WP-3A (XPU_VERIFY_SHARED_KV=1): tf_ink2_attn_decode8 for a verify window of 2 to 8 rows in one work-group of four
+// sub-groups, so every 16-key K/V tile is read from GDDR6 once for all the rows. The grid is (kv_heads, grid_y) with
+// grid_y the chunks from the earliest row's first chunk to the latest row's last, and the partials are decode8's:
+// slot (row * heads + kvh * GROUP + g) * chunks + (c - first[row]), where first is the row's lo / chunk (sliding) or c0.
+// Sub-group sg owns rows sg + ri * 4 (ri < R_PER_SG), and the tile bounds are the window's (lo_min of the earliest row
+// to the latest row's position) for every sub-group, so the one local barrier a tile is reached by all 64 threads the
+// same number of times. A row only computes a tile that overlaps its own [from, to), and a key outside that range
+// enters as an exact zero by a select, so a row's fold is decode8's bit for bit (same dim order, same bf_round(exp2)).
+// The K and V codes and the scales sit in SLM, one buffer, one barrier before the reads and one after them.
+#define SHARED_DECODE8(NAME, R_PER_SG)                                                                                  \
+  KERNEL(64) void NAME(global const ushort *q, global const char *kc, global const float *ksc,                           \
+                       global const char *vc, global const float *vsc, global const ushort *tab,                         \
+                       global const InkSeg *segs, global float *part_o, global float2 *part_ml,                          \
+                       global const int *rpos, global const int *rseg, uint heads, uint kv_heads, uint ring,             \
+                       uint window, uint chunk, uint c0, uint chunks, uint rows, uint c_first_min, float scale) {        \
+    const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();                                                \
+    const uint kvh = get_group_id(0), c = c_first_min + get_group_id(1);                                                \
+    const uint pos0 = (uint)rpos[0], pos_last = (uint)rpos[rows - 1];                                                   \
+    const uint lo_min = (window && pos0 + 1 > window) ? pos0 + 1 - window : 0;                                          \
+    const uint tile_from = max(lo_min, c * chunk) & ~15u;                                                               \
+    const uint tile_to = min(pos_last + 1, (c + 1) * chunk);                                                            \
+    if (tile_from >= tile_to) return;                                                                                   \
+    const InkSeg seg = segs[rseg[0]];                                                                                   \
+    global const char *kh = kc + seg.off + (size_t)kvh * ring * D;                                                      \
+    global const char *vh = vc + seg.off + (size_t)kvh * ring * D;                                                      \
+    global const float *ks = ksc + (size_t)kvh * ring;                                                                  \
+    global const float *vs = vsc + (size_t)kvh * ring;                                                                  \
+    local float qs_s[R_PER_SG * 4][GROUP][D];                                                                           \
+    local uint k_slm[4][8][16];                                                                                         \
+    local uint2 v_slm[16][16];                                                                                          \
+    local float ks_slm[16], vs_slm[16];                                                                                 \
+    uint row[R_PER_SG], pos[R_PER_SG], first[R_PER_SG], from[R_PER_SG], to[R_PER_SG];                                   \
+    bool act[R_PER_SG], inch[R_PER_SG];                                                                                 \
+    UNROLL                                                                                                              \
+    for (uint ri = 0; ri < R_PER_SG; ++ri) {                                                                            \
+      row[ri] = sg + ri * 4u;                                                                                           \
+      act[ri] = row[ri] < rows;                                                                                         \
+      inch[ri] = false;                                                                                                 \
+      pos[ri] = 0; first[ri] = 0; from[ri] = 0; to[ri] = 0;                                                             \
+      if (act[ri]) {                                                                                                    \
+        pos[ri] = (uint)rpos[row[ri]];                                                                                  \
+        const uint lo = (window && pos[ri] + 1 > window) ? pos[ri] + 1 - window : 0;                                     \
+        first[ri] = window ? lo / chunk : c0;                                                                           \
+        inch[ri] = c >= first[ri] && c <= pos[ri] / chunk;                                                              \
+        from[ri] = max(lo, c * chunk);                                                                                  \
+        to[ri] = min(pos[ri] + 1, (c + 1) * chunk);                                                                     \
+        const size_t rh0 = (size_t)row[ri] * heads + kvh * GROUP;                                                       \
+        UNROLL                                                                                                          \
+        for (uint g = 0; g < GROUP; ++g)                                                                                \
+          UNROLL                                                                                                        \
+          for (uint j = 0; j < D / 16; ++j)                                                                             \
+            qs_s[sg * R_PER_SG + ri][g][j * 16 + lane] = bf2f(q[(rh0 + g) * D + j * 16 + lane]);                        \
+      }                                                                                                                 \
+    }                                                                                                                   \
+    float top[R_PER_SG][GROUP], total[R_PER_SG][GROUP], acc[R_PER_SG][GROUP][D / 16];                                   \
+    UNROLL                                                                                                              \
+    for (uint ri = 0; ri < R_PER_SG; ++ri)                                                                              \
+      UNROLL                                                                                                            \
+      for (uint g = 0; g < GROUP; ++g) {                                                                                \
+        top[ri][g] = -INFINITY;                                                                                         \
+        total[ri][g] = 0.0f;                                                                                            \
+        UNROLL                                                                                                          \
+        for (uint j = 0; j < D / 16; ++j) acc[ri][g][j] = 0.0f;                                                         \
+      }                                                                                                                 \
+    uint t0 = tile_from % ring;                                                                                         \
+    for (uint kp0 = tile_from; kp0 < tile_to; kp0 += 16) {                                                              \
+      const uint kp = kp0 + lane;                                                                                       \
+      /* one sub-group a K slab and four V rows, all 64 threads in the same step */                                     \
+      const uint8 kx = intel_sub_group_block_read_ui8((global const uint *)(kh + (size_t)(t0 / 16) * 2048 + (size_t)sg * 512)); \
+      k_slm[sg][0][lane] = kx.s0; k_slm[sg][1][lane] = kx.s1; k_slm[sg][2][lane] = kx.s2; k_slm[sg][3][lane] = kx.s3;   \
+      k_slm[sg][4][lane] = kx.s4; k_slm[sg][5][lane] = kx.s5; k_slm[sg][6][lane] = kx.s6; k_slm[sg][7][lane] = kx.s7;   \
+      UNROLL                                                                                                            \
+      for (uint k = 0; k < 4; ++k)                                                                                      \
+        v_slm[sg * 4 + k][lane] = as_uint2(intel_sub_group_block_read_uc8((global const uchar *)(vh + (size_t)(t0 + sg * 4 + k) * D))); \
+      if (sg == 0) { ks_slm[lane] = ks[t0 + lane]; vs_slm[lane] = vs[t0 + lane]; }                                      \
+      barrier(CLK_LOCAL_MEM_FENCE);                                                                                     \
+      const float ksf = ks_slm[lane] * scale;                                                                           \
+      const float vown = vs_slm[lane];                                                                                  \
+      UNROLL                                                                                                            \
+      for (uint ri = 0; ri < R_PER_SG; ++ri) {                                                                          \
+        if (act[ri] && inch[ri] && kp0 + 16 > from[ri] && kp0 < to[ri]) {                                                \
+          uint kr[4][8];                                                                                                \
+          UNROLL                                                                                                        \
+          for (uint j = 0; j < 4; ++j)                                                                                  \
+            UNROLL                                                                                                      \
+            for (uint gi = 0; gi < 8; ++gi) kr[j][gi] = k_slm[j][gi][lane];                                              \
+          const bool live = kp >= from[ri] && kp < to[ri];                                                              \
+          const uint distance = pos[ri] - kp;                                                                           \
+          const size_t rh0 = (size_t)row[ri] * heads + kvh * GROUP;                                                     \
+          float dot[GROUP];                                                                                             \
+          UNROLL                                                                                                        \
+          for (uint g = 0; g < GROUP; ++g) dot[g] = 0.0f;                                                               \
+          UNROLL                                                                                                        \
+          for (uint j = 0; j < 4; ++j)                                                                                  \
+            UNROLL                                                                                                      \
+            for (uint gi = 0; gi < 8; ++gi) {                                                                           \
+              const char4 cd = as_char4(kr[j][gi]);                                                                     \
+              const uint d0 = 32 * j + 4 * gi;                                                                          \
+              UNROLL                                                                                                    \
+              for (uint g = 0; g < GROUP; ++g) {                                                                        \
+                local const float *qg = &qs_s[sg * R_PER_SG + ri][g][0];                                                \
+                float a = dot[g];                                                                                       \
+                a = fma(qg[d0 + 0], (float)cd.s0, a);                                                                   \
+                a = fma(qg[d0 + 1], (float)cd.s1, a);                                                                   \
+                a = fma(qg[d0 + 2], (float)cd.s2, a);                                                                   \
+                a = fma(qg[d0 + 3], (float)cd.s3, a);                                                                   \
+                dot[g] = a;                                                                                             \
+              }                                                                                                         \
+            }                                                                                                           \
+          float p[GROUP];                                                                                               \
+          UNROLL                                                                                                        \
+          for (uint g = 0; g < GROUP; ++g) {                                                                            \
+            const float bias = distance < EXTENT ? bf2f(tab[(rh0 + g) * EXTENT + distance]) : 0.0f;                     \
+            const float score = live ? (dot[g] * ksf + bias) * LOG2E : -INFINITY;                                       \
+            const float next = fmax(top[ri][g], sub_group_reduce_max(score));                                           \
+            const float keep = exp2(top[ri][g] - next);                                                                 \
+            p[g] = live ? bf_round(exp2(score - next)) : 0.0f;                                                          \
+            total[ri][g] = total[ri][g] * keep + sub_group_reduce_add(p[g]);                                            \
+            top[ri][g] = next;                                                                                          \
+            UNROLL                                                                                                      \
+            for (uint j = 0; j < D / 16; ++j) acc[ri][g][j] *= keep;                                                    \
+          }                                                                                                             \
+          UNROLL                                                                                                        \
+          for (uint k = 0; k < 16; ++k) {                                                                               \
+            const float vk = sub_group_broadcast(vown, k);                                                              \
+            const float8 v8 = convert_float8(as_char8(v_slm[k][lane])) * vk;                                            \
+            const uint kpk = kp0 + k;                                                                                   \
+            const bool kl = kpk >= from[ri] && kpk < to[ri];                                                            \
+            const float8 v = kl ? v8 : (float8)(0.0f);                                                                  \
+            UNROLL                                                                                                      \
+            for (uint g = 0; g < GROUP; ++g) {                                                                          \
+              const float w = sub_group_broadcast(p[g], k);                                                             \
+              acc[ri][g][0] = fma(w, v.s0, acc[ri][g][0]); acc[ri][g][1] = fma(w, v.s1, acc[ri][g][1]);                 \
+              acc[ri][g][2] = fma(w, v.s2, acc[ri][g][2]); acc[ri][g][3] = fma(w, v.s3, acc[ri][g][3]);                 \
+              acc[ri][g][4] = fma(w, v.s4, acc[ri][g][4]); acc[ri][g][5] = fma(w, v.s5, acc[ri][g][5]);                 \
+              acc[ri][g][6] = fma(w, v.s6, acc[ri][g][6]); acc[ri][g][7] = fma(w, v.s7, acc[ri][g][7]);                 \
+            }                                                                                                           \
+          }                                                                                                             \
+        }                                                                                                               \
+      }                                                                                                                 \
+      barrier(CLK_LOCAL_MEM_FENCE);                                                                                     \
+      t0 += 16;                                                                                                         \
+      if (t0 == ring) t0 = 0;                                                                                           \
+    }                                                                                                                   \
+    UNROLL                                                                                                              \
+    for (uint ri = 0; ri < R_PER_SG; ++ri) {                                                                            \
+      if (act[ri] && inch[ri]) {                                                                                        \
+        const size_t rh0 = (size_t)row[ri] * heads + kvh * GROUP;                                                       \
+        UNROLL                                                                                                          \
+        for (uint g = 0; g < GROUP; ++g) {                                                                              \
+          const size_t slot = (rh0 + g) * chunks + (c - first[ri]);                                                     \
+          if (lane == 0) part_ml[slot] = (float2)(top[ri][g], total[ri][g]);                                            \
+          UNROLL                                                                                                        \
+          for (uint j = 0; j < D / 16; ++j) part_o[slot * D + j * 16 + lane] = acc[ri][g][j];                           \
+        }                                                                                                               \
+      }                                                                                                                 \
+    }                                                                                                                   \
+  }
+
+// 2 to 4 rows: one row a sub-group, 24 GRFs of V fold and 6 KB of query rows in SLM.
+SHARED_DECODE8(tf_ink2_attn_decode8_shared4, 1)
+// 5 to 8 rows: two rows a sub-group, 48 GRFs of V fold and 12 KB of query rows in SLM.
+SHARED_DECODE8(tf_ink2_attn_decode8_shared8, 2)

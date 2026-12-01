@@ -17,6 +17,8 @@ const ds = @import("dspark_kernels.zig");
 const k = @import("dflash2_kernels.zig");
 const weight_loader = @import("dflash2_weights.zig");
 const state = @import("dflash2_state.zig");
+const head_lazy = @import("head_lazy.zig");
+const proxy4 = @import("proxy4.zig");
 pub const loader = weight_loader;
 
 const dr = lanes.drafter;
@@ -82,6 +84,44 @@ fn uploadQ8Rows(dev: *rt.Runtime, gpa: std.mem.Allocator, host: []const u16, n: 
     return buf;
 }
 
+/// WP-3A (TF_DFLASH2_PROXY4=1): encodes `n` host rows of `k` bf16 values to proxy4.zig's block-32 4-bit proxy on the
+/// card: the code plane then the scales, the layout head_lazy.cl's proxy loop reads.
+fn uploadProxy4Rows(dev: *rt.Runtime, gpa: std.mem.Allocator, host: []const u16, n: usize, width: usize) !rt.Buffer {
+    const chunk: usize = 4096;
+    var buf = try dev.alloc(proxy4.bytes(n, width));
+    errdefer buf.free();
+    const codes = try gpa.alloc(u8, chunk * (width / 2));
+    defer gpa.free(codes);
+    const scales = try gpa.alloc(u16, chunk * (width / proxy4.block));
+    defer gpa.free(scales);
+    var row: usize = 0;
+    while (row < n) {
+        const m = @min(chunk, n - row);
+        proxy4.encodeRows(host[row * width ..][0 .. m * width], m, width, codes[0 .. m * (width / 2)], scales[0 .. m * (width / proxy4.block)]);
+        const code_base = @intFromPtr(buf.ptr.?) + row * (width / 2);
+        try dev.upload(.{ .rt = dev, .ptr = @ptrFromInt(code_base), .len = m * (width / 2) }, codes[0 .. m * (width / 2)]);
+        const base = @intFromPtr(buf.ptr.?) + proxy4.scaleOffset(n, width) + row * (width / proxy4.block) * 2;
+        try dev.upload(.{ .rt = dev, .ptr = @ptrFromInt(base), .len = m * (width / proxy4.block) * 2 }, std.mem.sliceAsBytes(scales[0 .. m * (width / proxy4.block)]));
+        try dev.sync();
+        row += m;
+    }
+    return buf;
+}
+
+/// WP-3A (TF_DFLASH2_ROUND_MS): eight positive comma-separated floats, the round costs of 1 to 8 window rows.
+pub fn parseRoundMs(text: []const u8, out: *[8]f32) bool {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, ',');
+    while (it.next()) |tok| {
+        if (n >= 8) return false;
+        const v = std.fmt.parseFloat(f32, std.mem.trim(u8, tok, " \t")) catch return false;
+        if (!(v > 0) or !std.math.isFinite(v)) return false;
+        out[n] = v;
+        n += 1;
+    }
+    return n == 8;
+}
+
 /// Where a drafted round's drafter time goes (`TF_DFLASH2_TIMES=1` logs a line every 50 holds).
 const Times = struct {
     on: bool = false,
@@ -126,6 +166,14 @@ pub const Drafter = struct {
     /// The draft head's vocabulary: `TF_DFLASH2_VOCAB=N` keeps the first N rows of the unembedding, so a round reads
     /// N rows a position instead of every row. Drafts only change speed, so a smaller head cannot change an output.
     vocab: u32 = state.vocabulary,
+    /// WP-3A (TF_DFLASH2_PROXY4=1): the block-32 4-bit proxy of the unembedding the fused draft head reads. It is the
+    /// target's own proxy when that one covers every row (borrowed, never freed here), else the drafter's copy.
+    unembed_q4: ?Ref = null,
+    /// Whether `unembed_q4` is this drafter's allocation (freed in `deinit`).
+    unembed_q4_owned: bool = false,
+    /// WP-3A: the `head_lazy` image's kernels for the fused proxy draft head, loaded only with the switch.
+    lazy_module: ?xpu.Module = null,
+    lazy_kernels: ?head_lazy.Kernels = null,
     /// The real token id of a kept column when the head covers only the top N rows of the unembedding.
     index: ?[]u32 = null,
     capacity: usize = 1,
@@ -153,6 +201,9 @@ pub const Drafter = struct {
     force: bool = false,
     /// `TF_DFLASH2_PRICE=0`: the old 1/2/3 scheduler, for a control run.
     price: bool = true,
+    /// WP-3A (TF_DFLASH2_ROUND_MS): the round costs the depth rule prices, by window rows; `TF_DFLASH2_ROUND_MS` overrides
+    /// them with eight comma-separated floats for an A/B.
+    round_costs: [8]lanes.config.Cost = round_ms,
     /// `TF_DFLASH2_FULL=1`: draw all seven positions of every block (the rest are not offered), and log how often each matches.
     full: bool = false,
     times: Times = .{},
@@ -175,13 +226,24 @@ pub const Drafter = struct {
         errdefer if (own_unembed) |*b| b.free();
         var own_unembed_q8: ?rt.Buffer = null;
         errdefer if (own_unembed_q8) |*b| b.free();
+        var own_unembed_q4: ?rt.Buffer = null;
+        errdefer if (own_unembed_q4) |*b| b.free();
         const q8_head = if (std.c.getenv("TF_DFLASH2_Q8")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        // WP-3A (TF_DFLASH2_PROXY4=1): the fused 4-bit draft head. On one GPU the target's own proxy already covers every
+        // row, so the drafter borrows it (no copy, no load, and `deinit` does not free it); a split placement, a target
+        // without one, or a smaller vocabulary makes the drafter's own copy.
+        const proxy4_head = if (std.c.getenv("TF_DFLASH2_PROXY4")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const head_check = q8_head and std.c.getenv("TF_DFLASH2_HEADCHECK") != null;
         var d_index: ?[]u32 = null;
         errdefer if (d_index) |ix| gpa.free(ix);
         var d_vocab: u32 = state.vocabulary;
         const want: usize = if (std.c.getenv("TF_DFLASH2_VOCAB")) |v| std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch weight_loader.vocabulary, 256, weight_loader.vocabulary) else weight_loader.vocabulary;
-        if (target.weights.unembed.bytes / 2 != full or want < weight_loader.vocabulary or q8_head) {
+        var borrow_q4: ?Ref = null;
+        if (proxy4_head and !target.options.place.split() and target.weights.unembed_q4 != null and want >= weight_loader.vocabulary) {
+            borrow_q4 = target.weights.unembed_q4.?.buf.ptr;
+            d_vocab = state.vocabulary;
+        }
+        if (target.weights.unembed.bytes / 2 != full or want < weight_loader.vocabulary or q8_head or (proxy4_head and borrow_q4 == null)) {
             const host = try gpa.alloc(u16, full);
             defer gpa.free(host);
             var ldr = try xpu.loader.Loader.init(gpa, target.r, target_dir);
@@ -189,7 +251,13 @@ pub const Drafter = struct {
             const inf = try ldr.info("model.llm.unembed.weight");
             try xpu.loader.readExact(inf.fd, std.mem.sliceAsBytes(host), inf.off);
             if (want >= weight_loader.vocabulary) {
-                if (q8_head) {
+                if (proxy4_head and borrow_q4 == null) {
+                    // the same rows the target's proxy holds: 200,058 of the checkpoint's 201,024
+                    own_unembed_q4 = try uploadProxy4Rows(target.r, gpa, host[0 .. state.vocabulary * weight_loader.hidden], state.vocabulary, weight_loader.hidden);
+                    d_vocab = state.vocabulary;
+                } else if (proxy4_head) {
+                    // borrowed: no copy
+                } else if (q8_head) {
                     // The block's head reads `state.vocabulary` rows (200,058), not the codebook's padded 201,024.
                     own_unembed_q8 = try uploadQ8Rows(target.r, gpa, host[0 .. state.vocabulary * weight_loader.hidden], state.vocabulary, weight_loader.hidden);
                     if (head_check) {
@@ -234,13 +302,16 @@ pub const Drafter = struct {
                     index[i] = idx[i];
                     @memcpy(small[i * hidden_n ..][0..hidden_n], host[idx[i] * hidden_n ..][0..hidden_n]);
                 }
-                const gath = if (q8_head) try uploadQ8Rows(target.r, gpa, small, want, hidden_n) else blk: {
+                const gath = if (proxy4_head) try uploadProxy4Rows(target.r, gpa, small, want, hidden_n) else if (q8_head) try uploadQ8Rows(target.r, gpa, small, want, hidden_n) else blk: {
                     const b = try target.r.alloc(want * hidden_n * 2);
                     try target.r.upload(.{ .rt = target.r, .ptr = b.ptr, .len = want * hidden_n * 2 }, std.mem.sliceAsBytes(small));
                     try target.r.sync();
                     break :blk b;
                 };
-                if (q8_head) {
+                if (proxy4_head) {
+                    if (own_unembed_q4) |*b| b.free();
+                    own_unembed_q4 = gath;
+                } else if (q8_head) {
                     if (own_unembed_q8) |*b| b.free();
                     own_unembed_q8 = gath;
                 } else {
@@ -259,6 +330,14 @@ pub const Drafter = struct {
         errdefer spark_module.unload();
         var spark = try ds.Kernels.load(spark_module, false);
         errdefer spark.deinit();
+        var lazy_module: ?xpu.Module = null;
+        errdefer if (lazy_module) |*lm| lm.unload();
+        var lazy_kernels: ?head_lazy.Kernels = null;
+        errdefer if (lazy_kernels) |*lk| lk.deinit();
+        if (proxy4_head) {
+            lazy_module = try xpu.Module.loadNative(ctx, &images.head_lazy);
+            lazy_kernels = try head_lazy.Kernels.loadModule(lazy_module.?);
+        }
         var scratch = try state.Scratch.init(ctx);
         errdefer scratch.deinit();
         const top_v = try gpa.alloc(f32, 7 * state.lists);
@@ -267,7 +346,7 @@ pub const Drafter = struct {
         errdefer gpa.free(top_i);
         const sel = try gpa.alloc(u16, 7 * state.rank);
         errdefer gpa.free(sel);
-        d.* = .{ .gpa = gpa, .target = target, .ctx = ctx, .stream = stream, .weights = weights, .module = module, .kernels = kernels, .spark_module = spark_module, .spark = spark, .scratch = scratch, .top_v = top_v, .top_i = top_i, .sel = sel, .unembed = own_unembed, .unembed_q8 = own_unembed_q8, .index = d_index, .vocab = d_vocab, .head_check = head_check };
+        d.* = .{ .gpa = gpa, .target = target, .ctx = ctx, .stream = stream, .weights = weights, .module = module, .kernels = kernels, .spark_module = spark_module, .spark = spark, .scratch = scratch, .top_v = top_v, .top_i = top_i, .sel = sel, .unembed = own_unembed, .unembed_q8 = own_unembed_q8, .index = d_index, .vocab = d_vocab, .head_check = head_check, .unembed_q4 = if (borrow_q4) |q| q else if (own_unembed_q4) |b| b.ptr else null, .unembed_q4_owned = own_unembed_q4 != null, .lazy_module = lazy_module, .lazy_kernels = lazy_kernels };
         d.times = .{ .on = std.c.getenv("TF_DFLASH2_TIMES") != null };
         if (std.c.getenv("TF_DFLASH2_TIMES")) |v| d.times.split = std.mem.eql(u8, std.mem.span(v), "2");
         d.full = std.c.getenv("TF_DFLASH2_FULL") != null;
@@ -278,8 +357,16 @@ pub const Drafter = struct {
         }
         if (std.c.getenv("TF_DFLASH2_FORCE")) |v| d.force = !std.mem.eql(u8, std.mem.span(v), "0") and std.mem.span(v).len != 0;
         if (std.c.getenv("TF_DFLASH2_PRICE")) |v| d.price = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (std.c.getenv("TF_DFLASH2_ROUND_MS")) |v| {
+            var ms: [8]f32 = undefined;
+            if (parseRoundMs(std.mem.span(v), &ms)) {
+                for (0..8) |i| d.round_costs[i] = .{ .width = @intCast(i + 1), .ms = @as(f64, ms[i]) };
+                std.log.info("dflash2: round ms {d:.1},{d:.1},{d:.1},{d:.1},{d:.1},{d:.1},{d:.1},{d:.1}", .{ ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7] });
+            } else std.log.warn("dflash2: TF_DFLASH2_ROUND_MS needs eight positive comma-separated floats; the built-in costs stay", .{});
+        }
         std.log.info("dflash2: {s}", .{if (d.force) "seven drafts a round" else if (d.price) "scheduler depth, deeper only when this request pays" else "scheduler depth"});
         std.log.info("dflash2: dense weights {s}", .{if (d.weights.weights.fc.dpas) "q8 DPAS tiles" else if (d.weights.weights.fc.q8) "q8" else "bf16"});
+        if (d.unembed_q4 != null) std.log.info("dflash2: draft head 4-bit proxy, {d} rows ({s})", .{ d.vocab, if (d.unembed_q4_owned) "this drafter's" else "borrowed from the target" });
         if (std.c.getenv("TF_DFLASH2_EMBED")) |v| {
             if (std.mem.eql(u8, std.mem.span(v), "raw")) d.embed_mode = .raw;
         }
@@ -300,6 +387,15 @@ pub const Drafter = struct {
         d.gpa.free(d.top_v);
         if (d.unembed) |*b| b.free();
         if (d.unembed_q8) |*b| b.free();
+        // WP-3A: only this drafter's own proxy is freed; a borrowed target tensor belongs to the target.
+        if (d.unembed_q4_owned) {
+            if (d.unembed_q4) |p| {
+                var b = rt.Buffer{ .rt = d.target.r, .ptr = p, .len = proxy4.bytes(d.vocab, weight_loader.hidden) };
+                b.free();
+            }
+        }
+        if (d.lazy_kernels) |*lk| lk.deinit();
+        if (d.lazy_module) |*lm| lm.unload();
         d.scratch.deinit();
         d.spark.deinit();
         d.spark_module.unload();
@@ -386,7 +482,7 @@ pub const Drafter = struct {
             .plain_guard = true,
             .force_depth = cast(ptr).force,
             .prior = &accept_prior,
-            .window_costs = if (cast(ptr).price) &round_ms else &.{},
+            .window_costs = if (cast(ptr).price) &cast(ptr).round_costs else &.{},
             .stream_bytes = @intCast(state.laneBytes()),
         };
     }
@@ -438,16 +534,31 @@ pub const Drafter = struct {
     /// q, k and v of one layer in one launch (`dense_q8_seg8`, three segments), when all three weights are q8 and the
     /// fusion is on. Returns false when the caller must run the three separate launches.
     fn projectQkv(d: *Drafter, layer: weight_loader.Layer, input: Ref, q: Ref, kk: Ref, v: Ref, rows: usize) !bool {
-        if (!d.fuse or layer.q.dpas or !(layer.q.q8 and layer.k.q8 and layer.v.q8)) return false;
+        if (!d.fuse or !(layer.q.q8 and layer.k.q8 and layer.v.q8)) return false;
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
+        if (layer.q.dpas and layer.k.dpas and layer.v.dpas) {
+            // WP-3A: one quantization of the block's input and one DPAS launch for the three projections.
+            const sc = try dense_q8.dpasScratch(d.stream, @intCast(rows), hidden);
+            try dense_q8.quantRows(&p.dense_q8, d.stream, input, sc, @intCast(rows), hidden);
+            try dense_q8.dpasDenseSeg(&p.dense_q8, d.stream, sc.qc, sc.qs, .{ r(layer.q), r(layer.k), r(layer.v) }, .{ q, kk, v }, .{ state.query, state.kv, state.kv }, 3, @intCast(rows), hidden);
+            return true;
+        }
+        if (layer.q.dpas or layer.k.dpas or layer.v.dpas) return false;
         try dense_q8.seg8(&p.dense_q8, d.stream, .{ input, input, input, null, null }, .{ r(layer.q), r(layer.k), r(layer.v), null, null }, .{ q, kk, v, null, null }, .{ state.query, state.kv, state.kv, 0, 0 }, hidden, @intCast(rows));
         return true;
     }
 
     /// gate and up of one layer in one launch, the same rule.
     fn projectGateUp(d: *Drafter, layer: weight_loader.Layer, input: Ref, gate: Ref, up: Ref, rows: usize) !bool {
-        if (!d.fuse or layer.gate.dpas or !(layer.gate.q8 and layer.up.q8)) return false;
+        if (!d.fuse or !(layer.gate.q8 and layer.up.q8)) return false;
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
+        if (layer.gate.dpas and layer.up.dpas) {
+            const sc = try dense_q8.dpasScratch(d.stream, @intCast(rows), hidden);
+            try dense_q8.quantRows(&p.dense_q8, d.stream, input, sc, @intCast(rows), hidden);
+            try dense_q8.dpasDenseSeg(&p.dense_q8, d.stream, sc.qc, sc.qs, .{ r(layer.gate), r(layer.up), null }, .{ gate, up, null }, .{ state.intermediate, state.intermediate, 0 }, 2, @intCast(rows), hidden);
+            return true;
+        }
+        if (layer.gate.dpas or layer.up.dpas) return false;
         try dense_q8.seg8(&p.dense_q8, d.stream, .{ input, input, null, null, null }, .{ r(layer.gate), r(layer.up), null, null, null }, .{ gate, up, null, null, null }, .{ state.intermediate, state.intermediate, 0, 0, 0 }, hidden, @intCast(rows));
         return true;
     }
@@ -461,9 +572,24 @@ pub const Drafter = struct {
         try d.project(w.fc, taps, at(sc.fc, 0), rows, hidden, 4 * hidden);
         try ds.residualNorm(&d.spark, s, at(sc.fc, 0), at(sc.fc, 0), r(w.hidden_norm), at(sc.junk, 0), at(sc.hn, 0), n, true);
         if (d.trace != null and d.trace_absorbs < 2) d.traceDevice('M', std.mem.asBytes(&start), at(sc.hn, 0), rows * hidden * 2);
+        // WP-3A: with the DPAS weights the block's normalized rows are quantized once for all five layers' K and V,
+        // instead of twice a layer.
+        const dpas_kv = d.fuse and blk: {
+            for (w.layers) |layer| {
+                if (!(layer.k.q8 and layer.k.dpas and layer.v.q8 and layer.v.dpas)) break :blk false;
+            }
+            break :blk true;
+        };
+        const kv_sc = if (dpas_kv) try dense_q8.dpasScratch(s, n, hidden) else null;
+        if (kv_sc) |ksc| try dense_q8.quantRows(&d.target.pipelines.?.dense_q8, s, at(sc.hn, 0), ksc, n, hidden);
         for (w.layers, 0..) |layer, i| {
-            try d.project(layer.k, at(sc.hn, 0), at(sc.ck, 0), rows, state.kv, hidden);
-            try d.project(layer.v, at(sc.hn, 0), at(sc.cv, 0), rows, state.kv, hidden);
+            if (kv_sc) |ksc| {
+                try dense_q8.dpasDense(&d.target.pipelines.?.dense_q8, s, ksc.qc, ksc.qs, r(layer.k), at(sc.ck, 0), n, state.kv, hidden);
+                try dense_q8.dpasDense(&d.target.pipelines.?.dense_q8, s, ksc.qc, ksc.qs, r(layer.v), at(sc.cv, 0), n, state.kv, hidden);
+            } else {
+                try d.project(layer.k, at(sc.hn, 0), at(sc.ck, 0), rows, state.kv, hidden);
+                try d.project(layer.v, at(sc.hn, 0), at(sc.cv, 0), rows, state.kv, hidden);
+            }
             try k.commitContext(&d.kernels, s, at(sc.ck, 0), at(sc.cv, 0), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), @intCast(start), n, state.ring);
         }
     }
@@ -587,10 +713,17 @@ pub const Drafter = struct {
             d.times.holds_split += 1;
         }
         const unembed_ptr = if (d.unembed) |b| b.ptr else target.weights.unembed.buf.ptr;
-        if (d.unembed_q8) |b| {
-            try dense_q8.draftHead(&p.dense_q8, s, b.ptr, draft_rows, at(sc.base, 0), rows, d.vocab);
-        } else try ds.base(&d.spark, s, unembed_ptr, draft_rows, at(sc.base, 0), rows, d.vocab);
-        try k.topKeep(&d.kernels, s, at(sc.base, 0), d.vocab, d.vocab, rows, at(sc.top_v, 0), at(sc.top_i, 0));
+        if (d.unembed_q4) |q4| {
+            // WP-3A (TF_DFLASH2_PROXY4=1): the proxy head names each row's 16 candidates itself, so no logits row and no
+            // topKeep launch; the lists are tf_ink2_dflash2_topk's layout, so `merge` is unchanged.
+            const lk = if (d.lazy_kernels) |*x| x else return error.Inkling2NoKernels;
+            try head_lazy.draftHeadQ4Topk(lk, s, draft_rows, q4, at(sc.top_v, 0), at(sc.top_i, 0), d.vocab, rows);
+        } else {
+            if (d.unembed_q8) |b| {
+                try dense_q8.draftHead(&p.dense_q8, s, b.ptr, draft_rows, at(sc.base, 0), rows, d.vocab);
+            } else try ds.base(&d.spark, s, unembed_ptr, draft_rows, at(sc.base, 0), rows, d.vocab);
+            try k.topKeep(&d.kernels, s, at(sc.base, 0), d.vocab, d.vocab, rows, at(sc.top_v, 0), at(sc.top_i, 0));
+        }
         if (d.times.split) try d.stream.synchronize();
         const t_sel = nowNs();
         if (d.times.split) {
@@ -752,6 +885,21 @@ pub const Drafter = struct {
         }
     }
 };
+
+test "WP-3A: TF_DFLASH2_ROUND_MS takes eight positive floats" {
+    const t = std.testing;
+    var ms: [8]f32 = @splat(0);
+    try t.expect(parseRoundMs("11.4,15.5,17.0,18.5,20.0,21.5,23.0,24.5", &ms));
+    try t.expectEqualSlices(f32, &.{ 11.4, 15.5, 17.0, 18.5, 20.0, 21.5, 23.0, 24.5 }, &ms);
+    // the built-in costs when the text is not eight positive numbers
+    try t.expect(!parseRoundMs("11.4,15.5", &ms));
+    try t.expect(!parseRoundMs("11.4,15.5,17,18.5,20,21.5,23,0", &ms));
+    try t.expect(!parseRoundMs("11.4,15.5,17,18.5,20,21.5,23,24.5,25", &ms));
+    try t.expect(!parseRoundMs("11.4,15.5,17,18.5,20,21.5,23,x", &ms));
+    try t.expect(!parseRoundMs("11.4,15.5,17,18.5,20,21.5,23,-1", &ms));
+    // a single trailing separator is an empty field, not a value
+    try t.expect(!parseRoundMs("1,2,3,4,5,6,7,8,", &ms));
+}
 
 test "the block's noise rows and mask id are the checkpoint's" {
     try std.testing.expectEqual(@as(u32, 200056), mask_token);
