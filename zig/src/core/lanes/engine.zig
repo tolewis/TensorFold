@@ -55,6 +55,7 @@ pub const Engine = struct {
                 .most_drafts = cfg.most_drafts,
                 .family_costs = &cfg.family_costs,
                 .shared_costs = &cfg.shared_costs,
+                .stream_costs = cfg.stream_costs,
                 .mtp_step_ms = cfg.mtp_step_ms,
                 .plain_guard = cfg.plain_guard,
                 .node_probabilities = cfg.node_probabilities,
@@ -346,6 +347,11 @@ pub const Engine = struct {
                         s.copy_width = if (own_kept == own) @min(e.cfg.max_copy, 2 * width + 1) else e.cfg.first_copy;
                     }
                 } else if (p.kind == .head) {
+                    if (e.cfg.full_at != null) {
+                        // TF_DS_T25_FULL_AT: the stream's kept share of what the allocation granted it
+                        const g = s.granted orelse @as(u32, @intCast(@min(kept, p.count())));
+                        s.observeShare(g, kept);
+                    }
                     if (p.lanes) |l| if (s.odds != null) s.observeLanes(l, path);
                     const ds = try accept.depths(a, parents);
                     const chain = if (p.branch_from > 0) ds[0..p.branch_from] else ds[0..own_end];

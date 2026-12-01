@@ -306,6 +306,37 @@ pub const Profile = struct {
     prefills: u64 = 0,
 };
 
+/// TF_DS_SERVE_PROFILE: the served rank 0's backend times as one stderr line (ms a round; a pass's ms a pass).
+/// `period_ms` is a round's start to the next one's; `other_ms` is what of it the backend calls do not hold (the round
+/// loop, the server, the keep). The forward and the absorb are synchronized apart (Model.prof), as tf-dsv41-lanes
+/// --profile has them.
+fn printServeProfile(p: Profile, period: u64, periods: u64) void {
+    var buf: [1024]u8 = undefined;
+    std.debug.print("{s}\n", .{serveProfileLine(&buf, p, period, periods)});
+}
+
+fn serveProfileLine(buf: []u8, p: Profile, period: u64, periods: u64) []const u8 {
+    const ms = struct {
+        fn f(ns: u64, n: u64) f64 {
+            return if (n == 0) 0 else @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(n)) / 1e6;
+        }
+    }.f;
+    const period_ms = ms(period, periods);
+    const pass_a_round = if (p.rounds == 0) 0 else @as(f64, @floatFromInt(p.pass)) / @as(f64, @floatFromInt(p.rounds)) / 1e6;
+    const held = ms(p.send, p.rounds) + ms(p.forward, p.rounds) + ms(p.absorb, p.rounds) + ms(p.logits, p.rounds) + ms(p.sample, p.rounds) + pass_a_round;
+    return std.fmt.bufPrint(buf, "{{\"rank\": 0, \"serve_profile\": {{\"rounds\": {d}, \"rows_a_round\": {d:.2}, \"period_ms\": {d:.3}, \"send_ms\": {d:.3}, \"enqueue_ms\": {d:.3}, \"forward_ms\": {d:.3}, \"absorb_ms\": {d:.3}, \"logits_ms\": {d:.3}, \"sample_ms\": {d:.3}, \"passes\": {d}, \"streams_a_pass\": {d:.2}, \"pass_ms\": {d:.3}, \"pass_ms_a_round\": {d:.3}, \"other_ms\": {d:.3}, \"prefills\": {d}, \"prefill_ms\": {d:.1}}}}}", .{
+        p.rounds,                               ms(p.rows * 1000000, p.rounds), period_ms,              ms(p.send, p.rounds),                      ms(p.enqueue, p.rounds),
+        ms(p.forward, p.rounds),                ms(p.absorb, p.rounds),         ms(p.logits, p.rounds), ms(p.sample, p.rounds),                    p.passes,
+        ms(p.pass_streams * 1000000, p.passes), ms(p.pass, p.passes),           pass_a_round,           if (periods == 0) 0 else period_ms - held, p.prefills,
+        ms(p.prefill, p.prefills),
+    }) catch buf[0..0];
+}
+
+/// TF_DS_SERVE_PROFILE: the rounds between two profile lines (0: off).
+pub fn parseServeProfile(text: []const u8) !u64 {
+    return std.fmt.parseInt(u64, std.mem.trim(u8, text, " "), 10) catch error.BadServeProfile;
+}
+
 /// A round-cost table "30.0,35.2,..." (TF_DS_ROUND_MS's form): ms by rows from 1.
 pub fn parseMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
     var out: std.ArrayList(f64) = .empty;
@@ -402,6 +433,11 @@ pub const Lanes = struct {
     streams: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
     wc: [window_rows]lanes.config.Cost = undefined, // the window costs (init)
     sc: [max_rows]lanes.config.Cost = undefined, // the shared forwards' costs (init)
+    // TF_DS_ROUND_MS_<n>: the costs of a round of n streams by its rows (n from 2; setStreamCosts), and each as facts
+    // hands it over (empty: none, the round takes TF_DS_ROUND_MS)
+    scn: [max_streams - 1][max_rows]lanes.config.Cost = undefined,
+    scn_rows: [max_streams - 1]usize = @splat(0),
+    scn_view: [max_streams - 1][]const lanes.config.Cost = @splat(&.{}),
     used: [max_streams]bool = @splat(false),
     seqs: [max_streams]std.ArrayList(i32) = @splat(.empty),
     built: Built = .{},
@@ -413,6 +449,11 @@ pub const Lanes = struct {
     served_k: enum { off, all, solo } = .off,
     solo_overhead: bool = false, // TF_DS_SOLO_OVERHEAD=1: a lone drafted stream's head windows cost the fixed draft allowance
     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
+    full_at: ?f64 = null, // TF_DS_T25_FULL_AT: a lone stream whose kept share >= x verifies every held draft (unset: off)
+    prof_every: u64 = 0, // TF_DS_SERVE_PROFILE=N: the served rank 0 prints `prof` every N rounds and starts it again (0: off)
+    prof_last: u64 = 0, // the last round's start (Model.now)
+    prof_period: u64 = 0, // the rounds' start-to-start times under a second, summed (ns), and their count
+    prof_periods: u64 = 0,
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, oldest first
@@ -448,6 +489,27 @@ pub const Lanes = struct {
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
         for (&ln.sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
         return ln;
+    }
+
+    /// A round of `streams` streams (2 and up) costs `ms[rows - 1]` at `rows` rows (TF_DS_ROUND_MS_<streams>; up to
+    /// max_rows entries, the last one repeated past its end): a row of another stream costs more than a draft row of
+    /// the same stream, which one table by rows cannot hold. Before facts.
+    pub fn setStreamCosts(self: *Lanes, streams: usize, ms: []const f64) !void {
+        if (streams < 2 or streams > max_streams or ms.len == 0 or ms.len > max_rows) return error.BadRoundMs;
+        for (ms) |x| if (!std.math.isFinite(x) or x <= 0) return error.BadRoundMs;
+        const t = &self.scn[streams - 2];
+        for (t, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = ms[@min(i, ms.len - 1)] };
+        self.scn_rows[streams - 2] = max_rows;
+    }
+
+    /// The per-stream-count tables as facts hands them over, cut to `round_rows`; the count of tables given.
+    fn streamCostViews(self: *Lanes, round_rows: usize) usize {
+        var given: usize = 0;
+        for (&self.scn_view, &self.scn, self.scn_rows, 0..) |*v, *t, n, i| {
+            v.* = if (n == 0) &.{} else t[0..@min(n, round_rows)];
+            if (n != 0) given = i + 1;
+        }
+        return given;
     }
 
     /// Tells rank 1 to stop, then frees the host state (the model is the caller's).
@@ -566,8 +628,9 @@ pub const Lanes = struct {
 
     /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
     /// windows in one forward of at most 16 rows (four streams), the drafter's chances, the served lane's round ms.
-    pub fn facts(self: *const Lanes) lanes.Model {
+    pub fn facts(self: *Lanes) lanes.Model {
         const drafting = self.m.drafting();
+        const given = self.streamCostViews(self.m.eng.round_rows);
         return .{
             .exact_width = window_rows,
             .gpu_tokens = false,
@@ -578,12 +641,15 @@ pub const Lanes = struct {
             .window_costs = self.wc[0..],
             .mtp_step_ms = draft.draft_ms,
             .solo_head_overhead_ms = if (drafting and self.solo_overhead) draft.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
+            .full_at = self.full_at,
+            .fix_k = if (self.fix_k) |k| @intCast(k) else null,
             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
             .streams_exact = true,
             .hidden_rows = true,
             .batch_rows = @intCast(self.m.eng.round_rows),
             .max_streams = @intCast(self.m.streams),
             .shared_costs = self.sc[0..self.m.eng.round_rows],
+            .stream_costs = self.scn_view[0..given],
             .draft_probabilities = drafting,
             .draft_streams = drafting,
         };
@@ -901,6 +967,14 @@ pub const Lanes = struct {
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
         const t0 = m.now();
+        if (self.prof_every != 0) {
+            // a round's start to the next one's: what the backend's own times leave is the round loop's and the server's
+            if (self.prof_last != 0 and t0 - self.prof_last < std.time.ns_per_s) {
+                self.prof_period += t0 - self.prof_last;
+                self.prof_periods += 1;
+            }
+            self.prof_last = t0;
+        }
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
             for (wins[0..windows.len]) |w| {
@@ -936,6 +1010,12 @@ pub const Lanes = struct {
             p.sample += m.now() - t3;
             p.rounds += 1;
             p.rows += rows.ids.len;
+            if (self.prof_every != 0 and p.rounds >= self.prof_every) {
+                printServeProfile(p.*, self.prof_period, self.prof_periods);
+                p.* = .{};
+                self.prof_period = 0;
+                self.prof_periods = 0;
+            }
         };
         const V = m.vocab;
         for (windows, out, 0..) |w, *o, k| {
@@ -1620,4 +1700,57 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
     try std.testing.expectEqual(@as(usize, model.resume_rows), ln.passCap(0));
     try std.testing.expectEqual(@as(usize, model.resume_rows), ln.passCap(3 * model.resume_rows));
     try std.testing.expectEqual(@as(usize, model.chunk_rows), ln.passCap(4 * model.resume_rows));
+}
+
+test "TF_DS_SERVE_PROFILE: a whole number of rounds; the line holds a round's and a pass's ms" {
+    try std.testing.expectEqual(@as(u64, 0), try parseServeProfile("0"));
+    try std.testing.expectEqual(@as(u64, 200), try parseServeProfile(" 200 "));
+    try std.testing.expectError(error.BadServeProfile, parseServeProfile("x"));
+    try std.testing.expectError(error.BadServeProfile, parseServeProfile("-1"));
+    // two rounds of 8 rows: 3 ms forward each, one drafter pass of 2 streams at 4 ms; periods of 10 ms
+    const p: Profile = .{ .send = 2_000_000, .forward = 6_000_000, .absorb = 0, .logits = 1_000_000, .sample = 1_000_000, .pass = 4_000_000, .rounds = 2, .rows = 16, .passes = 1, .pass_streams = 2 };
+    var buf: [1024]u8 = undefined;
+    const line = serveProfileLine(&buf, p, 20_000_000, 2);
+    try std.testing.expect(std.mem.startsWith(u8, line, "{\"rank\": 0, \"serve_profile\": {\"rounds\": 2, \"rows_a_round\": 8.00, \"period_ms\": 10.000"));
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"forward_ms\": 3.000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"pass_ms\": 4.000, \"pass_ms_a_round\": 2.000") != null);
+    // other: 10 - (1 send + 3 forward + 0.5 logits + 0.5 sample + 2 pass) = 3
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"other_ms\": 3.000") != null);
+    try std.testing.expect(std.mem.endsWith(u8, line, "}}"));
+    // no periods yet: other is 0, not negative
+    try std.testing.expect(std.mem.indexOf(u8, serveProfileLine(&buf, p, 0, 0), "\"other_ms\": 0.000") != null);
+}
+
+test "TF_DS_ROUND_MS_<n>: a round of n streams takes its own table, the last entry repeated, up to max_rows entries" {
+    var ln: Lanes = undefined;
+    ln.scn_rows = @splat(0);
+    ln.scn_view = @splat(&.{});
+    try std.testing.expectEqual(@as(usize, 0), ln.streamCostViews(16));
+    try ln.setStreamCosts(2, &.{ 30.0, 32.5, 35.0 });
+    try ln.setStreamCosts(4, &.{40.0});
+    try std.testing.expectEqual(@as(usize, 3), ln.streamCostViews(16)); // 2, (3: none), 4
+    try std.testing.expectEqual(@as(usize, 16), ln.scn_view[0].len);
+    try std.testing.expectEqual(@as(usize, 0), ln.scn_view[1].len);
+    try std.testing.expectEqual(@as(f64, 32.5), ln.scn_view[0][1].ms);
+    try std.testing.expectEqual(@as(f64, 35.0), ln.scn_view[0][15].ms);
+    try std.testing.expectEqual(@as(u32, 16), ln.scn_view[0][15].width);
+    try std.testing.expectEqual(@as(f64, 40.0), ln.scn_view[2][9].ms);
+    var full: [max_rows]f64 = undefined;
+    for (&full, 0..) |*x, i| x.* = 20.0 + @as(f64, @floatFromInt(i));
+    try ln.setStreamCosts(max_streams, &full);
+    try std.testing.expectEqual(@as(usize, max_streams - 1), ln.streamCostViews(max_rows));
+    try std.testing.expectEqual(@as(f64, 20.0 + max_rows - 1), ln.scn_view[max_streams - 2][max_rows - 1].ms);
+    var long: [max_rows + 1]f64 = @splat(1.0);
+    for ([_][]const f64{ &.{}, &long, &.{ 1.0, 0.0 }, &.{-2.0} }) |bad| try std.testing.expectError(error.BadRoundMs, ln.setStreamCosts(3, bad));
+    try std.testing.expectError(error.BadRoundMs, ln.setStreamCosts(1, &.{1.0}));
+    try std.testing.expectError(error.BadRoundMs, ln.setStreamCosts(max_streams + 1, &.{1.0}));
+    // the core prices a round of 2 streams from its table and a round of 3 from the shared one
+    const gpa = std.testing.allocator;
+    const shared = [_]lanes.config.Cost{ .{ .width = 1, .ms = 25.0 }, .{ .width = 16, .ms = 50.0 } };
+    _ = ln.streamCostViews(16);
+    var c = try lanes.Config.init(gpa, .{ .exact_width = 6, .hidden_rows = true, .batch_rows = 16, .shared_costs = &shared, .stream_costs = ln.scn_view[0..3] }, 16, 15);
+    defer c.deinit(gpa);
+    try std.testing.expectEqual(@as(?f64, 32.5), c.sharedCosts(2).get(2));
+    try std.testing.expectEqual(@as(?f64, 40.0), c.sharedCosts(4).get(2));
+    try std.testing.expectEqual(c.shared_costs.get(2), c.sharedCosts(3).get(2));
 }

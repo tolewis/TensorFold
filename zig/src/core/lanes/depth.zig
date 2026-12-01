@@ -54,6 +54,7 @@ pub const Rule = struct {
     most_drafts: u32,
     family_costs: *const Table,
     shared_costs: *const Table,
+    stream_costs: []const Table = &.{}, // Config.stream_costs: a shared forward's costs by its streams
     mtp_step_ms: f64,
     plain_guard: bool,
     node_probabilities: bool,
@@ -224,7 +225,7 @@ pub const Rule = struct {
         @memset(ones, 1);
         // drafts priced by their head steps: an overhead that held them would favour the depths it was measured at
         const head: alloc.HeadCost = .{ .step_ms = r.mtp_step_ms, .batched = r.batched_heads };
-        const counts = try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMs(whos.len, sampled), @max(whos.len, r.batch_rows), head);
+        const counts = try alloc.allocateDrafts(r.gpa, ones, probs, r.shared(whos.len), r.fixedMs(whos.len, sampled), @max(whos.len, r.batch_rows), head);
         defer r.gpa.free(counts);
         if (r.plain_guard) {
             // no draft where none pays; a probe after a growing run of plain rounds
@@ -272,8 +273,13 @@ pub const Rule = struct {
     }
 
     /// `sampled`: the round drew keyed samples, so it counts for sampled streams' overhead alone; `head_ms` its drafts.
+    /// The cost table of a shared forward of this many streams (Config.sharedCosts).
+    pub fn shared(r: *const Rule, streams: usize) *const Table {
+        return @import("config.zig").streamTable(r.stream_costs, r.shared_costs, streams);
+    }
+
     pub fn observeOverhead(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64) !void {
-        const forward = r.shared_costs.get(@intCast(rows)) orelse return;
+        const forward = r.shared(streams).get(@intCast(rows)) orelse return;
         const extra = if (ms - forward > 0.0) ms - forward else 0.0;
         const fixed = if (extra - head_ms > 0.0) extra - head_ms else 0.0;
         try r.addOverhead(&r.overhead, streams, fixed, extra - fixed);

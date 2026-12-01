@@ -237,6 +237,9 @@ pub const Stream = struct {
     inflight: ?u64 = null,
     served: ?u64 = null,
     granted: ?u32 = null,
+    share_granted: f64 = 0.0, // moving average of drafts granted on head verifies (TF_DS_T25_FULL_AT)
+    share_kept: f64 = 0.0, // moving average of drafts kept on head verifies
+    share_verifies: u32 = 0, // head verifies counted toward the kept share
     copy_width: ?u32 = null,
 
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
@@ -301,6 +304,38 @@ pub const Stream = struct {
         s.served = null;
         s.granted = null;
         s.copy_width = null;
+    }
+
+    /// The weight of one head verify in the kept-share averages (TF_DS_T25_FULL_AT).
+    pub const share_weight: f64 = 0.1;
+    /// Head verifies before a stream has a kept share (TF_DS_T25_FULL_AT).
+    pub const share_min_verifies: u32 = 8;
+
+    /// Moving averages of granted and kept drafts on head verifies (weight share_weight; the first verify seeds them).
+    pub fn observeShare(s: *Stream, granted: u32, kept: usize) void {
+        if (granted == 0 and kept == 0) return;
+        const g: f64 = @floatFromInt(granted);
+        const k: f64 = @floatFromInt(kept);
+        if (s.share_verifies > 0) {
+            s.share_granted = (1.0 - share_weight) * s.share_granted + share_weight * g;
+            s.share_kept = (1.0 - share_weight) * s.share_kept + share_weight * k;
+        } else {
+            s.share_granted = g;
+            s.share_kept = k;
+        }
+        s.share_verifies +|= 1;
+    }
+
+    /// Kept over granted drafts after enough verifies; null while cold.
+    pub fn keptShare(s: *const Stream) ?f64 {
+        if (s.share_verifies < share_min_verifies or s.share_granted <= 0.0) return null;
+        return s.share_kept / s.share_granted;
+    }
+
+    /// Whether the allocation gives this stream's held drafts chance 1.0 (TF_DS_T25_FULL_AT).
+    pub fn fullGrant(s: *const Stream, thresh: f64) bool {
+        const sh = s.keptShare() orelse return false;
+        return sh >= thresh;
     }
 
     pub fn dropHeld(s: *Stream, gpa: Allocator) void {

@@ -219,10 +219,18 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
         } else {
             fx.* = 1;
             pr.* = try nodeChances(e, p.stream, n);
+            // TF_DS_T25_FULL_AT: a lone head plan whose stream keeps most of its drafts verifies every held draft
+            if (p.kind == .head and plans.len == 1 and e.cfg.fix_k == null) if (e.cfg.full_at) |thresh| {
+                if (p.stream.fullGrant(thresh)) {
+                    const ones = try a.alloc(f64, n);
+                    @memset(ones, 1.0);
+                    pr.* = ones;
+                }
+            };
         }
     }
     const overhead = soloHeadOverhead(e.cfg.solo_head_overhead_ms, e.rule.overheadMs(plans.len, anySampled(plans)), e.alone, plans.len, if (plans.len > 0) plans[0].kind else .none);
-    const counts = try alloc.allocate(a, fixed, probs, &e.cfg.shared_costs, overhead, @max(plans.len, e.cfg.batch_rows));
+    const counts = try alloc.allocate(a, fixed, probs, e.cfg.sharedCosts(plans.len), overhead, @max(plans.len, e.cfg.batch_rows));
     for (plans, probs, counts) |*p, chances, c| {
         if (p.kind == .head) p.stream.granted = c;
         if (chances.len == 0 or c == chances.len) continue;

@@ -11,6 +11,10 @@
 //!                                               they need, the pool's caches by the context)
 //!   TF_DS_ROUND_MS                              the lane core's round costs by rows (ms, comma separated; the
 //!                                               served ROUND_MS unless set: a four-node lane's rounds cost less)
+//!   TF_DS_ROUND_MS_<n>                          a round of n streams (2 .. TF_DS_STREAMS) by its rows, in TF_DS_ROUND_MS's
+//!                                               form (up to 64 entries): a row of another stream costs more than a draft
+//!                                               row of the same stream, so shared rounds price their draft depth from
+//!                                               their own table (unset: TF_DS_ROUND_MS's)
 //!   TF_DS_WINDOW                                the streams' shared pool of positions (unset: --context; the
 //!                                               four-node lane's 2,097,152 with requests of up to --context)
 //!   TF_DS_ROUND_ROWS, TF_DS_STREAMS             a round's rows at most (16; the four-node lane's 48) and the pool's
@@ -41,6 +45,11 @@
 //!   TF_DS_PASS_ROWS=N, TF_DS_PASS_FROM=P        a prompt pass's rows at most (a multiple of 2,048 up to the build's
 //!                                               pass rows), passes of 2,048 below position P (8192 unless set)
 //!   TF_DS_VISION=0                              a vision checkpoint text only: no tower on rank 0, images refused
+//!   TF_DS_T25_FULL_AT=x                         0.5 .. 1.0: a lone drafted stream whose kept share of granted drafts
+//!                                               is at least x verifies every held draft (unset: off; TF_DS_FIX_K wins)
+//!   TF_DS_SERVE_PROFILE=N                       a measurement: rank 0 prints its backend's times (send, forward, absorb,
+//!                                               logits, sample, the drafter pass, the rest of a round) to stderr every N
+//!                                               rounds; the forward is synchronized apart, so the rounds are a little slower
 //! The kernel set (TENSORFOLD_CUDA_KERNELS) is the recorded Triton set (aot_pack.py). The pool holds --context
 //! positions for every stream together (each takes an extent: its prompt, its max_tokens and a round's rows).
 //! TF_TP_WORLD=4: the four nodes of the exact 2D split (prompt2d.zig), ranks 1-3 `tf-dsv41-lanes` following on the
@@ -205,6 +214,24 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const fill_drain: u32 = if (getenv("TF_FILL_DRAIN")) |t| std.fmt.parseInt(u32, t, 10) catch return error.BadFill else 0;
     st.lanes.solo_overhead = if (getenv("TF_DS_SOLO_OVERHEAD")) |v| !std.mem.eql(u8, v, "0") else false;
     st.lanes.no_copies = if (getenv("TF_DS_NO_COPIES")) |v| !std.mem.eql(u8, v, "0") else false;
+    {
+        // TF_DS_ROUND_MS_<n>: a round of n streams by its rows (unset: TF_DS_ROUND_MS's table)
+        var n: usize = 2;
+        while (n <= model.max_streams) : (n += 1) {
+            var name: [32]u8 = undefined;
+            const key = std.mem.printSentinel(&name, "TF_DS_ROUND_MS_{d}", .{n}, 0) catch unreachable;
+            if (nonEmpty(getenv(key))) |v| try st.lanes.setStreamCosts(n, lanes_mod.parseMs(std.heap.page_allocator, v) catch return error.BadRoundMs);
+        }
+    }
+    st.lanes.full_at = if (getenv("TF_DS_T25_FULL_AT")) |v| lanes.config.parseFullAt(v) catch return error.BadFullAt else null;
+    if (getenv("TF_DS_SERVE_PROFILE")) |v| {
+        const every = try lanes_mod.parseServeProfile(v);
+        if (every != 0) {
+            st.lanes.prof = .{};
+            st.lanes.prof_every = every;
+            st.m.prof = true; // the forward and the absorb synchronized apart: a measurement, not a served setting
+        }
+    }
     if (getenv("TF_DS_PASS_ROWS")) |t| st.lanes.pass_rows = try passRows(t);
     if (getenv("TF_DS_PASS_FROM")) |t| st.lanes.pass_from = std.fmt.parseInt(usize, t, 10) catch return error.BadPassRows;
     // a vision checkpoint's tower on this rank, from the kit's vision/ (torch's attention cubin, the routing bias)
@@ -248,6 +275,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.ContextFull => "the streams' prompts and budgets fill the context's pool: lower max_tokens, or retry when a stream ends",
         error.PromptTooLong => "the prompt and its max_tokens do not fit the context window",
         error.NoVisionKit => "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
+        error.BadRoundMs => "TF_DS_ROUND_MS and TF_DS_ROUND_MS_<n> (n: 2 .. 32): ms by rows from 1, comma separated, 1 .. 64 positive numbers",
+        error.BadFullAt => "TF_DS_T25_FULL_AT: a kept share from 0.5 to 1.0 (unset: off)",
+        error.BadServeProfile => "TF_DS_SERVE_PROFILE: the rounds between two profile lines, a whole number (0: off)",
         error.BadVision => "TF_DS_VISION: 0 serves a vision checkpoint text only (no tower; image inputs refused), 1 or unset loads the tower",
         else => null,
     };
