@@ -185,11 +185,16 @@ test "cutAtKeep ends a long pass at the resume point it keeps" {
 
 /// TF_DS_TURN_KEEP's replay cut of a prompt of `len` tokens: the even floor of len - window (an even position, as the
 /// ratio-2 layers' compressed rows need), the latest one the conversation's next turn resumes from. 0 when the pass
-/// keeps no cut: it starts at or past it, or the cut is the resume point the pass keeps anyway (`last_end`).
+/// keeps no cut: it starts at or past it, the cut is the resume point the pass keeps anyway (`last_end`), or the cut is
+/// below min_turn_cut.
 pub fn replayCut(len: usize, window: usize, start: usize, last_end: usize) usize {
     const x = (len -| window) & ~@as(usize, 1);
-    return if (x <= start or x == last_end) 0 else x;
+    return if (x < min_turn_cut or x <= start or x == last_end) 0 else x;
 }
+
+/// The lowest replay cut: 2 * index_topk (512) tokens, so a turn resumed from a cut has n_comp_end >= 512 on its ratio-2
+/// layers (the full pick list: the ring-mode attention's captured NBLK), and a short prompt pays no split pass.
+pub const min_turn_cut = 1024;
 
 /// A pass piece of `n` rows from `start`, ended at the replay cut `x` when it runs past it (0: no cut).
 fn pieceToCut(start: usize, n: usize, x: usize) usize {
@@ -205,6 +210,12 @@ test "TF_DS_TURN_KEEP: the replay cut and the pieces it ends, at 2048-row and 40
     try std.testing.expectEqual(@as(usize, 0), replayCut(3000, 128, 2872, r));
     try std.testing.expectEqual(@as(usize, 0), replayCut(2048 + 128, 128, 0, r));
     try std.testing.expectEqual(@as(usize, 0), replayCut(100, 128, 0, 0));
+    // no cut below min_turn_cut (1024)
+    try std.testing.expectEqual(@as(usize, 0), replayCut(282, 128, 0, 0));
+    try std.testing.expectEqual(@as(usize, 0), replayCut(1024, 128, 0, 0));
+    try std.testing.expectEqual(@as(usize, 0), replayCut(1151, 128, 0, 0));
+    try std.testing.expectEqual(@as(usize, 1024), replayCut(1152, 128, 0, 0));
+    try std.testing.expectEqual(@as(usize, 2872), replayCut(3000, 128, 0, 0));
     // a 2048-row piece from 2048 ends at the cut; one before it, or after it, is whole
     try std.testing.expectEqual(@as(usize, 824), pieceToCut(r, r, 2872));
     try std.testing.expectEqual(@as(usize, r), pieceToCut(0, r, 2872));

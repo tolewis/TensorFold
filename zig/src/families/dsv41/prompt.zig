@@ -832,6 +832,39 @@ pub fn aliasEnv() void {
     if (alias) std.log.info("the prompt pass's scratch in shared regions (TF_DS_PROMPT_ALIAS)", .{});
 }
 
+/// The attention's ring mode: a chunk of RING_EXTRA rows or fewer. Not with `rf` (replay_floor) when the window reaches
+/// below `floor`. Not on a compressed layer whose pick list has more than 32 and fewer than index_topk entries: the ring
+/// variant is captured at NBLK 5 (32 picks or fewer) and NBLK 20 (index_topk) only. One split rounds the pick blocks
+/// to a power of two (NBLK 5, 6, 8, 12, 20), all captured.
+pub fn ringMode(n: usize, start: usize, floor: usize, window: usize, ratio: usize, index_topk: usize, rf: bool) bool {
+    const below = floor > start -| (window - 1);
+    const small_comp = ratio != 0 and (start + n) / ratio > 32 and (start + n) / ratio < index_topk;
+    return n <= ring_extra and !(rf and below) and !small_comp;
+}
+
+test "ring mode: small chunks, not below the replay floor, not at a pick list between 32 and index_topk" {
+    // a decode row at 30 tokens (15 ratio-2 entries) and at 2000 (1000: the full 512 picks): ring mode
+    try std.testing.expect(ringMode(1, 29, 0, 128, 2, 512, false));
+    try std.testing.expect(ringMode(1, 1999, 0, 128, 2, 512, false));
+    // a 1-row piece resumed at 282 tokens: 141 entries, between 32 and 512: one split
+    try std.testing.expect(!ringMode(1, 282, 0, 128, 2, 512, false));
+    try std.testing.expect(!ringMode(16, 400, 0, 128, 2, 512, false));
+    // the edges: 32 entries and 512 entries keep ring mode, 33 and 511 do not
+    try std.testing.expect(ringMode(1, 63, 0, 128, 2, 512, false));
+    try std.testing.expect(!ringMode(1, 65, 0, 128, 2, 512, false));
+    try std.testing.expect(!ringMode(1, 1021, 0, 128, 2, 512, false));
+    try std.testing.expect(ringMode(1, 1023, 0, 128, 2, 512, false));
+    // a window layer (ratio 0) and a ratio-128 layer at the same position: ring mode
+    try std.testing.expect(ringMode(1, 282, 0, 128, 0, 512, false));
+    try std.testing.expect(ringMode(1, 282, 0, 128, 128, 512, false));
+    // more than RING_EXTRA rows: never
+    try std.testing.expect(!ringMode(ring_extra + 1, 1999, 0, 128, 2, 512, false));
+    // replay_floor with the window below the floor: not ring mode; the floor at or below the window's low end: ring mode
+    try std.testing.expect(!ringMode(1, 2000, 1990, 128, 2, 512, true));
+    try std.testing.expect(ringMode(1, 2000, 1872, 128, 2, 512, true));
+    try std.testing.expect(ringMode(1, 2000, 1990, 128, 2, 512, false));
+}
+
 /// attention_k: the partial pa [n, D] fp32 of this rank's heads; the chunk's keys go into the layer's window ring
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
@@ -848,9 +881,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const ring_rows = c.window + ring_extra;
     // ring mode (a chunk of RING_EXTRA rows or fewer): the rows' keys into the ring first, the attention reads the ring.
     // With replay_floor, not when the window reaches below `floor` (the replay's cut: below it the ring holds the slot's
-    // previous request's keys): such a chunk reads by the gather path from the floor, as one large chunk's rows would
-    const below = floor > start -| (c.window - 1);
-    const ring_mode = n <= ring_extra and !(replay_floor and below);
+    // previous request's keys): such a chunk reads by the gather path from the floor, as one large chunk's rows would.
+    // Nor at a pick list of 33 to index_topk - 1 entries (ringMode)
+    const ring_mode = ringMode(n, start, floor, c.window, lay.ratio, c.index_topk, replay_floor);
     const one_split = !ring_mode and n <= tri.decode_rows;
     // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to gemm_over (128) rows
     if (prompt_rows.denseOnGemm(n, gemm_over)) {
