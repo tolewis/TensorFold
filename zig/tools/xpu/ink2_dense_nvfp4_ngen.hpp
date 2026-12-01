@@ -110,16 +110,23 @@ private:
     }
 
     // Block u's columns of the 8 batch rows into A set `set`: row 2p in the low half of register p, row 2p + 1 in
-    // the high half. Each row: BF16 -> FP32 by a word move (rT low words stay zero), then a row pair * 2^-4 (SIMD32,
-    // into rU) and FP32 -> FP16 (SIMD32 into one register).
+    // the high half. Each row: BF16 -> FP32 by a word move (rT low words stay zero), * 2^-4 into rU, FP32 -> FP16.
+    // B70 silicon fix (ink-arch 2026-12-01): a SIMD32 FP32 -> FP16 move into one register corrupts the high half
+    // (the odd rows). Every step is SIMD16 now, and every FP32 -> FP16 move writes subregister 0 (the MR kernels'
+    // proven form). Row 2p + 1 converts into rU + 2p (free after row 2p's move), then a 16-bit move puts it in the
+    // high half.
     void packA(const Buf &buf, int u, int set) {
         for (int p = 0; p < MAXR / 2; p++) {
+            const GRF a = GRF(rA + 4 * set + p), u0 = GRF(rU + 2 * p), u1 = GRF(rU + 2 * p + 1);
             for (int h = 0; h < 2; h++) {
                 const int m = 2 * p + h;
                 mov(16, GRF(rT + m).uw(1)(2), GRF(buf.x + 4 * m + u / 2).uw((u & 1) * 16)(1));
             }
-            mul(32, GRF(rU + 2 * p).f(), GRF(rT + 2 * p).f(), 0.0625f);
-            mov(32, GRF(rA + 4 * set + p).hf(0)(1), GRF(rU + 2 * p).f());
+            mul(16, u0.f(), GRF(rT + 2 * p).f(), 0.0625f);
+            mul(16, u1.f(), GRF(rT + 2 * p + 1).f(), 0.0625f);
+            mov(16, a.hf(0)(1), u0.f());
+            mov(16, u0.hf(0)(1), u1.f());
+            mov(16, a.uw(16)(1), u0.uw(0)(1));
         }
     }
 
@@ -133,15 +140,17 @@ private:
     // One chunk from `buf`: the scales, then the 8 blocks, the FMAs of block u - 1 after the dpas of block u.
     void decodeChunk(const Buf &buf) {
         // Scale byte j of S dword h is block j + 4h: (byte & 0x7f) << 20 is e4m3 * 2^-120 as FP32 bits.
-        for (int j = 0; j < 4; j++) {
-            const GRF sc = GRF(rSC + 2 * j);
-            if (j < 3)
-                shl(32, sc.ud(), GRF(buf.s).ud(), 20 - 8 * j);
-            else
-                shr(32, sc.ud(), GRF(buf.s).ud(), 4);
-            and_(32, sc.ud(), sc.ud(), 0x07F00000u);
-            mul(32, sc.f(), sc.f(), 0x1p120f);
-        }
+        // SIMD16, one register a step (no SIMD32 outside the unpack, which is the MR kernels' exact form).
+        for (int j = 0; j < 4; j++)
+            for (int h = 0; h < 2; h++) {
+                const GRF sc = GRF(rSC + 2 * j + h);
+                if (j < 3)
+                    shl(16, sc.ud(), GRF(buf.s + h).ud(), 20 - 8 * j);
+                else
+                    shr(16, sc.ud(), GRF(buf.s + h).ud(), 4);
+                and_(16, sc.ud(), sc.ud(), 0x07F00000u);
+                mul(16, sc.f(), sc.f(), 0x1p120f);
+            }
         for (int u = 0; u < 8; u++) {
             const int set = u & 1;
             unpackB(buf, u, set);
@@ -264,8 +273,8 @@ public:
         // Word shift counts for the nibble pairs: (12, 8) for bytes 0 and 2 of a dword, (4, 0) for bytes 1 and 3.
         mov(16, GRF(rSH0).ud(), 0x0008000Cu);
         mov(16, GRF(rSH1).ud(), 0x00000004u);
-        for (int m = 0; m < MAXR; m += 2) mov(32, GRF(rT + m).ud(), 0u);
-        for (int m = 0; m < MAXR; m += 2) mov(32, GRF(rACC + m).f(), 0.0f);
+        for (int m = 0; m < MAXR; m++) mov(16, GRF(rT + m).ud(), 0u);
+        for (int m = 0; m < MAXR; m++) mov(16, GRF(rACC + m).f(), 0.0f);
 
         // The pipeline: chunk c decodes from one buffer while chunk c + KSG loads into the other.
         mov(1, c, sg);
