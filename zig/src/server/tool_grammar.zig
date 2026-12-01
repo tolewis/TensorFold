@@ -14,7 +14,7 @@ const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
 
 /// The template's call envelope, with XML parameters or JSON arguments.
-pub const Style = enum { xml, json, gemma, glm, minimax, deepseek };
+pub const Style = enum { xml, json, gemma, glm, minimax, deepseek, inkling2 };
 
 const probe = "tfprobe_fn";
 const key = "tfprobe_k";
@@ -30,6 +30,7 @@ pub fn style(rendered: []const u8) ?Style {
     if (deepseek.isStyle(rendered, probe, key)) return .deepseek;
     if (std.mem.indexOf(u8, rendered, "<|tool_call>call:" ++ probe ++ "{") != null) return .gemma;
     if (std.mem.indexOf(u8, rendered, mm ++ "<invoke name=\"" ++ probe ++ "\">") != null) return .minimax;
+    if (std.mem.indexOf(u8, rendered, "<|message_model|>" ++ probe ++ inkling_open) != null and std.mem.indexOf(u8, rendered, "\"args\"") != null) return .inkling2;
     const at = std.mem.lastIndexOf(u8, rendered, "<tool_call>") orelse return null;
     const text = rendered[at..];
     if (std.mem.indexOf(u8, text, "<function=" ++ probe ++ ">") != null and std.mem.indexOf(u8, text, "<parameter=" ++ key ++ ">") != null) return .xml;
@@ -117,7 +118,7 @@ fn strict(tool: Value) bool {
 
 /// The structural tag's JSON text (xgrammar's form).
 pub fn build(a: Allocator, s: Style, tools: []const Value, parallel: bool) Allocator.Error![]const u8 {
-    const one = try anyCall(a, s, tools, true);
+    const one = if (s == .inkling2 and tools.len > 1) try inklingRequired(a, tools) else try anyCall(a, s, tools, true);
     const ws = try node(a, "regex", &.{.{ "pattern", .{ .string = blanks } }});
     if (s == .minimax) { // one block: its invokes back to back, as the template writes parallel calls
         var inner: std.ArrayList(Value) = .empty;
@@ -153,6 +154,9 @@ pub fn optional(a: Allocator, s: Style, tools: []const Value, all: bool, paralle
         const one = try anyCall(a, s, tools, all);
         const content = if (!parallel) one else try node(a, "sequence", &.{.{ "elements", try list(a, &.{ one, try node(a, "star", &.{.{ "content", one }}) }) }});
         break :blk try node(a, "tag", &.{ .{ "begin", .{ .string = mm ++ "<tool_call>\n" } }, .{ "content", content }, .{ "end", .{ .string = mm ++ "</tool_call>" } } });
+    } else if (s == .inkling2) blk: {
+        const content = try inklingBody(a, tools, all);
+        break :blk try node(a, "tag", &.{ .{ "begin", .{ .string = inkling_open } }, .{ "content", content }, .{ "end", .{ .string = inkling_close } } });
     } else try callTag(a, s, tools, all);
     const triggers = try list(a, &.{tag.get("begin").?});
     const format = try node(a, "triggered_tags", &.{ .{ "triggers", triggers }, .{ "tags", try list(a, &.{tag}) }, .{ "stop_after_first", .{ .bool = !parallel } } });
@@ -161,6 +165,9 @@ pub fn optional(a: Allocator, s: Style, tools: []const Value, all: bool, paralle
 
 const dsml_open = "<｜DSML｜function_calls>";
 const dsml_close = "</｜DSML｜function_calls>";
+const inkling_open = "<|content_invoke_tool_json|>";
+const inkling_close = "<|end_message|>";
+const inkling_excludes = [_][]const u8{ inkling_open, inkling_close };
 
 /// One call to any of `tools`; arguments in their schema when `all` or the tool is strict, else any JSON object.
 fn anyCall(a: Allocator, s: Style, tools: []const Value, all: bool) Allocator.Error!Value {
@@ -236,7 +243,60 @@ fn call(a: Allocator, s: Style, name: []const u8, schema: Value, constrained: bo
             try constant(a, try std.fmt.allocPrint(a, "<tool_call>{s}", .{name})), try arguments(a, schema, "glm_xml"),
             try constant(a, "</tool_call>"),
         }),
+        // Inkling 2 writes <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>
+        .inkling2 => try list(a, &.{
+            try constant(a, try std.fmt.allocPrint(a, "<|message_model|>{s}" ++ inkling_open, .{name})),
+            try argumentsExcluding(a, try inklingWhole(a, name, schema), "json", &inkling_excludes),
+            try constant(a, inkling_close),
+        }),
     };
+    return node(a, "sequence", &.{.{ "elements", elements }});
+}
+
+/// Inkling 2's call object: `{"name": <const name>, "args": <schema>}` with no extra top-level keys.
+fn inklingWhole(a: Allocator, name: []const u8, schema: Value) Allocator.Error!Value {
+    const props = try json.newObject(a);
+    const fixed = try json.newObject(a);
+    try fixed.put(a, "const", .{ .string = name });
+    try props.put(a, "name", .{ .object = fixed });
+    try props.put(a, "args", schema);
+    const whole = try json.newObject(a);
+    try whole.put(a, "type", .{ .string = "object" });
+    try whole.put(a, "properties", .{ .object = props });
+    try whole.put(a, "required", try list(a, &.{ .{ .string = "name" }, .{ .string = "args" } }));
+    try whole.put(a, "additionalProperties", .{ .bool = false });
+    return .{ .object = whole };
+}
+
+/// One `json_schema` node over all offered Inkling 2 tools (`anyOf` when several) so `excludes` compiles once in O(1).
+fn inklingBody(a: Allocator, tools: []const Value, all: bool) Allocator.Error!Value {
+    const wholes = try a.alloc(Value, tools.len);
+    for (tools, wholes) |t, *w| {
+        const constrained = all or strict(t);
+        const name = try tool_specs.toolName(a, t);
+        const schema = if (constrained) try parameters(a, t) else try anyObject(a);
+        w.* = try inklingWhole(a, name, schema);
+    }
+    const schema = if (wholes.len == 1) wholes[0] else blk: {
+        const o = try json.newObject(a);
+        try o.put(a, "anyOf", .{ .array = wholes });
+        break :blk Value{ .object = o };
+    };
+    return argumentsExcluding(a, schema, "json", &inkling_excludes);
+}
+
+/// One required Inkling 2 call across multiple offered tools, sharing one `json_schema` node for `excludes`.
+fn inklingRequired(a: Allocator, tools: []const Value) Allocator.Error!Value {
+    const headers = try a.alloc(Value, tools.len);
+    for (tools, headers) |t, *h| {
+        const name = try tool_specs.toolName(a, t);
+        h.* = try constant(a, try std.fmt.allocPrint(a, "<|message_model|>{s}" ++ inkling_open, .{name}));
+    }
+    const elements = try list(a, &.{
+        try node(a, "or", &.{.{ "elements", .{ .array = headers } }}),
+        try inklingBody(a, tools, true),
+        try constant(a, inkling_close),
+    });
     return node(a, "sequence", &.{.{ "elements", elements }});
 }
 
@@ -257,6 +317,17 @@ fn anyObject(a: Allocator) Allocator.Error!Value {
 
 fn arguments(a: Allocator, schema: Value, style_name: []const u8) Allocator.Error!Value {
     return node(a, "json_schema", &.{ .{ "json_schema", schema }, .{ "style", .{ .string = style_name } }, .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) } });
+}
+
+fn argumentsExcluding(a: Allocator, schema: Value, style_name: []const u8, excludes: []const []const u8) Allocator.Error!Value {
+    const vals = try a.alloc(Value, excludes.len);
+    for (excludes, vals) |e, *v| v.* = .{ .string = e };
+    return node(a, "json_schema", &.{
+        .{ "json_schema", schema },
+        .{ "style", .{ .string = style_name } },
+        .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) },
+        .{ "excludes", .{ .array = vals } },
+    });
 }
 
 fn constant(a: Allocator, text: []const u8) Allocator.Error!Value {
@@ -281,6 +352,29 @@ test "the probe call's markup picks the style" {
     try std.testing.expectEqual(Style.gemma, style("<|tool_call>call:tfprobe_fn{tfprobe_k:<|\"|>v<|\"|>}<tool_call|>").?);
     try std.testing.expectEqual(Style.glm, style("</think><tool_call>tfprobe_fn<arg_key>tfprobe_k</arg_key><arg_value>v</arg_value></tool_call>").?);
     try std.testing.expectEqual(Style.minimax, style("</mm:think>" ++ mm ++ "<tool_call>\n" ++ mm ++ "<invoke name=\"tfprobe_fn\">" ++ mm ++ "<tfprobe_k>v" ++ mm ++ "</tfprobe_k>" ++ mm ++ "</invoke>\n" ++ mm ++ "</tool_call>").?);
+    try std.testing.expectEqual(Style.inkling2, style("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_model|>tfprobe_fn<|content_invoke_tool_json|>{\"name\":\"tfprobe_fn\",\"args\":{\"tfprobe_k\":\"v\"}}<|end_message|><|content_model_end_sampling|>").?);
+}
+
+test "Inkling 2 required grammar uses args, additionalProperties false, excludes, and parallel policy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = (try json.parse(a, "[{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"now\"}}]")).ok;
+    const single = try build(a, .inkling2, tools.array[0..1], false);
+    for ([_][]const u8{
+        "\"value\":\"<|message_model|>bash<|content_invoke_tool_json|>\"",
+        "\"const\":\"bash\"",
+        "\"args\":{",
+        "\"required\":[\"name\",\"args\"]",
+        "\"additionalProperties\":false",
+        "\"excludes\":[\"<|content_invoke_tool_json|>\",\"<|end_message|>\"]",
+        "\"value\":\"<|end_message|>\"",
+    }) |text| try std.testing.expect(std.mem.indexOf(u8, single, text) != null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "\"arguments\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "\"type\":\"star\"") == null);
+    const many = try build(a, .inkling2, tools.array, true);
+    try std.testing.expect(std.mem.indexOf(u8, many, "\"value\":\"<|message_model|>now<|content_invoke_tool_json|>\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, many, "\"type\":\"star\"") != null);
 }
 
 test "MiniMax-M3's grammar: one call block, invokes in minimax_m3_xml, more of them only with parallel calls" {

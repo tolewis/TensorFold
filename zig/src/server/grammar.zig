@@ -63,11 +63,15 @@ pub const Kind = @FieldType(api.Structure, "kind");
 pub const Spec = struct { kind: Kind, text: []const u8 = "", field: []const u8 = "response_format" };
 
 /// The text vocabulary within the grammar ABI range: text_config, llm_config, then root.
+/// Prefer `unpadded_vocab_size` over `vocab_size` when present (Inkling 2): backends emit unpadded logits,
+/// and padding rows past `unpadded_vocab_size` are not real tokens in `tokenizer.json`.
 pub fn vocabSize(cfg: Value) ?u32 {
     for ([_]?Value{ cfg.get("text_config"), cfg.get("llm_config"), cfg }) |part| if (part) |p| {
-        const v = p.get("vocab_size") orelse continue;
-        const n = v.int64() orelse continue;
-        if (n > 0 and n <= std.math.maxInt(c_int)) return @intCast(n);
+        for ([_][]const u8{ "unpadded_vocab_size", "vocab_size" }) |k| {
+            const v = p.get(k) orelse continue;
+            const n = v.int64() orelse continue;
+            if (n > 0 and n <= std.math.maxInt(c_int)) return @intCast(n);
+        }
     };
     return null;
 }
@@ -192,6 +196,8 @@ test "grammar vocabulary preserves nested text and root precedence" {
         .{ "{\"vocab_size\":4294967295}", null },
         .{ "{\"text_config\":{\"vocab_size\":2147483648},\"llm_config\":{\"vocab_size\":131072}}", 131072 },
         .{ "{\"text_config\":{\"vocab_size\":32001},\"llm_config\":{\"vocab_size\":131072},\"vocab_size\":32000}", 32001 },
+        .{ "{\"text_config\":{\"vocab_size\":201024,\"unpadded_vocab_size\":200058}}", 200058 },
+        .{ "{\"text_config\":{\"vocab_size\":201024,\"unpadded_vocab_size\":0}}", 201024 },
         .{ "{}", null },
         .{ "{\"vocab_size\":-1}", null },
         .{ "{\"vocab_size\":0}", null },

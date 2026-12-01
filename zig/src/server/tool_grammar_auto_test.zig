@@ -106,6 +106,38 @@ test "auto tools: the other styles open one call tag at their shared opener and 
     try std.testing.expect(std.mem.indexOf(u8, xml, "\"stop_after_first\":true") != null);
 }
 
+test "auto tools: Inkling 2 triggers on <|content_invoke_tool_json|> with args schema and excludes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = (try value(a, offered)).array;
+    for ([_]bool{ false, true }) |parallel| {
+        const root = try value(a, try grammar.optional(a, .inkling2, tools, false, parallel));
+        try std.testing.expectEqualStrings("structural_tag", root.strField("type").?);
+        const format = root.get("format").?;
+        try std.testing.expectEqualStrings("triggered_tags", format.strField("type").?);
+        try std.testing.expectEqualStrings("<|content_invoke_tool_json|>", format.get("triggers").?.array[0].string);
+        try std.testing.expectEqual(!parallel, format.get("stop_after_first").?.bool);
+        const tag = format.get("tags").?.array[0];
+        try std.testing.expectEqualStrings("<|content_invoke_tool_json|>", tag.strField("begin").?);
+        try std.testing.expectEqualStrings("<|end_message|>", tag.strField("end").?);
+        const content = tag.get("content").?;
+        try std.testing.expectEqualStrings("json_schema", content.strField("type").?);
+        const choices = content.get("json_schema").?.get("anyOf").?.array;
+        try std.testing.expectEqual(@as(usize, 2), choices.len);
+        try std.testing.expectEqualStrings("lookup", choices[0].get("properties").?.get("name").?.strField("const").?);
+        try std.testing.expectEqualStrings("q", choices[0].get("properties").?.get("args").?.get("required").?.array[0].string);
+        try std.testing.expect(!choices[0].get("additionalProperties").?.bool);
+        try std.testing.expect(choices[1].get("properties").?.get("args").?.get("required") == null);
+        try std.testing.expect(choices[1].get("properties").?.get("args").?.get("additionalProperties").?.bool);
+    }
+    const single = try value(a, try grammar.optional(a, .inkling2, tools[0..1], true, false));
+    const single_content = single.get("format").?.get("tags").?.array[0].get("content").?;
+    try std.testing.expectEqualStrings("json_schema", single_content.strField("type").?);
+    try std.testing.expect(single_content.get("json_schema").?.get("anyOf") == null);
+    try std.testing.expectEqualStrings("lookup", single_content.get("json_schema").?.get("properties").?.get("name").?.strField("const").?);
+}
+
 test "auto tools: required grammars are unchanged and a reply with text before DSML calls still parses" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
