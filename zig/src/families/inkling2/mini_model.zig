@@ -23,6 +23,14 @@ pub fn promptRowsOf(value: ?[]const u8) usize {
     return if (n >= 512 and n <= prompt_rows and n % 256 == 0) n else prompt_rows;
 }
 
+/// A set value promptRowsOf ignores: not empty, not 0 and not a valid row count (4096 itself is valid).
+pub fn promptRowsIgnored(value: []const u8) bool {
+    const v = std.mem.trim(u8, value, " ");
+    if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+    const n = std.fmt.parseInt(usize, v, 10) catch return true;
+    return promptRowsOf(v) != n;
+}
+
 pub fn promptRowsEnv() ?[]const u8 {
     return if (std.c.getenv("TF_INKLING2_PROMPT_ROWS")) |v| std.mem.span(v) else null;
 }
@@ -1277,6 +1285,9 @@ test "TF_INKLING2_PROMPT_ROWS: 512 to 4096 in steps of 256; unset, 0 or anything
         try std.testing.expectEqual(n, promptRowsOf(try std.fmt.bufPrint(&buf, "{d}", .{n})));
     }
     try std.testing.expectEqual(@as(usize, 2048), promptRowsOf(" 2048 "));
+    // the startup warning: only a value that is set and not taken (an explicit 4096, 0 or empty is not warned)
+    for ([_][]const u8{ "4096", " 4096 ", "2048", "0", "", " " }) |v| try std.testing.expect(!promptRowsIgnored(v));
+    for ([_][]const u8{ "x", "256", "1000", "8192", "-2048", "4352" }) |v| try std.testing.expect(promptRowsIgnored(v));
 }
 
 test "LoopCD switches: off by default, the three modes, a weight and the pass; bad values refused" {

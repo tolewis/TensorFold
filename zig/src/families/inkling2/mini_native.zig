@@ -131,7 +131,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     if (mm.promptRowsEnv()) |v| {
         if (own.m.rows_prompt != mm.prompt_rows) {
             std.log.info("Inkling 2 Mini prompt rows: {d} a pass (TF_INKLING2_PROMPT_ROWS; default {d})", .{ own.m.rows_prompt, mm.prompt_rows });
-        } else if (!std.mem.eql(u8, std.mem.trim(u8, v, " "), "0") and std.mem.trim(u8, v, " ").len != 0) {
+        } else if (mm.promptRowsIgnored(v)) {
             std.log.warn("Inkling 2 Mini prompt rows: TF_INKLING2_PROMPT_ROWS={s} is not 512 to 4096 in steps of 256; {d} a pass", .{ v, mm.prompt_rows });
         }
     }
