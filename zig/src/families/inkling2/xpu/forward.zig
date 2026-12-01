@@ -759,6 +759,26 @@ const Run = struct {
     /// A window's five projections in one launch (`dense_q8_seg4`): 1.390 ms against 2.262 for the five separate launches
 /// at four rows, and the round's device busy at 40k falls 17.96 to 17.12 ms. `INK2_SEG4=0` keeps the separate ones.
 var seg4_on: ?bool = null;
+/// WP-3B-1 (`XPU_SEG_MR=1`): a verify window of 2 to 8 rows takes the five-segment launch as well, `dense_q8_seg4`
+/// for 2 to 4 rows and `dense_q8_seg8` for 5 to 8, when the scratch holds the rows the kernel reads (`s.rows`). Off by
+/// default: 0 keeps the stock launches, four rows included.
+pub fn segMr() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) {
+        S.v = envOn("XPU_SEG_MR");
+        std.log.info("inkling2: seg multi-row {s}", .{if (S.v.?) "on" else "off"});
+    }
+    return S.v.?;
+}
+
+fn envOn(name: [*:0]const u8) bool {
+    const p = std.c.getenv(name) orelse return false;
+    const v = std.mem.span(p);
+    return v.len > 0 and v[0] == '1';
+}
+
 fn seg4() bool {
     if (seg4_on) |v| return v;
     const v = if (std.c.getenv("INK2_SEG4")) |p| !std.mem.eql(u8, std.mem.span(p), "0") else true;
@@ -914,6 +934,20 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             }, .{
                 g.projN(w.attn.wq), g.projN(w.attn.wk), g.projN(w.attn.wv), g.projN(w.attn.wr), g.projN(w.attn.gate),
             }, k);
+        } else if (segMr() and fuse.seg and seg4() and w.attn.wq.q8 and rows >= 2 and rows <= 8 and
+            ((rows <= 4 and s.rows >= 4) or (rows >= 5 and s.rows >= 8)))
+        {
+            // WP-3B-1: the same five-segment launch for every verify row count; the kernel stores a row only when it is
+            // below `rows`, and the scratch's rows cover what the dot reads.
+            xpu.profile.label = "wqkv";
+            const k: u32 = @intCast(w.attn.wq.shape[w.attn.wq.rank - 1]);
+            const x = [5]?*anyopaque{ at(s.q_norm, 0), knorm, vnorm, at(s.q_norm, 0), at(s.q_norm, 0) };
+            const wt = [5]?*anyopaque{ tensor(w.attn.wq), tensor(w.attn.wk), tensor(w.attn.wv), tensor(w.attn.wr), tensor(w.attn.gate) };
+            const out = [5]?*anyopaque{ at(s.q_raw, 0), at(s.k_raw, 0), at(s.v_raw, 0), at(s.rel_raw, 0), at(s.gate, 0) };
+            const nn = [5]u32{ g.projN(w.attn.wq), g.projN(w.attn.wk), g.projN(w.attn.wv), g.projN(w.attn.wr), g.projN(w.attn.gate) };
+            if (rows <= 4) {
+                try dense_q8_kernels.seg4(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(rows));
+            } else try dense_q8_kernels.seg8(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(rows));
         } else if (fuse.seg and seg4() and rows == 4 and w.attn.wq.q8) {
             xpu.profile.label = "wqkv";
             const k: u32 = @intCast(w.attn.wq.shape[w.attn.wq.rank - 1]);
@@ -1086,7 +1120,21 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             };
             var b: usize = 0;
             for (segments) |seg| {
-                try fuse.downEpilogue(&g.p.fuse, g.s, at(s.down, b * state.row_down), at(s.route_ids, b * state.row_route_ids), at(s.route_weights, b * state.row_route_weights), seg.cache.history(v.cache_slot, 3).ptr(), seg.cache.staged(v.cache_slot, 3, 0).ptr(), tensor(w.mlp_conv), at(s.mlp_out, b * state.row_mlp_out), at(s.mlp_conv, b * state.row_mlp_conv), at(s.partial, b * state.row_partial), at(s.p, b * state.row_p), state.hidden, 8, channels, @intCast(seg.rows), commit1);
+                const seg_rows: u32 = @intCast(seg.rows);
+                const down = at(s.down, b * state.row_down);
+                const ids = at(s.route_ids, b * state.row_route_ids);
+                const wts = at(s.route_weights, b * state.row_route_weights);
+                const hist = seg.cache.history(v.cache_slot, 3).ptr();
+                const staged = seg.cache.staged(v.cache_slot, 3, 0).ptr();
+                const cur = at(s.mlp_out, b * state.row_mlp_out);
+                const cvo = at(s.mlp_conv, b * state.row_mlp_conv);
+                const part = at(s.partial, b * state.row_partial);
+                const pout = at(s.p, b * state.row_p);
+                // WP-3B-1 (XPU_COMBINE_FAST=1): the same epilogue at 64 threads a work-group with the convolution in
+                // registers, when the channels are the hidden width and the segment holds at most eight rows.
+                if (experts.combineFastOn() and g.p.experts.down_epi_fast != null and state.hidden == channels and seg_rows <= 8) {
+                    try g.p.experts.downEpilogueFast(g.s, down, ids, wts, hist, staged, tensor(w.mlp_conv), cur, cvo, part, pout, state.hidden, 8, channels, seg_rows, commit1);
+                } else try fuse.downEpilogue(&g.p.fuse, g.s, down, ids, wts, hist, staged, tensor(w.mlp_conv), cur, cvo, part, pout, state.hidden, 8, channels, seg_rows, commit1);
                 b += seg.rows;
             }
         } else if (fuse.convFold() and segments.len == 1) {

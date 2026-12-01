@@ -108,7 +108,9 @@ const production_images = [_]Production{
     // a thread like every other decode image, and no correctly rounded divide, so the proxy loop keeps FMA.
     .{ .name = "head_lazy", .path = "zig/kernels/xpu/inkling2/head_lazy.cl" },
     // WP-2B: the slot-order expert combine (XPU_COMBINE_FAST=1), 256 GRF a thread like every other decode image.
-    .{ .name = "combine_fast", .path = "zig/kernels/xpu/inkling2/combine_fast.cl" },
+    // WP-3B-1 adds the down epilogue, whose `/ SQRT5` must round as fuse.cl's does, so the image takes the correctly
+    // rounded divide and sqrt (neither existing kernel divides, so their bytes do not change).
+    .{ .name = "combine_fast", .path = "zig/kernels/xpu/inkling2/combine_fast.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt" },
 };
 
 /// The nGEN NVFP4 one-row decode kernels (XPU_NVFP4_FAST=3), `ngen_names` order: the generator built for the host with

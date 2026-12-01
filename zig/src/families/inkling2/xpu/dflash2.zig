@@ -534,31 +534,16 @@ pub const Drafter = struct {
     /// q, k and v of one layer in one launch (`dense_q8_seg8`, three segments), when all three weights are q8 and the
     /// fusion is on. Returns false when the caller must run the three separate launches.
     fn projectQkv(d: *Drafter, layer: weight_loader.Layer, input: Ref, q: Ref, kk: Ref, v: Ref, rows: usize) !bool {
-        if (!d.fuse or !(layer.q.q8 and layer.k.q8 and layer.v.q8)) return false;
+        if (!d.fuse or layer.q.dpas or !(layer.q.q8 and layer.k.q8 and layer.v.q8)) return false;
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
-        if (layer.q.dpas and layer.k.dpas and layer.v.dpas) {
-            // WP-3A: one quantization of the block's input and one DPAS launch for the three projections.
-            const sc = try dense_q8.dpasScratch(d.stream, @intCast(rows), hidden);
-            try dense_q8.quantRows(&p.dense_q8, d.stream, input, sc, @intCast(rows), hidden);
-            try dense_q8.dpasDenseSeg(&p.dense_q8, d.stream, sc.qc, sc.qs, .{ r(layer.q), r(layer.k), r(layer.v) }, .{ q, kk, v }, .{ state.query, state.kv, state.kv }, 3, @intCast(rows), hidden);
-            return true;
-        }
-        if (layer.q.dpas or layer.k.dpas or layer.v.dpas) return false;
         try dense_q8.seg8(&p.dense_q8, d.stream, .{ input, input, input, null, null }, .{ r(layer.q), r(layer.k), r(layer.v), null, null }, .{ q, kk, v, null, null }, .{ state.query, state.kv, state.kv, 0, 0 }, hidden, @intCast(rows));
         return true;
     }
 
     /// gate and up of one layer in one launch, the same rule.
     fn projectGateUp(d: *Drafter, layer: weight_loader.Layer, input: Ref, gate: Ref, up: Ref, rows: usize) !bool {
-        if (!d.fuse or !(layer.gate.q8 and layer.up.q8)) return false;
+        if (!d.fuse or layer.gate.dpas or !(layer.gate.q8 and layer.up.q8)) return false;
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
-        if (layer.gate.dpas and layer.up.dpas) {
-            const sc = try dense_q8.dpasScratch(d.stream, @intCast(rows), hidden);
-            try dense_q8.quantRows(&p.dense_q8, d.stream, input, sc, @intCast(rows), hidden);
-            try dense_q8.dpasDenseSeg(&p.dense_q8, d.stream, sc.qc, sc.qs, .{ r(layer.gate), r(layer.up), null }, .{ gate, up, null }, .{ state.intermediate, state.intermediate, 0 }, 2, @intCast(rows), hidden);
-            return true;
-        }
-        if (layer.gate.dpas or layer.up.dpas) return false;
         try dense_q8.seg8(&p.dense_q8, d.stream, .{ input, input, null, null, null }, .{ r(layer.gate), r(layer.up), null, null, null }, .{ gate, up, null, null, null }, .{ state.intermediate, state.intermediate, 0, 0, 0 }, hidden, @intCast(rows));
         return true;
     }
@@ -572,24 +557,9 @@ pub const Drafter = struct {
         try d.project(w.fc, taps, at(sc.fc, 0), rows, hidden, 4 * hidden);
         try ds.residualNorm(&d.spark, s, at(sc.fc, 0), at(sc.fc, 0), r(w.hidden_norm), at(sc.junk, 0), at(sc.hn, 0), n, true);
         if (d.trace != null and d.trace_absorbs < 2) d.traceDevice('M', std.mem.asBytes(&start), at(sc.hn, 0), rows * hidden * 2);
-        // WP-3A: with the DPAS weights the block's normalized rows are quantized once for all five layers' K and V,
-        // instead of twice a layer.
-        const dpas_kv = d.fuse and blk: {
-            for (w.layers) |layer| {
-                if (!(layer.k.q8 and layer.k.dpas and layer.v.q8 and layer.v.dpas)) break :blk false;
-            }
-            break :blk true;
-        };
-        const kv_sc = if (dpas_kv) try dense_q8.dpasScratch(s, n, hidden) else null;
-        if (kv_sc) |ksc| try dense_q8.quantRows(&d.target.pipelines.?.dense_q8, s, at(sc.hn, 0), ksc, n, hidden);
         for (w.layers, 0..) |layer, i| {
-            if (kv_sc) |ksc| {
-                try dense_q8.dpasDense(&d.target.pipelines.?.dense_q8, s, ksc.qc, ksc.qs, r(layer.k), at(sc.ck, 0), n, state.kv, hidden);
-                try dense_q8.dpasDense(&d.target.pipelines.?.dense_q8, s, ksc.qc, ksc.qs, r(layer.v), at(sc.cv, 0), n, state.kv, hidden);
-            } else {
-                try d.project(layer.k, at(sc.hn, 0), at(sc.ck, 0), rows, state.kv, hidden);
-                try d.project(layer.v, at(sc.hn, 0), at(sc.cv, 0), rows, state.kv, hidden);
-            }
+            try d.project(layer.k, at(sc.hn, 0), at(sc.ck, 0), rows, state.kv, hidden);
+            try d.project(layer.v, at(sc.hn, 0), at(sc.cv, 0), rows, state.kv, hidden);
             try k.commitContext(&d.kernels, s, at(sc.ck, 0), at(sc.cv, 0), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), @intCast(start), n, state.ring);
         }
     }
