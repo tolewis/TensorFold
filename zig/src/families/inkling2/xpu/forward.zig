@@ -1615,14 +1615,28 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
             } else try head_lazy.pickGreedyRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, n_rows);
             try gp.headPull(sc.win16.?, sc.peer_win16.?, n_rows * 4, false);
             if (pl.rank == 0) {
-                if (s.pick == null) s.pick = try m.r.allocHost(64);
-                try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.win16, .len = n_rows * 32 }, n_rows * 32);
+                // Both ranks' winners arrive: this rank's row winners in sc.win16, the peer's in sc.peer_win16, each a
+                // 16-byte record a row. Each list is copied to its own half of the host buffer, and row r merges own[r]
+                // with peer[r]; the two lists are not one contiguous run, so no flat 32-byte stride.
+                const bytes = n_rows * 32;
+                if (s.pick == null or s.pick.?.len < bytes) {
+                    if (s.pick) |*b| b.free();
+                    s.pick = try m.r.allocHost(bytes);
+                }
+                try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.win16, .len = n_rows * 16 }, n_rows * 16);
+                const peer_host = rt.Buffer{
+                    .rt = m.r,
+                    .ptr = @ptrFromInt(@intFromPtr(s.pick.?.ptr.?) + n_rows * 16),
+                    .len = n_rows * 16,
+                    .host = true,
+                };
+                try m.r.copy(peer_host, .{ .rt = s.lazy.rt, .ptr = sc.peer_win16, .len = n_rows * 16 }, n_rows * 16);
                 try stream.synchronize();
                 const w: [*]const head_lazy.Winner = @ptrCast(@alignCast(s.pick.?.ptr.?));
                 const tok: [*]u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
                 const race = options.race_rows != null or options.race != null;
                 var r: u32 = 0;
-                while (r < n_rows) : (r += 1) tok[r] = head_lazy.pickWinner(w[2 * r], w[2 * r + 1], race);
+                while (r < n_rows) : (r += 1) tok[r] = head_lazy.pickWinner(w[r], w[n_rows + r], race);
                 lazy_ran = true;
             } else {
                 try stream.synchronize();

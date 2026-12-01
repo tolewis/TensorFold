@@ -465,3 +465,32 @@ test "WP-3A: the draft head's lists are dflash2_state's, sixteen a work-group of
     try std.testing.expectEqual(@as(u32, 256), candidates);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Winner));
 }
+
+test "WP-3A: the multi-row merge pairs a row's own winner with that row's peer winner" {
+    const t = std.testing;
+    // rank 0's host buffer: this rank's row winners at 0 and the peer's at +128, as mrScratchOf lays the two lists out
+    // in the scratch. Each list is rows * 16 bytes, not one 32-byte record a row.
+    var buf: [2 * max_rows * @sizeOf(Winner)]u8 align(8) = @splat(0);
+    var own: [max_rows]Winner = undefined;
+    var peer: [max_rows]Winner = undefined;
+    for (0..max_rows) |r| {
+        own[r] = .{ .score = 10.0 + @as(f32, @floatFromInt(r)), .key = 100, .global_id = @intCast(1000 + 2 * r) };
+        peer[r] = .{ .score = 10.5 + @as(f32, @floatFromInt(r)), .key = 200, .global_id = @intCast(1001 + 2 * r) };
+    }
+    @memcpy(buf[0 .. max_rows * @sizeOf(Winner)], std.mem.sliceAsBytes(own[0..max_rows]));
+    @memcpy(buf[max_rows * @sizeOf(Winner) ..][0 .. max_rows * @sizeOf(Winner)], std.mem.sliceAsBytes(peer[0..max_rows]));
+    const w: [*]const Winner = @ptrCast(@alignCast(&buf));
+    // rows 2, 4 and 8: row r merges own[r] with peer[r], which is w[r] with w[max_rows + r]; the peer's score wins.
+    for ([_]usize{ 2, 4, 8 }) |rows| {
+        var r: usize = 0;
+        while (r < rows) : (r += 1) {
+            try t.expectEqual(@as(u32, @intCast(1001 + 2 * r)), pickWinner(w[r], w[max_rows + r], false));
+            try t.expectEqual(@as(u32, @intCast(1001 + 2 * r)), pickWinner(w[r], w[max_rows + r], true));
+        }
+    }
+    // a flat 32-byte stride would pair row 0's own with row 1's own, and never read the peer at all
+    try t.expectEqual(@as(u32, 1002), pickWinner(w[0], w[1], false));
+    try t.expectEqual(@as(u32, 1001), pickWinner(w[0], w[max_rows], false));
+    // a rank that named no token loses to one that did, at any row
+    try t.expectEqual(@as(u32, 1001 + 2 * 5), pickWinner(.{ .global_id = none }, w[max_rows + 5], false));
+}
