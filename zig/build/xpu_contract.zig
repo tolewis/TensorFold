@@ -164,6 +164,8 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         \\pub const inkling2_experts_fast align(8) = @embedFile("inkling2_experts_fast.bin").*;
         \\pub const ink2_nvfp4_gu_ngen align(8) = @embedFile("ink2_nvfp4_gu_ngen.zebin").*;
         \\pub const ink2_nvfp4_down_ngen align(8) = @embedFile("ink2_nvfp4_down_ngen.zebin").*;
+        \\pub const ink2_nvfp4_gu_ngen_mr align(8) = @embedFile("ink2_nvfp4_gu_ngen_mr.zebin").*;
+        \\pub const ink2_nvfp4_down_ngen_mr align(8) = @embedFile("ink2_nvfp4_down_ngen_mr.zebin").*;
         \\pub const inkling2_controls align(8) = @embedFile("contract_inkling2_controls.bin").*;
         \\pub const inkling2_dense align(8) = @embedFile("inkling2_dense.bin").*;
         \\pub const contract_inkling2_dense_store align(8) = @embedFile("contract_inkling2_dense_store.bin").*;
