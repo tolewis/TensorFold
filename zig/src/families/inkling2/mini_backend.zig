@@ -132,6 +132,12 @@ pub const Mini = struct {
     next: u64 = 0,
     held: ?cuda.DeviceBuffer = null, // every slot's own tapped rows, verify_rows a slot (once prepare_features)
     vision: ?*mini_vision.Images = null,
+    /// The prompt cache's tiers (TF_INKLING2_HOST_CACHE=1: made at snap_ready); null: every state in device memory.
+    snaps: ?snap.Cache = null,
+
+    fn cache(x: *Mini) ?*snap.Cache {
+        return if (x.snaps) |*c| c else null;
+    }
 
     fn vocab(x: *const Mini) usize {
         return x.m.c.unpadded_vocab;
@@ -176,6 +182,7 @@ pub const Mini = struct {
     }
 
     pub fn deinit(x: *Mini) void {
+        if (x.snaps) |*c| c.deinit();
         if (x.held) |*h| h.free();
         var it = x.lanes.valueIterator();
         while (it.next()) |l| l.rows.deinit(x.gpa);
@@ -352,7 +359,7 @@ pub const Mini = struct {
             s.reuse_failed = true;
             return 0;
         }
-        snap.restore(x.m, x.s, l.slot, k) catch {
+        snap.restoreIn(x.cache(), x.m, x.s, l.slot, k) catch {
             s.reuse_failed = true;
             return 0;
         };
@@ -365,18 +372,18 @@ pub const Mini = struct {
         const s: *const Stream = @ptrCast(@alignCast(owner orelse return error.NoOwner));
         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
         if ((l.fill orelse l.len) != at) return error.NotAtMark; // a state is copied only where the pass stands
-        return snap.save(x.gpa, x.m, x.s, l.slot, at);
+        return snap.saveIn(x.gpa, x.cache(), x.m, x.s, l.slot, at);
     }
 
     pub fn restoreState(x: *Mini, owner: ?*anyopaque, k: *const snap.Saved) !void {
         const s: *const Stream = @ptrCast(@alignCast(owner orelse return error.NoOwner));
         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
-        try snap.restore(x.m, x.s, l.slot, k);
+        try snap.restoreIn(x.cache(), x.m, x.s, l.slot, k);
         l.len = k.at;
     }
 
     pub fn dropState(x: *Mini, k: *snap.Saved) void {
-        snap.drop(x.gpa, x.s, k);
+        snap.dropIn(x.gpa, x.cache(), x.s, k);
     }
 
     /// One chunk from `l.fill`; true once the prompt's last row is in.

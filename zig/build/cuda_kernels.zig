@@ -167,6 +167,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "inkling2_loop", .src = "inkling2/loop", .flags = glue }, // Inkling 2 Mini: loop messages, gates
     .{ .name = "inkling2_mtp", .src = "inkling2/mtp", .flags = glue }, // Inkling 2 Mini: DSpark drafter, taps, conv backups
     .{ .name = "inkling2_dflash", .src = "inkling2/dflash", .flags = glue }, // Inkling 2 Mini: DFlash2 drafter
+    .{ .name = "inkling2_h4", .src = "inkling2/head_lazy4", .flags = glue }, // Inkling 2 Mini: 4-bit lazy head proxy, LoopCD
     .{ .name = "glm_quant", .flags = torch_ops }, // ours: GLM's draft-only weight quantizers, torch at load in the Python family
     .{ .name = "exl3_linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/linear.cu's device code, tensorfold_exl3_linear_v5
     .{ .name = "exl3_experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/experts.cu's device code, tensorfold_exl3_experts

@@ -178,3 +178,321 @@ test "the released Mini's model and mtp headers and config match the map (TF_INK
     const mtp = try names.check(a, &c, try headerOf(a, dir, "mtp.safetensors"), .mtp);
     try t.expect(mtp.clean());
 }
+
+// ---- WP-P1B: head_lazy4.cu's 4-bit proxy, its bound, LoopCD's bins, the host tier (CPU mirrors, no GPU)
+
+/// tf_ink2_h4_pack's divisors: a block's scale is amax / d (as fp16) for the d with the least squared error.
+const h4_divs = [_]f32{ 7.0, 7.5, 8.0, 8.5, 9.0, 10.0 };
+
+fn h4Code(x: f32, s: f32) f32 {
+    if (!(s > 0)) return 0;
+    return std.math.clamp(@round(x / s) + roundFix(x / s), -8.0, 7.0);
+}
+
+/// rintf rounds half to even; @round rounds half away from zero: the difference on exact halves.
+fn roundFix(q: f32) f32 {
+    const r = @round(q);
+    if (@abs(q - @trunc(q)) != 0.5) return 0;
+    return if (@mod(r, 2.0) != 0) (if (q > 0) -1.0 else 1.0) else 0;
+}
+
+fn h4Scale(x: []const f32) f32 {
+    var amax: f32 = 0;
+    for (x) |v| amax = @max(amax, @abs(v));
+    if (!(amax > 0)) return 0;
+    var best: f32 = 0;
+    var best_e: f32 = std.math.inf(f32);
+    for (h4_divs) |d| {
+        const s: f32 = @floatCast(@as(f16, @floatCast(amax / d)));
+        if (!(s > 0) or !std.math.isFinite(s)) continue;
+        var e: f32 = 0;
+        for (x) |v| {
+            const r = v - h4Code(v, s) * s;
+            e += r * r;
+        }
+        if (e < best_e) {
+            best_e = e;
+            best = s;
+        }
+    }
+    return best;
+}
+
+/// A row's codes (q + 8 nibbles, 4 u32 a block), scales and delta as tf_ink2_h4_pack makes them.
+const Row4 = struct {
+    words: []u32,
+    scales: []f32,
+    delta: f32,
+
+    fn pack(a: std.mem.Allocator, w: []const f32) !Row4 {
+        const blocks = w.len / 32;
+        const r: Row4 = .{ .words = try a.alloc(u32, blocks * 4), .scales = try a.alloc(f32, blocks), .delta = 0 };
+        var err: f64 = 0;
+        for (0..blocks) |b| {
+            const x = w[b * 32 ..][0..32];
+            const s = h4Scale(x);
+            r.scales[b] = s;
+            @memset(r.words[b * 4 ..][0..4], 0);
+            for (x, 0..) |v, i| {
+                const q = h4Code(v, s);
+                const n: u32 = @intCast(@as(i32, @intFromFloat(q)) + 8);
+                r.words[b * 4 + i / 8] |= n << @intCast(4 * (i % 8));
+                const d = @as(f64, v) - @as(f64, q) * @as(f64, s);
+                err += d * d;
+            }
+        }
+        var out = r;
+        out.delta = @floatCast(@sqrt(err) * 1.0001 + 1e-7);
+        return out;
+    }
+
+    fn free(r: Row4, a: std.mem.Allocator) void {
+        a.free(r.words);
+        a.free(r.scales);
+    }
+
+    /// head_lazy4.cu's nib(): 2^23 + n as a float, less 2^23 + 8.
+    fn code(r: Row4, i: usize) f32 {
+        const n = (r.words[i / 8] >> @intCast(4 * (i % 8))) & 0xF;
+        return @as(f32, @bitCast(@as(u32, 0x4B000000) | n)) - 8388616.0;
+    }
+
+    fn deq(r: Row4, i: usize) f32 {
+        return r.code(i) * r.scales[i / 32];
+    }
+
+    /// The GEMV's fp32 sum in its order: chunk by chunk within a group of 8 chunks (a warp), the 9 warps' partials
+    /// added in order (K 2304 a group each); `fma` explicit as __fmaf_rn.
+    fn dot(r: Row4, x: []const f32) f32 {
+        const groups = x.len / 256;
+        var part: [9]f32 = @splat(0);
+        for (0..groups) |g| {
+            var acc: f32 = 0;
+            for (0..256) |j| {
+                const i = g * 256 + j;
+                acc = @mulAdd(f32, r.deq(i), x[i], acc);
+            }
+            part[g] = acc; // K <= 2304: one group a warp
+        }
+        var z: f32 = part[0];
+        for (1..@min(groups, 9)) |i| z += part[i];
+        return z;
+    }
+};
+
+fn bf16(x: f32) f32 {
+    const b: u32 = @bitCast(x);
+    const r = b +% 0x7FFF +% ((b >> 16) & 1); // round to nearest even, as __float2bfloat16_rn (finite inputs)
+    return @bitCast(r & 0xFFFF0000);
+}
+
+fn randomRow(rng: std.Random, out: []f32, sd: f32) void {
+    for (out) |*v| v.* = bf16(rng.floatNorm(f32) * sd);
+}
+
+test "h4: a block's codes are q + 8 nibbles in [-8, 7], decoded exactly by the magic-number add" {
+    var prng = std.Random.DefaultPrng.init(0x4b1d);
+    const rng = prng.random();
+    var w: [256]f32 = undefined;
+    randomRow(rng, &w, 0.03);
+    w[5] = 0;
+    w[40] = -w[41];
+    const r = try Row4.pack(t.allocator, &w);
+    defer r.free(t.allocator);
+    for (0..w.len) |i| {
+        const q = r.code(i);
+        try t.expect(q >= -8 and q <= 7 and q == @trunc(q));
+        try t.expectEqual(h4Code(w[i], r.scales[i / 32]), q);
+        try t.expect(@abs(w[i] - r.deq(i)) <= r.scales[i / 32] * 0.5 + 1e-12 or @abs(w[i]) > 7 * r.scales[i / 32]);
+    }
+    // a scale is an fp16 value: the kernel stores it exactly
+    for (r.scales) |s| try t.expectEqual(s, @as(f32, @floatCast(@as(f16, @floatCast(s)))));
+    // a zero block keeps scale 0 and code 0 (nibble 8)
+    var z: [32]f32 = @splat(0);
+    const r0 = try Row4.pack(t.allocator, &z);
+    defer r0.free(t.allocator);
+    try t.expectEqual(@as(f32, 0), r0.scales[0]);
+    try t.expectEqual(@as(u32, 0x88888888), r0.words[0]);
+    try t.expectEqual(@as(f32, 0), r0.delta - 1e-7);
+}
+
+test "h4: half-way codes round to even (rintf), clamps at -8 and 7" {
+    try t.expectEqual(@as(f32, 2), h4Code(2.5, 1));
+    try t.expectEqual(@as(f32, 4), h4Code(3.5, 1));
+    try t.expectEqual(@as(f32, -2), h4Code(-2.5, 1));
+    try t.expectEqual(@as(f32, 7), h4Code(9.0, 1));
+    try t.expectEqual(@as(f32, -8), h4Code(-9.0, 1));
+    try t.expectEqual(@as(f32, 0), h4Code(5.0, 0));
+}
+
+test "h4: the bound |zt - z| <= (delta + eps) ||x|| + abs holds for random rows and the worst x (the error itself)" {
+    var prng = std.Random.DefaultPrng.init(0x9e37);
+    const rng = prng.random();
+    const K = 2304;
+    var w: [K]f32 = undefined;
+    var x: [K]f32 = undefined;
+    const eps: f32 = 4e-3; // ops.Lazy.eps / abs
+    const abs_: f32 = 0.02;
+    for (0..24) |trial| {
+        randomRow(rng, &w, 0.02 + 0.01 * @as(f32, @floatFromInt(trial % 4)));
+        const r = try Row4.pack(t.allocator, &w);
+        defer r.free(t.allocator);
+        for (0..3) |kind| {
+            switch (kind) {
+                0 => randomRow(rng, &x, 1.0),
+                1 => for (&x, 0..) |*v, i| {
+                    v.* = bf16((w[i] - r.deq(i)) * 1000); // aligned with the error: the bound's worst case
+                },
+                else => for (&x, 0..) |*v, i| {
+                    v.* = bf16(if (i % 7 == 0) 30.0 else -0.5); // large, structured
+                },
+            }
+            var xn2: f64 = 0;
+            var exact: f64 = 0;
+            for (x, w) |a, b| {
+                xn2 += @as(f64, a) * a;
+                exact += @as(f64, a) * b;
+            }
+            const xn: f32 = @floatCast(@sqrt(xn2) * 1.0001);
+            const zt = r.dot(&x);
+            const B = (r.delta + eps) * xn + abs_;
+            try t.expect(@abs(@as(f64, zt) - exact) <= B);
+            // the int4 part alone stays under delta ||x|| (Cauchy-Schwarz; fp64 sums)
+            var d64: f64 = 0;
+            for (x, 0..) |a, i| d64 += @as(f64, a) * (@as(f64, w[i]) - r.deq(i));
+            try t.expect(@abs(d64) <= @as(f64, r.delta) * @sqrt(xn2));
+        }
+    }
+}
+
+test "h4: the certified candidates hold the exact argmax for head rows 1..8, whatever the row count" {
+    var prng = std.Random.DefaultPrng.init(0x1234);
+    const rng = prng.random();
+    const V = 384;
+    const K = 512;
+    const W = try t.allocator.alloc(f32, V * K);
+    defer t.allocator.free(W);
+    randomRow(rng, W, 0.03);
+    // near ties: a few rows copy row 0 with one input nudged
+    for (1..4) |v| {
+        @memcpy(W[v * K ..][0..K], W[0..K]);
+        W[v * K + v] = bf16(W[v * K + v] + 0.004);
+    }
+    var rows4: [V]Row4 = undefined;
+    for (0..V) |v| rows4[v] = try Row4.pack(t.allocator, W[v * K ..][0..K]);
+    defer for (rows4) |r| r.free(t.allocator);
+    for (1..9) |rows| {
+        for (0..rows) |_| {
+            var x: [K]f32 = undefined;
+            randomRow(rng, &x, 1.0);
+            var xn2: f64 = 0;
+            for (x) |a| xn2 += @as(f64, a) * a;
+            const xn: f32 = @floatCast(@sqrt(xn2) * 1.0001);
+            var best: usize = 0;
+            var best_z: f64 = -std.math.inf(f64);
+            var floor: f32 = -std.math.inf(f32);
+            var zt: [V]f32 = undefined;
+            var bound: [V]f32 = undefined;
+            for (0..V) |v| {
+                var z: f64 = 0;
+                for (0..K) |i| z += @as(f64, x[i]) * W[v * K + i];
+                if (z > best_z) {
+                    best_z = z;
+                    best = v;
+                }
+                zt[v] = rows4[v].dot(&x);
+                bound[v] = (rows4[v].delta + 4e-3) * xn + 0.02;
+                floor = @max(floor, zt[v] - bound[v]);
+            }
+            // lazy_pick's greedy rule: a token whose ceiling reaches the floor may be the top
+            try t.expect(zt[best] + bound[best] >= floor);
+        }
+    }
+}
+
+/// head_lazy4.cu's cdBin and tf_ink2_cd_cut.
+fn cdBin(z: f32, B: f32, l0: f32, inv_width: f32, nb: i32) i32 {
+    const d = l0 - (z + B);
+    if (!(d > 0)) return 0;
+    const b = d * inv_width;
+    return if (b >= @as(f32, @floatFromInt(nb))) nb + 1 else 1 + @as(i32, @intFromFloat(b));
+}
+
+fn cdCut(hist: []const i32, C: i32) i32 {
+    if (hist[0] > C) return -1;
+    var sum: i32 = 0;
+    var b: usize = 0;
+    while (b < hist.len) : (b += 1) {
+        if (sum + hist[b] > C) break;
+        sum += hist[b];
+    }
+    return @as(i32, @intCast(b)) - 1;
+}
+
+test "LoopCD bins: the top logit in bin 0, the cut keeps at most C, a crowded top bin overflows" {
+    const nb = 256;
+    const inv: f32 = 8; // 1 / bin_width
+    var prng = std.Random.DefaultPrng.init(77);
+    const rng = prng.random();
+    var z: [5000]f32 = undefined;
+    for (&z) |*v| v.* = rng.floatNorm(f32) * 3;
+    var l0: f32 = -std.math.inf(f32);
+    for (z) |v| l0 = @max(l0, v); // exact rows: B = 0, the floor is the max
+    var hist: [nb + 1]i32 = @splat(0);
+    for (z) |v| {
+        const b = cdBin(v, 0, l0, inv, nb);
+        if (b <= nb) hist[@intCast(b)] += 1;
+    }
+    try t.expect(hist[0] >= 1);
+    for ([_]i32{ 1, 16, 256 }) |C| {
+        const cut = cdCut(&hist, C);
+        try t.expect(cut >= 0);
+        var kept: i32 = 0;
+        var top_kept = false;
+        for (z) |v| {
+            const b = cdBin(v, 0, l0, inv, nb);
+            if (b <= cut) {
+                kept += 1;
+                if (v == l0) top_kept = true;
+            }
+        }
+        try t.expect(kept <= C and top_kept);
+        // the next bin would pass C (or every bin is in)
+        if (cut + 1 <= nb) try t.expect(kept + hist[@intCast(cut + 1)] > C or hist[@intCast(cut + 1)] == 0);
+    }
+    var crowded: [nb + 1]i32 = @splat(0);
+    crowded[0] = 300;
+    try t.expectEqual(@as(i32, -1), cdCut(&crowded, 256));
+    // with bounds, a token whose ceiling clears the floor is bin 0 too
+    try t.expectEqual(@as(i32, 0), cdBin(1.0, 0.5, 1.4, inv, nb));
+    try t.expectEqual(@as(i32, 1), cdBin(1.0, 0.0, 1.1, inv, nb));
+    try t.expectEqual(@as(i32, nb + 1), cdBin(-100, 0, 0, inv, nb));
+}
+
+test "LoopCD-Hidden: w = 0 keeps every bf16 bit; w != 0 lands within half a bf16 step of h + w (h - hk)" {
+    var prng = std.Random.DefaultPrng.init(5);
+    const rng = prng.random();
+    for (0..1000) |_| {
+        const r = bf16(rng.floatNorm(f32));
+        const k = bf16(rng.floatNorm(f32));
+        try t.expectEqual(r, bf16(r + 0 * (r - k))); // tf_ink2_cd_hidden's form at w = 0
+        for ([_]f32{ 0.3, 0.5, 1.0 }) |w| {
+            const want = @as(f64, r) + @as(f64, w) * (@as(f64, r) - @as(f64, k));
+            const got = bf16(r + w * (r - k));
+            try t.expect(@abs(got - want) <= @abs(want) * (1.0 / 256.0) + 1e-6);
+        }
+    }
+}
+
+const snap_math = @import("mini_snap.zig");
+
+test "host tier: page pool, splits and budgets (mini_snap's own tests, run here without a GPU)" {
+    _ = snap_math.Pages;
+    try t.expectEqual(@as(u64, 2 << 20), snap_math.page);
+    // a 125k-token Mini state of ~2.2 GB needs whole pages; the store charges exactly them
+    const n: u64 = 2_200_000_123;
+    try t.expectEqual(snap_math.pagesFor(n) * snap_math.page, snap_math.charged(true, n));
+    try t.expect(snap_math.charged(true, n) - n < snap_math.page);
+    // --prompt-cache-gib 24 on popeye (62 GiB, ~59 GiB available): 24 pinned chunks
+    try t.expectEqual(@as(u64, 24), snap_math.hostChunks(24 << 30, 59 << 30));
+}

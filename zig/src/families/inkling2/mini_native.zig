@@ -39,7 +39,16 @@ pub const Loaded = struct {
     deinit: *const fn (*anyopaque) void,
     target: *be.Mini,
     vision: ?*mini_vision.Images = null,
+    /// TF_INKLING2_HOST_CACHE=1 (default): --prompt-cache-gib in pinned host pages, device memory first while it has
+    /// room (mini_snap.Cache); =0: every kept state in device memory on the device budget, as before.
+    host_snaps: bool = true,
 };
+
+/// TF_INKLING2_HOST_CACHE: the prompt cache's host tier (default on).
+pub fn hostCacheOn() bool {
+    const v = std.c.getenv("TF_INKLING2_HOST_CACHE") orelse return true;
+    return v[0] != '0';
+}
 
 const Owned = struct { gpa: std.mem.Allocator, w: wts.Weights, k: mm.Kernels, x: be.Draws, s: cuda.Stream, m: mm.Model, b: be.Mini, v: ?*mini_vision.Images = null };
 
@@ -109,6 +118,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     own.b.vision = own.v;
     if (own.v) |vis| std.log.info("Inkling 2 Mini vision: {d} layers, {d:.2} GiB weights, up to {d} image tokens / {d} images", .{ vis.c.layers, gib(vis.w.bytes), vis.limits.image_tokens, vis.limits.max_images });
     std.log.info("Inkling 2 Mini: {d} visits a token ({d} sliding, {d} full, {d} conv slots a stream), {d} streams of {d} positions ({s} caches), {d:.2} GiB of weights", .{ own.w.plan.visits.len, own.w.plan.visits.count(.sliding), own.w.plan.visits.count(.full), own.w.plan.visits.count(.conv), n, context, if (o.kv8) "fp8" else "bf16", gib(own.w.bytes) });
+    const cd = own.m.cd;
+    std.log.info("Inkling 2 Mini switches: HEAD_LAZY4={d} (lazy head {s}), LOOPCD={s} w={d} pass={d}, HOST_CACHE={d}, VRAM_RECLAIM={d} (ATTN_FP8={d}): {d:.3} GiB reclaimed", .{
+        @intFromBool(own.m.lazy4 != null),          if (own.m.lazy4 != null) "int4 proxy" else if (own.m.lazy != null) "fp8 proxy" else "off",
+        @tagName(cd.mode),                          cd.w,
+        cd.pass,                                    @intFromBool(hostCacheOn()),
+        @intFromBool(mm.Model.reclaimOn()),         @intFromBool(own.m.attn8 != null),
+        gib(own.m.reclaimed),
+    });
     return .{
         .backend = own.b.backend(),
         .facts = own.b.facts(),
@@ -119,6 +136,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .deinit = release,
         .target = &own.b,
         .vision = own.v,
+        .host_snaps = hostCacheOn(),
     };
 }
 
@@ -162,9 +180,34 @@ fn mini(ptr: *anyopaque) *be.Mini {
     return @ptrCast(@alignCast(ptr));
 }
 
-/// Bytes a state at `at` prompt tokens takes.
+/// Bytes a state at `at` prompt tokens takes (with the host tier: whole host pages).
 pub fn snap_bytes(ptr: *anyopaque, at: u32) u64 {
-    return snap.bytes(mini(ptr).m, at);
+    const x = mini(ptr);
+    return snap.charged(x.snaps != null, snap.bytes(x.m, at));
+}
+
+/// The server made a prompt cache of `cache` bytes: with the host tier, its pinned pages now (a chunk at a time;
+/// the bytes host memory could not pin come back off the budget) and a device tier of the device's free bytes past
+/// the server's reserve.
+pub fn snap_ready(ptr: *anyopaque, cache: u64) !u64 {
+    const x = mini(ptr);
+    if (!hostCacheOn() or cache == 0) return 0;
+    if (x.snaps != null) return error.SnapshotCacheMade;
+    var free: usize = 0;
+    var total: usize = 0;
+    try x.d.check(x.d.api.cuMemGetInfo_v2(&free, &total), "cuMemGetInfo");
+    const room = snap.deviceRoom(free, total, if (std.c.getenv("TENSORFOLD_MEMORY_RESERVE_GIB")) |p| std.mem.span(p) else null);
+    x.snaps = try snap.Cache.init(x.gpa, x.d, cache, room);
+    const c = &x.snaps.?;
+    const mib = 1 << 20;
+    std.log.info("Inkling 2 Mini prompt cache: {d} MiB VRAM tier (device free past the reserve), {d} MiB pinned host tier of {d} MiB asked, {d} MiB pages", .{ room / mib, c.hostBytes() / mib, cache / mib, snap.page / mib });
+    return cache -| c.hostBytes();
+}
+
+pub fn snap_charged(ptr: *anyopaque, saved: *anyopaque) u64 {
+    const x = mini(ptr);
+    const k: *const snap.Saved = @ptrCast(@alignCast(saved));
+    return snap.charged(x.snaps != null, k.bytes);
 }
 
 /// The prompt pass stands at `at` (a chunk start or a mark): copy the stream's state there.

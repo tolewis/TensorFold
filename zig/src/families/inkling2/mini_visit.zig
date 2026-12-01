@@ -80,16 +80,14 @@ pub fn run(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, head0: 
     if (heads == 0 and !m.taps_on) return;
     const plane = r.n * h * 2;
     const nb = m.w.plan.final_sources - 1;
+    try m.cdHidden(k, s, m.s.h[cur], r.n); // LoopCD-Hidden (off: no launch)
     var mix: ops.MixArgs = .{ .partial = m.s.h[cur], .query = m.w.output_query, .out = m.s.xf, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(r.n), .c = @intCast(h), .eps = t.eps };
     for (0..nb) |j| mix.blocks[j] = m.s.blocks + j * plane;
     mix.norm[0] = m.w.norm;
     try ops.mix(&k.ops, s, mix);
     if (m.taps_on) try m.tap(k, s, m.s.xf, r.n, mm.tap_visits.len);
     if (heads == 0) return;
-    const v: usize = t.unpadded_vocab;
-    if (m.lazyFor(heads)) return ops.lazyHead(&k.ops, k.lane, s, m.lazy.?, m.w.unembed, m.s.xf + head0 * h * 2, h, heads, m.s.logits, m.s.lane_part, t.logit_cap);
-    try k.lane.matmulOut(s, m.s.xf + head0 * h * 2, h, heads, m.w.unembed, m.s.logits, .f32, m.s.lane_part);
-    try ops.softcap(&k.ops, s, m.s.logits, heads * v, t.logit_cap);
+    try m.head(k, s, r.n, head0, heads);
 }
 
 /// The input projections' outputs: the scratch buffers, or a one-row forward's parts of the fused output.
@@ -202,6 +200,7 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
     const global = spec.kind == .global;
     const msgs = p.messages(v);
     if (p.restarts(v)) {
+        try m.cdCapture(s, step.pass, hin, n); // LoopCD's h_k (off: nothing)
         try restart(m, s, r, hin);
         if (batchedMessages(r)) try messagesAll(m, k, s, r);
     }

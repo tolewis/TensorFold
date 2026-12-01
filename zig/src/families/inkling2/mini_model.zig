@@ -55,6 +55,7 @@ pub const Kernels = struct {
     mtp_mod: cuda.Module, // mtp.cu: the taps a drafter reads and the conv backups a rollback restores from
     tap_fn: cuda.Function,
     backup_fn: cuda.Function,
+    h4: H4, // head_lazy4.cu: the 4-bit lazy head proxy and LoopCD
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
         const d = ctx.d;
@@ -92,10 +93,12 @@ pub const Kernels = struct {
         errdefer k.mtp_mod.unload();
         k.tap_fn = try k.mtp_mod.function("tf_ink2m_tap");
         k.backup_fn = try k.mtp_mod.function("tf_ink2m_conv_backup");
+        k.h4 = try H4.load(d);
         return k;
     }
 
     pub fn deinit(k: *Kernels) void {
+        k.h4.mod.unload();
         k.mtp_mod.unload();
         k.plan_mod.unload();
         k.glue.unload();
@@ -110,6 +113,99 @@ pub const Kernels = struct {
 
     pub fn experts(k: *const Kernels) cuda.experts.Grouped {
         return .{ .nvfp4 = &k.nv, .mxfp8 = &k.mx };
+    }
+};
+
+/// head_lazy4.cu's kernels.
+pub const H4 = struct {
+    mod: cuda.Module,
+    pack: cuda.Function,
+    prep: cuda.Function,
+    gemv: [4]cuda.Function, // 1, 2, 4 and 8 head rows a block
+    cd_hidden: cuda.Function,
+    cd_low: cuda.Function,
+    cd_hist: cuda.Function,
+    cd_cut: cuda.Function,
+    cd_pick: cuda.Function,
+    cd_fill: cuda.Function,
+    cd_exact: cuda.Function,
+
+    fn load(d: *const cuda.Driver) !H4 {
+        var mod = try cuda.Module.load(d, cuda.kernels.inkling2_h4);
+        errdefer mod.unload();
+        return .{
+            .mod = mod,
+            .pack = try mod.function("tf_ink2_h4_pack"),
+            .prep = try mod.function("tf_ink2_h4_prep"),
+            .gemv = .{ try mod.function("tf_ink2_h4_gemv1"), try mod.function("tf_ink2_h4_gemv2"), try mod.function("tf_ink2_h4_gemv4"), try mod.function("tf_ink2_h4_gemv8") },
+            .cd_hidden = try mod.function("tf_ink2_cd_hidden"),
+            .cd_low = try mod.function("tf_ink2_cd_low"),
+            .cd_hist = try mod.function("tf_ink2_cd_hist"),
+            .cd_cut = try mod.function("tf_ink2_cd_cut"),
+            .cd_pick = try mod.function("tf_ink2_cd_pick"),
+            .cd_fill = try mod.function("tf_ink2_cd_fill"),
+            .cd_exact = try mod.function("tf_ink2_cd_exact"),
+        };
+    }
+};
+
+/// The 4-bit lazy head's proxy (TF_INKLING2_HEAD_LAZY4=1): the bf16 head as symmetric int4 codes, a fp16 scale per
+/// 32 inputs, each vocab row's bound delta >= || W_v - deq(W_v) ||_2 in the lazy state's `delta`. Public for
+/// drafters that borrow the proxy (WP-P1D): read-only, valid while the Model lives.
+pub const Proxy4 = struct {
+    codes: u64, // uint4 [npad / 32 tiles][k / 32 chunks][32 lanes]: chunk c of row v, code i at bits 4 (i % 8) of word i / 8, stored q + 8
+    scales: u64, // uint4 [npad / 32 tiles][k / 256 groups][32 lanes]: 8 fp16 scales, chunk g * 8 + j in half j
+    delta: u64, // fp32 [n]
+    xf: u64, // fp32 [Lazy.max_rows][k]: the head rows as the GEMV reads them
+    n: u32,
+    npad: u32,
+    k: u32,
+    wscale: f32, // the head's own scale (logits = wscale * W x)
+
+    pub fn codeBytes(p: Proxy4) usize {
+        return @as(usize, p.npad) * p.k / 2;
+    }
+    pub fn scaleBytes(p: Proxy4) usize {
+        return @as(usize, p.npad) * (p.k / 32) * 2;
+    }
+};
+
+/// LoopCD (TF_INKLING2_LOOPCD_MODE, _W, _PASS): the final state h_R against the state h_k after `pass` passes of the
+/// loop, on the hidden rows before the output mix (h' = h_R + w (h_R - h_k)) or on a top-candidate set's exact
+/// soft-capped logits (z' = z_R + w (z_R - z_k), every other logit -inf). Off, or w = 0, changes nothing.
+pub const LoopCd = struct {
+    pub const Mode = enum { off, hidden, logits };
+    mode: Mode = .off,
+    w: f32 = 0,
+    pass: u32 = 1,
+    /// LoopCD-Logits' candidate bins: width under the row's top logit floor, and how many (32 logits deep).
+    pub const bins = 256;
+    pub const bin_width: f32 = 0.125;
+
+    pub fn active(c: LoopCd) bool {
+        return c.mode != .off and c.w != 0;
+    }
+
+    /// The switches as given (null: unset); `passes`: the loop's pass count (h_k is a state before the last pass).
+    pub fn parse(mode: ?[]const u8, w: ?[]const u8, pass: ?[]const u8, passes: u32) error{LoopCdSwitch}!LoopCd {
+        var c: LoopCd = .{};
+        if (mode) |m| c.mode = std.meta.stringToEnum(Mode, std.mem.trim(u8, m, " ")) orelse return error.LoopCdSwitch;
+        if (w) |x| {
+            c.w = std.fmt.parseFloat(f32, std.mem.trim(u8, x, " ")) catch return error.LoopCdSwitch;
+            if (!std.math.isFinite(c.w)) return error.LoopCdSwitch;
+        }
+        if (pass) |x| c.pass = std.fmt.parseInt(u32, std.mem.trim(u8, x, " "), 10) catch return error.LoopCdSwitch;
+        if (c.pass + 1 > passes) return error.LoopCdSwitch;
+        return c;
+    }
+
+    fn env(passes: u32) error{LoopCdSwitch}!LoopCd {
+        const get = struct {
+            fn f(name: [*:0]const u8) ?[]const u8 {
+                return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+            }
+        }.f;
+        return parse(get("TF_INKLING2_LOOPCD_MODE"), get("TF_INKLING2_LOOPCD_W"), get("TF_INKLING2_LOOPCD_PASS"), passes);
     }
 };
 
@@ -195,6 +291,19 @@ pub const Model = struct {
     attn8: ?[]wts.Attn = null,
     lazy_ok: bool = false,
     lazy_rows: [ops.Lazy.max_rows]ops.Lazy.Row = @splat(.{}), // the head rows' draws, uploaded with the forward
+    /// TF_INKLING2_HEAD_LAZY4=1: the lazy head's proxy in 4 bits (`lazy` keeps its bounds and candidates).
+    lazy4: ?Proxy4 = null,
+    /// LoopCD's switches (read at init: graphs captured later keep them) and its buffers.
+    cd: LoopCd = .{},
+    cd_plane: u64 = 0, // bf16 [prompt_rows][H]: h_k as the restart into pass `cd.pass` found it (pass >= 1)
+    cd_x: u64 = 0, // bf16 [round_rows][H]: the head rows' output mix of h_k
+    cd_hist: u64 = 0, // i32 [round_rows][bins + 1]
+    cd_cut: u64 = 0, // i32 [round_rows]
+    cd_z: ?ops.Lazy = null, // LoopCD-Logits' xn, lg, count, cand when the lazy head is not built
+    head_xf: u64 = 0, // fp32 [round_rows][H]: tf_ink2_h4_prep's copy of the head rows
+    /// Device bytes TF_INKLING2_VRAM_RECLAIM freed after the model was built (the bf16 attention copies ATTN_FP8 left
+    /// unread) and the scratch it never allocated (the prompt MoE's bf16 outputs at half the fp32 size).
+    reclaimed: u64 = 0,
     /// Each conv site's inputs a row, fp32 [round_rows][C] by (visit, site), when `hist_on` (a verify of wide windows).
     hist: [config.max_visits][4]u64 = undefined,
     hist_base: u64 = 0,
@@ -331,8 +440,47 @@ pub const Model = struct {
         };
         if (m.planned == null) try m.upload(s, m.sites, std.mem.sliceAsBytes(table[0..m.n_sites]));
         try m.scratch(k);
-        if (lazyOn()) try m.buildLazy(s, k);
+        m.cd = try LoopCd.env(m.w.plan.visits.loop.passes);
+        if (lazyOn()) if (lazy4On()) try m.buildLazy4(s, k) else try m.buildLazy(s, k);
+        try m.buildCd();
         if (attnFp8On()) try m.buildAttn8(s, k);
+    }
+
+    /// LoopCD's buffers: none when off (no launch, no byte).
+    fn buildCd(m: *Model) !void {
+        if (!m.cd.active()) return;
+        const h: usize = m.c.hidden;
+        if (m.cd.pass > 0) m.cd_plane = try m.alloc(prompt_rows * h * 2);
+        if (m.cd.mode != .logits) return;
+        m.cd_x = try m.alloc(round_rows * h * 2);
+        m.cd_hist = try m.alloc(round_rows * (LoopCd.bins + 1) * 4);
+        m.cd_cut = try m.alloc(round_rows * 4);
+        if (m.head_xf == 0) m.head_xf = try m.alloc(round_rows * h * 4);
+        if (m.lazy == null) {
+            const R = ops.Lazy.max_rows;
+            var z: ops.Lazy = undefined;
+            z.proxy = m.w.unembed;
+            z.delta = 0;
+            z.xn = try m.alloc(R * 4);
+            z.lg = try m.alloc(R * 3 * 4);
+            z.info = 0;
+            z.count = try m.alloc(R * 4);
+            z.cand = try m.alloc(R * ops.Lazy.cands * 4);
+            if (m.planned == null) m.cd_z = z;
+        }
+    }
+
+    /// TF_INKLING2_VRAM_RECLAIM=0: keep the bf16 attention projections beside ATTN_FP8's copies, and the prompt MoE's
+    /// output scratch at fp32 width, as before.
+    pub fn reclaimOn() bool {
+        const v = std.c.getenv("TF_INKLING2_VRAM_RECLAIM") orelse return true;
+        return v[0] != '0';
+    }
+
+    /// TF_INKLING2_HEAD_LAZY4=1: the lazy head's proxy in 4 bits (int4, block 32, fp16 scales) instead of FP8.
+    fn lazy4On() bool {
+        const v = std.c.getenv("TF_INKLING2_HEAD_LAZY4") orelse return false;
+        return v[0] == '1';
     }
 
     fn attnFp8On() bool {
@@ -404,6 +552,26 @@ pub const Model = struct {
         if (out) |o| {
             try s.synchronize();
             m.attn8 = o;
+            if (reclaimOn()) m.reclaimAttn();
+        }
+    }
+
+    /// ATTN_FP8's forwards read every attention projection from `attn8` (mini_visit visitOne: prompt and decode); the
+    /// drafters, the vision tower and the snapshots never read the target's projections: each layer's fused bf16
+    /// rows (one buffer, `all`'s) and its bf16 output projection are freed, their views left without codes.
+    fn reclaimAttn(m: *Model) void {
+        const w = @constCast(m.w);
+        for (w.layers) |*L| {
+            for ([_]u64{ L.attn.all.codes, L.attn.wo.codes }) |ptr| {
+                for (w.buffers.items, 0..) |*b, i| if (b.ptr == ptr) {
+                    m.reclaimed += b.len;
+                    w.bytes -|= b.len;
+                    b.free();
+                    _ = w.buffers.swapRemove(i);
+                    break;
+                };
+            }
+            for ([_]*cuda.qmmf.Weight{ &L.attn.all, &L.attn.qx, &L.attn.wq, &L.attn.gate, &L.attn.wr, &L.attn.sink, &L.attn.wk, &L.attn.wv, &L.attn.wo }) |x| x.codes = 0;
         }
     }
 
@@ -453,6 +621,47 @@ pub const Model = struct {
         m.lazy = z;
     }
 
+    /// The lazy head with a 4-bit proxy: the lazy state's bounds and candidates as buildLazy's, the proxy packed from
+    /// the bf16 head on the device (tf_ink2_h4_pack), each row's delta its own int4 error.
+    fn buildLazy4(m: *Model, s: cuda.Stream, k: *const Kernels) !void {
+        const u = m.w.unembed;
+        const R = ops.Lazy.max_rows;
+        if (u.k % 256 != 0 or u.npad % 32 != 0) return error.LazyHead4Shape;
+        var z: ops.Lazy = undefined;
+        z.proxy = u; // unread: the 4-bit GEMV stands in for the proxy matmul
+        z.delta = try m.alloc(@as(usize, u.n) * 4);
+        z.xn = try m.alloc(R * 4);
+        z.lg = try m.alloc(R * 3 * 4);
+        z.info = try m.alloc(R * @sizeOf(ops.Lazy.Row));
+        z.count = try m.alloc(R * 4);
+        z.cand = try m.alloc(R * ops.Lazy.cands * 4);
+        var p: Proxy4 = .{ .codes = 0, .scales = 0, .delta = z.delta, .xf = 0, .n = u.n, .npad = u.npad, .k = u.k, .wscale = u.scale };
+        p.codes = try m.alloc(p.codeBytes());
+        p.scales = try m.alloc(p.scaleBytes());
+        if (m.head_xf == 0) m.head_xf = try m.alloc(round_rows * @as(usize, m.c.hidden) * 4);
+        p.xf = m.head_xf;
+        if (m.planned != null) return;
+        if (u.k != m.c.hidden) return error.LazyHead4Shape;
+        var a: cuda.Args = .{};
+        a.add(u.codes);
+        a.add(@as(i32, @intCast(u.k)));
+        a.add(@as(i32, @intCast(u.n)));
+        a.add(@as(i32, @intCast(u.npad)));
+        a.add(p.codes);
+        a.add(p.scales);
+        a.add(z.delta);
+        a.add(@abs(u.scale));
+        try cuda.launch.launch(k.h4.pack, .{ .grid = .{ .x = @intCast((u.npad + 127) / 128) }, .block = .{ .x = 128 } }, s, &a);
+        try s.synchronize();
+        m.lazy = z;
+        m.lazy4 = p;
+    }
+
+    /// The 4-bit proxy, for a drafter that borrows it (null: HEAD_LAZY4 off).
+    pub fn headProxy4(m: *const Model) ?Proxy4 {
+        return m.lazy4;
+    }
+
     /// `slot`'s conv states, every site, into its backup (before a verify whose window may be cut).
     pub fn backupSlot(m: *const Model, k: *const Kernels, s: cuda.Stream, slot: usize) !void {
         var a: cuda.Args = .{};
@@ -493,6 +702,16 @@ pub const Model = struct {
             e.exec.deinit();
             wg.* = null;
         };
+    }
+
+    /// The MoE outputs' scratch: a prompt forward's rows bf16 (the .down_bf16 epilogues), a decode forward's (at most
+    /// round_rows rows) fp32; TF_INKLING2_VRAM_RECLAIM=0: every prompt pair at fp32 width, as before.
+    fn yBytes(m: *Model, pairs: usize, h: usize) usize {
+        const old = pairs * h * 4;
+        if (!reclaimOn()) return old;
+        const now = @max(pairs * h * 2, round_rows * @as(usize, m.c.topk) * h * 4);
+        m.reclaimed += old - now;
+        return now;
     }
 
     fn scratch(m: *Model, k: *const Kernels) !void {
@@ -564,7 +783,7 @@ pub const Model = struct {
                 .hist = try m.alloc(((pairs + 1023) / 1024) * t.experts * 4),
             },
             .act = try m.alloc(pairs * t.expert_inter * 2),
-            .y = try m.alloc(pairs * h * 4),
+            .y = try m.alloc(m.yBytes(pairs, h)),
             .x_tc_codes = try m.alloc(@max(r * h, pairs * t.expert_inter)),
             .x_tc_scales = try m.alloc(@max(r * (h / 16), pairs * (t.expert_inter / 16))),
             .moe = try m.alloc(r * h * 2),
@@ -699,6 +918,283 @@ pub const Model = struct {
         return m.lazy != null and m.lazy_ok and heads > 0 and heads <= lazyRows();
     }
 
+    // ---- the head: exact, lazy (FP8 or 4-bit proxy), LoopCD
+
+    fn launch(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, shared: u32, a: *cuda.Args) !void {
+        try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads }, .shared = shared }, s, a);
+    }
+
+    /// The state h_k LoopCD contrasts against (bf16, `n` rows of the forward): the loop's entry block (pass 0) or
+    /// the restart into pass `cd.pass`'s copy.
+    fn cdSource(m: *const Model, n: usize) u64 {
+        if (m.cd.pass == 0) return m.s.blocks + @as(u64, m.w.plan.pre_blocks) * n * m.c.hidden * 2;
+        return m.cd_plane;
+    }
+
+    /// mini_visit's restart into pass `pass`: `hin` (the previous pass's output, `n` rows) is h_k when LoopCD asks it.
+    pub fn cdCapture(m: *const Model, s: cuda.Stream, pass: u32, hin: u64, n: usize) !void {
+        if (!m.cd.active() or m.cd.pass == 0 or pass != m.cd.pass) return;
+        try m.copy(s, m.cd_plane, hin, n * m.c.hidden * 2);
+    }
+
+    /// LoopCD-Hidden on the final state `h` (n rows) before the output mix: h + w (h - h_k), in place.
+    pub fn cdHidden(m: *const Model, k: *const Kernels, s: cuda.Stream, h: u64, n: usize) !void {
+        if (!m.cd.active() or m.cd.mode != .hidden) return;
+        const total: usize = n * m.c.hidden;
+        var a: cuda.Args = .{};
+        a.add(h);
+        a.add(m.cdSource(n));
+        a.add(m.cd.w);
+        a.add(@as(i64, @intCast(total)));
+        try launch(k.h4.cd_hidden, s, .{ .x = @intCast(@min((total + 255) / 256, 1024)) }, 256, 0, &a);
+    }
+
+    /// Rows [head0, head0 + heads) of the forward's normed output `m.s.xf` (n rows) to soft-capped fp32 logits at
+    /// `m.s.logits`: LoopCD-Logits, else the lazy head (4-bit or FP8 proxy), else the whole bf16 head.
+    pub fn head(m: *Model, k: *const Kernels, s: cuda.Stream, n: usize, head0: usize, heads: usize) !void {
+        const t = m.c;
+        const h: usize = t.hidden;
+        const x = m.s.xf + head0 * h * 2;
+        const v: usize = t.unpadded_vocab;
+        if (m.cd.active() and m.cd.mode == .logits) return m.cdLogits(k, s, n, head0, heads);
+        if (m.lazyFor(heads)) {
+            if (m.lazy4) |p| return m.lazy4Head(k, s, p, m.lazy.?, x, heads);
+            return ops.lazyHead(&k.ops, k.lane, s, m.lazy.?, m.w.unembed, x, h, heads, m.s.logits, m.s.lane_part, t.logit_cap);
+        }
+        try k.lane.matmulOut(s, x, h, heads, m.w.unembed, m.s.logits, .f32, m.s.lane_part);
+        try ops.softcap(&k.ops, s, m.s.logits, heads * v, t.logit_cap);
+    }
+
+    /// tf_ink2_h4_prep: the rows as fp32 (`head_xf`), ||x|| rounded up, the bounds' maxima and counts reset, and
+    /// LoopCD's bins zeroed when `hist` is set.
+    fn h4Prep(m: *const Model, k: *const Kernels, s: cuda.Stream, z: ops.Lazy, x: u64, rows: usize, hist: u64) !void {
+        const h: usize = m.c.hidden;
+        var a: cuda.Args = .{};
+        a.add(x);
+        a.add(@as(i32, @intCast(h)));
+        a.add(@as(i32, @intCast(h)));
+        a.add(m.head_xf);
+        a.add(z.xn);
+        a.add(z.lg);
+        a.add(z.count);
+        a.add(hist);
+        a.add(@as(i32, LoopCd.bins + 1));
+        try launch(k.h4.prep, s, .{ .x = @intCast(rows) }, 256, 0, &a);
+    }
+
+    /// The 4-bit proxy's logits zt = wscale deq(W) x (fp32 [rows][n] at `m.s.logits`), from `head_xf`.
+    fn h4Gemv(m: *const Model, k: *const Kernels, s: cuda.Stream, p: Proxy4, rows: usize) !void {
+        const rt: usize = if (rows <= 1) 1 else if (rows <= 2) 2 else if (rows <= 4) 4 else 8;
+        const f = k.h4.gemv[std.math.log2_int(usize, rt)];
+        const groups: u32 = p.k / 256;
+        var a: cuda.Args = .{};
+        a.add(p.codes);
+        a.add(p.scales);
+        a.add(p.xf);
+        a.add(@as(i32, @intCast(p.k)));
+        a.add(@as(i32, @intCast(p.n)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(p.wscale);
+        a.add(m.s.logits);
+        const warps: u32 = @min(groups, 9); // head_lazy4.cu kMaxWarps
+        try launch(f, s, .{ .x = @intCast((rows + rt - 1) / rt), .y = p.npad / 32 }, 32 * warps, 0, &a);
+    }
+
+    /// ops.lazyHead with the 4-bit proxy: its prep and GEMV, then ops.cu's certified passes as they run for FP8
+    /// (bounds, candidates, -inf, exact candidates, every logit of an overflowed row).
+    fn lazy4Head(m: *const Model, k: *const Kernels, s: cuda.Stream, p: Proxy4, z: ops.Lazy, x: u64, rows: usize) !void {
+        const h: usize = m.c.hidden;
+        const hw = m.w.unembed;
+        const v: usize = hw.n;
+        const cap = m.c.logit_cap;
+        const logits = m.s.logits;
+        try m.h4Prep(k, s, z, x, rows, 0);
+        try m.h4Gemv(k, s, p, rows);
+        {
+            var a: cuda.Args = .{};
+            for ([_]u64{ logits, z.delta, z.xn }) |q| a.add(q);
+            a.add(@as(i32, @intCast(v)));
+            a.add(ops.Lazy.eps);
+            a.add(ops.Lazy.abs);
+            a.add(z.lg);
+            a.add(z.info);
+            a.add(cap);
+            try launch(k.ops.lazy[2], s, .{ .x = 96, .y = @intCast(rows) }, 256, 0, &a);
+            try launch(k.ops.lazy[7], s, .{ .x = 96, .y = @intCast(rows) }, 256, 0, &a);
+        }
+        {
+            var a: cuda.Args = .{};
+            for ([_]u64{ logits, z.delta, z.xn }) |q| a.add(q);
+            a.add(@as(i32, @intCast(v)));
+            a.add(ops.Lazy.eps);
+            a.add(ops.Lazy.abs);
+            a.add(z.lg);
+            a.add(z.cand);
+            a.add(@as(i32, ops.Lazy.cands));
+            a.add(z.count);
+            a.add(z.info);
+            a.add(cap);
+            try launch(k.ops.lazy[3], s, .{ .x = 96, .y = @intCast(rows) }, 256, 0, &a);
+        }
+        {
+            var a: cuda.Args = .{};
+            a.add(logits);
+            a.add(@as(i64, @intCast(rows * v)));
+            try launch(k.ops.lazy[4], s, .{ .x = 384 }, 256, 0, &a);
+        }
+        try lazyExact(k, s, z, hw, x, h, rows, logits, cap);
+        try lazyFull(k, s, z, hw, x, h, rows, logits, cap);
+    }
+
+    fn lazyExact(k: *const Kernels, s: cuda.Stream, z: ops.Lazy, hw: cuda.qmmf.Weight, x: u64, h: usize, rows: usize, logits: u64, cap: f32) !void {
+        var a: cuda.Args = .{};
+        a.add(x);
+        a.add(@as(i32, @intCast(h)));
+        a.add(hw.codes);
+        a.add(@as(i32, @intCast(h)));
+        a.add(@as(i32, @intCast(hw.n)));
+        a.add(hw.scale);
+        a.add(z.cand);
+        a.add(@as(i32, ops.Lazy.cands));
+        a.add(z.count);
+        a.add(logits);
+        a.add(cap);
+        try launch(k.ops.lazy[5], s, .{ .x = ops.Lazy.cands / 32, .y = @intCast(rows) }, 128, 0, &a);
+    }
+
+    /// tf_ink2_lazy_full: every exact logit of a row whose candidates overflowed.
+    fn lazyFull(k: *const Kernels, s: cuda.Stream, z: ops.Lazy, hw: cuda.qmmf.Weight, x: u64, h: usize, rows: usize, logits: u64, cap: f32) !void {
+        var a: cuda.Args = .{};
+        a.add(x);
+        a.add(@as(i32, @intCast(h)));
+        a.add(hw.codes);
+        a.add(@as(i32, @intCast(h)));
+        a.add(@as(i32, @intCast(hw.n)));
+        a.add(hw.scale);
+        a.add(@as(i32, ops.Lazy.cands));
+        a.add(z.count);
+        a.add(@as(i32, @intCast(rows)));
+        a.add(logits);
+        a.add(cap);
+        try launch(k.ops.lazy[6], s, .{ .x = 192 }, 128, 0, &a);
+    }
+
+    /// LoopCD-Logits: each head row's candidates (at most Lazy.cands: every token whose logit, or with a lazy head
+    /// its certified ceiling, falls in a bin of `bin_width` under the row's floor, bins kept while the count fits)
+    /// get z' = z_R + w (z_R - z_k) from exact bf16 sums of both normed states, soft-capped before the contrast;
+    /// every other logit -inf. A row whose top bin alone overflows keeps its plain exact logits. Rows are
+    /// independent: a row's candidates and logits are the same in a plain decode and in a verify of 2..8 rows.
+    fn cdLogits(m: *Model, k: *const Kernels, s: cuda.Stream, n: usize, head0: usize, heads: usize) !void {
+        const t = m.c;
+        const h: usize = t.hidden;
+        const hw = m.w.unembed;
+        const v: usize = hw.n;
+        const cap = t.logit_cap;
+        const logits = m.s.logits;
+        const x = m.s.xf + head0 * h * 2;
+        // x_k: the output mix of h_k over the same blocks, the head rows only
+        {
+            const plane = n * h * 2;
+            const nb = m.w.plan.final_sources - 1;
+            var mix: ops.MixArgs = .{ .partial = m.cdSource(n) + head0 * h * 2, .query = m.w.output_query, .out = m.cd_x, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(heads), .c = @intCast(h), .eps = t.eps };
+            for (0..nb) |j| mix.blocks[j] = m.s.blocks + j * plane + head0 * h * 2;
+            mix.norm[0] = m.w.norm;
+            try ops.mix(&k.ops, s, mix);
+        }
+        const lazy = m.lazyFor(heads);
+        const z = if (m.lazy) |l| l else m.cd_z.?;
+        const exact: i32 = if (lazy) 0 else 1;
+        try m.h4Prep(k, s, z, x, heads, m.cd_hist);
+        if (!lazy) {
+            try k.lane.matmulOut(s, x, h, heads, hw, logits, .f32, m.s.lane_part);
+        } else if (m.lazy4) |p| {
+            try m.h4Gemv(k, s, p, heads);
+        } else {
+            try k.lane.matmulOut(s, x, h, heads, z.proxy, logits, .f32, m.s.lane_part);
+        }
+        const nb: i32 = LoopCd.bins;
+        const inv_w: f32 = 1.0 / LoopCd.bin_width;
+        const delta: u64 = if (lazy) z.delta else 0;
+        const C: i32 = ops.Lazy.cands;
+        {
+            var a: cuda.Args = .{};
+            for ([_]u64{ logits, delta, z.xn }) |q| a.add(q);
+            a.add(@as(i32, @intCast(v)));
+            a.add(ops.Lazy.eps);
+            a.add(ops.Lazy.abs);
+            a.add(z.lg);
+            a.add(exact);
+            try launch(k.h4.cd_low, s, .{ .x = 96, .y = @intCast(heads) }, 256, 0, &a);
+        }
+        {
+            var a: cuda.Args = .{};
+            for ([_]u64{ logits, delta, z.xn }) |q| a.add(q);
+            a.add(@as(i32, @intCast(v)));
+            a.add(ops.Lazy.eps);
+            a.add(ops.Lazy.abs);
+            a.add(z.lg);
+            a.add(m.cd_hist);
+            a.add(nb);
+            a.add(inv_w);
+            a.add(exact);
+            try launch(k.h4.cd_hist, s, .{ .x = 96, .y = @intCast(heads) }, 256, (LoopCd.bins + 1) * 4, &a);
+        }
+        {
+            var a: cuda.Args = .{};
+            a.add(m.cd_hist);
+            a.add(nb);
+            a.add(C);
+            a.add(m.cd_cut);
+            a.add(z.count);
+            a.add(@as(i32, @intCast(heads)));
+            try launch(k.h4.cd_cut, s, .{ .x = 1 }, round_rows, 0, &a);
+        }
+        {
+            var a: cuda.Args = .{};
+            for ([_]u64{ logits, delta, z.xn }) |q| a.add(q);
+            a.add(@as(i32, @intCast(v)));
+            a.add(ops.Lazy.eps);
+            a.add(ops.Lazy.abs);
+            a.add(z.lg);
+            a.add(m.cd_cut);
+            a.add(nb);
+            a.add(inv_w);
+            a.add(z.cand);
+            a.add(C);
+            a.add(z.count);
+            a.add(exact);
+            try launch(k.h4.cd_pick, s, .{ .x = 96, .y = @intCast(heads) }, 256, 0, &a);
+        }
+        {
+            var a: cuda.Args = .{};
+            a.add(logits);
+            a.add(@as(i32, @intCast(v)));
+            a.add(z.count);
+            a.add(C);
+            a.add(cap);
+            a.add(exact);
+            try launch(k.h4.cd_fill, s, .{ .x = 96, .y = @intCast(heads) }, 256, 0, &a);
+        }
+        {
+            var a: cuda.Args = .{};
+            a.add(x);
+            a.add(m.cd_x);
+            a.add(@as(i32, @intCast(h)));
+            a.add(hw.codes);
+            a.add(@as(i32, @intCast(h)));
+            a.add(@as(i32, @intCast(v)));
+            a.add(hw.scale);
+            a.add(z.cand);
+            a.add(C);
+            a.add(z.count);
+            a.add(logits);
+            a.add(cap);
+            a.add(m.cd.w);
+            try launch(k.h4.cd_exact, s, .{ .x = ops.Lazy.cands / 32, .y = @intCast(heads) }, 128, 0, &a);
+        }
+        if (lazy) try lazyFull(k, s, z, hw, x, h, heads, logits, cap);
+    }
+
     /// A decode forward of `r.n` one-row windows, captured as a graph.
     fn capture(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const visit.Rows) !cuda.graph.Exec {
         try s.synchronize();
@@ -719,4 +1215,21 @@ pub const Model = struct {
 test "the forward's launches type-check against the shared operators" {
     std.testing.refAllDecls(Model);
     std.testing.refAllDecls(Kernels);
+}
+
+test "LoopCD switches: off by default, the three modes, a weight and the pass; bad values refused" {
+    const L = LoopCd;
+    const d = try L.parse(null, null, null, 3);
+    try std.testing.expectEqual(L.Mode.off, d.mode);
+    try std.testing.expectEqual(@as(f32, 0), d.w);
+    try std.testing.expectEqual(@as(u32, 1), d.pass);
+    try std.testing.expect(!d.active());
+    const h = try L.parse("hidden", "0.5", "2", 3);
+    try std.testing.expect(h.active() and h.mode == .hidden and h.w == 0.5 and h.pass == 2);
+    const z = try L.parse("logits", "0", "0", 3);
+    try std.testing.expect(!z.active()); // w = 0: nothing changes
+    try std.testing.expectError(error.LoopCdSwitch, L.parse("loud", null, null, 3));
+    try std.testing.expectError(error.LoopCdSwitch, L.parse("hidden", "x", null, 3));
+    try std.testing.expectError(error.LoopCdSwitch, L.parse("hidden", "nan", null, 3));
+    try std.testing.expectError(error.LoopCdSwitch, L.parse("hidden", "1", "3", 3)); // the last pass is h_R itself
 }
