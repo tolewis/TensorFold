@@ -184,6 +184,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         std.debug.print("tensorfold: TF_SSE_KEEPALIVE_S: seconds, a number >= 0\n", .{});
         return 1;
     };
+    const reply_floor = replyFloor(env(s, "TF_REPLY_FLOOR")) orelse {
+        std.debug.print("tensorfold: TF_REPLY_FLOOR={s}: reply tokens, an integer >= 0\n", .{env(s, "TF_REPLY_FLOOR").?});
+        return 1;
+    };
     const spark_stats = @import("spark_wire.zig").enabled(s.model_type, env(s, "TENSORFOLD_WIRE")) orelse {
         std.debug.print("tensorfold: TENSORFOLD_WIRE: expected spark or native\n", .{});
         return 1;
@@ -203,6 +207,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .model_ids = ids.items,
         .background_ids = backgrounds,
         .default_max_tokens = args.max_tokens,
+        .reply_floor = reply_floor,
         .enable_thinking = args.thinking,
         .reasoning_effort = args.reasoning_effort,
         .thinking_budget = args.thinking_budget,
@@ -310,6 +315,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     if (args.thinking and srv.info.capability(.reasoning) and std.mem.indexOf(u8, s.text.templateSource(), "enable_thinking") != null)
         log.line("thinking on (the chat template's default): replies reason in reasoning_content before the answer in content, and max_tokens {s}. --no-thinking turns it off; a request can send chat_template_kwargs {{\"enable_thinking\": false}}", .{if (reserved) "limits the answer, the reasoning taking up to --thinking-reserve tokens more" else "counts both"});
     if (s.recall) |r| recall_routes.line(r);
+    if (reply_floor > 0) log.line("reply floor on (TF_REPLY_FLOOR={d}): an explicit max_tokens above the room the prompt leaves is fitted to the room when the room is at least min(max_tokens, {d}); otherwise it is refused with context_length_exceeded", .{ reply_floor, reply_floor });
     if (srv.idle_manager != null) log.line("idle unload on: the engine closes after {d} s idle and the next request reloads it (a full model load)", .{args.idle_unload});
     if (srv.cortheon) |c| log.line("cortheon on: chat requests get Cortheon's reasoning program, web research before building, and cortheon_search/cortheon_fetch run here ({s}); a request can send \"cortheon\": false", .{c.engine});
     if (srv.witness) |w| log.line("execution witness on: GET {s} with a read key{s}{s}", .{ witness.path, if (w.excluded != null) "; unknown while serving with " else "", w.excluded orelse "" });
@@ -397,6 +403,14 @@ fn seconds(raw: ?[]const u8, default: f64) ?f64 {
     return if (std.math.isFinite(x) and x >= 0 and x < limit) x else null;
 }
 
+/// TF_REPLY_FLOOR: unset or blank is 0 (off); null when it is not an integer >= 0.
+fn replyFloor(raw: ?[]const u8) ?i64 {
+    const t = std.mem.trim(u8, raw orelse "", " \t");
+    if (t.len == 0) return 0;
+    const v = std.fmt.parseInt(i64, t, 10) catch return null;
+    return if (v >= 0) v else null;
+}
+
 /// ``--host`` as an address: an IP literal, else a name the resolver knows (localhost first).
 fn resolve(io: std.Io, host: []const u8, port: u16) ?std.Io.net.IpAddress {
     if (std.Io.net.IpAddress.parse(host, port)) |ip| return ip else |_| {}
@@ -469,6 +483,17 @@ test "Failure boundaries: TF_SLIDE_TAKE_OUT_CHECK is read once at start, only wi
     for ([_]?[]const u8{ null, "", "0" }) |raw| try std.testing.expect(!try takeOutCheck(true, raw));
     try std.testing.expect(!try takeOutCheck(false, "1"));
     for ([_][]const u8{ "yes", "2", "on" }) |raw| try std.testing.expectError(error.InvalidEnvironment, takeOutCheck(true, raw));
+}
+
+test "reply floor: TF_REPLY_FLOOR is off unset or blank, an integer >= 0 when set, and refused otherwise" {
+    try std.testing.expectEqual(@as(?i64, 0), replyFloor(null));
+    try std.testing.expectEqual(@as(?i64, 0), replyFloor(" \t"));
+    try std.testing.expectEqual(@as(?i64, 0), replyFloor("0"));
+    try std.testing.expectEqual(@as(?i64, 1), replyFloor("1"));
+    try std.testing.expectEqual(@as(?i64, 1024), replyFloor(" 1024 "));
+    try std.testing.expectEqual(@as(?i64, null), replyFloor("-1"));
+    try std.testing.expectEqual(@as(?i64, null), replyFloor("1k"));
+    try std.testing.expectEqual(@as(?i64, null), replyFloor("1.5"));
 }
 
 test "Failure boundaries: drain and SSE duration settings refuse non-finite or unrepresentable values" {

@@ -153,6 +153,27 @@ pub const Prepared = struct {
     deadline_ns: ?i96 = null, // "deadline_s": the server ends the reply there itself (finish_reason "deadline")
 };
 
+/// A reply limit against the room a prompt leaves in a known window.
+pub const Fit = union(enum) {
+    /// The reply limit: ``limit`` or less, never above the room.
+    limit: i64,
+    /// An explicit max_tokens above the room, fitted down to the room by the reply floor.
+    fitted,
+    /// The prompt leaves no room for a reply.
+    no_room,
+    /// An explicit max_tokens above the room, and the reply floor does not fit it.
+    over,
+};
+
+/// ``limit`` against ``room`` (window minus prompt tokens). ``explicit``: the client sent max_tokens.
+/// ``floor`` (TF_REPLY_FLOOR): above 0, an explicit limit over the room is fitted to the room when the room is at least min(limit, floor); 0 refuses it.
+pub fn fitReply(room: i64, limit: i64, explicit: bool, floor: i64) Fit {
+    if (room < 1) return .no_room;
+    if (!explicit or limit <= room) return .{ .limit = @min(limit, room) };
+    if (floor > 0 and room >= @min(limit, floor)) return .fitted;
+    return .over;
+}
+
 /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
 pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepared {
     const a = cx.a;
@@ -184,9 +205,15 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     const n: i64 = @intCast(rendered.ids.len);
     if (window > 0) {
         const room = window - n;
-        if (room < 1) return cx.fail(.context_length, "{s} {d} tokens{s}, but the rendered prompt has {d} tokens and leaves no room for a reply, which exceeds the context window. Compact or shorten the conversation.", .{ errors.context_limit, window, if (srv.info.capability(.context_fitted)) ", the most this server's memory budget fits" else "", n });
-        if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
-        limit = if (input.fill_room) room else @min(limit, room);
+        switch (fitReply(room, limit, input.max_tokens != null, srv.config.reply_floor)) {
+            .no_room => return cx.fail(.context_length, "{s} {d} tokens{s}, but the rendered prompt has {d} tokens and leaves no room for a reply, which exceeds the context window. Compact or shorten the conversation.", .{ errors.context_limit, window, if (srv.info.capability(.context_fitted)) ", the most this server's memory budget fits" else "", n }),
+            .over => return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room }),
+            .fitted => {
+                log.line("reply floor: fitted max_tokens {d} to {d} (prompt {d} of {d}) {s}", .{ limit, room, n, window, input.id });
+                limit = room;
+            },
+            .limit => |l| limit = if (input.fill_room) room else l,
+        }
     }
     const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
     var shared: std.ArrayList(u32) = .empty;
