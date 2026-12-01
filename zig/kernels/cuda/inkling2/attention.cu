@@ -628,14 +628,23 @@ __device__ __forceinline__ void mmaH(float (&d)[4], uint32_t a0, uint32_t a1, ui
 }
 
 // The two e4m3 codes in the low (H = 0) or high (H = 1) half of x as an f16 pair: the lower byte in the lower half.
+// sm_89 and later convert in one instruction. Older targets (the release fatbin's sm_80 and sm_86) put each code's
+// sign at f16 bit 15 and its exponent and mantissa at bits 7..13, which is the code's value times 2^-8 (subnormals
+// too), then multiply by 2^8: exact for every finite code (prep writes satfinite codes, so there are no NaN codes).
 template <int H>
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t x) {
     uint32_t r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     if constexpr (H == 0) {
         asm("{\n .reg .b16 lo, hi;\n mov.b32 {lo, hi}, %1;\n cvt.rn.f16x2.e4m3x2 %0, lo;\n}\n" : "=r"(r) : "r"(x));
     } else {
         asm("{\n .reg .b16 lo, hi;\n mov.b32 {lo, hi}, %1;\n cvt.rn.f16x2.e4m3x2 %0, hi;\n}\n" : "=r"(r) : "r"(x));
     }
+#else
+    const uint32_t w = H ? x >> 16 : x & 0xffffu;
+    const uint32_t b = ((w & 0x80u) << 8) | ((w & 0x7fu) << 7) | ((w & 0x8000u) << 16) | ((w & 0x7f00u) << 15);
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(b), "r"(0x5c005c00u));  // 2^8 in each half
+#endif
     return r;
 }
 
