@@ -96,6 +96,8 @@ const production_images = [_]Production{
     // the drafter's kernels: the engine loads this one only with a drafter
     .{ .name = "dspark", .path = "zig/kernels/xpu/inkling2/dspark.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     .{ .name = "dflash2", .path = "zig/kernels/xpu/inkling2/dflash2.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
+    // WP-4A2 (TF_DFLASH2_FAST=1): the coalesced 8-row attention, fused conv and norm, parallel norms. Loaded only with the switch.
+    .{ .name = "dflash2_fast", .path = "zig/kernels/xpu/inkling2/dflash2_fast.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     .{ .name = "dense_q8", .path = "zig/kernels/xpu/inkling2/dense_q8.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
     .{ .name = "tp", .path = "zig/kernels/xpu/inkling2/tp.cl" },
     // tp2-even (XPU_TP_EXPERT_EVEN): the decode-path even keep; the engine loads it only with the switch. The pick's weight
@@ -193,6 +195,7 @@ pub fn familyModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     m.addImport("core", core);
     m.addImport("lanes", lanes);
     m.addImport("inkling2_xpu_images", images_module);
+    m.addAnonymousImport("inkling2_dflash2_fast_cl", .{ .root_source_file = b.path("zig/kernels/xpu/inkling2/dflash2_fast.cl") });
     m.addImport("qwen_group", b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen_group/root.zig"), .target = target, .optimize = optimize, .link_libc = true }));
     for ([_][2][]const u8{
         .{ "inkling2_glue_plan", "zig/src/families/inkling2/metal/glue_plan.zig" },

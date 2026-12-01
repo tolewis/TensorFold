@@ -16,6 +16,7 @@ const dense_nvfp4 = @import("dense_nvfp4.zig");
 const glue = @import("glue.zig");
 const ds = @import("dspark_kernels.zig");
 const k = @import("dflash2_kernels.zig");
+const fk = @import("dflash2_fast_kernels.zig");
 const weight_loader = @import("dflash2_weights.zig");
 const state = @import("dflash2_state.zig");
 const head_lazy = @import("head_lazy.zig");
@@ -175,6 +176,9 @@ pub const Drafter = struct {
     /// WP-3A: the `head_lazy` image's kernels for the fused proxy draft head, loaded only with the switch.
     lazy_module: ?xpu.Module = null,
     lazy_kernels: ?head_lazy.Kernels = null,
+    /// WP-4A2 (TF_DFLASH2_FAST=1): the `dflash2_fast` image, loaded only with the switch. Null keeps every main kernel.
+    fast_module: ?xpu.Module = null,
+    fast: ?fk.Kernels = null,
     /// The real token id of a kept column when the head covers only the top N rows of the unembedding.
     index: ?[]u32 = null,
     capacity: usize = 1,
@@ -339,6 +343,14 @@ pub const Drafter = struct {
             lazy_module = try xpu.Module.loadNative(ctx, &images.head_lazy);
             lazy_kernels = try head_lazy.Kernels.loadModule(lazy_module.?);
         }
+        var fast_module: ?xpu.Module = null;
+        errdefer if (fast_module) |*fm| fm.unload();
+        var fast: ?fk.Kernels = null;
+        errdefer if (fast) |*f| f.deinit();
+        if (fk.fromEnv()) {
+            fast_module = try xpu.Module.loadNative(ctx, &images.dflash2_fast);
+            fast = try fk.Kernels.load(fast_module.?);
+        }
         var scratch = try state.Scratch.init(ctx);
         errdefer scratch.deinit();
         const top_v = try gpa.alloc(f32, 7 * state.lists);
@@ -347,7 +359,7 @@ pub const Drafter = struct {
         errdefer gpa.free(top_i);
         const sel = try gpa.alloc(u16, 7 * state.rank);
         errdefer gpa.free(sel);
-        d.* = .{ .gpa = gpa, .target = target, .ctx = ctx, .stream = stream, .weights = weights, .module = module, .kernels = kernels, .spark_module = spark_module, .spark = spark, .scratch = scratch, .top_v = top_v, .top_i = top_i, .sel = sel, .unembed = own_unembed, .unembed_q8 = own_unembed_q8, .index = d_index, .vocab = d_vocab, .head_check = head_check, .unembed_q4 = if (borrow_q4) |q| q else if (own_unembed_q4) |b| b.ptr else null, .unembed_q4_owned = own_unembed_q4 != null, .lazy_module = lazy_module, .lazy_kernels = lazy_kernels };
+        d.* = .{ .gpa = gpa, .target = target, .ctx = ctx, .stream = stream, .weights = weights, .module = module, .kernels = kernels, .spark_module = spark_module, .spark = spark, .scratch = scratch, .top_v = top_v, .top_i = top_i, .sel = sel, .unembed = own_unembed, .unembed_q8 = own_unembed_q8, .index = d_index, .vocab = d_vocab, .head_check = head_check, .unembed_q4 = if (borrow_q4) |q| q else if (own_unembed_q4) |b| b.ptr else null, .unembed_q4_owned = own_unembed_q4 != null, .lazy_module = lazy_module, .lazy_kernels = lazy_kernels, .fast_module = fast_module, .fast = fast };
         d.times = .{ .on = std.c.getenv("TF_DFLASH2_TIMES") != null };
         if (std.c.getenv("TF_DFLASH2_TIMES")) |v| d.times.split = std.mem.eql(u8, std.mem.span(v), "2");
         d.full = std.c.getenv("TF_DFLASH2_FULL") != null;
@@ -367,6 +379,7 @@ pub const Drafter = struct {
         }
         std.log.info("dflash2: {s}", .{if (d.force) "seven drafts a round" else if (d.price) "scheduler depth, deeper only when this request pays" else "scheduler depth"});
         std.log.info("dflash2: dense weights {s}", .{if (d.weights.weights.fc.q4) "nvfp4 (ngen)" else if (d.weights.weights.fc.dpas) "q8 DPAS tiles" else if (d.weights.weights.fc.q8) "q8" else "bf16"});
+        if (d.fast != null) std.log.info("dflash2: fast kernels on (coalesced 8-row attn, fused conv+norm, parallel qk)", .{});
         if (d.unembed_q4 != null) std.log.info("dflash2: draft head 4-bit proxy, {d} rows ({s})", .{ d.vocab, if (d.unembed_q4_owned) "this drafter's" else "borrowed from the target" });
         if (std.c.getenv("TF_DFLASH2_EMBED")) |v| {
             if (std.mem.eql(u8, std.mem.span(v), "raw")) d.embed_mode = .raw;
@@ -395,6 +408,8 @@ pub const Drafter = struct {
                 b.free();
             }
         }
+        if (d.fast) |*f| f.deinit();
+        if (d.fast_module) |*fm| fm.unload();
         if (d.lazy_kernels) |*lk| lk.deinit();
         if (d.lazy_module) |*lm| lm.unload();
         d.scratch.deinit();
@@ -569,7 +584,9 @@ pub const Drafter = struct {
         const w = &d.weights.weights;
         const n: u32 = @intCast(rows);
         try d.project(w.fc, taps, at(sc.fc, 0), rows, hidden, 4 * hidden);
-        try ds.residualNorm(&d.spark, s, at(sc.fc, 0), at(sc.fc, 0), r(w.hidden_norm), at(sc.junk, 0), at(sc.hn, 0), n, true);
+        if (d.fast) |*f| {
+            try fk.residualNorm(f, s, at(sc.fc, 0), at(sc.fc, 0), r(w.hidden_norm), at(sc.junk, 0), at(sc.hn, 0), n, true);
+        } else try ds.residualNorm(&d.spark, s, at(sc.fc, 0), at(sc.fc, 0), r(w.hidden_norm), at(sc.junk, 0), at(sc.hn, 0), n, true);
         if (d.trace != null and d.trace_absorbs < 2) d.traceDevice('M', std.mem.asBytes(&start), at(sc.hn, 0), rows * hidden * 2);
         for (w.layers, 0..) |layer, i| {
             if (d.fuse and layer.k.q4 and layer.v.q4) {
@@ -580,7 +597,9 @@ pub const Drafter = struct {
                 try d.project(layer.k, at(sc.hn, 0), at(sc.ck, 0), rows, state.kv, hidden);
                 try d.project(layer.v, at(sc.hn, 0), at(sc.cv, 0), rows, state.kv, hidden);
             }
-            try k.commitContext(&d.kernels, s, at(sc.ck, 0), at(sc.cv, 0), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), @intCast(start), n, state.ring);
+            if (d.fast) |*f| {
+                try fk.commitContext(f, s, at(sc.ck, 0), at(sc.cv, 0), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), @intCast(start), n, state.ring);
+            } else try k.commitContext(&d.kernels, s, at(sc.ck, 0), at(sc.cv, 0), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), @intCast(start), n, state.ring);
         }
     }
 
@@ -650,7 +669,10 @@ pub const Drafter = struct {
                 try ds.initializeRows(&d.spark, s, at(sc.y, 0), at(sc.y, row_bytes), at(sc.x, 0));
             },
         }
-        try ds.residualNorm(&d.spark, s, at(sc.x, 0), at(sc.resid, 0), r(w.layers[0].input_norm), at(sc.resid, 0), at(sc.y, 0), 8, true);
+        const fast: ?*const fk.Kernels = if (d.fast) |*f| f else null;
+        if (fast) |f| {
+            try fk.residualNorm(f, s, at(sc.x, 0), at(sc.resid, 0), r(w.layers[0].input_norm), at(sc.resid, 0), at(sc.y, 0), 8, true);
+        } else try ds.residualNorm(&d.spark, s, at(sc.x, 0), at(sc.resid, 0), r(w.layers[0].input_norm), at(sc.resid, 0), at(sc.y, 0), 8, true);
         const t_layers = nowNs();
         const l0 = xpu.profile.launches;
         if (debug) d.traceDevice('X', &.{0xff}, at(sc.x, 0), 8 * hidden * 2);
@@ -663,8 +685,13 @@ pub const Drafter = struct {
                 try d.project(layer.k, at(sc.conv, 0), at(sc.k_raw, 0), 8, state.kv, hidden);
                 try d.project(layer.v, at(sc.conv, 0), at(sc.v_raw, 0), 8, state.kv, hidden);
             }
-            try k.blockQk(&d.kernels, s, at(sc.q_raw, 0), at(sc.k_raw, 0), r(layer.q_norm), r(layer.k_norm), at(sc.q, 0), at(sc.kb, 0), @intCast(anchor));
-            try k.attend(&d.kernels, s, at(sc.q, 0), at(sc.kb, 0), at(sc.v_raw, 0), at(lane.k[i], 0), at(lane.v[i], 0), at(sc.part, 0), at(sc.attn, 0), committed, state.ring, from);
+            if (fast) |f| {
+                try fk.blockQk(f, s, at(sc.q_raw, 0), at(sc.k_raw, 0), r(layer.q_norm), r(layer.k_norm), at(sc.q, 0), at(sc.kb, 0), @intCast(anchor));
+                try fk.attend(f, s, at(sc.q, 0), at(sc.kb, 0), at(sc.v_raw, 0), at(lane.k[i], 0), at(lane.v[i], 0), at(sc.part, 0), at(sc.attn, 0), committed, state.ring, from);
+            } else {
+                try k.blockQk(&d.kernels, s, at(sc.q_raw, 0), at(sc.k_raw, 0), r(layer.q_norm), r(layer.k_norm), at(sc.q, 0), at(sc.kb, 0), @intCast(anchor));
+                try k.attend(&d.kernels, s, at(sc.q, 0), at(sc.kb, 0), at(sc.v_raw, 0), at(lane.k[i], 0), at(lane.v[i], 0), at(sc.part, 0), at(sc.attn, 0), committed, state.ring, from);
+            }
             if (debug) {
                 const tag: [2]u8 = .{ @intCast(i), 0 };
                 d.traceDevice('Q', &tag, at(sc.q, 0), 8 * state.query * 2);
@@ -673,8 +700,12 @@ pub const Drafter = struct {
                 d.traceDevice('T', &tag, at(sc.attn, 0), 8 * state.query * 2);
             }
             try d.project(layer.o, at(sc.attn, 0), at(sc.out, 0), 8, hidden, state.query);
-            try k.conv(&d.kernels, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.attn_base), 2 * hidden * 2), at(sc.conv, 0), 8);
-            try ds.residualNorm(&d.spark, s, at(sc.conv, 0), at(sc.resid, 0), r(layer.post_norm), at(sc.next_resid, 0), at(sc.y, 0), 8, false);
+            if (fast) |f| {
+                try fk.convResidualNorm(f, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.attn_base), 2 * hidden * 2), at(sc.resid, 0), r(layer.post_norm), at(sc.next_resid, 0), at(sc.y, 0), 8);
+            } else {
+                try k.conv(&d.kernels, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.attn_base), 2 * hidden * 2), at(sc.conv, 0), 8);
+                try ds.residualNorm(&d.spark, s, at(sc.conv, 0), at(sc.resid, 0), r(layer.post_norm), at(sc.next_resid, 0), at(sc.y, 0), 8, false);
+            }
             // MLP
             try d.project(layer.mlp_kernel, at(sc.y, 0), at(sc.dyn, 0), 8, k.dyn_width, hidden);
             try k.conv(&d.kernels, s, at(sc.y, 0), at(sc.dyn, 0), r(layer.mlp_base), at(sc.conv, 0), 8);
@@ -684,10 +715,14 @@ pub const Drafter = struct {
             }
             try xpu.launch.dispatch(d.spark.swiglu, s, .{ (8 * state.intermediate + 255) / 256, 1, 1 }, .{ at(sc.gate, 0), at(sc.up, 0), at(sc.act, 0), @as(u32, 8 * state.intermediate) });
             try d.project(layer.down, at(sc.act, 0), at(sc.out, 0), 8, hidden, state.intermediate);
-            try k.conv(&d.kernels, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.mlp_base), 2 * hidden * 2), at(sc.conv, 0), 8);
             const last = i + 1 == w.layers.len;
             const next_norm = if (last) w.norm else w.layers[i + 1].input_norm;
-            try ds.residualNorm(&d.spark, s, at(sc.conv, 0), at(sc.next_resid, 0), r(next_norm), at(sc.resid, 0), if (last) at(sc.final, 0) else at(sc.y, 0), 8, false);
+            if (fast) |f| {
+                try fk.convResidualNorm(f, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.mlp_base), 2 * hidden * 2), at(sc.next_resid, 0), r(next_norm), at(sc.resid, 0), if (last) at(sc.final, 0) else at(sc.y, 0), 8);
+            } else {
+                try k.conv(&d.kernels, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.mlp_base), 2 * hidden * 2), at(sc.conv, 0), 8);
+                try ds.residualNorm(&d.spark, s, at(sc.conv, 0), at(sc.next_resid, 0), r(next_norm), at(sc.resid, 0), if (last) at(sc.final, 0) else at(sc.y, 0), 8, false);
+            }
             if (debug) {
                 const tag: [2]u8 = .{ @intCast(i), 0 };
                 d.traceDevice('R', &tag, at(sc.resid, 0), 8 * hidden * 2);

@@ -74,6 +74,8 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     // Mini's DFlash 2: the same two modules
     const dflash2_host = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/xpu/dflash2_kernels.zig"), .target = target, .optimize = optimize });
     dflash2_host.addImport("xpu", xpu);
+    const dflash2_fast_host = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/xpu/dflash2_fast_kernels.zig"), .target = target, .optimize = optimize });
+    dflash2_fast_host.addImport("xpu", xpu);
     const dflash2_sources = b.createModule(.{ .root_source_file = b.path("zig/kernels/xpu/inkling2/dflash2_sources.zig"), .target = target, .optimize = optimize });
     // Inkling 2 Mini's dense projections and norm: the host wrapper the contract file launches through
     const dense_host = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/xpu/dense.zig"), .target = target, .optimize = optimize });
@@ -87,7 +89,7 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 
     const files = b.addWriteFiles();
     if (prebuilt) |dir| {
-        for ([_][]const u8{ "glue", "tp", "contract_controls", "contract_gate_controls", "decode", "contract_attn_upstream", "contract_merge_upstream", "contract_inkling2_loop", "contract_inkling2_loop_controls", "contract_inkling2_fuse", "contract_inkling2_fuse_controls", "inkling2_dspark", "contract_inkling2_dspark_controls", "inkling2_dflash2", "contract_inkling2_dflash2_controls", "contract_inkling2_experts", "contract_inkling2_controls", "inkling2_experts_fast", "inkling2_dense", "contract_inkling2_dense_store", "contract_inkling2_dense_sums", "inkling2_dense_q8", "contract_inkling2_dense_q8_store", "contract_inkling2_dense_q8_sums", "contract_inkling2_dense_q8_scale", "inkling2_prefill_experts", "contract_inkling2_prefill_experts_controls" } ++ inkling2.names) |name| {
+        for ([_][]const u8{ "glue", "tp", "contract_controls", "contract_gate_controls", "decode", "contract_attn_upstream", "contract_merge_upstream", "contract_inkling2_loop", "contract_inkling2_loop_controls", "contract_inkling2_fuse", "contract_inkling2_fuse_controls", "inkling2_dspark", "contract_inkling2_dspark_controls", "inkling2_dflash2", "contract_inkling2_dflash2_controls", "inkling2_dflash2_fast", "contract_inkling2_experts", "contract_inkling2_controls", "inkling2_experts_fast", "inkling2_dense", "contract_inkling2_dense_store", "contract_inkling2_dense_sums", "inkling2_dense_q8", "contract_inkling2_dense_q8_store", "contract_inkling2_dense_q8_sums", "contract_inkling2_dense_q8_scale", "inkling2_prefill_experts", "contract_inkling2_prefill_experts_controls" } ++ inkling2.names) |name| {
             _ = files.addCopyFile(.{ .cwd_relative = b.fmt("{s}/{s}.bin", .{ dir, name }) }, b.fmt("{s}.bin", .{name}));
         }
         for (ink2_attn_images ++ ink2_attn_controls) |src| {
@@ -151,6 +153,7 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         \\pub const contract_inkling2_dspark_controls align(8) = @embedFile("contract_inkling2_dspark_controls.bin").*;
         \\pub const inkling2_dflash2 align(8) = @embedFile("inkling2_dflash2.bin").*;
         \\pub const contract_inkling2_dflash2_controls align(8) = @embedFile("contract_inkling2_dflash2_controls.bin").*;
+        \\pub const inkling2_dflash2_fast align(8) = @embedFile("inkling2_dflash2_fast.bin").*;
         \\pub const ink2_attention align(8) = @embedFile("inkling2_attention.bin").*;
         \\pub const ink2_prompt align(8) = @embedFile("inkling2_prompt.bin").*;
         \\pub const ink2_attention_fast align(8) = @embedFile("inkling2_attention_fast.bin").*;
@@ -314,6 +317,9 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             .{ .name = "inkling2_xpu_experts", .module = experts_host },
             .{ .name = "xpu_contract_images", .module = images },
             .{ .name = "inkling2_dense_nvfp4_host", .module = dense_nvfp4_host },
+            .{ .name = "inkling2_dflash2_host", .module = dflash2_host },
+            .{ .name = "inkling2_dspark_host", .module = dspark_host },
+            .{ .name = "inkling2_dflash2_fast_host", .module = dflash2_fast_host },
         },
     }) });
     b.step("tf-xpu-inkling2-experts-bench", "Build the Inkling 2 experts decode bandwidth bench (run it on a card under the GPU lock)").dependOn(&b.addInstallArtifact(experts_bench, .{}).step);
@@ -366,6 +372,8 @@ const inkling2_images = [_]Source{
         .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2",
         .inputs = &.{"zig/kernels/xpu/inkling2/dflash2.cl"},
     },
+    // WP-4A2: the fast DFlash 2 kernels (TF_DFLASH2_FAST=1), for the bench's `--mode dflash_fast`
+    .{ .name = "inkling2_dflash2_fast", .path = "zig/kernels/xpu/inkling2/dflash2_fast.cl", .extra = " -cl-fp32-correctly-rounded-divide-sqrt -I zig/kernels/xpu/inkling2" },
 };
 
 /// Inkling 2 Mini's dense projections and norm, and the two images of their planted controls.
