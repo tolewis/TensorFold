@@ -37,6 +37,7 @@ test {
     _ = sampler;
     _ = @import("xpu/kv_switch.zig");
     _ = @import("xpu/launch_switch.zig");
+    _ = @import("xpu/down_epi_plan.zig");
     _ = @import("xpu/dspark_fold.zig");
     _ = @import("xpu/dspark_kernels.zig");
     _ = @import("xpu/dspark_state.zig");

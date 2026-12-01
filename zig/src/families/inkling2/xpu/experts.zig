@@ -209,6 +209,8 @@ pub const Kernels = struct {
     ngen: [std.enums.values(NgenOp).len]?xpu.Kernel = @splat(null),
     /// WP-2B: the slot-order combine pair of the `combine_fast` image (bf16 and f32), when `XPU_COMBINE_FAST=1`.
     combine_fast: [2]?xpu.Kernel = .{ null, null },
+    /// WP-3B-1: the same image's down epilogue (`tf_ink2_down_epilogue_fast`), the convolution in registers.
+    down_epi_fast: ?xpu.Kernel = null,
     /// The kernels of `module` named `<prefix><op>`; `only` loads one (a control image holds one a prefix).
     pub fn load(module: *xpu.Module, prefix: []const u8, only: ?Op) !Kernels {
         var out: Kernels = .{};
@@ -237,9 +239,14 @@ pub const Kernels = struct {
         errdefer self.deinitCombineFast();
         self.combine_fast[0] = try module.kernel("tf_ink2_combine_fast", .{ 64, 1, 1 });
         self.combine_fast[1] = try module.kernel("tf_ink2_combine_f32_fast", .{ 64, 1, 1 });
+        self.down_epi_fast = try module.kernel("tf_ink2_down_epilogue_fast", .{ 64, 1, 1 });
     }
 
     fn deinitCombineFast(self: *Kernels) void {
+        if (self.down_epi_fast) |*k| {
+            k.deinit();
+            self.down_epi_fast = null;
+        }
         for (&self.combine_fast) |*slot| if (slot.*) |*k| {
             k.deinit();
             slot.* = null;
@@ -424,6 +431,14 @@ pub const Kernels = struct {
         if (combineFastOn() and c.rows == 1) if (self.combine_fast[0]) |k|
             return xpu.launch.dispatch(k, s, .{ (c.n + 63) / 64, 1, 1 }, .{ down, ids, weights, out, wide, c.n, c.topk, c.experts });
         try xpu.launch.dispatch(try self.get(.combine), s, .{ (c.n + 63) / 64, c.rows, 1 }, .{ down, ids, weights, out, wide, c.n, c.topk, c.experts });
+    }
+
+    /// WP-3B-1 (`XPU_COMBINE_FAST=1`): fuse.cl's `tf_ink2_down_epilogue` with this image's slot-order combine, one
+    /// thread a channel across the block's rows, no SLM and no barrier. `n` must be `channels` and `rows` at most eight.
+    pub fn downEpilogueFast(self: *const Kernels, s: xpu.Stream, down: Ptr, ids: Ptr, weights: Ptr, history: Ptr, taps: Ptr, conv_w: Ptr, current: Ptr, conv_out: Ptr, partial: Ptr, p: Ptr, n: u32, topk: u32, channels: u32, rows: u32, commit1: u32) !void {
+        std.debug.assert(n == channels and rows > 0 and rows <= 8);
+        const k = self.down_epi_fast orelse return error.Inkling2NoKernels;
+        try xpu.launch.dispatch(k, s, .{ (n + 63) / 64, 1, 1 }, .{ down, ids, weights, history, taps, conv_w, current, conv_out, partial, p, n, topk, channels, rows, commit1 });
     }
 
     /// Same sum, stored as f32, so a split rank can round once after the cross-rank add.

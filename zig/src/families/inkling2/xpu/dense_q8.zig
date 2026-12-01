@@ -27,8 +27,6 @@ pub const Kernels = struct {
     head_dpas: xpu.Kernel,
     /// The drafter's dense projections on the int8 DPAS path, one 16-column tile a sub-group.
     dense_dpas: xpu.Kernel,
-    /// WP-3A: up to three DPAS projections of one quantized input, a segment a work-group row (`dense_q8.cl`).
-    dense_dpas_seg: xpu.Kernel,
     quant: xpu.Kernel,
     /// Output columns a work-group covers.
     columns: u32 = group_threads / 16,
@@ -56,7 +54,7 @@ pub const Kernels = struct {
             made_draft[dn] = try module.kernel(symbol("draft_head", rows, control), .{ threads, 1, 1 });
             dn += 1;
         }
-        var out: Kernels = .{ .dense = undefined, .head = undefined, .draft_head = undefined, .seg1 = undefined, .seg4 = undefined, .seg8 = undefined, .head_dpas = undefined, .dense_dpas = undefined, .dense_dpas_seg = undefined, .quant = undefined, .columns = threads / 16 };
+        var out: Kernels = .{ .dense = undefined, .head = undefined, .draft_head = undefined, .seg1 = undefined, .seg4 = undefined, .seg8 = undefined, .head_dpas = undefined, .dense_dpas = undefined, .quant = undefined, .columns = threads / 16 };
         for (0..variants.len) |i| {
             out.dense[i] = made[2 * i];
             out.head[i] = made[2 * i + 1];
@@ -72,7 +70,6 @@ pub const Kernels = struct {
         const qname = if (control) "tf_ctl_ink2_q8_quant" else "tf_ink2_q8_quant";
         out.head_dpas = try module.kernel(dpas_name, .{ 16, 1, 1 });
         out.dense_dpas = try module.kernel(if (control) "tf_ctl_ink2_dense_q8_dpas" else "tf_ink2_dense_q8_dpas", .{ 128, 1, 1 });
-        out.dense_dpas_seg = try module.kernel(if (control) "tf_ctl_ink2_dense_q8_dpas_seg" else "tf_ink2_dense_q8_dpas_seg", .{ 128, 1, 1 });
         out.quant = try module.kernel(qname, .{ 128, 1, 1 });
         return out;
     }
@@ -83,7 +80,6 @@ pub const Kernels = struct {
         p.seg8.deinit();
         p.head_dpas.deinit();
         p.dense_dpas.deinit();
-        p.dense_dpas_seg.deinit();
         p.quant.deinit();
         for (&p.dense) |*k| k.deinit();
         for (&p.head) |*k| k.deinit();
@@ -200,34 +196,6 @@ pub fn tileHead() bool {
         if (s.len > 0 and s[0] == '1') return true;
     }
     return false;
-}
-
-/// WP-3A (TF_DFLASH2_DPAS=1): up to three projections of one pre-quantized input in one launch, a segment a work-group
-/// row. Each segment has its own weight, output and n; the grid's x axis covers the widest, so a work-group past its
-/// segment's tiles returns. The dot is `dpasDense`'s tile for tile, so the bytes do not depend on the launch.
-pub fn dpasDenseSeg(p: *const Kernels, s: xpu.Stream, qc: Ref, qs: Ref, w: [3]Ref, out: [3]Ref, n: [3]u32, n_segs: u32, rows: u32, k: u32) !void {
-    std.debug.assert(rows > 0 and k > 0 and k % 256 == 0);
-    try xpu.launch.dispatch(p.dense_dpas_seg, s, dpasSegGrid(n, n_segs), .{
-        qc, qs, w[0], out[0], n[0], w[1], out[1], n[1], w[2], out[2], n[2], n_segs, rows, k,
-    });
-}
-
-/// The grid of `dpasDenseSeg`: the widest segment's 128-column work-groups on x, the segment on y.
-pub fn dpasSegGrid(n: [3]u32, n_segs: u32) [3]u32 {
-    std.debug.assert(n_segs >= 1 and n_segs <= 3);
-    var max_n: u32 = 0;
-    for (n[0..n_segs]) |ni| {
-        std.debug.assert(ni > 0);
-        max_n = @max(max_n, ni);
-    }
-    return .{ (max_n + 127) / 128, n_segs, 1 };
-}
-
-test "WP-3A: the DPAS segment grid covers each segment's widest column count" {
-    // the drafter's Q/K/V and Gate/Up shapes, as dflash2.zig passes them
-    try std.testing.expectEqual([3]u32{ 32, 3, 1 }, dpasSegGrid(.{ 4096, 1024, 1024 }, 3));
-    try std.testing.expectEqual([3]u32{ 54, 2, 1 }, dpasSegGrid(.{ 6912, 6912, 0 }, 2));
-    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, dpasSegGrid(.{ 1, 0, 0 }, 1));
 }
 
 /// One launch of the head kernel that takes `lead` rows of h.
