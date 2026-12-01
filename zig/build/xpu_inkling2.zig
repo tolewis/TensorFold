@@ -114,9 +114,9 @@ const production_images = [_]Production{
 };
 
 /// The nGEN NVFP4 decode kernels (XPU_NVFP4_FAST=3), `ngen_names` order: the one-row pair, then the 2 to 8 row pair
-/// (XPU_NVFP4_MR=1). The generator is built for the host with the nGEN headers in `ngen_include` and runs once a kernel.
-/// nGEN's ELF writer emits one kernel a zebin.
-pub const ngen_names = [_][]const u8{ "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "ink2_nvfp4_gu_ngen_mr", "ink2_nvfp4_down_ngen_mr" };
+/// (XPU_NVFP4_MR=1), then WP-4A's DFlash 2 dense projections (TF_DFLASH2_Q4=1). The generator is built for the host
+/// with the nGEN headers in `ngen_include` and runs once a kernel. nGEN's ELF writer emits one kernel a zebin.
+pub const ngen_names = [_][]const u8{ "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "ink2_nvfp4_gu_ngen_mr", "ink2_nvfp4_down_ngen_mr", "ink2_dense_nvfp4_ngen" };
 
 pub fn ngenImages(b: *std.Build, ngen_include: []const u8) [ngen_names.len]std.Build.LazyPath {
     const gen = b.addSystemCommand(&.{ "c++", "-std=c++17", "-O1", "-fno-operator-names", b.fmt("-I{s}", .{ngen_include}), "-o" });
@@ -124,8 +124,9 @@ pub fn ngenImages(b: *std.Build, ngen_include: []const u8) [ngen_names.len]std.B
     gen.addFileArg(b.path("zig/tools/xpu/ink2_nvfp4_ngen.cpp"));
     gen.addFileInput(b.path("zig/tools/xpu/ink2_nvfp4_ngen.hpp"));
     gen.addFileInput(b.path("zig/tools/xpu/ink2_nvfp4_ngen_mr.hpp"));
+    gen.addFileInput(b.path("zig/tools/xpu/ink2_dense_nvfp4_ngen.hpp"));
     var out: [ngen_names.len]std.Build.LazyPath = undefined;
-    for (ngen_names, [_][]const u8{ "gu", "down", "gu_mr", "down_mr" }, 0..) |name, which, i| {
+    for (ngen_names, [_][]const u8{ "gu", "down", "gu_mr", "down_mr", "dense_nvfp4" }, 0..) |name, which, i| {
         const run = std.Build.Step.Run.create(b, b.fmt("nGEN {s}", .{name}));
         run.addFileArg(gen_bin);
         run.addArg(which);

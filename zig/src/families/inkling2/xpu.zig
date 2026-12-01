@@ -34,6 +34,8 @@ test {
     _ = @import("xpu/dflash2_kernels.zig");
     _ = @import("xpu/dflash2_state.zig");
     _ = @import("xpu/dflash2_weights.zig");
+    _ = @import("xpu/dflash2_nvfp4.zig");
+    _ = @import("xpu/dense_nvfp4.zig");
     _ = sampler;
     _ = @import("xpu/kv_switch.zig");
     _ = @import("xpu/launch_switch.zig");

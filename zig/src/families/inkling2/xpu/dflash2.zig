@@ -12,6 +12,7 @@ const gpu_rule = lanes.gpu_rule;
 const Model = @import("model.zig").Model;
 const dense_kernels = @import("dense.zig");
 const dense_q8 = @import("dense_q8.zig");
+const dense_nvfp4 = @import("dense_nvfp4.zig");
 const glue = @import("glue.zig");
 const ds = @import("dspark_kernels.zig");
 const k = @import("dflash2_kernels.zig");
@@ -365,7 +366,7 @@ pub const Drafter = struct {
             } else std.log.warn("dflash2: TF_DFLASH2_ROUND_MS needs eight positive comma-separated floats; the built-in costs stay", .{});
         }
         std.log.info("dflash2: {s}", .{if (d.force) "seven drafts a round" else if (d.price) "scheduler depth, deeper only when this request pays" else "scheduler depth"});
-        std.log.info("dflash2: dense weights {s}", .{if (d.weights.weights.fc.dpas) "q8 DPAS tiles" else if (d.weights.weights.fc.q8) "q8" else "bf16"});
+        std.log.info("dflash2: dense weights {s}", .{if (d.weights.weights.fc.q4) "nvfp4 (ngen)" else if (d.weights.weights.fc.dpas) "q8 DPAS tiles" else if (d.weights.weights.fc.q8) "q8" else "bf16"});
         if (d.unembed_q4 != null) std.log.info("dflash2: draft head 4-bit proxy, {d} rows ({s})", .{ d.vocab, if (d.unembed_q4_owned) "this drafter's" else "borrowed from the target" });
         if (std.c.getenv("TF_DFLASH2_EMBED")) |v| {
             if (std.mem.eql(u8, std.mem.span(v), "raw")) d.embed_mode = .raw;
@@ -516,10 +517,12 @@ pub const Drafter = struct {
         }
     }
 
-    /// out[rows][n] = bf16(input[rows][width] . weight[n][width]) on the target's dense matvec, or on its q8 matvec when
-    /// the drafter's dense weights were re-encoded at load (`TF_DFLASH2_Q8=1`).
+    /// out[rows][n] = bf16(input[rows][width] . weight[n][width]) on the target's dense matvec, on its q8 matvec when
+    /// the drafter's dense weights were re-encoded at load (`TF_DFLASH2_Q8=1`), or on the nGEN NVFP4 kernel
+    /// (`TF_DFLASH2_Q4=1`, WP-4A).
     fn project(d: *Drafter, weight: weight_loader.Tensor, input: Ref, out: Ref, rows: usize, n: u32, width: u32) !void {
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
+        if (weight.q4) return dense_nvfp4.project(&p.dense_nvfp4, d.stream, input, &.{.{ .w = r(weight), .y = out, .n = n }}, width, @intCast(rows));
         if (weight.q8) {
             if (weight.dpas) {
                 const sc = try dense_q8.dpasScratch(d.stream, @intCast(rows), width);
@@ -534,6 +537,12 @@ pub const Drafter = struct {
     /// q, k and v of one layer in one launch (`dense_q8_seg8`, three segments), when all three weights are q8 and the
     /// fusion is on. Returns false when the caller must run the three separate launches.
     fn projectQkv(d: *Drafter, layer: weight_loader.Layer, input: Ref, q: Ref, kk: Ref, v: Ref, rows: usize) !bool {
+        if (d.fuse and layer.q.q4 and layer.k.q4 and layer.v.q4) {
+            // WP-4A: the three NVFP4 segments in one nGEN launch, X read once a chunk.
+            const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
+            try dense_nvfp4.project(&p.dense_nvfp4, d.stream, input, &.{ .{ .w = r(layer.q), .y = q, .n = state.query }, .{ .w = r(layer.k), .y = kk, .n = state.kv }, .{ .w = r(layer.v), .y = v, .n = state.kv } }, hidden, @intCast(rows));
+            return true;
+        }
         if (!d.fuse or layer.q.dpas or !(layer.q.q8 and layer.k.q8 and layer.v.q8)) return false;
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
         try dense_q8.seg8(&p.dense_q8, d.stream, .{ input, input, input, null, null }, .{ r(layer.q), r(layer.k), r(layer.v), null, null }, .{ q, kk, v, null, null }, .{ state.query, state.kv, state.kv, 0, 0 }, hidden, @intCast(rows));
@@ -542,6 +551,11 @@ pub const Drafter = struct {
 
     /// gate and up of one layer in one launch, the same rule.
     fn projectGateUp(d: *Drafter, layer: weight_loader.Layer, input: Ref, gate: Ref, up: Ref, rows: usize) !bool {
+        if (d.fuse and layer.gate.q4 and layer.up.q4) {
+            const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
+            try dense_nvfp4.project(&p.dense_nvfp4, d.stream, input, &.{ .{ .w = r(layer.gate), .y = gate, .n = state.intermediate }, .{ .w = r(layer.up), .y = up, .n = state.intermediate } }, hidden, @intCast(rows));
+            return true;
+        }
         if (!d.fuse or layer.gate.dpas or !(layer.gate.q8 and layer.up.q8)) return false;
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
         try dense_q8.seg8(&p.dense_q8, d.stream, .{ input, input, null, null, null }, .{ r(layer.gate), r(layer.up), null, null, null }, .{ gate, up, null, null, null }, .{ state.intermediate, state.intermediate, 0, 0, 0 }, hidden, @intCast(rows));
@@ -558,8 +572,14 @@ pub const Drafter = struct {
         try ds.residualNorm(&d.spark, s, at(sc.fc, 0), at(sc.fc, 0), r(w.hidden_norm), at(sc.junk, 0), at(sc.hn, 0), n, true);
         if (d.trace != null and d.trace_absorbs < 2) d.traceDevice('M', std.mem.asBytes(&start), at(sc.hn, 0), rows * hidden * 2);
         for (w.layers, 0..) |layer, i| {
-            try d.project(layer.k, at(sc.hn, 0), at(sc.ck, 0), rows, state.kv, hidden);
-            try d.project(layer.v, at(sc.hn, 0), at(sc.cv, 0), rows, state.kv, hidden);
+            if (d.fuse and layer.k.q4 and layer.v.q4) {
+                // WP-4A: k and v as two NVFP4 segments of one launch (up to 64 rows: 8 work-groups along y).
+                const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
+                try dense_nvfp4.project(&p.dense_nvfp4, s, at(sc.hn, 0), &.{ .{ .w = r(layer.k), .y = at(sc.ck, 0), .n = state.kv }, .{ .w = r(layer.v), .y = at(sc.cv, 0), .n = state.kv } }, hidden, n);
+            } else {
+                try d.project(layer.k, at(sc.hn, 0), at(sc.ck, 0), rows, state.kv, hidden);
+                try d.project(layer.v, at(sc.hn, 0), at(sc.cv, 0), rows, state.kv, hidden);
+            }
             try k.commitContext(&d.kernels, s, at(sc.ck, 0), at(sc.cv, 0), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), @intCast(start), n, state.ring);
         }
     }
