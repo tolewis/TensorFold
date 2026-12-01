@@ -66,11 +66,35 @@ amax is far below this. The simulator case `syn_k256_r13` has a row at `3e33`.
   past `live` read row `live - 1`, so no load reads past X. The stores write only the `live` rows.
 - The K loop double-buffers W (16 registers), S (2) and X (32: 8 rows of 128 BF16) a chunk. For each of the 8 blocks
   of a chunk: unpack 8 B registers once, convert 8 X rows to the FP16 A tile, `dpas.8x8` (8 rows), then 8 `mad` with
-  the block scale into 8 FP32 accumulators. Two DPAS result sets alternate, so a block's `mad`s overlap the next DPAS.
+  the block scale into 8 FP32 accumulators. The A tile holds row 2p in the low half of register p and row 2p + 1 in
+  the high half (see "B70 silicon fix"). Two DPAS result sets alternate, so a block's `mad`s overlap the next DPAS.
 - Epilogue: sub-groups 1 to 3 store 8 accumulator registers to SLM. After the barrier, sub-group 0 adds them in order
   1, 2, 3, multiplies by `outer * 2^18`, rounds to BF16 and stores each live row.
 - KSG 4 against the spec's KSG 2: the 576-row projections have 36 tiles. KSG 4 gives 4 threads to each tile, so
   more threads stream weights at 1 to 8 rows. The B70 run decides if KSG 2 or KSG 4 is faster.
+
+## B70 silicon fix (2026-12-01)
+
+The first B70 run (ink-arch, `jubiku-linux`) gave rows 1 exact, rows 7 cos 0.571, rows 8 and 64 cos 0.500. The even
+rows were exact. The odd rows had wrong values of the same size (cos 4/7 and 4/8). The odd rows are the high halves
+of the A registers. The first packA wrote them with `mov (32) rA.0<1>:hf rU.0<8;8,1>:f`, a SIMD32 FP32 to FP16 move
+into one register. IGA and the simulator accept it, but the B70 does not write the high half correctly.
+
+The fix, in `packA`:
+
+```
+mul (16) rU+2p   = rT+2p   * 0.0625      row 2p   to FP32 * 2^-4
+mul (16) rU+2p+1 = rT+2p+1 * 0.0625      row 2p+1
+mov (16) rA.0<1>:hf  = rU+2p:f           row 2p to the low half (the MR kernels' form)
+mov (16) rU+2p.0<1>:hf = rU+2p+1:f       row 2p+1 to FP16 at subregister 0 (rU+2p is free now)
+mov (16) rA.16<1>:uw = rU+2p.0:uw        a 16-bit move to the high half
+```
+
+The scale decode and the register init are SIMD16 now too. The only SIMD32 instructions left are the unpack
+(`shl (32) :uw`, `asr (32) :w`, `and (32) :ud 0x8E008E00`). They are the exact forms of the MR kernels, which run on
+the B70. They decode B, which all rows share, so they cannot make an error in the odd rows only.
+
+The first kernel was zebin `a4b4c323…`, native `eb1fe976…`, bench `4bc9ac49…`.
 
 ## Gate
 
@@ -86,10 +110,10 @@ zig build tf-xpu-inkling2-experts-bench xpu-inkling2-tests xpu-native \
 
 | file | sha256 |
 | --- | --- |
-| `zig-out/xpu/bin/tensorfold-native` | `eb1fe976c43241de086215aa2e2fca74aabff28d5dfea0fdd5e879b32781c908` |
-| `zig-out/bin/tf-xpu-inkling2-logits` | `fcbe29c4f8ee6b21f14f7b93a7b295026158958de3597884a6fcd1826d1295f9` |
-| `zig-out/bin/tf-xpu-inkling2-experts-bench` | `4bc9ac49bd04ff924a6addaa253c869e5db5946d77370824c43dfc6277ddccd8` |
-| `ink2_dense_nvfp4_ngen.zebin` | `a4b4c323c507a18f1392404a8c465e484de49e136a39ed1f17268bdedc3c13a6` |
+| `zig-out/xpu/bin/tensorfold-native` | `e82f2f29da5d848bf4594d809be7ecf562d4bc826e3ad19cebfcd674c3cb6a55` |
+| `zig-out/bin/tf-xpu-inkling2-logits` | `72c0863c6af2018b6405ec30278b97661004510f6fecbd8857eb2921e36e0fea` |
+| `zig-out/bin/tf-xpu-inkling2-experts-bench` | `69b4377a8f21665477882cc9351e980b063a2931c84f9cfed2490e623d6c5ab9` |
+| `ink2_dense_nvfp4_ngen.zebin` | `797afb6e832c7af894da2d1be0259a7eebb5fc4d1968906e0e3d95f3f101f458` |
 | the 4 earlier nGEN zebins | unchanged, the hashes in `docs/wp3b2-nvfp4-mr-receipt.md` |
 
 The zebin in the build cache is byte-identical to the zebin that the CPU simulator ran.
@@ -109,9 +133,9 @@ New host tests (in `test-inkling2-xpu-host`):
 
 | kernel | asm lines | dpas | grf_count | slm_size | barrier_count | spill |
 | --- | --- | --- | --- | --- | --- | --- |
-| `tf_ink2_dense_nvfp4_ngen` | 1105 | 16, all `dpas.8x8 :f :hf :hf` | 256 | 1536 | 1 | none (no scratch, no private) |
+| `tf_ink2_dense_nvfp4_ngen` | 1329 | 16, all `dpas.8x8 :f :hf :hf` | 256 | 1536 | 1 | none (no scratch, no private) |
 
-IGA (`libiga64.so.2`, Xe2) assembles the disassembly with status 0 (17296 bytes) and no warnings.
+IGA (`libiga64.so.2`, Xe2) assembles the disassembly with status 0 (20880 bytes) and no warnings.
 
 Xe2 operand rules (`opscan.py`):
 
@@ -122,8 +146,8 @@ Xe2 operand rules (`opscan.py`):
   8 in each MR kernel).
 - 16-bit nonzero-subregister forms: `.1<2;2,0>:uw` 64 (unpack), `.1<2>:uw` 128 (BF16 to FP32), `.16<16;16,1>:uw` 64
   (the second X block of a register). These are the proven forms of the MR kernels.
-- New form: `mov (32) rA.0<1>:hf rU.0<8;8,1>:f`, SIMD32 FP32 to FP16. IGA accepts it, and the simulator checks the
-  values.
+- New form: `.16<1>:uw` 64, the destination of `mov (16) rA.16<1>:uw rU.0<16;16,1>:uw` (odd row to the high half).
+- SIMD32: only the 3 MR unpack forms. No SIMD32 FP16 conversion, X scale, scale decode or init.
 
 ## CPU simulator
 
