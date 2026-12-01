@@ -123,11 +123,12 @@ pub const Fast = struct {
     }
 
     /// One decode call on a plan of at most `items` items (16 pairs each); `scale` NVFP4's factors, null for MXFP8.
+    /// Whole 32-column blocks both ways, as capsBuilt and Mxfp8Experts.run check first. Its errors are the launch's
+    /// only, so Nvfp4Experts.run keeps the error set runFact and experts_waves.run share (families take either).
     pub fn run(f: Fast, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32, scale: ?u64) !void {
         const gate = epi == .up;
         const n = if (gate) l.width else l.dims;
         const k = if (gate) l.dims else l.width;
-        if (n % 32 != 0 or k % 32 != 0) return error.UnexpectedShape;
         const g = f.grid(epi, l, items);
         if (g < 1) return;
         var a = argsOf(in, gate, if (gate) l.up else l.down, scale, k / 32, n / 32, p, out, n, kernelCaps(l), skip);
@@ -267,11 +268,11 @@ pub const Mxfp8Experts = struct {
     /// One call on a plan of at most `items` items (16 pairs decode, 64 prompt); the layer's caps already checked.
     pub fn run(e: *const Mxfp8Experts, s: Stream, prompt: bool, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
         const fi = try entry(prompt, epi);
-        if (!prompt) if (e.fast) |f| return f.run(s, epi, in, l, p, out, items, skip, null);
         const gate = epi == .up;
         const n = if (gate) l.width else l.dims;
         const k = if (gate) l.dims else l.width;
         if (n % 32 != 0 or k % 32 != 0) return error.UnexpectedShape;
+        if (!prompt) if (e.fast) |f| return f.run(s, epi, in, l, p, out, items, skip, null);
         const nb = n / 32;
         const cw = prompt_cw[@intFromBool(!gate)];
         if (prompt and nb % cw != 0) return error.UnexpectedShape;
@@ -452,9 +453,6 @@ test "TF_INKLING2_EXPERTS_FAST: a decode call takes its format's tile entry, a C
     try f4.run(s, .up, in_up, mini, plan, 110, 68, -1, 40);
     try std.testing.expectEqual(@as(u32, 600), M.grid);
     try std.testing.expectEqual(@as(usize, 600), f4.grid(.up, mini, 68));
-    var bad = mini;
-    bad.width = 1144;
-    try std.testing.expectError(error.UnexpectedShape, f4.run(s, .up, in_up, bad, plan, 110, 8, -1, 40));
 }
 
 test {
