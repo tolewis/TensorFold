@@ -226,3 +226,84 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
     }
 }
 
+
+
+// TF_DS_RDMA_FUSE=1: dsv41_rdma_stage then dsv41_rdma_collect in one grid (gather() with the served settings: fence
+// mode 1, own_early, unroll). The same stores in the same order: each block copies its share into the ring slot and
+// counts itself in, the last one rings the doorbell, every block copies its share of this rank's own slice out, then
+// waits for the peers' flags and copies their slots out. The kernel boundary between the pair goes (its drain and the
+// PDL hand-off), and the collect half reads the sequence from shared memory, not from *seq.
+// Progress: a block waits on the flags only after it counted itself in, and the doorbell needs every block's count,
+// so every block must reach the GPU while the others wait: the grid is at most one block an SM (the host clamps it to
+// collect_blocks, 48 = GB10's SMs), and PDL's dependents launch only after every block has started (each block's
+// griddepcontrol.launch_dependents), so they cannot hold the SMs a late block needs.
+// Graph replay: *staged returns to 0 and *seq advances once a gather, as with the pair.
+extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_fused(const float4* __restrict__ src, int n4,
+        char* send_ring, uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int slots,
+        uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, unsigned* staged, float4* __restrict__ dst,
+        const char* recv_ring, const uint64_t* flags, int rank, int world, int pdl) {
+    __shared__ uint64_t s_seq;
+    __shared__ int s_last;
+    pdl_enter(pdl);
+    const uint64_t t0 = now_ns();
+    if (threadIdx.x == 0) {
+        const uint64_t q = *seq + 1;
+        const int slot = (int)(q % slots);
+        if (q > (uint64_t)slots)
+            for (uint32_t i = 1; load_sys(sent + slot) + slots < q; ++i)
+                if ((i & 1023) == 0 && load_sys(abort_word)) break;
+        s_seq = q;
+        if (blockIdx.x == 0) store_relaxed_sys(sizes + slot, (uint64_t)n4 * 16);
+    }
+    __syncthreads();
+    const uint64_t q = s_seq;
+    const int slot = (int)(q % slots);
+    const int stride = gridDim.x * blockDim.x;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    float4* ring = reinterpret_cast<float4*>(send_ring + (size_t)slot * max_bytes);
+    for (int i = tid; i < n4; i += stride) ring[i] = src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        s_last = atomicAdd(staged, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    uint64_t t1 = 0;
+    if (threadIdx.x == 0 && s_last) {
+        __threadfence_system();
+        *staged = 0;
+        *seq = q;
+        store_relaxed_sys(doorbell, q);
+        t1 = now_ns();
+        if (probe) probe[0] += t1 - t0;
+    }
+    float4* own = dst + (size_t)rank * n4;       // own_early: this rank's slice during the writes
+    for (int i = tid; i < n4; i += stride) own[i] = src[i];
+    if (threadIdx.x < world && threadIdx.x != rank)
+        for (uint32_t i = 1; load_sys(flags + (size_t)slot * world + threadIdx.x) < q; ++i)
+            if ((i & 1023) == 0 && load_sys(abort_word)) break;
+    __syncthreads();
+    const uint64_t t2 = now_ns();
+    for (int p = 0; p < world; ++p) {
+        if (p == rank) continue;
+        float4* out = dst + (size_t)p * n4;
+        const float4* in = reinterpret_cast<const float4*>(recv_ring + ((size_t)slot * world + p) * max_bytes);
+        for (int b = tid; b < n4; b += 4 * stride) {   // dsv41_rdma_collect's unrolled loop
+            float4 v[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u)
+                if (b + u * stride < n4) v[u] = __ldcv(in + b + u * stride);
+#pragma unroll
+            for (int u = 0; u < 4; ++u)
+                if (b + u * stride < n4) out[b + u * stride] = v[u];
+        }
+    }
+    if (probe && s_last) {                       // the doorbell's block: its own clock, no cross-block read
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            probe[1] += t2 - t1;
+            probe[2] += now_ns() - t2;
+            probe[3] += 1;
+        }
+    }
+}

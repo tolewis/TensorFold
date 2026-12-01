@@ -41,6 +41,7 @@ pub const Settings = struct {
     unroll: bool = true,
     fence: bool = true,
     probing: bool = false,
+    fuse: bool = false, // TF_DS_RDMA_FUSE=1: gather()'s pair as one grid (dsv41_rdma_fused), with fence, own_early and unroll
 };
 
 /// What the other side's queue pairs toward this rank need (a device each), and where this rank's receive ring is.
@@ -58,9 +59,17 @@ pub const Kernels = struct {
     stage: cuda.Function,
     collect: cuda.Function,
     collect_into: cuda.Function,
+    fused: ?cuda.Function = null, // TF_DS_RDMA_FUSE=1 only (loadFused): stage and collect in one grid
 
     pub fn load(m: cuda.Module) cuda.Error!Kernels {
         return .{ .stage = try m.function("dsv41_rdma_stage"), .collect = try m.function("dsv41_rdma_collect"), .collect_into = try m.function("dsv41_rdma_collect_into") };
+    }
+
+    /// load() and the fused gather kernel.
+    pub fn loadFused(m: cuda.Module) cuda.Error!Kernels {
+        var k = try load(m);
+        k.fused = try m.function("dsv41_rdma_fused");
+        return k;
     }
 };
 
@@ -401,6 +410,7 @@ pub const Ring = struct {
     pub fn gather(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, recv: DevicePtr) Error!void {
         if (r.failure() != null) return error.Failed;
         if (@as(usize, n4) * 16 > r.s.max_bytes) return error.TooLarge;
+        if (r.s.fuse and r.s.fence and r.s.own_early and r.s.unroll) if (r.k.fused) |f| return r.gatherFused(f, stream, send, n4, recv);
         const own: DevicePtr = if (r.s.own_early) recv + @as(u64, r.rank) * n4 * 16 else 0;
         try r.stage(stream, send, n4, own, n4, n4);
         var a: cuda.Args = .{};
@@ -422,6 +432,37 @@ pub const Ring = struct {
         const per = collect_threads * r.s.collect_grain;
         const blocks = std.math.clamp((@as(u64, n4) * r.world + per - 1) / per, 1, r.s.collect_blocks);
         try cuda.launch.launch(r.k.collect, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
+    }
+
+    /// gather() in one launch: dsv41_rdma_fused, one block an SM at most (collect_blocks): every block must reach the
+    /// GPU while the others wait for the doorbell's flags.
+    fn gatherFused(r: *Ring, f: cuda.Function, stream: cuda.Stream, send: DevicePtr, n4: u32, recv: DevicePtr) Error!void {
+        var a: cuda.Args = .{};
+        a.add(send);
+        a.add(@as(c_int, @intCast(n4)));
+        a.add(r.send.dev);
+        a.add(r.metaDev(r.sizes()));
+        a.add(r.metaDev(r.doorbell()));
+        a.add(r.metaDev(r.sent()));
+        a.add(r.scalar(0));
+        a.add(@as(c_int, @intCast(r.s.slots)));
+        a.add(@as(u64, r.s.max_bytes));
+        a.add(r.probe());
+        a.add(r.metaDev(r.abortWord()));
+        a.add(r.scalar(8));
+        a.add(recv);
+        a.add(r.recv.dev);
+        a.add(r.metaDev(r.flags()));
+        a.add(@as(c_int, @intCast(r.rank)));
+        a.add(@as(c_int, @intCast(r.world)));
+        a.add(@as(c_int, @intFromBool(r.s.pdl)));
+        try cuda.launch.launch(f, .{ .grid = .{ .x = fusedBlocks(n4, r.world, r.s) }, .block = .{ .x = collect_threads }, .pdl = r.s.pdl }, stream, &a);
+    }
+
+    /// The fused grid: the collecting kernel's (its grain, at most collect_blocks).
+    pub fn fusedBlocks(n4: u32, world: u32, s: Settings) u32 {
+        const per = collect_threads * s.collect_grain;
+        return @intCast(std.math.clamp((@as(u64, n4) * world + per - 1) / per, 1, s.collect_blocks));
     }
 
     /// A rank's slice in `dsts` (its rows `row4` float4 wide, `stride4` apart; ptr 0: not copied out).
@@ -519,6 +560,13 @@ test "every declaration compiles (the GPU and verbs paths run only on the nodes)
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Ring);
     std.testing.refAllDecls(Kernels);
+}
+
+test "TF_DS_RDMA_FUSE: the fused grid is the collecting kernel's, at most collect_blocks" {
+    const s: Settings = .{ .max_bytes = 1 << 20 };
+    try std.testing.expectEqual(@as(u32, 1), Ring.fusedBlocks(1, 2, s));
+    try std.testing.expectEqual(@as(u32, 8), Ring.fusedBlocks(4096, 2, s)); // 8192 float4, 1024 a block
+    try std.testing.expectEqual(@as(u32, 48), Ring.fusedBlocks(1 << 20, 2, s));
 }
 
 test "the info a peer reads is a plain extern struct (it crosses the link as bytes)" {
