@@ -137,11 +137,16 @@ fn roundCosts(value: ?[]const u8) ![hold_costs.len]HoldCost {
 fn chancesOn() bool {
     return envOn("TF_INKLING2_DFLASH2_CHANCES");
 }
-/// TF_INKLING2_DFLASH2_CHANCES_SHARED=1: chances also while other streams are open (off: shared rounds keep the
-/// depth rule's rates, measured faster there).
+/// TF_INKLING2_DFLASH2_CHANCES_SHARED=1: chances also while other streams are open (=0: shared rounds keep the
+/// depth rule's rates, measured faster there). Unset: on with TF_INKLING2_DRAFT_CONFIDENCE, whose rounds need every
+/// stream's chances (lanes' nodeChances refuses a shared round without them: NoDraftProbabilities), else off.
 fn chancesSharedOn() bool {
-    const v = std.c.getenv("TF_INKLING2_DFLASH2_CHANCES_SHARED") orelse return false;
-    return v[0] == '1';
+    return chancesSharedOf(if (std.c.getenv("TF_INKLING2_DFLASH2_CHANCES_SHARED")) |v| std.mem.span(v) else null, confidence());
+}
+
+fn chancesSharedOf(set: ?[]const u8, conf: ?f64) bool {
+    const v = set orelse return conf != null;
+    return v.len > 0 and v[0] == '1';
 }
 /// TF_INKLING2_DRAFT_CONFIDENCE (with chances): every round holds the full block and verifies the drafts at least
 /// this likely; unset: each draft priced by its chance.
@@ -1090,6 +1095,11 @@ fn admit(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
         }
     } else ok = false;
     if (!ok) return error.UnsupportedDFlash2Config;
+}
+
+test "TF_INKLING2_DFLASH2_CHANCES_SHARED: set is honored; unset follows TF_INKLING2_DRAFT_CONFIDENCE" {
+    try std.testing.expect(chancesSharedOf(null, 0.2) and !chancesSharedOf(null, null));
+    try std.testing.expect(chancesSharedOf("1", null) and !chancesSharedOf("0", 0.2) and !chancesSharedOf("", 0.2));
 }
 
 test "TF_DFLASH2_ROUND_MS: eight ms replace the table's in order; unset keeps it; any other count or value refuses" {
