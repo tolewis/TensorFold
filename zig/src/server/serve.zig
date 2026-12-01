@@ -123,6 +123,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         std.debug.print("tensorfold: TENSORFOLD_LOOP_WINDOWS={s}: a whole number of windows (0: exact cycles only)\n", .{t});
         return 1;
     } else 10;
+    const reply_floor = replyFloor(env(s, "TF_REPLY_FLOOR")) orelse {
+        std.debug.print("tensorfold: TF_REPLY_FLOOR={s}: reply tokens, an integer >= 0\n", .{env(s, "TF_REPLY_FLOOR").?});
+        return 1;
+    };
     const plain_specials = if (env(s, "TENSORFOLD_PLAIN_SPECIALS")) |t| blk: {
         const v = std.mem.trim(u8, t, " ");
         if (std.mem.eql(u8, v, "1")) break :blk true;
@@ -142,6 +146,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .model_dir = s.model_dir,
         .model_ids = ids.items,
         .default_max_tokens = args.max_tokens,
+        .reply_floor = reply_floor,
         .enable_thinking = args.thinking,
         .reasoning_effort = args.reasoning_effort,
         .thinking_budget = args.thinking_budget,
@@ -206,6 +211,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     if (args.thinking and std.mem.indexOf(u8, s.text.templateSource(), "enable_thinking") != null)
         log.line("thinking on (the chat template's default): replies reason in reasoning_content before the answer in content, and max_tokens counts both. --no-thinking turns it off; a request can send chat_template_kwargs {{\"enable_thinking\": false}}", .{});
     if (s.recall) |r| recall_routes.line(r);
+    if (reply_floor > 0) log.line("reply floor on (TF_REPLY_FLOOR={d}): an explicit max_tokens above the room the prompt leaves is fitted to the room when the room is at least min(max_tokens, {d}); otherwise it is refused with context_length_exceeded", .{ reply_floor, reply_floor });
     if (srv.shield) |sh| log.line("plain specials on (TENSORFOLD_PLAIN_SPECIALS): the text of {d} added tokens is ordinary text where users, tools or search results wrote it and in tool calls{s}; the template's own markers keep their ids", .{ sh.added, if (sh.replies) ", and in assistant turns (reply ids on)" else "" });
     if (reply_ids) log.line("reply ids on (TENSORFOLD_REPLY_IDS): a reply's think block opens and closes, and its tool calls open, only at their {d} marker tokens; the same text spelled in ordinary tokens stays words", .{srv.reply_pieces.len});
     if (srv.cortheon) |c| log.line("cortheon on: chat requests get Cortheon's reasoning program, web research before building, and cortheon_search/cortheon_fetch run here ({s}); a request can send \"cortheon\": false", .{c.engine});
@@ -222,6 +228,14 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     s.engine.drain(); // kept states waiting for disk are written (under the engine's deadline) before the process ends
     if (srv.open_connections.load(.acquire) > 0) std.process.exit(0); // replies still open: end without freeing what they read
     return 0;
+}
+
+/// TF_REPLY_FLOOR: unset or blank is 0 (off); null when it is not an integer >= 0.
+fn replyFloor(raw: ?[]const u8) ?i64 {
+    const t = std.mem.trim(u8, raw orelse "", " \t");
+    if (t.len == 0) return 0;
+    const v = std.fmt.parseInt(i64, t, 10) catch return null;
+    return if (v >= 0) v else null;
 }
 
 /// ``--host`` as an address: an IP literal, else a name the resolver knows (localhost first).
@@ -270,4 +284,15 @@ test "the raise lifts a low soft limit, and a second raise does nothing" {
     try std.testing.expectEqual(@as(u64, 256), raised[0]);
     try std.testing.expectEqual(raised[1], @as(u64, @intCast((try posix.getrlimit(.NOFILE)).cur)));
     try std.testing.expect(raiseOpenFileLimit() == null);
+}
+
+test "reply floor: TF_REPLY_FLOOR is off unset or blank, an integer >= 0 when set, and refused otherwise" {
+    try std.testing.expectEqual(@as(?i64, 0), replyFloor(null));
+    try std.testing.expectEqual(@as(?i64, 0), replyFloor(" \t"));
+    try std.testing.expectEqual(@as(?i64, 0), replyFloor("0"));
+    try std.testing.expectEqual(@as(?i64, 1), replyFloor("1"));
+    try std.testing.expectEqual(@as(?i64, 1024), replyFloor(" 1024 "));
+    try std.testing.expectEqual(@as(?i64, null), replyFloor("-1"));
+    try std.testing.expectEqual(@as(?i64, null), replyFloor("1k"));
+    try std.testing.expectEqual(@as(?i64, null), replyFloor("1.5"));
 }

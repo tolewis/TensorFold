@@ -331,6 +331,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
         step.dependOn(&run.step);
         server_step.dependOn(&run.step);
     }
+    b.step("test-reply-floor-host", "TF_REPLY_FLOOR: a max_tokens above the room is fitted or refused, and the refusals with the floor off").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "reply floor", "over the window" } })).step);
     // the server goldens and Cortheon's fuzz step here when the target is not macOS, whose Metal build defines them
     if (server_steps) {
         golden_build.step(b, host, server_tests, native_modules.api, mods.tokenizer, template);
