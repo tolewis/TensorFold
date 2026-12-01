@@ -18,6 +18,8 @@
 //!                                               the same (the followers: --round-rows, --streams, or these variables):
 //!                                               a rank that differs from rank 0 stops at the start
 //!   TF_RDMA_DEVICES                             the decode gathers over the RDMA ring on these devices (else NCCL)
+//!   TF_RDMA_GID_INDEX (alias TF_RDMA_GID)       the rings' RoCE GID index, 0 .. 255 (unset: 5); every rank reads its own
+//!   TF_DS_RDMA_CPUS=a,b,c                       the RDMA proxy threads' CPUs (TP2: the first; unset: not pinned)
 //!   TF_DS_IDX_SPLIT=1                           the keyed indexer layers' rows of 32,768 columns or more split by
 //!                                               columns over the nodes (a larger number: from that many columns);
 //!                                               the same selections. Every rank the same, as TF_DS_ROUND_ROWS
@@ -162,6 +164,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const window = if (getenv("TF_DS_WINDOW")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadWindow else o.context;
     if (window < o.context) return error.BadWindow;
     const tower = try visionOn(getenv("TF_DS_VISION")); // (read before the weights load: a bad value fails in seconds)
+    _ = try @import("rdma_env.zig").servedGidIndex(); // (as TF_DS_VISION: a bad GID index fails before the weights load)
     const st = try gpa.create(State);
     errdefer gpa.destroy(st);
     st.gpa = gpa;
@@ -232,6 +235,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NotPortedYet => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split: set TF_TP_WORLD=2 or 4",
         error.NoMaster, error.BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
         error.NoRdmaKernels => "TF_RDMA_DEVICES at world 4 needs TF_DS_RDMA_KERNELS (rdma_gather.cu's fatbin) in a build without the kernel images",
+        error.InvalidRdmaGidIndex => "TF_RDMA_GID_INDEX (or its alias TF_RDMA_GID): the RoCE GID index, 0 .. 255 (unset: 5)",
         error.NoRankCache => "set TF_DS_RANK_CACHE to the lane's per-rank weight files",
         error.NoKit => "set TF_DS_KIT to the kernel kit (cubins/, the RoPE tables, engram.json)",
         error.NoFreeSlot => "this engine serves TF_DS_STREAMS streams at once (default 4): --parallel at most that",

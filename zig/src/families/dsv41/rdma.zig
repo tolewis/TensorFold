@@ -41,6 +41,7 @@ pub const Settings = struct {
     unroll: bool = true,
     fence: bool = true,
     probing: bool = false,
+    cpu: ?u16 = null, // the proxy thread's CPU (TF_DS_RDMA_CPUS), else the affinity it inherits
 };
 
 /// What the other side's queue pairs toward this rank need (a device each), and where this rank's receive ring is.
@@ -82,6 +83,23 @@ const HostReg = struct {
 };
 
 extern "c" fn mlock(addr: *const anyopaque, len: usize) c_int;
+extern "c" fn prctl(option: c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize) c_int;
+
+const pr_set_name: c_int = 15;
+
+/// The calling thread named for `ps`/`/proc/<pid>/task/*/comm`, and on `cpu` alone when one is set. A CPU past the
+/// affinity mask, offline or outside the container's set keeps the affinity the thread inherited (false).
+fn placeProxy(cpu: ?u16) bool {
+    if (@import("builtin").os.tag != .linux) return false;
+    _ = prctl(pr_set_name, @intFromPtr("tf-rdma-proxy"), 0, 0, 0);
+    const c = cpu orelse return false;
+    var set: std.os.linux.cpu_set_t = @splat(0);
+    const bits = @bitSizeOf(usize);
+    if (c / bits >= set.len) return false;
+    set[c / bits] |= @as(usize, 1) << @intCast(c % bits);
+    std.os.linux.sched_setaffinity(0, &set) catch return false;
+    return true;
+}
 
 /// Zeroed pages registered with CUDA (mapped, portable). On GB10 the GPU reaches them over the coherent path of its own
 /// memory, where cuMemHostAlloc memory goes through an uncached one; mlock keeps them resident (best effort).
@@ -324,6 +342,7 @@ pub const Ring = struct {
     }
 
     fn proxyLoop(r: *Ring) void {
+        _ = placeProxy(r.s.cpu);
         const nd = r.nd;
         const need: u32 = (r.world - 1) * nd;
         var sends: seqs.Sends = .{ .need = need, .slots = r.s.slots };
@@ -545,4 +564,46 @@ test "a failed neighbor stage releases both local stages' device waits" {
     try std.testing.expectEqualStrings("peer failed", second.failure().?);
     try std.testing.expectEqual(@as(u64, 1), first.abortWord().*);
     try std.testing.expectEqual(@as(u64, 1), second.abortWord().*);
+}
+
+test "TF_DS_RDMA_CPUS: the proxy thread runs on its CPU alone when one is set, and keeps its inherited affinity otherwise" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const bits = @bitSizeOf(usize);
+    const T = struct {
+        var placed: bool = undefined;
+        var set: linux.cpu_set_t = undefined;
+        var query: usize = undefined;
+        var name: [16]u8 = undefined;
+        fn run(cpu: ?u16) void {
+            placed = placeProxy(cpu);
+            set = @splat(0);
+            query = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &set);
+            name = @splat(0);
+            _ = prctl(16, @intFromPtr(&name), 0, 0, 0); // PR_GET_NAME
+        }
+        fn after(cpu: ?u16) !void {
+            const t = try std.Thread.spawn(.{}, run, .{cpu});
+            t.join();
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(query));
+        }
+    };
+    var mine: linux.cpu_set_t = @splat(0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &mine)));
+    // a CPU this process may run on: the lowest in its own mask
+    const cpu: u16 = for (0..mine.len * bits) |c| {
+        if (mine[c / bits] & (@as(usize, 1) << @intCast(c % bits)) != 0) break @intCast(c);
+    } else return error.SkipZigTest;
+    try T.after(cpu);
+    try std.testing.expect(T.placed);
+    var only: linux.cpu_set_t = @splat(0);
+    only[cpu / bits] = @as(usize, 1) << @intCast(cpu % bits);
+    try std.testing.expectEqual(only, T.set);
+    try std.testing.expectEqualStrings("tf-rdma-proxy", std.mem.sliceTo(&T.name, 0));
+    try T.after(null); // unset: the inherited affinity
+    try std.testing.expect(!T.placed);
+    try std.testing.expectEqual(mine, T.set);
+    try T.after(60000); // past the mask: unpinned, no fault
+    try std.testing.expect(!T.placed);
+    try std.testing.expectEqual(mine, T.set);
 }
