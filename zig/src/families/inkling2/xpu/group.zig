@@ -899,7 +899,7 @@ const Host = struct {
             .save => |e| {
                 const c = try self.at(e.slot);
                 try c.saveAt(e.at);
-                self.snap[e.snap % 4] = .{ .buf = undefined, .at = c.len, .bytes = snapshot.bytes(c.len, c.kv), .kv = c.kv, .id = e.snap };
+                self.snap[e.snap % 4] = .{ .buf = undefined, .at = c.len, .bytes = snapshot.bytesFor(c.len, c.kv, c.kv_heads), .kv = c.kv, .kv_heads = @intCast(c.kv_heads), .id = e.snap };
                 self.held[e.snap % 4] = true;
             },
             .restore => |e| {

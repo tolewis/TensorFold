@@ -51,13 +51,23 @@ pub fn validateTaps(c: *const cfg.Config, taps: []const u32) !void {
 
 /// Device bytes of one stream's state for `positions` tokens (prompt plus reply).
 pub fn streamBytes(positions: usize) u64 {
-    return st.cacheBytes(positions, kv_switch.get());
+    return streamBytesFor(positions, st.kv_heads);
+}
+
+/// `streamBytes` for a cache of `heads` K/V heads (`place.kvHeads()`: 4 on a TP=2 rank).
+pub fn streamBytesFor(positions: usize, heads: usize) u64 {
+    return st.cacheBytesFor(positions, kv_switch.get(), heads);
 }
 
 /// Device bytes the backend's scratch holds for good, for a context of `capacity` positions. With an int8 cache that
 /// includes the bf16 copy of the global ring at all 8 K/V heads (a TP 2 rank allocates its 4: the budget counts the most).
 pub fn scratchBytes(capacity: usize) u64 {
-    const global: usize = if (kv_switch.get() == .int8) st.int8GlobalBytes(capacity, st.kv_heads) else 0;
+    return scratchBytesFor(capacity, st.kv_heads);
+}
+
+/// `scratchBytes` for a rank of `heads` K/V heads: `prepareInt8Global` allocates the bf16 copy at that head count.
+pub fn scratchBytesFor(capacity: usize, heads: usize) u64 {
+    const global: usize = if (kv_switch.get() == .int8) st.int8GlobalBytes(capacity, heads) else 0;
     // Review H4 (p3-read-fix P3): XPU_TP_HEAD_KEEP=1 keeps the split head's pair in the scratch, at most the larger
     // slice of a rank (unused on one card, counted as at TP 2).
     const keep: usize = if (fwd.headKeep()) fwd.headKeepBytes((place.unpadded + 1) / 2) else 0;
@@ -127,11 +137,16 @@ pub const Xpu = struct {
         self.gpa.destroy(self);
     }
 
+    /// K/V heads this rank's caches hold: 8 on one card, 4 on a TP=2 rank.
+    fn kvHeads(self: *const Xpu) usize {
+        return self.model.options.place.kvHeads();
+    }
+
     pub fn createCache(self: *Xpu, capacity: usize) !*st.Cache {
         const cache = try self.gpa.create(st.Cache);
         errdefer self.gpa.destroy(cache);
-        cache.* = try st.Cache.init(self.model.r, capacity, &self.model.weight_plan, kv_switch.get());
-        cache.kv_channels = self.model.options.place.kvWidth();
+        cache.* = try st.Cache.initFor(self.model.r, capacity, &self.model.weight_plan, kv_switch.get(), self.kvHeads());
+        std.debug.assert(cache.kv_channels == self.model.options.place.kvWidth());
         return cache;
     }
 
@@ -340,7 +355,7 @@ pub const Xpu = struct {
         const ids = stream.prompt();
         if (ids.len == 0 or ids.len + stream.max_new > self.options.capacity or self.caches.contains(stream)) return error.InvalidInklingPrompt;
         if (stream.images.len > 0) return error.InklingHasNoImageTower;
-        const need = streamBytes(ids.len + stream.max_new);
+        const need = streamBytesFor(ids.len + stream.max_new, self.kvHeads());
         if (self.held + need > self.options.budget) {
             std.log.warn("inkling2_loop: a stream needs {d:.1} GiB of state; {d:.1} of {d:.1} GiB are held", .{ gib(need), gib(self.held), gib(self.options.budget) });
             return error.InklingStateFull;
@@ -373,8 +388,8 @@ pub const Xpu = struct {
 
     /// One prompt chunk and one window through every kernel, so the first request pays for neither.
     pub fn warm(self: *Xpu) !void {
-        var cache = try st.Cache.init(self.model.r, st.prompt_rows + st.window_rows, &self.model.weight_plan, kv_switch.get());
-        cache.kv_channels = self.model.options.place.kvWidth();
+        var cache = try st.Cache.initFor(self.model.r, st.prompt_rows + st.window_rows, &self.model.weight_plan, kv_switch.get(), self.kvHeads());
+        std.debug.assert(cache.kv_channels == self.model.options.place.kvWidth());
         // The warm-up cache uses the slot after the streams and frees it at the end, so the follower drops that cache too.
         cache.slot = self.options.streams;
         defer {
@@ -767,7 +782,7 @@ pub const Xpu = struct {
             self.freeSlot(cache.slot);
             fwd.foldReport(0);
             if (cache.pending != null) cache.rollback() catch |err| std.log.err("inkling2_loop rollback at release: {s}", .{@errorName(err)});
-            self.held -= streamBytes(cache.capacity);
+            self.held -= streamBytesFor(cache.capacity, cache.kv_heads);
             cache.deinit();
             self.gpa.destroy(cache);
             if (self.room) |r| r.fit(r.ctx, self.options.budget - self.held, null, &.{});
@@ -775,8 +790,8 @@ pub const Xpu = struct {
     }
 
     pub fn snapBytes(ptr: *anyopaque, at: u32) u64 {
-        _ = ptr;
-        return snapshot.bytes(at, kv_switch.get());
+        const self = cast(ptr);
+        return snapshot.bytesFor(at, kv_switch.get(), self.kvHeads());
     }
 
     pub fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
