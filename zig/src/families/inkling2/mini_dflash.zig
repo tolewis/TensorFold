@@ -85,6 +85,24 @@ const DraftKey = extern struct { seed: u64, inv_t: f32, pos: u32 };
 fn layers8On() bool {
     return envOn("TF_INKLING2_DRAFT_LAYERS8");
 }
+/// TF_INKLING2_DFLASH_Q4=1: the block pass's linears as NVFP4 (fp4Of, ModelOpt's rounding on the host at load) in
+/// place of FP8: half the bytes the five layers' GEMMs read. Draft only: verification keeps the target's weights.
+fn q4On() bool {
+    const v = std.c.getenv("TF_INKLING2_DFLASH_Q4") orelse return false;
+    return v[0] == '1';
+}
+/// TF_INKLING2_DFLASH_FREE_BF16=0 keeps each layer's BF16 linears after their FP8 or NVFP4 copies are built. On (the
+/// default): freed, since only the copies are read (kv stays BF16: the context rows' prompt-sized passes read it).
+fn freeBf16On() bool {
+    return envOn("TF_INKLING2_DFLASH_FREE_BF16");
+}
+/// TF_INKLING2_DFLASH_GRAPH=1: a lone stream's block pass (S = 1, eight rows) replays as a CUDA graph captured at
+/// load, keyed and unkeyed; its launches read only device tables the hold uploads first, so the shape never changes.
+/// Several streams and a failed capture take the eager pass.
+fn graphOn() bool {
+    const v = std.c.getenv("TF_INKLING2_DFLASH_GRAPH") orelse return false;
+    return v[0] == '1';
+}
 
 const HoldCost = lanes.hold_price.HoldCost;
 /// A hold pass's ms on one GB10 (TF_INKLING2_DRAFT_TRACE=1): by streams held together; one block a stream at any depth.
@@ -95,6 +113,23 @@ const hold_costs = [_]HoldCost{
     .{ .streams = 4, .depth = 1, .ms = 5.2 }, .{ .streams = 4, .depth = 7, .ms = 5.2 },
     .{ .streams = 8, .depth = 1, .ms = 6.4 }, .{ .streams = 8, .depth = 7, .ms = 6.4 },
 };
+
+/// TF_DFLASH2_ROUND_MS: eight comma-separated ms replace hold_costs' in its order (streams 1, 2, 4, 8, each at depth 1
+/// then 7), a card's own timings (TF_INKLING2_DRAFT_TRACE=1 prints them). Unset: the table. Malformed: an error.
+fn roundCosts(value: ?[]const u8) ![hold_costs.len]HoldCost {
+    var out = hold_costs;
+    const v = value orelse return out;
+    var it = std.mem.splitScalar(u8, v, ',');
+    var i: usize = 0;
+    while (it.next()) |part| : (i += 1) {
+        if (i >= out.len) return error.BadDFlash2RoundMs;
+        const ms = std.fmt.parseFloat(f64, std.mem.trim(u8, part, " ")) catch return error.BadDFlash2RoundMs;
+        if (!(ms > 0) or !std.math.isFinite(ms)) return error.BadDFlash2RoundMs;
+        out[i].ms = ms;
+    }
+    if (i != out.len) return error.BadDFlash2RoundMs;
+    return out;
+}
 /// TF_INKLING2_DFLASH2_CHANCES=0: the depth rule's per-depth rates price the drafts. On (the default): a stream alone
 /// gives each draft's chance of landing, the selector's own probability calibrated by what landed (lanes' Landing
 /// table, greedy and sampled apart), so a round verifies only the rows worth their cost. The raw probabilities alone
@@ -252,6 +287,9 @@ pub const Drafter = struct {
     landing: lanes.draft_tree.Landing = .{},
     chances: bool = false,
     chances_shared: bool = false,
+    costs: [hold_costs.len]HoldCost = hold_costs, // TF_DFLASH2_ROUND_MS or the table
+    graphs: [2]?cuda.graph.Exec = .{ null, null }, // TF_INKLING2_DFLASH_GRAPH: the S = 1 pass, unkeyed then keyed
+    freed: usize = 0, // BF16 bytes given back after the copies were built
 
     fn alloc(x: *Drafter, bytes: usize) !u64 {
         var b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
@@ -304,16 +342,64 @@ pub const Drafter = struct {
             std.log.err("Inkling 2 Mini DFlash2: cannot open {s}/model.safetensors ({s})", .{ dir, @errorName(e) });
             return error.DFlash2MissingFile;
         };
+        x.costs = roundCosts(if (std.c.getenv("TF_DFLASH2_ROUND_MS")) |v| std.mem.span(v) else null) catch |e| {
+            std.log.err("Inkling 2 Mini DFlash2: TF_DFLASH2_ROUND_MS wants eight positive ms, comma-separated", .{});
+            return e;
+        };
         try x.loadWeights(&ck);
-        if (layers8On()) for (&x.layers) |*l| {
-            inline for (.{ "qkv", "o", "gu", "down", "a_proj", "m_proj" }) |f| @field(l, f) = try x.fp8Of(@field(l, f));
+        const q4 = q4On();
+        if (q4 or layers8On()) for (&x.layers) |*l| {
+            inline for (.{ "qkv", "o", "gu", "down", "a_proj", "m_proj" }) |f| {
+                const bf = @field(l, f);
+                @field(l, f) = if (q4) try x.fp4Of(bf) else try x.fp8Of(bf);
+                if (freeBf16On()) {
+                    try x.s.synchronize(); // fp8Of's repack reads the BF16 codes on the stream
+                    x.release(bf.codes);
+                }
+            }
         };
         if (head4On()) x.head = try x.fp4Of(x.target.unembed) else if (fp8HeadOn()) x.head = try x.fp8Of(x.target.unembed);
         x.chances = chancesOn();
         x.chances_shared = chancesSharedOn();
         try x.scratch();
         try x.s.synchronize();
+        if (graphOn()) for (&x.graphs, 0..) |*g, i| {
+            g.* = x.capture(i == 1) catch |e| {
+                std.log.warn("Inkling 2 Mini DFlash2: the block pass graph did not capture ({s}); eager passes", .{@errorName(e)});
+                break;
+            };
+        };
+        x.logSwitches(q4);
         return x;
+    }
+
+    /// The drafter's switches and its device bytes, once at load (every run's log names its drafter).
+    fn logSwitches(x: *const Drafter, q4: bool) void {
+        const layers: []const u8 = if (q4) "nvfp4" else if (layers8On()) "fp8" else "bf16";
+        const head: []const u8 = if (x.head == null) "target bf16" else if (head4On()) "nvfp4" else "fp8";
+        var ms: [hold_costs.len]f64 = undefined;
+        for (&ms, x.costs) |*m, c| m.* = c.ms;
+        const conf = confidence();
+        std.log.info("Inkling 2 Mini DFlash2: layers {s}, head {s}, bf16 freed {d} MiB (TF_INKLING2_DFLASH_FREE_BF16={d}), graph {s}, chances {}, shared {}, confidence {d:.3}{s}, keyed {}, hold costs {s} {any} ms, fixed {d} MiB", .{
+            layers,                                    head,
+            x.freed >> 20,                             @intFromBool(freeBf16On()),
+            if (x.graphs[0] != null) "on" else "off",  x.chances,
+            x.chances_shared,                          conf orelse 0,
+            if (conf == null) " (unset)" else "",      keyedOn(),
+            if (costsOn()) "on" else "off",            ms,
+            x.fixedBytes() >> 20,
+        });
+    }
+
+    /// Frees the buffer at `ptr` (a BF16 weight whose copy replaced it) and stops counting it.
+    fn release(x: *Drafter, ptr: u64) void {
+        for (x.buffers.items, 0..) |*b, i| if (b.ptr == ptr) {
+            x.weight_bytes -|= b.len;
+            x.freed += b.len;
+            b.free();
+            _ = x.buffers.swapRemove(i);
+            return;
+        };
     }
 
     /// A bf16 lane weight as a per-tensor FP8 lane weight (e4m3 at amax / 448), repacked on the GPU.
@@ -548,6 +634,7 @@ pub const Drafter = struct {
     }
 
     pub fn deinit(x: *Drafter) void {
+        for (&x.graphs) |*g| if (g.*) |*e| e.deinit();
         x.lanes.deinit(x.gpa);
         for (x.slot_bufs.items) |*b| b.free();
         x.slot_bufs.deinit(x.gpa);
@@ -597,7 +684,7 @@ pub const Drafter = struct {
 
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const x = self(ptr);
-        const costs: []const HoldCost = if (costsOn()) &hold_costs else &.{};
+        const costs: []const HoldCost = if (costsOn()) &x.costs else &.{};
         return .{ .depth = depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(), .hold_costs = costs, .chances = x.chances, .slack = if (x.chances) depth else 0, .confidence_floor = confidence() };
     }
 
@@ -808,6 +895,29 @@ pub const Drafter = struct {
         }
     }
 
+    /// One stream's block pass captured as a graph (the stream idle; nothing runs). Every launch reads the tables
+    /// holdBatch uploads before it (ids, positions, rings, starts, froms, walks, keys), so one graph serves each hold.
+    fn capture(x: *Drafter, keyed: bool) !cuda.graph.Exec {
+        try x.s.synchronize();
+        try cuda.graph.beginCapture(x.s, .thread_local);
+        x.pass(1, keyed) catch |e| {
+            if (cuda.graph.endCapture(x.s)) |g| {
+                var gg = g;
+                gg.deinit();
+            } else |_| {}
+            return e;
+        };
+        var g = try cuda.graph.endCapture(x.s);
+        defer g.deinit();
+        const exec = try g.instantiate();
+        errdefer {
+            var e = exec;
+            e.deinit();
+        }
+        try exec.upload(x.s);
+        return exec;
+    }
+
     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
         const x = self(ptr);
         if (std.c.getenv("TF_INKLING2_DRAFT_TRACE") != null) {
@@ -884,7 +994,8 @@ pub const Drafter = struct {
         try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(froms[0..S]), x.s);
         try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..S]), x.s);
         if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..S]), x.s);
-        try x.pass(S, keyed);
+        const graph = if (S == 1) x.graphs[@intFromBool(keyed)] else null;
+        if (graph) |g| try g.launchOn(x.s) else try x.pass(S, keyed);
         for (states[0..S], depths[0..S]) |l, n| l.held = n;
         x.passes += 1;
         if (std.c.getenv("TF_INKLING2_DFLASH2_LOG") != null) {
@@ -979,6 +1090,24 @@ fn admit(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
         }
     } else ok = false;
     if (!ok) return error.UnsupportedDFlash2Config;
+}
+
+test "TF_DFLASH2_ROUND_MS: eight ms replace the table's in order; unset keeps it; any other count or value refuses" {
+    const t = try roundCosts("4.1,4.2, 4.5,4.6,5.0,5.1,6.0,6.2");
+    const want = [_]f64{ 4.1, 4.2, 4.5, 4.6, 5.0, 5.1, 6.0, 6.2 };
+    for (t, hold_costs, want) |c, h, w| {
+        try std.testing.expectEqual(w, c.ms);
+        try std.testing.expectEqual(h.streams, c.streams);
+        try std.testing.expectEqual(h.depth, c.depth);
+    }
+    try std.testing.expectEqualDeep(hold_costs, try roundCosts(null));
+    for ([_][]const u8{ "", "4.1,4.2", "1,2,3,4,5,6,7,8,9", "1,2,3,4,5,6,7,x", "1,2,3,4,5,6,7,0", "1,2,3,4,5,6,7,-1", "1,2,3,4,5,6,7,inf", "1,2,3,4,5,6,7,nan" }) |bad| {
+        try std.testing.expectError(error.BadDFlash2RoundMs, roundCosts(bad));
+    }
+}
+
+test "the drafter's launches type-check against the shared operators" {
+    std.testing.refAllDecls(Drafter);
 }
 
 test "a ring holds a window of every layer's K and V" {
