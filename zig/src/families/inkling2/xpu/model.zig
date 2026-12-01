@@ -15,6 +15,7 @@ const fuse = @import("fuse.zig");
 const runtime = @import("runtime.zig");
 const dense = @import("dense.zig");
 const dense_q8 = @import("dense_q8.zig");
+const dense_nvfp4 = @import("dense_nvfp4.zig");
 const prefill_kernels = @import("prefill_kernels.zig");
 const prefill_experts = @import("prefill_experts.zig");
 const q8 = @import("q8.zig");
@@ -121,12 +122,15 @@ pub const Pipelines = struct {
     runtime: runtime.Pipelines,
     dense: dense.Kernels,
     dense_q8: dense_q8.Kernels,
+    /// WP-4A (TF_DFLASH2_Q4=1): DFlash 2's NVFP4 dense projections, the nGEN image `ink2_dense_nvfp4_ngen`. Loaded
+    /// always like the other nGEN images; only a drafter whose weights were encoded with the switch launches it.
+    dense_nvfp4: dense_nvfp4.Kernels,
     /// XPU_HEAD_LAZY=1: the proxy head's candidate selection, the bf16 rescore and the pick.
     head_lazy: head_lazy.Kernels,
     prefill: prefill_kernels.Kernels,
     prefill_experts: prefill_experts.Kernels,
 
-    const image_count = 20;
+    const image_count = 21;
 
     fn native(ctx: *const xpu.Context, comptime name: []const u8) !xpu.Module {
         return xpu.Module.loadNative(ctx, &@field(images, name));
@@ -136,7 +140,7 @@ pub const Pipelines = struct {
         var p: Pipelines = undefined;
         var loaded: usize = 0;
         errdefer for (p.modules[0..loaded]) |*mod| mod.unload();
-        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "experts_fast", "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "attention_fast", "head_lazy", "combine_fast", "ink2_nvfp4_gu_ngen_mr", "ink2_nvfp4_down_ngen_mr" }, 0..) |name, i| {
+        inline for (.{ "attention", "prompt", "glue", "experts", "loop", "fuse", "runtime", "dense", "dense_q8", "prefill", "prefill_experts", "experts_mrow", "experts_fast", "ink2_nvfp4_gu_ngen", "ink2_nvfp4_down_ngen", "attention_fast", "head_lazy", "combine_fast", "ink2_nvfp4_gu_ngen_mr", "ink2_nvfp4_down_ngen_mr", "ink2_dense_nvfp4_ngen" }, 0..) |name, i| {
             p.modules[i] = try native(ctx, name);
             loaded += 1;
         }
@@ -175,6 +179,8 @@ pub const Pipelines = struct {
         errdefer p.dense.deinit();
         p.dense_q8 = try dense_q8.Kernels.load(p.modules[8], false);
         errdefer p.dense_q8.deinit();
+        p.dense_nvfp4 = try dense_nvfp4.Kernels.load(p.modules[20]);
+        errdefer p.dense_nvfp4.deinit();
         p.prefill = try prefill_kernels.Kernels.load(p.modules[9]);
         errdefer p.prefill.deinit();
         p.head_lazy = try head_lazy.Kernels.loadModule(p.modules[16]);
@@ -187,6 +193,7 @@ pub const Pipelines = struct {
         p.prefill_experts.deinit();
         p.head_lazy.deinit();
         p.prefill.deinit();
+        p.dense_nvfp4.deinit();
         p.dense_q8.deinit();
         p.dense.deinit();
         p.runtime.deinit();

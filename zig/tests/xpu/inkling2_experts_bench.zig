@@ -5,6 +5,7 @@ const std = @import("std");
 const xpu = @import("xpu");
 const host = @import("inkling2_xpu_experts");
 const images = @import("xpu_contract_images");
+const dq4 = @import("inkling2_dense_nvfp4_host");
 
 const HID: u32 = host.hidden;
 const FF: u32 = host.intermediate;
@@ -23,8 +24,9 @@ const Case = struct { fmt: host.Format, gu: bool, rows: u32 };
 /// `--mode`: which NVFP4 one-row decode kernels to time. `base` is the baseline image (the default, so the old
 /// scripts keep their numbers), `bf16` and `fp16` the factored `experts_fast` variants, `ngen` the nGEN kernel pair,
 /// `all` the four in a row on the same random weights, scales and activations, with each variant's error against the
-/// baseline output. `ngen_mr` (and `all`) also times the grouped nGEN pair on the 2, 4 and 8 row calls.
-const Mode = enum { base, bf16, fp16, ngen, ngen_mr, all };
+/// baseline output. `ngen_mr` (and `all`) also times the grouped nGEN pair on the 2, 4 and 8 row calls. `dflash_q4`
+/// times only WP-4A's DFlash 2 NVFP4 dense projections (`dflashQ4`).
+const Mode = enum { base, bf16, fp16, ngen, ngen_mr, all, dflash_q4 };
 
 fn modeName(m: u8) []const u8 {
     return switch (m) {
@@ -59,6 +61,10 @@ pub fn main(init: std.process.Init) !u8 {
     defer ctx.deinit();
     var s = try xpu.Stream.init(&ctx);
     defer s.deinit();
+    if (mode == .dflash_q4) {
+        try dflashQ4(a, init.io, &ctx, s);
+        return 0;
+    }
     var module = try xpu.Module.loadNative(&ctx, &images.inkling2_experts);
     defer module.unload();
     var ks = try host.Kernels.load(&module, host.default_prefix, null);
@@ -203,7 +209,7 @@ pub fn main(init: std.process.Init) !u8 {
                         variants = .{ 1, 2, 3 };
                         count = 3;
                     },
-                    .base, .ngen_mr => {},
+                    .base, .ngen_mr, .dflash_q4 => {},
                 }
                 for (variants[0..count]) |m| {
                     var vbest: i96 = std.math.maxInt(i96);
@@ -317,4 +323,160 @@ fn errStats(base: []const u8, got: []const u8) ErrStats {
     }
     const len: f64 = @floatFromInt(count);
     return .{ .max = max, .mean = sum / len, .cos = dot / @sqrt(na * nb) };
+}
+
+/// One DFlash 2 dense launch: 1 to 3 segments that share the input rows, and how many a drafter round makes (5 layers;
+/// 0 for the absorb and selector launches, which are not part of the per-layer total).
+const Q4Shape = struct { name: []const u8, n: [3]u32, k: u32, per_round: u32 };
+
+const q4_shapes = [_]Q4Shape{
+    .{ .name = "attn_kernel", .n = .{ 576, 0, 0 }, .k = 2304, .per_round = 5 },
+    .{ .name = "qkv (3 seg)", .n = .{ 4096, 1024, 1024 }, .k = 2304, .per_round = 5 },
+    .{ .name = "o", .n = .{ 2304, 0, 0 }, .k = 4096, .per_round = 5 },
+    .{ .name = "mlp_kernel", .n = .{ 576, 0, 0 }, .k = 2304, .per_round = 5 },
+    .{ .name = "gate_up (2 seg)", .n = .{ 6912, 6912, 0 }, .k = 2304, .per_round = 5 },
+    .{ .name = "down", .n = .{ 2304, 0, 0 }, .k = 6912, .per_round = 5 },
+    .{ .name = "fc", .n = .{ 2304, 0, 0 }, .k = 9216, .per_round = 0 },
+    .{ .name = "k_v absorb (2 seg)", .n = .{ 1024, 1024, 0 }, .k = 2304, .per_round = 0 },
+    .{ .name = "selector", .n = .{ 256, 0, 0 }, .k = 2304, .per_round = 0 },
+    .{ .name = "q (1 seg)", .n = .{ 4096, 0, 0 }, .k = 2304, .per_round = 0 },
+    .{ .name = "gate (1 seg)", .n = .{ 6912, 0, 0 }, .k = 2304, .per_round = 0 },
+};
+
+/// WP-4A (`--mode dflash_q4`): the NVFP4 dense kernel at DFlash 2's shapes and 1, 7, 8 and 64 rows. Weights are
+/// Gaussian BF16 (sigma 0.02) encoded by dflash2_nvfp4.zig; each timed launch reads its own copy of them (at least
+/// 256 MB of copies, beyond the cache). Prints the output against the float64 dot with the dequantized weights (cos,
+/// max_abs) and with the BF16 weights (cos), the best-of-5 time a launch, its bytes over that time, and the 5-layer
+/// total of the per-layer launches.
+fn dflashQ4(a: std.mem.Allocator, io: std.Io, ctx: *xpu.Context, s: xpu.Stream) !void {
+    const f4 = dq4.format;
+    var module = try xpu.Module.loadNative(ctx, &images.ink2_dense_nvfp4_ngen);
+    defer module.unload();
+    var kern = try dq4.Kernels.load(module);
+    defer kern.deinit();
+    var prng = std.Random.DefaultPrng.init(0x4a4a);
+    const rng = prng.random();
+    for ([_]u32{ 1, 7, 8, 64 }) |rows| {
+        var total_us: f64 = 0;
+        var total_bytes: f64 = 0;
+        for (q4_shapes) |sh| {
+            const k = sh.k;
+            var nseg: usize = 0;
+            var img_bytes: usize = 0;
+            for (sh.n) |n| if (n != 0) {
+                nseg += 1;
+                img_bytes += f4.bytes(n, k);
+            };
+            // host weights and their images, one per segment
+            var wsrc: [3][]u16 = undefined;
+            var imgs: [3][]u8 = undefined;
+            const rc = try a.alloc(u8, k / 2);
+            defer a.free(rc);
+            const rs = try a.alloc(u8, k / f4.block);
+            defer a.free(rs);
+            for (0..nseg) |i| {
+                const n = sh.n[i];
+                wsrc[i] = try a.alloc(u16, @as(usize, n) * k);
+                for (wsrc[i]) |*v| v.* = bf16Of(rng.floatNorm(f32) * 0.02);
+                imgs[i] = try a.alloc(u8, f4.bytes(n, k));
+                f4.encodeMatrix(wsrc[i], n, k, imgs[i], rc, rs);
+            }
+            defer for (0..nseg) |i| {
+                a.free(wsrc[i]);
+                a.free(imgs[i]);
+            };
+            const copies: usize = std.math.clamp((256 << 20) / img_bytes + 1, 2, 64);
+            const wdev = try a.alloc(xpu.DeviceBuffer, copies * nseg);
+            defer a.free(wdev);
+            var made: usize = 0;
+            defer for (wdev[0..made]) |*b| b.free();
+            for (0..copies) |c| for (0..nseg) |i| {
+                wdev[c * nseg + i] = try xpu.DeviceBuffer.fromHost(ctx, s, imgs[i]);
+                made += 1;
+            };
+            const xs = try a.alloc(u16, @as(usize, rows) * k);
+            defer a.free(xs);
+            for (xs) |*v| v.* = bf16Of(rng.floatNorm(f32));
+            var xb = try xpu.DeviceBuffer.fromHost(ctx, s, std.mem.sliceAsBytes(xs));
+            defer xb.free();
+            var ydev: [3]xpu.DeviceBuffer = undefined;
+            for (0..nseg) |i| ydev[i] = try xpu.DeviceBuffer.alloc(ctx, @as(usize, rows) * sh.n[i] * 2);
+            defer for (0..nseg) |i| ydev[i].free();
+
+            var segs: [3]dq4.Segment = undefined;
+            const reps: usize = 64;
+            var best_ns: i96 = std.math.maxInt(i96);
+            for (0..5) |_| {
+                try s.synchronize();
+                const t0 = ms(io);
+                for (0..reps) |r| {
+                    const c = r % copies;
+                    for (0..nseg) |i| segs[i] = .{ .w = wdev[c * nseg + i].ptr, .y = ydev[i].ptr, .n = sh.n[i] };
+                    try dq4.project(&kern, s, xb.ptr, segs[0..nseg], k, rows);
+                }
+                try s.synchronize();
+                best_ns = @min(best_ns, ms(io) - t0);
+            }
+            // the last launch read copy (reps - 1) % copies: the same image bytes as every copy
+            var dot_q: f64 = 0;
+            var nq: f64 = 0;
+            var ng: f64 = 0;
+            var dot_b: f64 = 0;
+            var nb: f64 = 0;
+            var max_abs: f64 = 0;
+            var nonfinite: usize = 0;
+            const wrow = try a.alloc(f64, k);
+            defer a.free(wrow);
+            const brow = try a.alloc(f64, k);
+            defer a.free(brow);
+            const xf = try a.alloc(f64, @as(usize, rows) * k);
+            defer a.free(xf);
+            for (xs, xf) |v, *o| o.* = bfToF(v);
+            for (0..nseg) |i| {
+                const n = sh.n[i];
+                const got = try a.alloc(u16, @as(usize, rows) * n);
+                defer a.free(got);
+                try ydev[i].download(s, 0, std.mem.sliceAsBytes(got));
+                for (0..n) |o| {
+                    for (0..k) |c| {
+                        wrow[c] = f4.dequant(imgs[i], n, k, o, c);
+                        brow[c] = bfToF(wsrc[i][o * k + c]);
+                    }
+                    for (0..rows) |r| {
+                        var yq: f64 = 0;
+                        var yb: f64 = 0;
+                        for (xf[r * k ..][0..k], wrow, brow) |x, w, b| {
+                            yq += x * w;
+                            yb += x * b;
+                        }
+                        const g: f64 = bfToF(got[r * n + o]);
+                        if (!std.math.isFinite(g)) nonfinite += 1;
+                        max_abs = @max(max_abs, @abs(g - yq));
+                        dot_q += g * yq;
+                        nq += yq * yq;
+                        ng += g * g;
+                        dot_b += g * yb;
+                        nb += yb * yb;
+                    }
+                }
+            }
+            const us = @as(f64, @floatFromInt(best_ns)) / @as(f64, @floatFromInt(reps)) / 1e3;
+            var out_elems: usize = 0;
+            for (sh.n) |n| out_elems += n;
+            const bytes = @as(f64, @floatFromInt(img_bytes + @as(usize, rows) * k * 2 + @as(usize, rows) * out_elems * 2));
+            if (sh.per_round != 0) {
+                total_us += us * @as(f64, @floatFromInt(sh.per_round));
+                total_bytes += bytes * @as(f64, @floatFromInt(sh.per_round));
+            }
+            std.debug.print("dflash_q4 rows {d:>2} {s:<20} n {d}/{d}/{d} k {d}: {d:.1} us, {d:.1} GB/s, {d:.3} of {d:.1}; vs f64 dequant cos {d:.9} max_abs {e:.3}; vs bf16 cos {d:.6}; non-finite {d}; copies {d}\n", .{
+                rows, sh.name, sh.n[0], sh.n[1], sh.n[2], k, us, bytes / us / 1e3, bytes / us / 1e3 / peak_gbs, peak_gbs, dot_q / @sqrt(nq * ng), max_abs, dot_b / @sqrt(nb * ng), nonfinite, copies,
+            });
+        }
+        std.debug.print("dflash_q4 rows {d}: 5-layer total (attn_kernel, qkv, o, mlp_kernel, gate_up, down) {d:.3} ms, {d:.1} GB/s\n", .{ rows, total_us / 1e3, total_bytes / total_us / 1e3 });
+    }
+}
+
+fn bf16Of(x: f32) u16 {
+    const b: u32 = @bitCast(x);
+    return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
 }

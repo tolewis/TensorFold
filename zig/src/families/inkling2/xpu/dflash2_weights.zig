@@ -1,11 +1,12 @@
 //! Mini's DFlash 2 drafter checkpoint (incoai/Inkling-2-Mini-DFlash2) on XPU: the config it must carry, every tensor
 //! name and shape checked before a byte is read, the weights in device memory (BF16 as stored, or the dense projections
-//! re-encoded to q8.zig's Q8_0 blocks with `TF_DFLASH2_Q8=1`), and the two candidate codebooks left in the mapped file
-//! (the host reads a few rows of them a round).
+//! re-encoded to q8.zig's Q8_0 blocks with `TF_DFLASH2_Q8=1`, or to per-row NVFP4 with `TF_DFLASH2_Q4=1`, which takes
+//! precedence), and the two candidate codebooks left in the mapped file (the host reads a few rows of them a round).
 const std = @import("std");
 const xpu = @import("xpu");
 const st = @import("core").safetensors;
 const q8 = @import("q8.zig");
+const nvfp4 = @import("dflash2_nvfp4.zig");
 
 pub const hidden = 2304;
 pub const query = 4096;
@@ -80,9 +81,9 @@ fn expectInt(o: std.json.ObjectMap, key: []const u8, want: i64) !void {
     if (v != .integer or v.integer != want) return error.UnsupportedDFlash2Config;
 }
 
-/// One tensor in device memory: BF16 as stored, a matrix [n][k] as q8.zig's codes then scales (`q8`), or the same codes
-/// repacked to q8.zig's DPAS tiles (`dpas`).
-pub const Tensor = struct { buf: xpu.DeviceBuffer, q8: bool = false, dpas: bool = false };
+/// One tensor in device memory: BF16 as stored, a matrix [n][k] as q8.zig's codes then scales (`q8`), the same codes
+/// repacked to q8.zig's DPAS tiles (`dpas`), or WP-4A's per-row NVFP4 image of dflash2_nvfp4.zig (`q4`).
+pub const Tensor = struct { buf: xpu.DeviceBuffer, q8: bool = false, dpas: bool = false, q4: bool = false };
 
 pub const Layer = struct {
     input_norm: Tensor,
@@ -198,8 +199,12 @@ const Uploader = struct {
     q8: bool,
     /// The same blocks repacked to the DPAS tiles (`dense_q8_dpas`), for the drafter's int8 path.
     dpas: bool,
+    /// WP-4A: encode a two-dimensional projection to per-row NVFP4 (`TF_DFLASH2_Q4=1`), before Q8. A shape the nGEN
+    /// kernel does not take falls back to Q8 (with `TF_DFLASH2_Q8=1`) or BF16.
+    q4: bool = false,
 
     fn tensor(u: Uploader, name: []const u8, dims: []const usize) !Tensor {
+        if (u.q4 and dims.len == 2 and nvfp4.admits(dims[0], dims[1])) return u.q4Tensor(name, dims);
         if (u.q8 and dims.len == 2 and q8.admits(dims[1])) return if (u.dpas) u.dpasTensor(name, dims) else u.q8Tensor(name, dims);
         const e = try get(&u.file.names, name, dims);
         const raw = u.file.map.memory[u.file.data + e.begin ..][0 .. e.end - e.begin];
@@ -264,6 +269,27 @@ const Uploader = struct {
         return .{ .buf = buf, .q8 = true, .dpas = true };
     }
 
+    /// A matrix [n][k] of the mapped file as dflash2_nvfp4.zig's device image: tiled codes, tiled scales, outer scales.
+    fn q4Tensor(u: Uploader, name: []const u8, dims: []const usize) !Tensor {
+        const e = try get(&u.file.names, name, dims);
+        const n = dims[0];
+        const k = dims[1];
+        const raw = u.file.map.memory[u.file.data + e.begin ..][0 .. e.end - e.begin];
+        const src: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+        const img = try u.gpa.alloc(u8, nvfp4.bytes(n, k));
+        defer u.gpa.free(img);
+        const rc = try u.gpa.alloc(u8, k / 2);
+        defer u.gpa.free(rc);
+        const rs = try u.gpa.alloc(u8, k / nvfp4.block);
+        defer u.gpa.free(rs);
+        nvfp4.encodeMatrix(src, n, k, img, rc, rs);
+        try u.out.ensureUnusedCapacity(u.gpa, 1);
+        var buf = try xpu.DeviceBuffer.fromHost(u.ctx, u.s, img);
+        errdefer buf.free();
+        u.out.appendAssumeCapacity(buf);
+        return .{ .buf = buf, .q4 = true };
+    }
+
     fn layerTensor(u: Uploader, i: usize, suffix: []const u8, dims: []const usize) !Tensor {
         var b: [128]u8 = undefined;
         return u.tensor(try std.fmt.bufPrint(&b, "layers.{d}.{s}", .{ i, suffix }), dims);
@@ -295,7 +321,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, ctx: *const xpu.Context, s: xpu.
     }
     const dense_q8 = if (std.c.getenv("TF_DFLASH2_Q8")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     const dpas = dense_q8 and std.c.getenv("TF_DFLASH2_DPAS") != null;
-    const u: Uploader = .{ .file = &file, .ctx = ctx, .s = s, .out = &owned, .gpa = gpa, .q8 = dense_q8, .dpas = dpas };
+    const u: Uploader = .{ .file = &file, .ctx = ctx, .s = s, .out = &owned, .gpa = gpa, .q8 = dense_q8, .dpas = dpas, .q4 = nvfp4.enabledEnv() };
     var ls: [layers]Layer = undefined;
     for (&ls, 0..) |*l, i| {
         inline for (@typeInfo(Layer).@"struct".field_names, layer_tensors) |field, t| @field(l, field) = try u.layerTensor(i, t[0], t[1]);

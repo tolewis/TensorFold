@@ -81,6 +81,7 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     // The same over Q8_0-style weights, and the host encoder both the loader and the contract's reference use
     const dense_q8_host = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/xpu/dense_q8.zig"), .target = target, .optimize = optimize });
     dense_q8_host.addImport("xpu", xpu);
+    const dense_nvfp4_host = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/xpu/dense_nvfp4.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "xpu", .module = xpu }} });
     const q8_format = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/xpu/q8.zig"), .target = target, .optimize = optimize });
     const dspark_sources = b.createModule(.{ .root_source_file = b.path("zig/kernels/xpu/inkling2/dspark_sources.zig"), .target = target, .optimize = optimize });
 
@@ -166,6 +167,7 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         \\pub const ink2_nvfp4_down_ngen align(8) = @embedFile("ink2_nvfp4_down_ngen.zebin").*;
         \\pub const ink2_nvfp4_gu_ngen_mr align(8) = @embedFile("ink2_nvfp4_gu_ngen_mr.zebin").*;
         \\pub const ink2_nvfp4_down_ngen_mr align(8) = @embedFile("ink2_nvfp4_down_ngen_mr.zebin").*;
+        \\pub const ink2_dense_nvfp4_ngen align(8) = @embedFile("ink2_dense_nvfp4_ngen.zebin").*;
         \\pub const inkling2_controls align(8) = @embedFile("contract_inkling2_controls.bin").*;
         \\pub const inkling2_dense align(8) = @embedFile("inkling2_dense.bin").*;
         \\pub const contract_inkling2_dense_store align(8) = @embedFile("contract_inkling2_dense_store.bin").*;
@@ -311,6 +313,7 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             .{ .name = "xpu", .module = xpu },
             .{ .name = "inkling2_xpu_experts", .module = experts_host },
             .{ .name = "xpu_contract_images", .module = images },
+            .{ .name = "inkling2_dense_nvfp4_host", .module = dense_nvfp4_host },
         },
     }) });
     b.step("tf-xpu-inkling2-experts-bench", "Build the Inkling 2 experts decode bandwidth bench (run it on a card under the GPU lock)").dependOn(&b.addInstallArtifact(experts_bench, .{}).step);
