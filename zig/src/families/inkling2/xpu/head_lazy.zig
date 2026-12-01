@@ -17,13 +17,36 @@ pub const candidates: u32 = 256;
 pub const groups: u32 = 128;
 /// Work-groups of the rescore: 32 * 8 sub-groups, one a candidate.
 pub const rescore_groups: u32 = 32;
+/// Work-groups of the drafter's proxy draft head (TF_DFLASH2_PROXY4=1), 16 candidates a work-group.
+pub const draft_groups: u32 = 256;
+/// Entries one work-group of the draft head writes (dflash2_state's lists are `draft_groups * draft_topk`).
+pub const draft_topk: u32 = 16;
 /// A device address; offsets are already applied.
 pub const Ref = ?*anyopaque;
 
-/// The 4 KiB scratch the path needs, all in one buffer: the candidate ids, the rescored values, the race keys, the
-/// token, and WP-2A (TP 2)'s two 16-byte winners (this rank's and the peer's, merged on rank 0). `state.Scratch.lazy`
-/// holds it, zeroed at allocation.
-pub const scratch_bytes: usize = 4 << 10;
+/// `XPU_HEAD_LAZY_MR=1`: the multi-row lazy head for a verify window of 2 to 8 rows. Off by default; it also needs
+/// `XPU_HEAD_LAZY=1` and its proxy.
+pub fn mr() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) {
+        S.v = envOn("XPU_HEAD_LAZY_MR");
+        std.log.info("head lazy: XPU_HEAD_LAZY_MR {s}", .{if (S.v.?) "on" else "off"});
+    }
+    return S.v.?;
+}
+
+/// The 4 KiB scratch the one-row path needs, all in one buffer: the candidate ids, the rescored values, the race keys,
+/// the token, and WP-2A (TP 2)'s two 16-byte winners (this rank's and the peer's, merged on rank 0). `state.Scratch.lazy`
+/// holds it, zeroed at allocation. WP-3A (XPU_HEAD_LAZY_MR=1) needs 32 KiB for eight rows; `mrScratchOf` lays them out in
+/// the same buffer.
+pub const scratch_bytes: usize = 32 << 10;
+/// Rows the multi-row kernels take: a verify window of 2 to 8 rows.
+pub const max_rows: u32 = 8;
+/// The bytes a row's candidate ids, rescored values, race keys and 16-byte winner take in the multi-row layout.
+pub const row_bytes: usize = candidates * 4;
+
 pub const Scratch = struct {
     cand_ids: Ref,
     cand_val: Ref,
@@ -34,7 +57,7 @@ pub const Scratch = struct {
     peer_win16: Ref,
 };
 
-/// The scratch of a buffer that holds `scratch_bytes`.
+/// The scratch of a buffer that holds `scratch_bytes`, one-row layout.
 pub fn scratchOf(base: Ref) Scratch {
     const b = @intFromPtr(base.?);
     return .{
@@ -44,6 +67,21 @@ pub fn scratchOf(base: Ref) Scratch {
         .out_tok = @ptrFromInt(b + 3072),
         .win16 = @ptrFromInt(b + 3076),
         .peer_win16 = @ptrFromInt(b + 3092),
+    };
+}
+
+/// The multi-row layout of the same buffer: `rows` rows of 256 candidates, values and keys, then `rows` tokens and
+/// `rows` 16-byte winners (this rank's, then the peer's, after headPull). Offsets for `rows` up to `max_rows` stay inside
+/// `scratch_bytes`.
+pub fn mrScratchOf(base: Ref) Scratch {
+    const b = @intFromPtr(base.?);
+    return .{
+        .cand_ids = @ptrFromInt(b),
+        .cand_val = @ptrFromInt(b + max_rows * row_bytes),
+        .cand_key = @ptrFromInt(b + 2 * max_rows * row_bytes),
+        .out_tok = @ptrFromInt(b + 3 * max_rows * row_bytes),
+        .win16 = @ptrFromInt(b + 3 * max_rows * row_bytes + max_rows * 4),
+        .peer_win16 = @ptrFromInt(b + 3 * max_rows * row_bytes + max_rows * 4 + max_rows * @sizeOf(Winner)),
     };
 }
 
@@ -85,6 +123,15 @@ pub const Kernels = struct {
     rescore_race: xpu.Kernel,
     pick: xpu.Kernel,
     race_pick: xpu.Kernel,
+    /// WP-3A (XPU_HEAD_LAZY_MR=1): the multi-row variants, `cand_mr[0]` two rows to `cand_mr[6]` eight.
+    cand_mr: [7]xpu.Kernel,
+    cand_race_mr: [7]xpu.Kernel,
+    rescore_mr: xpu.Kernel,
+    rescore_race_mr: xpu.Kernel,
+    pick_mr: xpu.Kernel,
+    race_pick_mr: xpu.Kernel,
+    /// WP-3A (TF_DFLASH2_PROXY4=1): the draft head's proxy top-16, `draft_topk[0]` one row to `draft_topk[6]` seven.
+    draft_topk: [7]xpu.Kernel,
 
     /// The kernels of a loaded image (the `head_lazy` production image, at 256 GRF a thread).
     pub fn loadModule(module: xpu.Module) !Kernels {
@@ -100,10 +147,42 @@ pub const Kernels = struct {
         out.pick = try module.kernel("tf_ink2_head_rescore_pick", .{ candidates, 1, 1 });
         errdefer out.pick.deinit();
         out.race_pick = try module.kernel("tf_ink2_head_rescore_race_pick", .{ candidates, 1, 1 });
+        errdefer out.race_pick.deinit();
+        // WP-3A: one entry point a row count, named `tf_ink2_head_q4_cand_mr{2..8}` and `tf_ink2_draft_head_q4_topk{1..7}`.
+        inline for (2..9) |r| {
+            const name = std.fmt.comptimePrint("tf_ink2_head_q4_cand_mr{d}", .{r});
+            out.cand_mr[r - 2] = try module.kernel(name, .{ groups, 1, 1 });
+            errdefer out.cand_mr[r - 2].deinit();
+        }
+        inline for (2..9) |r| {
+            const name = std.fmt.comptimePrint("tf_ink2_head_q4_cand_race_mr{d}", .{r});
+            out.cand_race_mr[r - 2] = try module.kernel(name, .{ groups, 1, 1 });
+            errdefer out.cand_race_mr[r - 2].deinit();
+        }
+        out.rescore_mr = try module.kernel("tf_ink2_head_bf16_rescore_mr", .{ groups, 1, 1 });
+        errdefer out.rescore_mr.deinit();
+        out.rescore_race_mr = try module.kernel("tf_ink2_head_bf16_rescore_race_mr", .{ groups, 1, 1 });
+        errdefer out.rescore_race_mr.deinit();
+        out.pick_mr = try module.kernel("tf_ink2_head_rescore_pick_mr", .{ candidates, 1, 1 });
+        errdefer out.pick_mr.deinit();
+        out.race_pick_mr = try module.kernel("tf_ink2_head_rescore_race_pick_mr", .{ candidates, 1, 1 });
+        errdefer out.race_pick_mr.deinit();
+        inline for (1..8) |r| {
+            const name = std.fmt.comptimePrint("tf_ink2_draft_head_q4_topk{d}", .{r});
+            out.draft_topk[r - 1] = try module.kernel(name, .{ groups, 1, 1 });
+            errdefer out.draft_topk[r - 1].deinit();
+        }
         return out;
     }
 
     pub fn deinit(p: *Kernels) void {
+        for (&p.draft_topk) |*kk| kk.deinit();
+        p.race_pick_mr.deinit();
+        p.pick_mr.deinit();
+        p.rescore_race_mr.deinit();
+        p.rescore_mr.deinit();
+        for (&p.cand_race_mr) |*kk| kk.deinit();
+        for (&p.cand_mr) |*kk| kk.deinit();
         p.race_pick.deinit();
         p.pick.deinit();
         p.rescore_race.deinit();
@@ -198,6 +277,80 @@ pub fn pickRaceSlice(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed:
     try racePick(p, s, sc.cand_val, sc.cand_key, sc.cand_ids, sc.out_tok, sc.win16, candidates, vocab_base);
 }
 
+/// WP-3A (XPU_HEAD_LAZY_MR=1): the multi-row candidate kernel for `rows` 2 to 8 (one entry point a row count), one
+/// contiguous slice of the vocabulary a work-group.
+pub fn candMr(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, cand_ids: Ref, vocab: u32, rows: u32) !void {
+    std.debug.assert(vocab > 0 and rows >= 2 and rows <= max_rows);
+    try xpu.launch.dispatch(p.cand_mr[rows - 2], s, .{ groups, 1, 1 }, .{ h, w4, cand_ids, vocab });
+}
+
+/// The same with the Gumbel race's noise per row: row `r`'s position is `pos0 + r`, so a split rank's candidate scores
+/// are TP 1's bits for bits.
+pub fn candRaceMr(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, cand_ids: Ref, vocab: u32, vocab_base: u32, seed: u64, pos0: u32, inv_t: f32, rows: u32) !void {
+    std.debug.assert(vocab > 0 and inv_t > 0 and rows >= 2 and rows <= max_rows);
+    try xpu.launch.dispatch(p.cand_race_mr[rows - 2], s, .{ groups, 1, 1 }, .{ h, w4, cand_ids, vocab, @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), pos0, inv_t, vocab_base });
+}
+
+/// The exact bf16 logits of every row's candidates, one work-group row a row (`rows` rows of `h`).
+pub fn rescoreMr(p: *const Kernels, s: xpu.Stream, h: Ref, unembed: Ref, cand_ids: Ref, cand_val: Ref, n_cand: u32, vocab: u32, rows: u32) !void {
+    std.debug.assert(n_cand > 0 and n_cand <= candidates and rows >= 2 and rows <= max_rows);
+    try xpu.launch.dispatch(p.rescore_mr, s, .{ rescore_groups, rows, 1 }, .{ h, unembed, cand_ids, cand_val, n_cand, vocab });
+}
+
+/// The same with the race's exact score and order key per row.
+pub fn rescoreRaceMr(p: *const Kernels, s: xpu.Stream, h: Ref, unembed: Ref, cand_ids: Ref, cand_val: Ref, cand_key: Ref, n_cand: u32, vocab: u32, vocab_base: u32, seed: u64, pos0: u32, inv_t: f32, rows: u32) !void {
+    std.debug.assert(n_cand > 0 and n_cand <= candidates and inv_t > 0 and rows >= 2 and rows <= max_rows);
+    try xpu.launch.dispatch(p.rescore_race_mr, s, .{ rescore_groups, rows, 1 }, .{ h, unembed, cand_ids, cand_val, cand_key, n_cand, vocab, @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), pos0, inv_t, vocab_base });
+}
+
+/// The greedy token of each row's candidates and its 16-byte winner (`win16[r]`).
+pub fn pickMr(p: *const Kernels, s: xpu.Stream, cand_val: Ref, cand_ids: Ref, out_tok: Ref, win16: Ref, n_cand: u32, vocab_base: u32, rows: u32) !void {
+    std.debug.assert(n_cand > 0 and n_cand <= candidates and rows >= 2 and rows <= max_rows);
+    try xpu.launch.dispatch(p.pick_mr, s, .{ 1, rows, 1 }, .{ cand_val, cand_ids, out_tok, win16, n_cand, vocab_base });
+}
+
+/// The race's token of each row's candidates, the order of sample.cl's final reduce.
+pub fn racePickMr(p: *const Kernels, s: xpu.Stream, cand_val: Ref, cand_key: Ref, cand_ids: Ref, out_tok: Ref, win16: Ref, n_cand: u32, vocab_base: u32, rows: u32) !void {
+    std.debug.assert(n_cand > 0 and n_cand <= candidates and rows >= 2 and rows <= max_rows);
+    try xpu.launch.dispatch(p.race_pick_mr, s, .{ 1, rows, 1 }, .{ cand_val, cand_key, cand_ids, out_tok, win16, n_cand, vocab_base });
+}
+
+/// WP-3A: the greedy tokens of `rows` rows into `out_tok[0..rows]` (one rank's whole vocabulary).
+pub fn pickGreedyRows(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, sc: Scratch, rows: u32) !void {
+    try candMr(p, s, h, w4, sc.cand_ids, vocab, rows);
+    try rescoreMr(p, s, h, unembed, sc.cand_ids, sc.cand_val, candidates, vocab, rows);
+    try pickMr(p, s, sc.cand_val, sc.cand_ids, sc.out_tok, sc.win16, candidates, 0, rows);
+}
+
+/// WP-3A: the Gumbel race of `rows` rows into `out_tok[0..rows]`.
+pub fn pickRaceRows(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, sc: Scratch, seed: u64, pos0: u32, inv_t: f32, rows: u32) !void {
+    try candRaceMr(p, s, h, w4, sc.cand_ids, vocab, 0, seed, pos0, inv_t, rows);
+    try rescoreRaceMr(p, s, h, unembed, sc.cand_ids, sc.cand_val, sc.cand_key, candidates, vocab, 0, seed, pos0, inv_t, rows);
+    try racePickMr(p, s, sc.cand_val, sc.cand_key, sc.cand_ids, sc.out_tok, sc.win16, candidates, 0, rows);
+}
+
+/// WP-3A (TP 2): the same greedy path on one rank's slice of `vocab` rows at `vocab_base`, one 16-byte winner a row.
+pub fn pickGreedyRowsSlice(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, vocab_base: u32, sc: Scratch, rows: u32) !void {
+    try candMr(p, s, h, w4, sc.cand_ids, vocab, rows);
+    try rescoreMr(p, s, h, unembed, sc.cand_ids, sc.cand_val, candidates, vocab, rows);
+    try pickMr(p, s, sc.cand_val, sc.cand_ids, sc.out_tok, sc.win16, candidates, vocab_base, rows);
+}
+
+/// WP-3A (TP 2): the race on one rank's slice, its noise the global id's.
+pub fn pickRaceRowsSlice(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, vocab_base: u32, sc: Scratch, seed: u64, pos0: u32, inv_t: f32, rows: u32) !void {
+    try candRaceMr(p, s, h, w4, sc.cand_ids, vocab, vocab_base, seed, pos0, inv_t, rows);
+    try rescoreRaceMr(p, s, h, unembed, sc.cand_ids, sc.cand_val, sc.cand_key, candidates, vocab, vocab_base, seed, pos0, inv_t, rows);
+    try racePickMr(p, s, sc.cand_val, sc.cand_key, sc.cand_ids, sc.out_tok, sc.win16, candidates, vocab_base, rows);
+}
+
+/// WP-3A (TF_DFLASH2_PROXY4=1): the drafter's draft head and its top-16 in one launch, `rows` 1 to 7 draft rows of `h`
+/// against the 4-bit proxy of `vocab` rows. `top_v` and `top_i` are the layout tf_ink2_dflash2_topk writes (a row's
+/// 4,096 entries), so the host merge is unchanged.
+pub fn draftHeadQ4Topk(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, top_v: Ref, top_i: Ref, vocab: u32, rows: u32) !void {
+    std.debug.assert(vocab > 0 and rows >= 1 and rows <= 7);
+    try xpu.launch.dispatch(p.draft_topk[rows - 1], s, .{ draft_groups, 1, 1 }, .{ h, w4, top_v, top_i, vocab });
+}
+
 /// The proxy's bytes for `n` rows of `k` values (codes then scales).
 pub fn bytes(n: usize, k: usize) usize {
     return proxy4.bytes(n, k);
@@ -276,4 +429,39 @@ test "pickWinner: higher score, then the race's higher key, then the lower globa
 test "bytes: the proxy of the head's 200,058 rows" {
     try std.testing.expectEqual(@as(usize, 259_275_168), bytes(200058, 2304));
     try std.testing.expectEqual(@as(usize, 1296), bytes(1, 2304));
+}
+
+test "WP-3A: the multi-row scratch holds eight rows of candidates, values, keys, tokens and winners" {
+    const t = std.testing;
+    const b: usize = 0x2000_0000;
+    const sc = mrScratchOf(@ptrFromInt(b));
+    try t.expectEqual(b, @intFromPtr(sc.cand_ids.?));
+    try t.expectEqual(b + max_rows * row_bytes, @intFromPtr(sc.cand_val.?));
+    try t.expectEqual(b + 2 * max_rows * row_bytes, @intFromPtr(sc.cand_key.?));
+    try t.expectEqual(b + 3 * max_rows * row_bytes, @intFromPtr(sc.out_tok.?));
+    try t.expectEqual(b + 3 * max_rows * row_bytes + max_rows * 4, @intFromPtr(sc.win16.?));
+    try t.expectEqual(b + 3 * max_rows * row_bytes + max_rows * 4 + max_rows * @sizeOf(Winner), @intFromPtr(sc.peer_win16.?));
+    try t.expectEqual(@as(usize, 1024), row_bytes);
+    // rows 1 to 8: every row's four regions are one row_bytes apart and stay inside the buffer
+    var rows: u32 = 1;
+    while (rows <= max_rows) : (rows += 1) {
+        const r: usize = rows - 1;
+        try t.expect(@intFromPtr(sc.cand_ids.?) + r * row_bytes + row_bytes <= @intFromPtr(sc.cand_val.?));
+        try t.expect(@intFromPtr(sc.cand_val.?) + r * row_bytes + row_bytes <= @intFromPtr(sc.cand_key.?));
+        try t.expect(@intFromPtr(sc.cand_key.?) + r * row_bytes + row_bytes <= @intFromPtr(sc.out_tok.?));
+        try t.expect(@intFromPtr(sc.out_tok.?) + r * 4 + 4 <= @intFromPtr(sc.win16.?));
+        try t.expect(@intFromPtr(sc.win16.?) + r * @sizeOf(Winner) + @sizeOf(Winner) <= @intFromPtr(sc.peer_win16.?));
+        try t.expect(@intFromPtr(sc.peer_win16.?) + r * @sizeOf(Winner) + @sizeOf(Winner) <= b + scratch_bytes);
+    }
+    // the one-row layout keeps its offsets, and the larger buffer still holds it
+    const one = scratchOf(@ptrFromInt(b));
+    try t.expect(@intFromPtr(one.peer_win16.?) + 2 * @sizeOf(Winner) <= b + scratch_bytes);
+    try t.expect(scratch_bytes >= 3 * max_rows * row_bytes + max_rows * 4 + 2 * max_rows * @sizeOf(Winner));
+}
+
+test "WP-3A: the draft head's lists are dflash2_state's, sixteen a work-group of 256" {
+    try std.testing.expectEqual(@as(u32, 4096), draft_groups * draft_topk);
+    try std.testing.expectEqual(@as(u32, 8), max_rows);
+    try std.testing.expectEqual(@as(u32, 256), candidates);
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(Winner));
 }

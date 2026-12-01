@@ -129,6 +129,24 @@ pub fn partialBytes(rows: usize, heads: u32, n_chunks: u32) usize {
     return rows * heads * n_chunks * (head_dim * 4 + 8);
 }
 
+/// WP-3A (XPU_VERIFY_SHARED_KV=1): the chunks one multi-row verify launch covers, and the first chunk of the earliest
+/// row. The kernel's grid second axis is `grid_y`; the earliest row's first chunk is `c_first_min` (0 for a global visit,
+/// the earliest row's `lo / chunk` for a sliding one), and the latest row's last chunk is `last_pos / chunk`.
+pub const SharedGrid = struct { grid_y: u32, c_first_min: u32 };
+
+/// The geometry of `tf_ink2_attn_decode8_shared4/8` for `rows` rows of one segment at consecutive positions ending at
+/// `r.last_pos`. Every row's own first chunk is at least `c_first_min` and every row's last chunk at most
+/// `c_first_min + grid_y - 1`, so one launch covers the window's chunks; a row's partial slots stay within `slotsFor`.
+pub fn sharedGrid(r: Rows, l: Layer, chunk: u32) Error!SharedGrid {
+    if (r.rows < 2 or r.rows > 8 or chunk == 0 or chunk % kv_tile != 0) return error.Inkling2Path;
+    const first_pos = r.last_pos + 1 - r.rows;
+    const lo_min: u32 = if (l.window > 0 and first_pos + 1 > l.window) first_pos + 1 - l.window else 0;
+    const c_first_min: u32 = if (l.window > 0) lo_min / chunk else 0;
+    const c_last_max = r.last_pos / chunk;
+    if (c_first_min > c_last_max) return error.Inkling2Path;
+    return .{ .grid_y = c_last_max - c_first_min + 1, .c_first_min = c_first_min };
+}
+
 pub const Path = enum { decode, prompt };
 /// `chunk` is the key chunk the launched kernel and the merge both use; `partials_rh` the partial slots a row and head hold.
 pub const Launch = struct { path: Path, grid: [3]u32, threads: u32, merge_grid: [3]u32, partials_rh: u32, chunk: u32, subs: u32 = 1 };

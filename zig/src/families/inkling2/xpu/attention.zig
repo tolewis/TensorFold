@@ -87,6 +87,8 @@ const names = struct {
     const slide_attn8: Entry = .{ .name = "tf_ink2_slide_attn8_24wg", .threads = 256 };
     const decode8_fast: Entry = .{ .name = "tf_ink2_attn_decode8_fast", .threads = planning.decode_threads };
     const slide_decode8_rel: Entry = .{ .name = "tf_ink2_slide_decode8_rel", .threads = planning.decode_threads };
+    const decode8_shared4: Entry = .{ .name = "tf_ink2_attn_decode8_shared4", .threads = 64 };
+    const decode8_shared8: Entry = .{ .name = "tf_ink2_attn_decode8_shared8", .threads = 64 };
 };
 
 /// The kernels of `attention_fast` (256 GRF, FMA on): the fused sliding visits and the fast global decode. The engine loads
@@ -97,6 +99,9 @@ pub const FastKernels = struct {
     slide_attn8: xpu.Kernel,
     decode8_fast: xpu.Kernel,
     slide_decode8_rel: xpu.Kernel,
+    /// WP-3A (XPU_VERIFY_SHARED_KV=1): the multi-row int8 decode, four sub-groups, 2 to 4 rows and 5 to 8 rows.
+    decode8_shared4: xpu.Kernel,
+    decode8_shared8: xpu.Kernel,
 
     pub fn init(fast: xpu.Module) xpu.Error!FastKernels {
         var k: FastKernels = undefined;
@@ -109,9 +114,15 @@ pub const FastKernels = struct {
         k.decode8_fast = try fast.kernel(names.decode8_fast.name, .{ names.decode8_fast.threads, 1, 1 });
         errdefer k.decode8_fast.deinit();
         k.slide_decode8_rel = try fast.kernel(names.slide_decode8_rel.name, .{ names.slide_decode8_rel.threads, 1, 1 });
+        errdefer k.slide_decode8_rel.deinit();
+        k.decode8_shared4 = try fast.kernel(names.decode8_shared4.name, .{ names.decode8_shared4.threads, 1, 1 });
+        errdefer k.decode8_shared4.deinit();
+        k.decode8_shared8 = try fast.kernel(names.decode8_shared8.name, .{ names.decode8_shared8.threads, 1, 1 });
         return k;
     }
     pub fn deinit(k: *FastKernels) void {
+        k.decode8_shared8.deinit();
+        k.decode8_shared4.deinit();
         k.slide_decode8_rel.deinit();
         k.decode8_fast.deinit();
         k.slide_attn8.deinit();
@@ -324,6 +335,26 @@ pub fn attend(k: *const Kernels, s: xpu.Stream, r: planning.Rows, l: planning.La
     return attendAs(k, s, if (planning.usePrompt(r, l)) .prompt else .decode, r, l, stride, meta, q, kv, tab, part_o, part_ml, sink, gate, out);
 }
 
+/// `XPU_VERIFY_SHARED_KV=1` (WP-3A): a verify window of 2 to 8 int8 rows runs `tf_ink2_attn_decode8_shared4` (2 to 4) or
+/// `_shared8` (5 to 8), one work-group of four sub-groups, so each 16-key K/V tile is read once for every row. Its
+/// partials are `tf_ink2_attn_decode8`'s, so the merge is the stock one. Off by default.
+pub fn verifySharedKv() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) {
+        S.v = envFlag("XPU_VERIFY_SHARED_KV");
+        std.log.info("inkling2: verify shared kv {s}", .{if (S.v.?) "on" else "off"});
+    }
+    return S.v.?;
+}
+
+fn envFlag(name: [*:0]const u8) bool {
+    const p = std.c.getenv(name) orelse return false;
+    const s = std.mem.span(p);
+    return s.len > 0 and s[0] == '1';
+}
+
 var attn_logged = false;
 
 /// `attend` on a path the caller names (the contract runs the prompt kernel at a few rows too).
@@ -336,13 +367,27 @@ pub fn attendAs(k: *const Kernels, s: xpu.Stream, path: planning.Path, r: planni
     const scale: f32 = 1.0 / @sqrt(@as(f32, planning.head_dim));
     if (launch.path == .decode) {
         if (kv.int8) {
-            const d8 = if (attnFast() and k.fast != null) k.fast.?.decode8_fast else k.decode8;
-            try xpu.launch.dispatch(d8, s, launch.grid, .{
-                q.at(),          kv.k.at(),        kv.kscale.at(),    kv.v.at(),         kv.vscale.at(),
-                tab.at(),        meta.segs.at(),   part_o.at(),       part_ml.at(),      meta.pos.at(),
-                meta.seg_of.at(), r.heads,         r.kv_heads,        l.ring,            l.window,
-                launch.chunk,    @as(u32, 0),      launch.partials_rh, scale,
-            });
+            // WP-3A: a verify window of 2 to 8 rows shares each K/V tile across its rows in one work-group; the merge
+            // below is unchanged because the partials are decode8's slots.
+            const shared = verifySharedKv() and k.fast != null and r.rows >= 2 and r.rows <= 8;
+            if (shared) {
+                const grid = try planning.sharedGrid(r, l, launch.chunk);
+                const sh = if (r.rows <= 4) k.fast.?.decode8_shared4 else k.fast.?.decode8_shared8;
+                try xpu.launch.dispatch(sh, s, .{ r.kv_heads, grid.grid_y, 1 }, .{
+                    q.at(),          kv.k.at(),        kv.kscale.at(),    kv.v.at(),         kv.vscale.at(),
+                    tab.at(),        meta.segs.at(),   part_o.at(),       part_ml.at(),      meta.pos.at(),
+                    meta.seg_of.at(), r.heads,         r.kv_heads,        l.ring,            l.window,
+                    launch.chunk,    @as(u32, 0),      launch.partials_rh, r.rows,           grid.c_first_min, scale,
+                });
+            } else {
+                const d8 = if (attnFast() and k.fast != null) k.fast.?.decode8_fast else k.decode8;
+                try xpu.launch.dispatch(d8, s, launch.grid, .{
+                    q.at(),          kv.k.at(),        kv.kscale.at(),    kv.v.at(),         kv.vscale.at(),
+                    tab.at(),        meta.segs.at(),   part_o.at(),       part_ml.at(),      meta.pos.at(),
+                    meta.seg_of.at(), r.heads,         r.kv_heads,        l.ring,            l.window,
+                    launch.chunk,    @as(u32, 0),      launch.partials_rh, scale,
+                });
+            }
         } else {
             try xpu.launch.dispatch(k.decode, s, launch.grid, .{
                 q.at(),          kv.k.at(),       kv.v.at(),         tab.at(),      meta.segs.at(), part_o.at(), part_ml.at(), meta.pos.at(), meta.seg_of.at(),

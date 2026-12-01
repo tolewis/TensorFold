@@ -450,3 +450,49 @@ kernel void Q8_NAME(head_dpas)(global const char *qc, global const float *qs, gl
   }
   }
 }
+
+// WP-3A (TF_DFLASH2_DPAS=1): one launch of up to three DPAS projections of the same quantized input rows, a segment a
+// work-group row. Each segment has its own weight, output and n; the grid's x axis covers the widest one, and a
+// work-group past its segment's tiles returns. The dot is dense_q8_dpas's, tile for tile and block for block, so a
+// segment's bytes do not depend on the launch it came from.
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void Q8_NAME(dense_q8_dpas_seg)(global const char *qc, global const float *qs,
+                                       global const uchar *w0, global ushort *y0, uint n0,
+                                       global const uchar *w1, global ushort *y1, uint n1,
+                                       global const uchar *w2, global ushort *y2, uint n2,
+                                       uint n_segs, uint rows, uint k) {
+  const uint lane = get_sub_group_local_id();
+  const uint seg = get_group_id(1);
+  const uint tile = get_group_id(0) * 8 + get_sub_group_id();
+  uint n = n0;
+  global const uchar *w = w0;
+  global ushort *out = y0;
+  if (seg == 1) { n = n1; w = w1; out = y1; }
+  else if (seg == 2) { n = n2; w = w2; out = y2; }
+  if (seg >= n_segs) return;
+  const uint j = tile * 16 + lane;
+  const uint nb = k / 32, tiles = (n + 15) >> 4;
+  const int live = tile < tiles;
+  global const uchar *codes = w;
+  global const half *soa = (global const half *)(w + (ulong)tiles * nb * 512);
+  for (uint base = 0; base < rows; base += 8) {
+    const uint live_m = min(8u, rows - base);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint b = 0; b < nb; ++b) {
+      int8 bv = (int8)(0);
+      float ws = 1.0f;
+      if (live) {
+        bv = vload8(0, (global const int *)(codes + ((ulong)tile * nb + b) * 512 + lane * 32));
+        ws = convert_float(soa[((ulong)tile * nb + b) * 16 + lane]);
+      }
+      short8 a = (short8)(0);
+      for (uint m = 0; m < live_m; ++m)
+        a[m] = as_short(intel_sub_group_block_read_us((global const ushort *)(qc + ((ulong)(base + m) * k + b * 32))));
+      const int8 dot = intel_sub_group_i8_i8_matrix_mad_k32(a, bv, (int8)(0));
+      for (uint m = 0; m < live_m; ++m) acc[m] = Q8_ACC(acc[m], ws * qs[(base + m) * nb + b], (float)dot[m]);
+    }
+    if (j < n) {
+      for (uint m = 0; m < live_m; ++m) out[(ulong)(base + m) * n + j] = Q8_STORE(acc[m]);
+    }
+  }
+}
