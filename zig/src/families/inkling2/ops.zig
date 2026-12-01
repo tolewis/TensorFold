@@ -66,7 +66,9 @@ pub const Kernels = struct {
     embed: cuda.Function,
     mix: cuda.Function,
     mix_rows: cuda.Function,
+    mix_fast: cuda.Function,
     rowdot: cuda.Function,
+    rowdot_fast: [2]cuda.Function, // C <= 2,304 and C <= 4,608
     topk: cuda.Function,
     topk_warp: cuda.Function,
     gateup: cuda.Function,
@@ -102,7 +104,9 @@ pub const Kernels = struct {
             .embed = try mod.function("tf_ink2_embed"),
             .mix = try mod.function("tf_ink2_mix"),
             .mix_rows = try mod.function("tf_ink2_mix_rows"),
+            .mix_fast = try mod.function("tf_ink2_mix_fast"),
             .rowdot = try mod.function("tf_ink2_rowdot"),
+            .rowdot_fast = .{ try mod.function("tf_ink2_rowdot_fast9"), try mod.function("tf_ink2_rowdot_fast18") },
             .topk = try mod.function("tf_ink2_topk"),
             .topk_warp = try mod.function("tf_ink2_topk_warp"),
             .gateup = try mod.function("tf_ink2_gateup"),
@@ -170,11 +174,54 @@ pub fn convFits(c: ConvArgs) error{Inkling2ConvHeads}!void {
     if (c.dyn != 0 and (c.heads <= 0 or c.c <= 0 or @rem(c.c, c.heads) != 0)) return error.Inkling2ConvHeads;
 }
 
+/// A Tier 2 fast path's switch (fidelity-equivalent: the same arithmetic in other fp32 sum orders), read once:
+/// "1" turns it on, anything else or unset leaves the bit-exact kernels. `forced` pins it (tests).
+pub fn Switch(comptime name: [:0]const u8) type {
+    return struct {
+        pub var forced: ?bool = null;
+        var v: ?bool = null;
+        pub fn on() bool {
+            if (forced) |f| return f;
+            if (v == null) v = if (std.c.getenv(name)) |e| e[0] == '1' else false;
+            return v.?;
+        }
+    };
+}
+
+/// TF_INKLING2_FAST_MIX=1: tf_ink2_mix_fast for ops.mix (and loop.zig's loop mixes): one pass a row, 16-byte loads.
+pub const fast_mix = Switch("TF_INKLING2_FAST_MIX");
+/// TF_INKLING2_FAST_ROUTER=1: tf_ink2_rowdot_fast for rows 1..8: a block an output, every row at once.
+pub const fast_router = Switch("TF_INKLING2_FAST_ROUTER");
+/// TF_INKLING2_FAST_CTL=1: loop.zig's wide-grid gates for rows 1..8.
+pub const fast_ctl = Switch("TF_INKLING2_FAST_CTL");
+
+fn aligned16(ptrs: []const u64) bool {
+    for (ptrs) |p| if (p & 15 != 0) return false;
+    return true;
+}
+
+/// Whether tf_ink2_mix_fast takes `m`: C / 8 threads in whole warps (mixFits keeps C <= 5,120, C % 128 == 0) and
+/// 16-byte aligned planes.
+pub fn mixFastFits(m: MixArgs) bool {
+    if (m.c <= 0 or @rem(m.c, 8) != 0 or m.c > 640 * 8) return false;
+    if (m.n_blocks < 0 or m.n_blocks > max_blocks or m.nq < 1 or m.nq > max_queries) return false;
+    for (m.blocks[0..@intCast(m.n_blocks)]) |b| if (!aligned16(&.{b})) return false;
+    for (m.norm[0..@intCast(m.nq)]) |n| if (!aligned16(&.{n})) return false;
+    return aligned16(&.{ m.partial, m.query, m.out });
+}
+
+/// tf_ink2_mix_fast's block: C / 8 threads rounded up to a warp.
+pub fn mixFastThreads(c: i32) u32 {
+    const t: u32 = @intCast(@divExact(c, 8));
+    return (t + 31) / 32 * 32;
+}
+
 /// The residual mix of each row and query, normed: a block a row.
 pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
     try mixFits(m.c);
     var a: cuda.Args = .{};
     a.add(m);
+    if (fast_mix.on() and mixFastFits(m)) return go(k.mix_fast, s, .{ .x = @intCast(m.rows) }, mixFastThreads(m.c), &a);
     // the narrow kernel measured slower on GB10 (38 vs 27 us a decode row); TF_INKLING2_MIX_NARROW=1 restores it
     const narrow = m.rows <= 16 and std.c.getenv("TF_INKLING2_MIX_NARROW") != null;
     try go(if (narrow) k.mix else k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a); // equal bits either way
@@ -189,7 +236,17 @@ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows:
         return go(k.rowdot_tiles, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
     }
     for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
+    if (fast_router.on()) if (rowdotFast(rows, c, x, w)) |f| {
+        a.add(int(rows));
+        return go(k.rowdot_fast[f], s, .{ .x = @intCast(j) }, 32, &a);
+    };
     try go(k.rowdot, s, .{ .x = @intCast(rows), .y = @intCast((j + 7) / 8) }, 256, &a);
+}
+
+/// tf_ink2_rowdot_fast's instance for `rows` rows of width `c` (9 or 18 16-byte chunks a lane), else null.
+pub fn rowdotFast(rows: usize, c: usize, x: u64, w: u64) ?usize {
+    if (rows == 0 or rows > 8 or c == 0 or c % 8 != 0 or !aligned16(&.{ x, w })) return null;
+    return if (c <= 9 * 32 * 8) 0 else if (c <= 18 * 32 * 8) 1 else null;
 }
 
 /// The router's picks and weights from fp32 sigmoid scores [rows, experts] and the selection bias.

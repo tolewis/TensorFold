@@ -2,6 +2,7 @@
 //! C2 stand-in: the arithmetic #4337's Metal implementation runs; the kernel contract for these is C2's slice.
 const std = @import("std");
 const cuda = @import("cuda");
+const ops = @import("ops.zig");
 
 pub const max_blocks = 8;
 pub const max_queries = 4;
@@ -57,6 +58,11 @@ pub const Kernels = struct {
     gate_prep: cuda.Function,
     gate_down_rows: cuda.Function,
     gate_lin_rows: cuda.Function,
+    mix_fast: cuda.Function,
+    mix_layers_fast: cuda.Function,
+    gate_down_fast: [2]cuda.Function, // 1 and 2 rank rows a block
+    gate_lin_fast: cuda.Function,
+    gate_mix_fast: cuda.Function,
     tiled: bool,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
@@ -73,6 +79,11 @@ pub const Kernels = struct {
             .gate_prep = try mod.function("tf_ink2_loop_gate_prep"),
             .gate_down_rows = try mod.function("tf_ink2_loop_gate_down_rows"),
             .gate_lin_rows = try mod.function("tf_ink2_loop_gate_lin_rows"),
+            .mix_fast = try mod.function("tf_ink2_loop_mix_fast"),
+            .mix_layers_fast = try mod.function("tf_ink2_loop_mix_layers_fast"),
+            .gate_down_fast = .{ try mod.function("tf_ink2_loop_gate_down_fast1"), try mod.function("tf_ink2_loop_gate_down_fast2") },
+            .gate_lin_fast = try mod.function("tf_ink2_loop_gate_lin_fast"),
+            .gate_mix_fast = try mod.function("tf_ink2_loop_gate_mix_fast"),
             .tiled = tiledOn(),
         };
     }
@@ -106,11 +117,37 @@ pub fn gateFits(a: GateArgs, count: usize) error{Inkling2LoopShape}!void {
         return error.Inkling2LoopShape;
 }
 
+/// loop.cu's kFastThreads: the fast kernels' widest block (H / 8 threads), so H <= 3,072.
+const fast_threads = 384;
+const fast_rows = 8; // loop.cu kFastRows
+const fast_rank = 64; // tf_ink2_loop_gate_lin_fast: 8 lanes of 8 ranks an output
+
+fn aligned16(ptrs: []const u64) bool {
+    for (ptrs) |p| if (p & 15 != 0) return false;
+    return true;
+}
+
+/// H / 8 threads rounded up to a warp: the fast mixes' and gate_mix_fast's block.
+pub fn fastThreads(h: i32) u32 {
+    const t: u32 = @intCast(@divExact(h, 8));
+    return (t + 31) / 32 * 32;
+}
+
+/// Whether tf_ink2_loop_mix_fast takes `a` (TF_INKLING2_FAST_MIX=1): H a multiple of 8 up to 3,072, 16-byte planes.
+pub fn mixFastFits(a: MixArgs) bool {
+    if (a.h <= 0 or @rem(a.h, 8) != 0 or a.h > fast_threads * 8 or @rem(a.out_stride, 4) != 0) return false;
+    for (a.blocks[0..@intCast(a.n_blocks)]) |b| if (b & 15 != 0) return false;
+    for (a.query[0..@intCast(a.nq)]) |q| if (q & 15 != 0) return false;
+    return aligned16(&.{ a.partial, a.out });
+}
+
 /// fp32 mixes of `nq` queries over a row's blocks and partial (no norm): a block a row.
 pub fn mix(k: *const Kernels, s: cuda.Stream, a: MixArgs) !void {
     try mixFits(a);
     var args: cuda.Args = .{};
     args.add(a);
+    if (ops.fast_mix.on() and mixFastFits(a))
+        return cuda.launch.launch(k.mix_fast, .{ .grid = .{ .x = @intCast(a.rows) }, .block = .{ .x = fastThreads(a.h) } }, s, &args);
     try cuda.launch.launch(k.mix, .{ .grid = .{ .x = @intCast(a.rows) }, .block = .{ .x = threads } }, s, &args);
 }
 
@@ -121,11 +158,41 @@ pub fn mixLayers(k: *const Kernels, s: cuda.Stream, a: MixArgs, layers: usize, q
     args.add(a);
     args.add(query_step);
     args.add(out_step);
-    try cuda.launch.launch(k.mix_layers, .{ .grid = .{ .x = @intCast(a.rows), .y = @intCast(layers) }, .block = .{ .x = threads } }, s, &args);
+    const grid: cuda.Dim3 = .{ .x = @intCast(a.rows), .y = @intCast(layers) };
+    if (ops.fast_mix.on() and mixFastFits(a) and @rem(query_step, 16) == 0 and @rem(out_step, 4) == 0)
+        return cuda.launch.launch(k.mix_layers_fast, .{ .grid = grid, .block = .{ .x = fastThreads(a.h) } }, s, &args);
+    try cuda.launch.launch(k.mix_layers, .{ .grid = grid, .block = .{ .x = threads } }, s, &args);
+}
+
+/// Whether the fast gates take `a` (TF_INKLING2_FAST_CTL=1): 1 to 8 rows, rank 64, H a multiple of 8 up to 3,072
+/// (gate_down_fast's 3 chunks a thread over 2 H), 16-byte aligned rows.
+pub fn gateFastFits(a: GateArgs, n: usize) bool {
+    if (a.rows < 1 or a.rows > fast_rows or a.rank != fast_rank or a.h_dim <= 0 or @rem(a.h_dim, 8) != 0 or a.h_dim > fast_threads * 8) return false;
+    if (@rem(a.msg_stride, 4) != 0 or @rem(a.out_stride, 8) != 0 or !aligned16(&.{ a.msg, a.down, a.out, a.ys })) return false;
+    for (0..n) |g| if (!aligned16(&.{ a.h[g], a.down_w[g], a.forget[g], a.gain[g], a.norm[g] })) return false;
+    return true;
+}
+
+/// The fast gates' three launches: down over rank rows (192 blocks for 1 or 2 rows, 96 past), ys over H / 32 output
+/// tiles, then each (row, gate)'s norm in one pass.
+fn gatesFast(k: *const Kernels, s: cuda.Stream, a: GateArgs, n: usize) !void {
+    var args: cuda.Args = .{};
+    args.add(a);
+    const y: u32 = @intCast(n);
+    const rb: u32 = if (a.rows <= 2) 1 else 2;
+    const rank: u32 = @intCast(a.rank);
+    const h: u32 = @intCast(a.h_dim);
+    try cuda.launch.launch(k.gate_down_fast[rb - 1], .{ .grid = .{ .x = (rank + rb - 1) / rb, .y = y }, .block = .{ .x = threads } }, s, &args);
+    try cuda.launch.launch(k.gate_lin_fast, .{ .grid = .{ .x = (h + 31) / 32, .y = y }, .block = .{ .x = threads } }, s, &args);
+    try cuda.launch.launch(k.gate_mix_fast, .{ .grid = .{ .x = @intCast(a.rows), .y = y }, .block = .{ .x = fastThreads(a.h_dim) } }, s, &args);
 }
 
 /// The gates' rank-r down rows, then the gated, normed inputs: a block a (row, gate) each.
 pub fn gates(k: *const Kernels, s: cuda.Stream, a: GateArgs, n: usize) !void {
+    if (ops.fast_ctl.on()) {
+        try gateFits(a, n);
+        if (gateFastFits(a, n)) return gatesFast(k, s, a, n);
+    }
     if (k.tiled and check.on()) return check.run(k, s, a, n);
     return gatesWith(k, k.tiled, s, a, n);
 }

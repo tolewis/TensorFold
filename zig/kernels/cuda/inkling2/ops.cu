@@ -248,6 +248,216 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
     }
 }
 
+// ---- TF_INKLING2_FAST_MIX=1 (Tier 2: the same arithmetic, other fp32 sum orders) ----
+
+namespace ink2o {
+
+constexpr int kFastMixThreads = 640;  // C / 8 threads rounded to whole warps: C <= 5,120 (ops.zig mixFits)
+constexpr int kFastMixWarps = kFastMixThreads / 32;
+
+__device__ __forceinline__ void unpack8(const uint4 v, float (&f)[8]) {
+    const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        f[2 * i] = __uint_as_float(u[i] << 16);
+        f[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
+    }
+}
+
+__device__ __forceinline__ uint4 pack8(const float (&f)[8]) {
+    uint32_t u[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) u[i] = static_cast<uint32_t>(tobf(f[2 * i])) | (static_cast<uint32_t>(tobf(f[2 * i + 1])) << 16);
+    return make_uint4(u[0], u[1], u[2], u[3]);
+}
+
+__device__ __forceinline__ uint4 ld16(const void* p) { return __ldg(reinterpret_cast<const uint4*>(p)); }
+__device__ __forceinline__ void ld8f(const float* p, float (&f)[8]) {
+    const float4 a = __ldg(reinterpret_cast<const float4*>(p)), b = __ldg(reinterpret_cast<const float4*>(p) + 1);
+    f[0] = a.x, f[1] = a.y, f[2] = a.z, f[3] = a.w, f[4] = b.x, f[5] = b.y, f[6] = b.z, f[7] = b.w;
+}
+
+}  // namespace ink2o
+
+// tf_ink2_mix_rows in one pass a row: thread t owns columns [8 t, 8 t + 8) of every source, all its 16-byte loads issued
+// before any sum. Each source's square and query sums reduce by warp shuffles and one barrier; every warp then forms
+// the softmax weights itself (lane j: source j); the normed rows' squares take a second barrier; 16-byte bf16 stores.
+extern "C" __global__ void __launch_bounds__(kFastMixThreads) tf_ink2_mix_fast(const MixArgs a) {
+    constexpr int kSlots = 1 + kMaxQueries;  // a source's square sum, then its query dots
+    __shared__ float red[kFastMixWarps][(kMaxBlocks + 1) * kSlots];
+    __shared__ float red2[kFastMixWarps][kMaxQueries];
+    const size_t row = blockIdx.x;
+    const int C = a.C, nb = a.n_blocks, lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int c0 = threadIdx.x * 8;
+    const bool on = c0 < C;
+    const size_t at = row * C + c0;
+    uint4 xb[kMaxBlocks];
+#pragma unroll
+    for (int j = 0; j < kMaxBlocks; ++j) xb[j] = on && j < nb ? ld16(a.blocks[j] + at) : make_uint4(0, 0, 0, 0);
+    float xp[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (on) {
+        if (a.partial_bf16) unpack8(ld16(static_cast<const uint16_t*>(a.partial) + at), xp);
+        else ld8f(static_cast<const float*>(a.partial) + at, xp);
+    }
+    uint4 nv[kMaxQueries];
+#pragma unroll
+    for (int q = 0; q < kMaxQueries; ++q) nv[q] = on && q < a.nq ? ld16(a.norm[q] + c0) : make_uint4(0, 0, 0, 0);
+    // the mix weights: wq[q] and rr of source `lane` (lanes past the sources: weight 0)
+    float wq[kMaxQueries] = {0.0f, 0.0f, 0.0f}, rr = 0.0f;
+    if (a.query) {
+        float qv[kMaxQueries][8];
+#pragma unroll
+        for (int q = 0; q < kMaxQueries; ++q) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) qv[q][e] = 0.0f;
+            if (on && q < a.nq) ld8f(a.query + static_cast<size_t>(q) * C + c0, qv[q]);
+        }
+        auto sums = [&](const float (&x)[8], int src) {
+            float v[kSlots] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                v[0] = fmaf(x[e], x[e], v[0]);
+#pragma unroll
+                for (int q = 0; q < kMaxQueries; ++q) v[1 + q] = fmaf(x[e], qv[q][e], v[1 + q]);
+            }
+#pragma unroll
+            for (int i = 0; i < kSlots; ++i) {
+                v[i] = warpSum(v[i]);
+                if (lane == 0) red[w][src * kSlots + i] = v[i];
+            }
+        };
+#pragma unroll
+        for (int j = 0; j < kMaxBlocks; ++j)
+            if (j < nb) {
+                float x[8];
+                unpack8(xb[j], x);
+                sums(x, j);
+            }
+        sums(xp, nb);
+        __syncthreads();
+        const bool src = lane <= nb;
+        float t[kSlots] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (src)
+            for (int i = 0; i < nw; ++i)
+#pragma unroll
+                for (int k = 0; k < kSlots; ++k) t[k] += red[i][lane * kSlots + k];
+        rr = src ? rsqrtf(t[0] / C + 1e-6f) : 0.0f;
+#pragma unroll
+        for (int q = 0; q < kMaxQueries; ++q) {
+            const float l = src ? t[1 + q] * rr * rsqrtf(static_cast<float>(C)) : -INFINITY;
+            float m = l;
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float ex = src ? expf(l - m) : 0.0f;
+            wq[q] = ex / warpSum(ex);
+        }
+    }
+    // each query's mixed, normed 8 columns
+    float h[kMaxQueries][8], s[kMaxQueries];
+#pragma unroll
+    for (int q = 0; q < kMaxQueries; ++q) {
+        s[q] = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) h[q][e] = a.query ? 0.0f : xp[e];
+    }
+    if (a.query) {
+        auto add = [&](const float (&x)[8], int j) {
+            const float r = __shfl_sync(0xffffffffu, rr, j);
+#pragma unroll
+            for (int q = 0; q < kMaxQueries; ++q) {
+                const float wj = __shfl_sync(0xffffffffu, wq[q], j);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) h[q][e] = fmaf(wj, x[e] * r, h[q][e]);
+            }
+        };
+#pragma unroll
+        for (int j = 0; j < kMaxBlocks; ++j)
+            if (j < nb) {
+                float x[8];
+                unpack8(xb[j], x);
+                add(x, j);
+            }
+        add(xp, nb);
+    }
+#pragma unroll
+    for (int q = 0; q < kMaxQueries; ++q) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s[q] = fmaf(h[q][e], h[q][e], s[q]);
+        s[q] = warpSum(s[q]);
+        if (lane == 0) red2[w][q] = s[q];
+    }
+    __syncthreads();
+    if (!on) return;
+#pragma unroll
+    for (int q = 0; q < kMaxQueries; ++q) {
+        if (q >= a.nq) break;
+        float t = 0.0f;
+        for (int i = 0; i < nw; ++i) t += red2[i][q];
+        const float r = rsqrtf(t / C + a.eps);
+        float nf[8], o[8];
+        unpack8(nv[q], nf);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) o[e] = nf[e] * (h[q][e] * r);
+        *reinterpret_cast<uint4*>(a.out + (static_cast<size_t>(q) * a.rows + row) * C + c0) = pack8(o);
+    }
+}
+
+// TF_INKLING2_FAST_ROUTER=1: out[row, j] for up to 8 rows a launch, a warp an output j (one block each): the warp's
+// weight row in registers (16-byte loads, KC a lane), each row's dot from 16-byte input loads, then warp shuffles.
+template <int KC>
+__device__ __forceinline__ void rowdotFast(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, void* __restrict__ out,
+                                           int J, int C, int out_bf16, int act, int rows) {
+    constexpr int kRows = 8;
+    const int lane = threadIdx.x & 31, j = blockIdx.x;
+    const int c8 = C / 8;
+    const uint16_t* wr = W + static_cast<size_t>(j) * C;
+    uint4 wv[KC];
+#pragma unroll
+    for (int k = 0; k < KC; ++k) {
+        const int c = lane + 32 * k;
+        wv[k] = c < c8 ? ld16(wr + c * 8) : make_uint4(0, 0, 0, 0);
+    }
+    float acc[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        acc[r] = 0.0f;
+        if (r >= rows) continue;
+        const uint16_t* xr = x + static_cast<size_t>(r) * C;
+#pragma unroll
+        for (int k = 0; k < KC; ++k) {
+            const int c = lane + 32 * k;
+            if (c >= c8) continue;
+            float xf[8], wf[8];
+            unpack8(ld16(xr + c * 8), xf);
+            unpack8(wv[k], wf);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[r] = fmaf(xf[e], wf[e], acc[r]);
+        }
+    }
+    float mine = 0.0f;  // lane r keeps row r's sum
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        if (r >= rows) continue;
+        const float v = warpSum(acc[r]);
+        if (lane == r) mine = v;
+    }
+    if (lane >= rows) return;
+    if (act == 1) mine = 1.0f / (1.0f + expf(-mine));
+    if (out_bf16)
+        static_cast<uint16_t*>(out)[static_cast<size_t>(lane) * J + j] = tobf(mine);
+    else
+        static_cast<float*>(out)[static_cast<size_t>(lane) * J + j] = mine;
+}
+
+// C <= 2,304 (Mini) and C <= 4,608 (Small): 9 or 18 16-byte weight chunks a lane.
+extern "C" __global__ void __launch_bounds__(32) tf_ink2_rowdot_fast9(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+                                                                    void* __restrict__ out, int J, int C, int out_bf16, int act, int rows) {
+    rowdotFast<9>(x, W, out, J, C, out_bf16, act, rows);
+}
+extern "C" __global__ void __launch_bounds__(32) tf_ink2_rowdot_fast18(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+                                                                     void* __restrict__ out, int J, int C, int out_bf16, int act, int rows) {
+    rowdotFast<18>(x, W, out, J, C, out_bf16, act, rows);
+}
+
 // out[row, j] = x[row, :] . W[j, :] in fp32 (bf16 inputs), a warp an output; act 1 takes the sigmoid; bf16 or fp32 out.
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
                                                                 void* __restrict__ out, int J, int C, int out_bf16, int act) {

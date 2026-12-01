@@ -65,6 +65,29 @@ pub fn pinned(w: Weight, sk: u32) error{BadSplit}!Weight {
     return out;
 }
 
+/// TF_INKLING2_QMMF_FAST=1 (Tier 2: other fp32 sum orders): an under-filled weight (64-column tiles x slices under
+/// 192 blocks) that already splits K takes the fewest slices from `base` up to 8 that fill 256 blocks, else the most
+/// that keep 4 groups a slice. Shape alone, so a row's bits still never depend on the row count. Mini's wo
+/// (2304 x 3072): 4 -> 8 slices, 144 -> 288 blocks; wk and wv (1024 x 2304, 36 groups): 4 -> 6 slices, 64 -> 96.
+pub fn fastSlices(n: usize, k: usize, base: u32) u32 {
+    const tiles = (n + bn - 1) / bn;
+    const groups = k / group;
+    if (base < 2 or tiles * base >= 192) return base;
+    var best = base;
+    var sk: u32 = base + 1;
+    while (sk <= 8) : (sk += 1) {
+        if (groups % sk != 0 or groups / sk < 4) continue;
+        best = sk;
+        if (tiles * sk >= 256) break;
+    }
+    return best;
+}
+
+fn fastOn() bool {
+    const v = std.c.getenv("TF_INKLING2_QMMF_FAST") orelse return false;
+    return v[0] == '1';
+}
+
 /// The base tile and slice meeting from shapes alone; Lane may enlarge a BF16 prompt tile on sm_12x.
 pub const Plan = struct { bm: u32, sk: u32, fused: bool, cluster: bool, reduce: bool };
 
@@ -190,6 +213,7 @@ pub const Lane = struct {
     prompt_sms: usize = 0, // the device's SMs: the tile runs when its blocks fill more than half of them
     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
+    fast_slices: bool = false, // TF_INKLING2_QMMF_FAST=1 at load: fastSlices for every call and partBytes alike
 
     pub fn load(d: *const Driver, capability_major: u32) !Lane {
         if (!kernels.available) return error.BuiltWithoutKernels;
@@ -218,6 +242,7 @@ pub const Lane = struct {
             try f.allowDynamicShared(sharedBytes(.bf16, 64));
         }
         l.half_below = try halfBelow();
+        l.fast_slices = fastOn();
         return l;
     }
 
@@ -249,9 +274,20 @@ pub const Lane = struct {
         l.mod.unload();
     }
 
+    /// The K slices this lane runs `w` with: slices(w), raised by fastSlices when `fast_slices`.
+    pub fn slicesOf(l: Lane, w: Weight) u32 {
+        const base = slices(w);
+        return if (l.fast_slices) fastSlices(w.n, w.k, base) else base;
+    }
+
+    /// planFor() on the lane's slices: the plan every launch and partBytes take.
+    pub fn planOf(l: Lane, m: usize, w: Weight) Plan {
+        return planSlices(m, l.slicesOf(w), l.clusters);
+    }
+
     /// Slice partials a call needs (fp32 [sk][m][n]) when it reduces them, else 0.
     pub fn partBytes(l: Lane, m: usize, w: Weight) usize {
-        const p = planFor(m, w, l.clusters);
+        const p = l.planOf(m, w);
         return if (p.reduce) @as(usize, p.sk) * m * w.n * 4 else 0;
     }
 
@@ -269,14 +305,14 @@ pub const Lane = struct {
 
     /// The actual prompt selection: loaded tiles, the pinned slice plan, and blocks over half the SMs.
     pub fn usesPrompt(l: Lane, m: usize, w: Weight) bool {
-        const p = planFor(m, w, l.clusters);
+        const p = l.planOf(m, w);
         return promptEligible(m, w) and !p.cluster and !p.reduce and l.prompt != null and
             2 * promptBlocks(m, w.n) > l.prompt_sms;
     }
 
     /// matmul() writing y as `out` says: bf16, or fp32.
     pub fn matmulOut(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, part: u64) !void {
-        const p = planFor(m, w, l.clusters);
+        const p = l.planOf(m, w);
         if (p.reduce and part == 0) return error.MissingLanePart;
         const set = (if (out == .f32) l.f32_fns else l.fns)[modeIndex(w.mode)];
         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
@@ -285,7 +321,7 @@ pub const Lane = struct {
         const bm: usize = if (prompt) 128 else p.bm;
         const rows_t = (m + bm - 1) / bm;
         const hm = halfModeIndex(w.mode);
-        const half = hm != null and p.bm == 16 and !p.fused and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
+        const half = hm != null and p.bm == 16 and !p.fused and rows_t * ((w.n + bn - 1) / bn) * slices(w) < l.half_below; // base slices: fastSlices keeps the tile
         const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) l.half[hm.?][@backingInt(out)][@intFromBool(p.cluster)] else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
         const cols: usize = if (prompt) 128 else if (half) 32 else bn;
         const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
@@ -573,4 +609,51 @@ test "a cut weight pinned to the whole weight's K slices plans as the whole one 
     try std.testing.expectEqual(splitK(cut.n, cut.k), slices(cut));
     try std.testing.expectEqual(@as(u32, 4), (try pinned(cut, 4)).sk); // 40 groups: 10 a slice
     for ([_]u32{ 0, 3, 8, 16 }) |bad| try std.testing.expectError(error.BadSplit, pinned(cut, bad)); // 8: 5 a slice
+}
+
+test "qmmf fast slices: Mini's under-filled decode weights fill the GPU, full ones and unsplit ones keep their slices" {
+    // wo 2304 x 3072: 36 tiles x 4 = 144 blocks -> 8 slices, 288 blocks (6 groups a slice)
+    try std.testing.expectEqual(@as(u32, 4), splitK(2304, 3072));
+    try std.testing.expectEqual(@as(u32, 8), fastSlices(2304, 3072, 4));
+    // wk, wv 1024 x 2304 pinned to the fused views' 4: 36 groups take no 8, so 6 (96 blocks)
+    try std.testing.expectEqual(@as(u32, 6), fastSlices(1024, 2304, 4));
+    // the fused views (qx 6592, all 8640 rows) already fill 192 blocks; the head is far past them
+    try std.testing.expectEqual(@as(u32, 4), fastSlices(6592, 2304, 4));
+    try std.testing.expectEqual(@as(u32, 4), fastSlices(8640, 2304, 4));
+    try std.testing.expectEqual(@as(u32, 1), fastSlices(200064, 2304, 1));
+    // an unsplit weight stays unsplit (qmmf_shared's one-slice products keep their kernel)
+    try std.testing.expectEqual(@as(u32, 1), fastSlices(256, 512, 1));
+    // every choice divides K's groups and keeps 4 groups a slice
+    for ([_][2]usize{ .{ 2304, 3072 }, .{ 1024, 2304 }, .{ 512, 2560 }, .{ 2560, 6144 }, .{ 128, 1024 } }) |nk| {
+        const base = splitK(nk[0], nk[1]);
+        const sk = fastSlices(nk[0], nk[1], base);
+        const groups = nk[1] / group;
+        try std.testing.expect(sk >= base and sk <= 8 and groups % sk == 0 and groups / sk >= 4);
+    }
+}
+
+test "qmmf fast slices: a lane plans and sizes its partials on the raised slices" {
+    var l: Lane = undefined;
+    l.clusters = false;
+    l.half_below = half_below_default;
+    l.prompt = null;
+    l.prompt_k32 = null;
+    l.prompt_sms = 0;
+    const wo: Weight = .{ .mode = .fp8, .codes = 0, .scales = 0, .n = 2304, .k = 3072, .npad = 2304 };
+    var wk: Weight = .{ .mode = .bf16, .codes = 0, .scales = 0, .n = 1024, .k = 2304, .npad = 1024 };
+    wk = try pinned(wk, 4);
+    l.fast_slices = false;
+    try std.testing.expectEqual(@as(usize, 4 * 8 * 2304 * 4), l.partBytes(8, wo));
+    l.fast_slices = true;
+    try std.testing.expectEqual(@as(u32, 8), l.planOf(1, wo).sk);
+    // the reduce's fp32 [8][m][n] partials: what lane_part is sized by (mini_model scratch takes partBytes)
+    try std.testing.expectEqual(@as(usize, 8 * 8 * 2304 * 4), l.partBytes(8, wo));
+    try std.testing.expectEqual(@as(u32, 6), l.slicesOf(wk));
+    // prompt rows meet their slices in one block: no partials either way
+    try std.testing.expect(l.planOf(4096, wo).fused and l.partBytes(4096, wo) == 0);
+    // with clusters the slices meet in shared memory: 8 and 6 are cluster sizes, no partials
+    l.clusters = true;
+    const p = l.planOf(1, wo);
+    try std.testing.expect(p.cluster and !p.reduce and p.sk == 8 and l.partBytes(1, wo) == 0);
+    try std.testing.expect(l.planOf(1, wk).cluster and l.planOf(1, wk).sk == 6);
 }
