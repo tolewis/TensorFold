@@ -6,6 +6,9 @@ const xpu = @import("xpu");
 const host = @import("inkling2_xpu_experts");
 const images = @import("xpu_contract_images");
 const dq4 = @import("inkling2_dense_nvfp4_host");
+const df = @import("inkling2_dflash2_host");
+const dsp = @import("inkling2_dspark_host");
+const dff = @import("inkling2_dflash2_fast_host");
 
 const HID: u32 = host.hidden;
 const FF: u32 = host.intermediate;
@@ -25,8 +28,9 @@ const Case = struct { fmt: host.Format, gu: bool, rows: u32 };
 /// scripts keep their numbers), `bf16` and `fp16` the factored `experts_fast` variants, `ngen` the nGEN kernel pair,
 /// `all` the four in a row on the same random weights, scales and activations, with each variant's error against the
 /// baseline output. `ngen_mr` (and `all`) also times the grouped nGEN pair on the 2, 4 and 8 row calls. `dflash_q4`
-/// times only WP-4A's DFlash 2 NVFP4 dense projections (`dflashQ4`).
-const Mode = enum { base, bf16, fp16, ngen, ngen_mr, all, dflash_q4 };
+/// times only WP-4A's DFlash 2 NVFP4 dense projections (`dflashQ4`). `dflash_fast` checks and times WP-4A2's fast
+/// DFlash 2 kernels against the shipped ones (`dflashFast`) and exits 1 on a failed check.
+const Mode = enum { base, bf16, fp16, ngen, ngen_mr, all, dflash_q4, dflash_fast };
 
 fn modeName(m: u8) []const u8 {
     return switch (m) {
@@ -65,6 +69,7 @@ pub fn main(init: std.process.Init) !u8 {
         try dflashQ4(a, init.io, &ctx, s);
         return 0;
     }
+    if (mode == .dflash_fast) return if (try dflashFast(a, init.io, &ctx, s)) 0 else 1;
     var module = try xpu.Module.loadNative(&ctx, &images.inkling2_experts);
     defer module.unload();
     var ks = try host.Kernels.load(&module, host.default_prefix, null);
@@ -209,7 +214,7 @@ pub fn main(init: std.process.Init) !u8 {
                         variants = .{ 1, 2, 3 };
                         count = 3;
                     },
-                    .base, .ngen_mr, .dflash_q4 => {},
+                    .base, .ngen_mr, .dflash_q4, .dflash_fast => {},
                 }
                 for (variants[0..count]) |m| {
                     var vbest: i96 = std.math.maxInt(i96);
@@ -479,4 +484,310 @@ fn dflashQ4(a: std.mem.Allocator, io: std.Io, ctx: *xpu.Context, s: xpu.Stream) 
 fn bf16Of(x: f32) u16 {
     const b: u32 = @bitCast(x);
     return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+}
+
+/// A device buffer of random BF16 values, normal with deviation `sigma` around `mean`.
+fn randBf(ctx: *xpu.Context, s: xpu.Stream, a: std.mem.Allocator, rng: std.Random, n: usize, mean: f32, sigma: f32) !xpu.DeviceBuffer {
+    const h = try a.alloc(u16, n);
+    defer a.free(h);
+    for (h) |*v| v.* = bf16Of(mean + rng.floatNorm(f32) * sigma);
+    return xpu.DeviceBuffer.fromHost(ctx, s, std.mem.sliceAsBytes(h));
+}
+
+fn zeros(ctx: *xpu.Context, s: xpu.Stream, a: std.mem.Allocator, bytes: usize) !xpu.DeviceBuffer {
+    const h = try a.alloc(u8, bytes);
+    defer a.free(h);
+    @memset(h, 0);
+    return xpu.DeviceBuffer.fromHost(ctx, s, h);
+}
+
+const Cmp = struct { cos: f64, max_abs: f64, non_finite: usize };
+
+/// The new BF16 output against the reference BF16 output of the same length.
+fn compareBf(a: std.mem.Allocator, s: xpu.Stream, want: *const xpu.DeviceBuffer, got: *const xpu.DeviceBuffer, n: usize) !Cmp {
+    const w = try a.alloc(u16, n);
+    defer a.free(w);
+    const g = try a.alloc(u16, n);
+    defer a.free(g);
+    try want.download(s, 0, std.mem.sliceAsBytes(w));
+    try got.download(s, 0, std.mem.sliceAsBytes(g));
+    var dot: f64 = 0;
+    var nw: f64 = 0;
+    var ng: f64 = 0;
+    var out: Cmp = .{ .cos = 0, .max_abs = 0, .non_finite = 0 };
+    for (w, g) |wv, gv| {
+        const x: f64 = bfToF(wv);
+        const y: f64 = bfToF(gv);
+        if (!std.math.isFinite(y) or !std.math.isFinite(x)) {
+            out.non_finite += 1;
+            continue;
+        }
+        dot += x * y;
+        nw += x * x;
+        ng += y * y;
+        out.max_abs = @max(out.max_abs, @abs(x - y));
+    }
+    // two all-zero outputs are the same output
+    out.cos = if (nw == 0 and ng == 0) 1 else dot / @sqrt(nw * ng);
+    return out;
+}
+
+/// Best-of-5 microseconds a call of `f.run()`, `reps` calls a sample.
+fn timeUs(io: std.Io, s: xpu.Stream, reps: usize, f: anytype) !f64 {
+    try f.run();
+    var best: i96 = std.math.maxInt(i96);
+    for (0..5) |_| {
+        try s.synchronize();
+        const t0 = ms(io);
+        for (0..reps) |_| try f.run();
+        try s.synchronize();
+        best = @min(best, ms(io) - t0);
+    }
+    return @as(f64, @floatFromInt(best)) / @as(f64, @floatFromInt(reps)) / 1e3;
+}
+
+fn report(name: []const u8, c: Cmp, old_us: f64, new_us: f64) bool {
+    const ok = c.non_finite == 0 and c.cos >= 0.9999 and c.max_abs <= 0.05;
+    std.debug.print("dflash_fast {s:<44} cos {d:.9} max_abs {e:.3} non_finite {d} old_us {d:.2} new_us {d:.2} speedup {d:.2}x {s}\n", .{
+        name, c.cos, c.max_abs, c.non_finite, old_us, new_us, old_us / new_us, if (ok) "ok" else "FAIL",
+    });
+    return ok;
+}
+
+/// WP-4A2 (`--mode dflash_fast`): every kernel of the `dflash2_fast` image against the shipped dflash2 and dspark kernels
+/// on the same random BF16 inputs: cos, max_abs and non-finite count of the outputs, and the best-of-5 time of each.
+/// Returns false if any output has a non-finite value, cos under 0.9999 or max_abs over 0.05.
+fn dflashFast(a: std.mem.Allocator, io: std.Io, ctx: *xpu.Context, s: xpu.Stream) !bool {
+    var mod_old = try xpu.Module.loadNative(ctx, &images.inkling2_dflash2);
+    defer mod_old.unload();
+    var old = try df.Kernels.load(mod_old, false);
+    defer old.deinit();
+    var mod_spark = try xpu.Module.loadNative(ctx, &images.inkling2_dspark);
+    defer mod_spark.unload();
+    var spark = try dsp.Kernels.load(mod_spark, false);
+    defer spark.deinit();
+    var mod_new = try xpu.Module.loadNative(ctx, &images.inkling2_dflash2_fast);
+    defer mod_new.unload();
+    var new = try dff.Kernels.load(mod_new);
+    defer new.deinit();
+    var prng = std.Random.DefaultPrng.init(0x4a2);
+    const rng = prng.random();
+    var all_ok = true;
+    const H: usize = df.hidden;
+    const ring: u32 = df.window;
+
+    // attention: attendPartial + attendMerge against attn_fast + merge_fast
+    {
+        var q = try randBf(ctx, s, a, rng, 8 * df.query_width, 0, 1);
+        defer q.free();
+        var bk = try randBf(ctx, s, a, rng, 8 * df.kv_width, 0, 1);
+        defer bk.free();
+        var bv = try randBf(ctx, s, a, rng, 8 * df.kv_width, 0, 1);
+        defer bv.free();
+        var ck = try randBf(ctx, s, a, rng, @as(usize, ring) * df.kv_width, 0, 1);
+        defer ck.free();
+        var cv = try randBf(ctx, s, a, rng, @as(usize, ring) * df.kv_width, 0, 1);
+        defer cv.free();
+        const part_bytes = @as(usize, 8) * df.kv_heads * df.max_chunks * df.part_floats * 4;
+        var part_old = try zeros(ctx, s, a, part_bytes);
+        defer part_old.free();
+        var part_new = try zeros(ctx, s, a, part_bytes);
+        defer part_new.free();
+        var out_old = try zeros(ctx, s, a, 8 * df.query_width * 2);
+        defer out_old.free();
+        var out_new = try zeros(ctx, s, a, 8 * df.query_width * 2);
+        defer out_new.free();
+        for ([_]u32{ 0, 1, 129, 2048, 5000, 20001 }) |committed| for ([_]u32{ 0, committed -| 10 }, 0..) |from, fi| {
+            if (fi == 1 and from == 0) continue;
+            const Old = struct {
+                k: *const df.Kernels,
+                s: xpu.Stream,
+                b: [8]?*anyopaque,
+                c: u32,
+                f: u32,
+                fn run(o: @This()) !void {
+                    try df.attend(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], o.b[5], o.b[6], o.c, df.window, o.f);
+                }
+            };
+            const New = struct {
+                k: *const dff.Kernels,
+                s: xpu.Stream,
+                b: [8]?*anyopaque,
+                c: u32,
+                f: u32,
+                fn run(o: @This()) !void {
+                    try dff.attend(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], o.b[5], o.b[6], o.c, dff.window, o.f);
+                }
+            };
+            const o = Old{ .k = &old, .s = s, .b = .{ q.ptr, bk.ptr, bv.ptr, ck.ptr, cv.ptr, part_old.ptr, out_old.ptr, null }, .c = committed, .f = from };
+            const n = New{ .k = &new, .s = s, .b = .{ q.ptr, bk.ptr, bv.ptr, ck.ptr, cv.ptr, part_new.ptr, out_new.ptr, null }, .c = committed, .f = from };
+            const old_us = try timeUs(io, s, 200, o);
+            const new_us = try timeUs(io, s, 200, n);
+            const c = try compareBf(a, s, &out_old, &out_new, 8 * df.query_width);
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "attn committed {d} from {d} chunks {d}", .{ committed, from, df.chunksFor(committed, from) });
+            all_ok = report(name, c, old_us, new_us) and all_ok;
+            if (from == 0) std.debug.print("dflash_fast 5-layer attention committed {d}: old {d:.3} ms new {d:.3} ms\n", .{ committed, 5 * old_us / 1e3, 5 * new_us / 1e3 });
+        };
+    }
+
+    // conv (out) + residual_norm against conv_residual_norm
+    {
+        var x = try randBf(ctx, s, a, rng, 8 * H, 0, 1);
+        defer x.free();
+        var dyn = try randBf(ctx, s, a, rng, 8 * df.dyn_width, 0, 0.3);
+        defer dyn.free();
+        var base = try randBf(ctx, s, a, rng, 2 * H, 0, 0.5);
+        defer base.free();
+        var resid = try randBf(ctx, s, a, rng, 8 * H, 0, 1);
+        defer resid.free();
+        var weight = try randBf(ctx, s, a, rng, H, 1, 0.1);
+        defer weight.free();
+        var conv = try zeros(ctx, s, a, 8 * H * 2);
+        defer conv.free();
+        var nr_old = try zeros(ctx, s, a, 8 * H * 2);
+        defer nr_old.free();
+        var y_old = try zeros(ctx, s, a, 8 * H * 2);
+        defer y_old.free();
+        var nr_new = try zeros(ctx, s, a, 8 * H * 2);
+        defer nr_new.free();
+        var y_new = try zeros(ctx, s, a, 8 * H * 2);
+        defer y_new.free();
+        const Old = struct {
+            k: *const df.Kernels,
+            sp: *const dsp.Kernels,
+            s: xpu.Stream,
+            b: [8]?*anyopaque,
+            fn run(o: @This()) !void {
+                try df.conv(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], 8);
+                try dsp.residualNorm(o.sp, o.s, o.b[3], o.b[4], o.b[5], o.b[6], o.b[7], 8, false);
+            }
+        };
+        const New = struct {
+            k: *const dff.Kernels,
+            s: xpu.Stream,
+            b: [7]?*anyopaque,
+            fn run(o: @This()) !void {
+                try dff.convResidualNorm(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], o.b[5], o.b[6], 8);
+            }
+        };
+        const old_us = try timeUs(io, s, 500, Old{ .k = &old, .sp = &spark, .s = s, .b = .{ x.ptr, dyn.ptr, base.ptr, conv.ptr, resid.ptr, weight.ptr, nr_old.ptr, y_old.ptr } });
+        const new_us = try timeUs(io, s, 500, New{ .k = &new, .s = s, .b = .{ x.ptr, dyn.ptr, base.ptr, resid.ptr, weight.ptr, nr_new.ptr, y_new.ptr } });
+        all_ok = report("conv_residual_norm new_residual", try compareBf(a, s, &nr_old, &nr_new, 8 * H), old_us, new_us) and all_ok;
+        all_ok = report("conv_residual_norm normalized", try compareBf(a, s, &y_old, &y_new, 8 * H), old_us, new_us) and all_ok;
+    }
+
+    // residual_norm against residual_norm_fast: 8 rows (the block) and 64 rows (an absorb), init on and off
+    for ([_]u32{ 8, 64 }) |rows| for ([_]bool{ true, false }) |init_on| {
+        const n: usize = rows * H;
+        var x = try randBf(ctx, s, a, rng, n, 0, 1);
+        defer x.free();
+        var resid = try randBf(ctx, s, a, rng, n, 0, 1);
+        defer resid.free();
+        var weight = try randBf(ctx, s, a, rng, H, 1, 0.1);
+        defer weight.free();
+        var bufs: [4]xpu.DeviceBuffer = undefined;
+        for (&bufs) |*b| b.* = try zeros(ctx, s, a, n * 2);
+        defer for (&bufs) |*b| b.free();
+        const Old = struct {
+            k: *const dsp.Kernels,
+            s: xpu.Stream,
+            b: [5]?*anyopaque,
+            r: u32,
+            i: bool,
+            fn run(o: @This()) !void {
+                try dsp.residualNorm(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], o.r, o.i);
+            }
+        };
+        const New = struct {
+            k: *const dff.Kernels,
+            s: xpu.Stream,
+            b: [5]?*anyopaque,
+            r: u32,
+            i: bool,
+            fn run(o: @This()) !void {
+                try dff.residualNorm(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], o.r, o.i);
+            }
+        };
+        const old_us = try timeUs(io, s, 300, Old{ .k = &spark, .s = s, .b = .{ x.ptr, resid.ptr, weight.ptr, bufs[0].ptr, bufs[1].ptr }, .r = rows, .i = init_on });
+        const new_us = try timeUs(io, s, 300, New{ .k = &new, .s = s, .b = .{ x.ptr, resid.ptr, weight.ptr, bufs[2].ptr, bufs[3].ptr }, .r = rows, .i = init_on });
+        var name_buf: [64]u8 = undefined;
+        all_ok = report(try std.fmt.bufPrint(&name_buf, "residual_norm rows {d} init {} new_residual", .{ rows, init_on }), try compareBf(a, s, &bufs[0], &bufs[2], n), old_us, new_us) and all_ok;
+        all_ok = report(try std.fmt.bufPrint(&name_buf, "residual_norm rows {d} init {} normalized", .{ rows, init_on }), try compareBf(a, s, &bufs[1], &bufs[3], n), old_us, new_us) and all_ok;
+    };
+
+    // block_qk against block_qk_fast, at a small and a large position
+    for ([_]u32{ 37, 20001 }) |position| {
+        var q_raw = try randBf(ctx, s, a, rng, 8 * df.query_width, 0, 1);
+        defer q_raw.free();
+        var k_raw = try randBf(ctx, s, a, rng, 8 * df.kv_width, 0, 1);
+        defer k_raw.free();
+        var qw = try randBf(ctx, s, a, rng, 128, 1, 0.1);
+        defer qw.free();
+        var kw = try randBf(ctx, s, a, rng, 128, 1, 0.1);
+        defer kw.free();
+        var bufs: [4]xpu.DeviceBuffer = .{ try zeros(ctx, s, a, 8 * df.query_width * 2), try zeros(ctx, s, a, 8 * df.kv_width * 2), try zeros(ctx, s, a, 8 * df.query_width * 2), try zeros(ctx, s, a, 8 * df.kv_width * 2) };
+        defer for (&bufs) |*b| b.free();
+        const Old = struct {
+            k: *const df.Kernels,
+            s: xpu.Stream,
+            b: [6]?*anyopaque,
+            p: u32,
+            fn run(o: @This()) !void {
+                try df.blockQk(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], o.b[5], o.p);
+            }
+        };
+        const New = struct {
+            k: *const dff.Kernels,
+            s: xpu.Stream,
+            b: [6]?*anyopaque,
+            p: u32,
+            fn run(o: @This()) !void {
+                try dff.blockQk(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], o.b[5], o.p);
+            }
+        };
+        const old_us = try timeUs(io, s, 500, Old{ .k = &old, .s = s, .b = .{ q_raw.ptr, k_raw.ptr, qw.ptr, kw.ptr, bufs[0].ptr, bufs[1].ptr }, .p = position });
+        const new_us = try timeUs(io, s, 500, New{ .k = &new, .s = s, .b = .{ q_raw.ptr, k_raw.ptr, qw.ptr, kw.ptr, bufs[2].ptr, bufs[3].ptr }, .p = position });
+        var name_buf: [64]u8 = undefined;
+        all_ok = report(try std.fmt.bufPrint(&name_buf, "block_qk position {d} q", .{position}), try compareBf(a, s, &bufs[0], &bufs[2], 8 * df.query_width), old_us, new_us) and all_ok;
+        all_ok = report(try std.fmt.bufPrint(&name_buf, "block_qk position {d} k", .{position}), try compareBf(a, s, &bufs[1], &bufs[3], 8 * df.kv_width), old_us, new_us) and all_ok;
+    }
+
+    // context_kv against context_kv_fast: 64 rows into the ring, across its wrap
+    {
+        const rows: u32 = 64;
+        const start: u32 = 20001;
+        var k_raw = try randBf(ctx, s, a, rng, rows * df.kv_width, 0, 1);
+        defer k_raw.free();
+        var v_raw = try randBf(ctx, s, a, rng, rows * df.kv_width, 0, 1);
+        defer v_raw.free();
+        var kw = try randBf(ctx, s, a, rng, 128, 1, 0.1);
+        defer kw.free();
+        const ring_bytes = @as(usize, ring) * df.kv_width * 2;
+        var bufs: [4]xpu.DeviceBuffer = undefined;
+        for (&bufs) |*b| b.* = try zeros(ctx, s, a, ring_bytes);
+        defer for (&bufs) |*b| b.free();
+        const Old = struct {
+            k: *const df.Kernels,
+            s: xpu.Stream,
+            b: [5]?*anyopaque,
+            fn run(o: @This()) !void {
+                try df.commitContext(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], start, rows, df.window);
+            }
+        };
+        const New = struct {
+            k: *const dff.Kernels,
+            s: xpu.Stream,
+            b: [5]?*anyopaque,
+            fn run(o: @This()) !void {
+                try dff.commitContext(o.k, o.s, o.b[0], o.b[1], o.b[2], o.b[3], o.b[4], start, rows, dff.window);
+            }
+        };
+        const old_us = try timeUs(io, s, 500, Old{ .k = &old, .s = s, .b = .{ k_raw.ptr, v_raw.ptr, kw.ptr, bufs[0].ptr, bufs[1].ptr } });
+        const new_us = try timeUs(io, s, 500, New{ .k = &new, .s = s, .b = .{ k_raw.ptr, v_raw.ptr, kw.ptr, bufs[2].ptr, bufs[3].ptr } });
+        all_ok = report("context_kv rows 64 at 20001 keys", try compareBf(a, s, &bufs[0], &bufs[2], ring_bytes / 2), old_us, new_us) and all_ok;
+        all_ok = report("context_kv rows 64 at 20001 values", try compareBf(a, s, &bufs[1], &bufs[3], ring_bytes / 2), old_us, new_us) and all_ok;
+    }
+    std.debug.print("dflash_fast: {s}\n", .{if (all_ok) "PASS" else "FAIL"});
+    return all_ok;
 }

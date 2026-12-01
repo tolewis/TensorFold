@@ -32,6 +32,7 @@ test {
     _ = dspark;
     _ = dflash2;
     _ = @import("xpu/dflash2_kernels.zig");
+    _ = @import("xpu/dflash2_fast_kernels.zig");
     _ = @import("xpu/dflash2_state.zig");
     _ = @import("xpu/dflash2_weights.zig");
     _ = @import("xpu/dflash2_nvfp4.zig");
