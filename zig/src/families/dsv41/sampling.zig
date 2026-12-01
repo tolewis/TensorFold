@@ -427,3 +427,27 @@ test "numpy's sum past its 128-element block and its 8,192-element buffer" {
 test "ceil(top_p * total) for the double's exact value" {
     for (cases.ceils) |c| try std.testing.expectEqual(c.want, ceilTimes(c.p, c.n));
 }
+
+test "top_k 0 with top_p 1 and min_p 0 never refuses: the keyed draw over the whole row" {
+    const gpa = std.testing.allocator;
+    const row = try gpa.alloc(f32, 129_280);
+    defer gpa.free(row);
+    var prng = std.Random.DefaultPrng.init(0x70C0);
+    for (row) |*x| x.* = @floatCast(prng.random().floatNorm(f64) * 3.0);
+    for ([_]struct { t: f64, seed: u64 }{ .{ .t = 0.8, .seed = 11 }, .{ .t = 1.3, .seed = 4242 } }) |pr| {
+        const s: Sampling = .{ .seed = pr.seed, .temperature = pr.t, .top_k = 0, .top_p = 1.0, .min_p = 0.0 };
+        for (0..8) |p| {
+            const position: u64 = 77 + 1000 * p;
+            var want: usize = 0;
+            var best = -std.math.inf(f64);
+            for (row, 0..) |x, i| {
+                const score = @as(f64, x) / pr.t - log(-log(uniform(pr.seed, position, i)));
+                if (score > best) {
+                    best = score;
+                    want = i;
+                }
+            }
+            try std.testing.expectEqual(@as(i64, @intCast(want)), try sampleRowWith(gpa, row, position, s));
+        }
+    }
+}

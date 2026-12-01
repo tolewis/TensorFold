@@ -358,6 +358,7 @@ const Lane = struct {
 };
 
 extern "c" fn exp(x: f64) f64;
+extern "c" fn log(x: f64) f64;
 
 /// A kept prompt state (the prompt cache's saved state, kept at a chunk end the prompt pass reached before its
 /// replay): the slot's own part on the device (Model.snapCopy), and the extent its compressed rows stay in,
@@ -1753,4 +1754,38 @@ test "TF_DS_ROUND_MS_<n>: a round of n streams takes its own table, the last ent
     try std.testing.expectEqual(@as(?f64, 32.5), c.sharedCosts(2).get(2));
     try std.testing.expectEqual(@as(?f64, 40.0), c.sharedCosts(4).get(2));
     try std.testing.expectEqual(c.shared_costs.get(2), c.sharedCosts(3).get(2));
+}
+
+test "top_k 0, top_p 1, min_p 0 (sampled.py's request): the keyed draw over the whole row, at two temperatures and seeds" {
+    const gpa = std.testing.allocator;
+    const vocab = 129_280;
+    const row = try gpa.alloc(f32, vocab);
+    defer gpa.free(row);
+    var prng = std.Random.DefaultPrng.init(0x5A3D);
+    const rand = prng.random();
+    for (row) |*x| x.* = @floatCast(rand.floatNorm(f64) * 2.0);
+    for (0..32) |j| row[rand.uintLessThan(usize, vocab)] += 8.0 + @as(f32, @floatFromInt(j % 4)); // a few likely tokens
+    const pairs = [_]struct { t: f64, seed: u64 }{ .{ .t = 0.8, .seed = 11 }, .{ .t = 1.3, .seed = 4242 } };
+    for (pairs) |pr| {
+        const sm: lanes.Sampling = .{ .seed = pr.seed, .temperature = pr.t, .top_k = 0, .top_p = 1.0, .min_p = 0.0 };
+        var distinct: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer distinct.deinit(gpa);
+        for (0..24) |p| {
+            const position: u64 = 1000 + 37 * p;
+            const got = try draw(row, position, sm);
+            // the reference: argmax over every token of logit / t + Gumbel(seed, position, id), the first on ties
+            var want: usize = 0;
+            var best = -std.math.inf(f64);
+            for (row, 0..) |x, i| {
+                const score = @as(f64, x) / pr.t - log(-log(sampling.uniform(pr.seed, position, i)));
+                if (score > best) {
+                    best = score;
+                    want = i;
+                }
+            }
+            try std.testing.expectEqual(@as(u32, @intCast(want)), got);
+            try distinct.put(gpa, got, {});
+        }
+        try std.testing.expect(distinct.count() > 1); // a sampled draw, not the argmax
+    }
 }

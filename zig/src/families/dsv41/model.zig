@@ -171,7 +171,7 @@ pub const Model = struct {
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, o: Options) !*Model {
-        if (o.world != 2 and o.world != 4) return error.NotPortedYet; // TP2, or the four-node 2D split (prompt2d.zig)
+        if (o.world != 2 and o.world != 4) return error.UnsupportedWorld; // TP2, or the four-node 2D split (prompt2d.zig)
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;

@@ -45,6 +45,7 @@
 //!   TF_DS_PASS_ROWS=N, TF_DS_PASS_FROM=P        a prompt pass's rows at most (a multiple of 2,048 up to the build's
 //!                                               pass rows), passes of 2,048 below position P (8192 unless set)
 //!   TF_DS_VISION=0                              a vision checkpoint text only: no tower on rank 0, images refused
+//!   TF_DS_LOAD_PREFETCH=0                       no read-ahead of the rank cache while the weights load (unset: on)
 //!   TF_DS_T25_FULL_AT=x                         0.5 .. 1.0: a lone drafted stream whose kept share of granted drafts
 //!                                               is at least x verifies every held draft (unset: off; TF_DS_FIX_K wins)
 //!   TF_DS_SERVE_PROFILE=N                       a measurement: rank 0 prints its backend's times (send, forward, absorb,
@@ -166,7 +167,7 @@ fn rankBytes(gpa: std.mem.Allocator, io: std.Io, d: std.Io.Dir, world: u32, draf
 /// positions (else `o.context`), a stream at most `o.context`. Needs `ctx` current.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
     const world = std.fmt.parseInt(u32, getenv("TF_TP_WORLD") orelse "2", 10) catch return error.BadWorld;
-    if (world != 2 and world != 4) return error.NotPortedYet; // TP2, or the four-node 2D split
+    if (world != 2 and world != 4) return error.UnsupportedWorld; // TP2, or the four-node 2D split
     const master = link.parseIp(getenv("TF_TP_MASTER") orelse return error.NoMaster) catch return error.BadMaster;
     const port = std.fmt.parseInt(u16, getenv("TF_TP_PORT") orelse "29620", 10) catch return error.BadPort;
     const arena_gib = if (getenv("TF_DS_ARENA_GIB")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadArena else 0;
@@ -259,7 +260,8 @@ fn deinitFn(ptr: *anyopaque) void {
 /// A request or a start this engine refuses, in words; null: none of its own.
 pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.NotPortedYet => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split: set TF_TP_WORLD=2 or 4",
+        error.UnsupportedWorld, error.BadWorld => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split: set TF_TP_WORLD=2 or 4",
+        error.NotPortedYet => "this request or setting takes a path the native DeepSeek-V4.1 engine does not run yet (the server log names the source line)",
         error.NoMaster, error.BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
         error.NoRdmaKernels => "TF_RDMA_DEVICES at world 4 needs TF_DS_RDMA_KERNELS (rdma_gather.cu's fatbin) in a build without the kernel images",
         error.InvalidRdmaGidIndex => "TF_RDMA_GID_INDEX (or its alias TF_RDMA_GID): the RoCE GID index, 0 .. 255 (unset: 5)",
@@ -288,6 +290,9 @@ test "refusals name what to set" {
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.NoFreeSlot).?, "TF_DS_STREAMS") != null);
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.SettingsDiffer).?, "--streams") != null);
     try std.testing.expectEqual(@as(?[]const u8, null), explain(null, error.OutOfMemory));
+    // the world check has its own error: a path not ported yet does not tell the user to change TF_TP_WORLD
+    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.UnsupportedWorld).?, "TF_TP_WORLD=2 or 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.NotPortedYet).?, "TF_TP_WORLD") == null);
 }
 
 /// TF_DS_PASS_ROWS: a multiple of the resume grid, at most the build's pass rows.

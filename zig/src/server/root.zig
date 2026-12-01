@@ -24,6 +24,7 @@ test {
     _ = @import("dsml.zig");
     _ = @import("tool_parse.zig");
     _ = @import("tool_stream.zig");
+    _ = @import("output_diagnostics.zig");
     _ = @import("tool_params.zig");
     _ = @import("tool_grammar.zig");
     _ = @import("pyrepr.zig");
