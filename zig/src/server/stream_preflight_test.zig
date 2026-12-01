@@ -242,6 +242,10 @@ pub fn sendWith(engine: api.Engine, route: Route, body: []const u8, start: Seen)
 }
 
 fn sendWithBudget(engine: api.Engine, route: Route, body: []const u8, start: Seen, default_budget: i64) !Seen {
+    return sendWithFloor(engine, route, body, start, default_budget, 0);
+}
+
+fn sendWithFloor(engine: api.Engine, route: Route, body: []const u8, start: Seen, default_budget: i64, reply_floor: i64) !Seen {
     var text: TestText = .{};
     var srv = try server.Server.init(std.testing.allocator, std.testing.io, engine, text.text(), .{
         .served_name = "test-model",
@@ -249,6 +253,7 @@ fn sendWithBudget(engine: api.Engine, route: Route, body: []const u8, start: See
         .enable_thinking = false,
         .use_drafts = false,
         .thinking_budget = default_budget,
+        .reply_floor = reply_floor,
     }, null);
     defer srv.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -535,4 +540,159 @@ test "closed, busy or memory-pressure admission is service unavailable across ch
         };
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+const fitReply = @import("chat.zig").fitReply;
+
+test "reply floor: fitReply with the floor off refuses an explicit max_tokens over the room" {
+    const t = std.testing;
+    try t.expectEqual(.over, fitReply(128000 - 105625, 32768, true, 0));
+    try t.expectEqual(.over, fitReply(2, 3, true, 0));
+    // within the room, or with no explicit max_tokens, the limit holds or is cut to the room as before
+    try t.expectEqual(@as(i64, 22375), (fitReply(22375, 22375, true, 0)).limit);
+    try t.expectEqual(@as(i64, 100), (fitReply(22375, 100, true, 0)).limit);
+    try t.expectEqual(@as(i64, 22375), (fitReply(22375, 32768, false, 0)).limit);
+    try t.expectEqual(.no_room, fitReply(0, 1, true, 0));
+}
+
+test "reply floor: fitReply with floor 1 fits any explicit max_tokens over a room of at least 1" {
+    const t = std.testing;
+    try t.expectEqual(.fitted, fitReply(1, 32768, true, 1));
+    try t.expectEqual(.fitted, fitReply(22375, 32768, true, 1));
+    try t.expectEqual(.no_room, fitReply(0, 32768, true, 1));
+    try t.expectEqual(.no_room, fitReply(-5, 32768, true, 1));
+}
+
+test "reply floor: fitReply with floor 1024 fits prompt 105625 of window 128000 and max_tokens 32768 to 22375" {
+    const t = std.testing;
+    const room: i64 = 128000 - 105625;
+    try t.expectEqual(@as(i64, 22375), room);
+    try t.expectEqual(.fitted, fitReply(room, 32768, true, 1024));
+    // the room exactly at the floor fits; one under it refuses
+    try t.expectEqual(.fitted, fitReply(1024, 32768, true, 1024));
+    try t.expectEqual(.over, fitReply(1023, 32768, true, 1024));
+    try t.expectEqual(.over, fitReply(1, 32768, true, 1024));
+    // a limit under the floor fits when the room holds the whole limit, so it is not over at all
+    try t.expectEqual(@as(i64, 500), (fitReply(600, 500, true, 1024)).limit);
+    try t.expectEqual(@as(i64, 500), (fitReply(500, 500, true, 1024)).limit);
+    // a limit under the floor and over the room: the room is under min(limit, floor) = limit, so refused
+    try t.expectEqual(.over, fitReply(499, 500, true, 1024));
+    // no room at all is refused whatever the floor
+    try t.expectEqual(.no_room, fitReply(0, 32768, true, 1024));
+}
+
+/// HiEngine's window is 8 and every prompt is 6 tokens, so the room is 2.
+fn floored(route: Route, body: []const u8, floor: i64) !Seen {
+    var backend: HiEngine = .{};
+    return sendWithFloor(backend.engine(), route, body, .{}, 0, floor);
+}
+
+const over_chat = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":100";
+
+test "reply floor off: a chat over the room is still a 400 context_length_exceeded" {
+    const whole = try floored(.chat, over_chat ++ "}", 0);
+    try std.testing.expectEqual(@as(?u16, 400), whole.status);
+    try std.testing.expect(whole.context_code);
+    try expectContextInStream(try floored(.chat, over_chat ++ ",\"stream\":true}", 0), true);
+}
+
+test "reply floor on, room at the floor: a whole chat over the room is fitted and served" {
+    const seen = try floored(.chat, over_chat ++ "}", 2);
+    try std.testing.expectEqual(@as(?u16, 200), seen.status);
+    try std.testing.expect(!seen.context_code);
+    try std.testing.expect(seen.content().len <= 2);
+}
+
+test "reply floor on, floor 1: a streamed chat over the room is fitted and served" {
+    const seen = try floored(.chat, over_chat ++ ",\"stream\":true}", 1);
+    try std.testing.expect(seen.opened);
+    try std.testing.expect(!seen.context_code);
+    try std.testing.expect(seen.content().len <= 2);
+    try std.testing.expectEqual(@as(i64, 0), seen.preparing);
+}
+
+test "reply floor on: a Messages and a Responses request over the room are fitted too" {
+    const m = try floored(.messages, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":100}", 2);
+    try std.testing.expectEqual(@as(?u16, 200), m.status);
+    const r = try floored(.responses, "{\"model\":\"test-model\",\"input\":\"x\",\"max_output_tokens\":100}", 2);
+    try std.testing.expectEqual(@as(?u16, 200), r.status);
+}
+
+test "reply floor on, a floor larger than the room still refuses in both modes" {
+    const whole = try floored(.chat, over_chat ++ "}", 5);
+    try std.testing.expectEqual(@as(?u16, 400), whole.status);
+    try std.testing.expect(whole.context_code);
+    try expectContextInStream(try floored(.chat, over_chat ++ ",\"stream\":true}", 5), true);
+    const m = try floored(.messages, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":100}", 5);
+    try std.testing.expect(m.context_code);
+    const r = try floored(.responses, "{\"model\":\"test-model\",\"input\":\"x\",\"max_output_tokens\":100}", 5);
+    try std.testing.expect(r.context_code);
+}
+
+test "reply floor on, a limit under the floor and over the room still refuses" {
+    const seen = try floored(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":3}", 100);
+    try std.testing.expectEqual(@as(?u16, 400), seen.status);
+    try std.testing.expect(seen.context_code);
+}
+
+test "reply floor on, max_tokens within the room is unchanged" {
+    const seen = try floored(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2}", 2);
+    try std.testing.expectEqual(@as(?u16, 200), seen.status);
+    try std.testing.expectEqualStrings("hi", seen.content());
+}
+
+/// A window of ``window`` tokens whose engine keeps the max_tokens it gets and ends "hi" with length.
+const FullEngine = struct {
+    window: u32 = 8,
+    max: u32 = 0,
+    fn engine(e: *@This()) api.Engine {
+        return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = HiEngine.cancel, .status = HiEngine.status, .memory = HiEngine.memory } };
+    }
+    fn info(ctx: *anyopaque) api.Info {
+        const e: *@This() = @ptrCast(@alignCast(ctx));
+        return .{ .context_window = e.window };
+    }
+    fn submit(ctx: *anyopaque, id: api.Id, req: *const api.Request, sink: api.Sink) api.SubmitError!void {
+        const e: *@This() = @ptrCast(@alignCast(ctx));
+        e.max = req.max_tokens;
+        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+        sink.event(sink.ctx, id, &.{ .tokens = &.{ 'h', 'i' } });
+        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .length } });
+    }
+};
+
+test "reply floor on, a fitted reply that fills the room ends with length" {
+    var full: FullEngine = .{};
+    const whole = try sendWithFloor(full.engine(), .chat, over_chat ++ "}", .{}, 0, 2);
+    try std.testing.expectEqual(@as(u32, 2), full.max);
+    try std.testing.expectEqual(.length, whole.finish.?);
+    const streamed = try sendWithFloor(full.engine(), .chat, over_chat ++ ",\"stream\":true}", .{}, 0, 2);
+    try std.testing.expectEqual(.length, streamed.finish.?);
+}
+
+test "reply floor 1024: max_tokens 32768 with a room of 22375 reaches the engine as 22375" {
+    // TestText renders 6 prompt tokens, so this window leaves the room of prompt 105625 in a 128000 window
+    var full: FullEngine = .{ .window = 6 + 22375 };
+    const body = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":32768}";
+    const seen = try sendWithFloor(full.engine(), .chat, body, .{}, 0, 1024);
+    try std.testing.expectEqual(@as(?u16, 200), seen.status);
+    try std.testing.expectEqual(@as(u32, 22375), full.max);
+    var strict: FullEngine = .{ .window = 6 + 22375 };
+    const refused = try sendWithFloor(strict.engine(), .chat, body, .{}, 0, 0);
+    try std.testing.expectEqual(@as(?u16, 400), refused.status);
+    try std.testing.expect(refused.context_code);
+    try std.testing.expectEqual(@as(u32, 0), strict.max);
+    // a room of 1023 under the 1024 floor is refused
+    var tight: FullEngine = .{ .window = 6 + 1023 };
+    const under = try sendWithFloor(tight.engine(), .chat, body, .{}, 0, 1024);
+    try std.testing.expectEqual(@as(?u16, 400), under.status);
+    try std.testing.expect(under.context_code);
+}
+
+test "reply floor on: a prompt that fills the window is still a 400 context_length_exceeded" {
+    var full: FullEngine = .{ .window = 6 };
+    const seen = try sendWithFloor(full.engine(), .chat, over_chat ++ "}", .{}, 0, 1);
+    try std.testing.expectEqual(@as(?u16, 400), seen.status);
+    try std.testing.expect(seen.context_code);
+    try std.testing.expectEqual(@as(u32, 0), full.max);
 }

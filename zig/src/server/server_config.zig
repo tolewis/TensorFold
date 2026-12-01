@@ -22,6 +22,8 @@ pub const Config = struct {
     /// Ids a request may name for background priority by default (--name-priority); each is in model_ids.
     background_ids: []const []const u8 = &.{},
     default_max_tokens: i64 = 4096,
+    /// TF_REPLY_FLOOR: with a known window, an explicit max_tokens above the room (window minus prompt) is fitted to the room when the room is at least min(max_tokens, this); 0 refuses it with context_length_exceeded.
+    reply_floor: i64 = 0,
     enable_thinking: bool = true,
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
