@@ -35,6 +35,7 @@ const idx_split = @import("idx_split.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
+const prompt_rows = @import("prompt_rows.zig");
 
 /// The indexer's [rows, n_comp] keys a row block holds at most (model.py: rb * n_comp <= 2^26 / 4 past 16 rows).
 const key_elems: usize = 1 << 24;
@@ -782,9 +783,9 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
 }
 
-/// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
+/// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond gemm_over (128) rows, the layer's own group (GROUPED) up to it.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
-    if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
+    if (prompt_rows.denseOnGemm(m, gemm_over)) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
     const dt: exl3_linear.DType = switch (out_type) {
         .bf16 => .bf16,
         .fp32 => .f32,
@@ -800,6 +801,10 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
 /// TF_DS_REPLAY_FLOOR=1 (model.zig sets it on every rank): a small chunk whose window reaches below the floor reads it
 /// by the gather path (off: ring mode, as the served lane reads, the slot's previous request's keys below the floor).
 pub var replay_floor = false;
+
+/// TF_DS_PROMPT_GEMM_ROWS (prompt_rows.zig; model.zig sets it on every rank, the ranks' settings check it): a chunk's
+/// dense linears take the prefill GEMM over this many rows, the layer's own group up to it.
+pub var gemm_over: usize = prompt_rows.default_gemm;
 
 /// TF_DS_IDX_SPLIT (idx_split.zig; model.zig and the layer gate set it on every rank, the ranks' settings check it): the
 /// keyed indexer layers' rows of at least this many columns split by columns over the run's nodes, the same columns
@@ -847,8 +852,8 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const below = floor > start -| (c.window - 1);
     const ring_mode = n <= ring_extra and !(replay_floor and below);
     const one_split = !ring_mode and n <= tri.decode_rows;
-    // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to 128 rows
-    if (n > 128) {
+    // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to gemm_over (128) rows
+    if (prompt_rows.denseOnGemm(n, gemm_over)) {
         try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
         try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
     } else {
@@ -939,7 +944,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const gk = hl * hd / groups;
     const uw = groups * lay.wo_a[0].n;
     var col: usize = 0;
-    if (n > 128) {
+    if (prompt_rows.denseOnGemm(n, gemm_over)) {
         for (lay.wo_a[0..groups], 0..) |wo, g| {
             try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
             col += wo.n;

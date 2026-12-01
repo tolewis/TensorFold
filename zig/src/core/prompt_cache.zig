@@ -100,6 +100,9 @@ pub const Rules = struct {
     page: u32 = 0,
     /// A paged store also keeps the prompt's last whole page, for a later turn whose history the request did not name.
     tail: bool = false,
+    /// A family's turn cuts (dsv41's TF_DS_TURN_KEEP): a kept state off this grid is a conversation's replay cut, and
+    /// each later state a prompt keeps drops that conversation's earlier ones (0: no state is one).
+    turn_grid: u32 = 0,
 };
 
 pub const Entry = struct {
@@ -254,6 +257,25 @@ pub const Store = struct {
             s.counts.evicted += 1;
         };
         return false;
+    }
+
+    /// Whether `e` is a turn cut (Rules.turn_grid): a conversation's replay cut, off the family's grid.
+    pub fn turnCut(s: *const Store, e: *const Entry) bool {
+        return s.rules.turn_grid > 0 and e.at % s.rules.turn_grid != 0;
+    }
+
+    /// The turn cuts before `kept` of the conversation that kept it (their tokens a prefix of `prompt`) go: the
+    /// conversation resumes from its latest state, so an earlier cut only holds storage. A borrowed or shared one stays.
+    fn dropTurnCuts(s: *Store, prompt: []const u32, kept: *const Entry) void {
+        var i = s.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = s.entries.items[i];
+            if (e == kept or e.expired or e.shared or e.borrowers > 0 or e.at >= kept.at or !s.turnCut(e)) continue;
+            if (e.tokens.len > prompt.len or !std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens)) continue;
+            s.remove(i);
+            s.counts.evicted += 1;
+        }
     }
 
     /// Restore the longest prefix matching tokens and canonical spans, then plan prompt-cache marks.
@@ -513,6 +535,7 @@ pub const Store = struct {
         };
         s.held += charged;
         s.counts.kept += 1;
+        if (s.rules.turn_grid > 0) s.dropTurnCuts(prompt, e);
         if (shared) learned.learn(s, e, starts);
         if (s.disk) |r| rows.write.queued(r, e, starts);
         if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held); // spare storage only inside what the budget leaves

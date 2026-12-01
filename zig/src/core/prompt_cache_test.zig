@@ -500,3 +500,169 @@ test "cache_salt: a state kept under one salt resumes only for that salt, and no
     const plan = try only.begin(a, try salted(a, "a", &t2), 4, &.{}, &.{}, null, &.{});
     try std.testing.expectEqual(@as(u32, 0), plan.from);
 }
+
+// -- turn cuts (Rules.turn_grid: dsv41's TF_DS_TURN_KEEP) ------------------------------------------------------------
+
+/// A pass in dsv41's pieces: `grid` rows a piece below `wide_from`, `wide` rows from there, each piece cut at the last
+/// grid end before the replay (the state the pass keeps) and, turn keep on, at the replay cut (the even floor of
+/// len - window, kept too). The grid ends and the cut are the only states kept. The piece ends go to `ends`.
+const TurnPass = struct {
+    on: bool,
+    grid: u32 = 2048,
+    wide_from: u32 = 8192,
+    wide: u32 = 4096,
+    window: u32 = 128,
+    ends: std.ArrayList(u32) = .empty,
+
+    fn cut(t: *const TurnPass, len: usize) usize {
+        return (len -| t.window) & ~@as(usize, 1);
+    }
+
+    fn run(t: *TurnPass, a: Allocator, f: *Fake, s: *Store, prompt: []const u32, plan: Plan) !u64 {
+        if (plan.from == 0) {
+            f.at = 0;
+            f.sum = 0;
+        }
+        try std.testing.expectEqual(plan.from, f.at);
+        t.ends.clearRetainingCapacity();
+        const len = prompt.len;
+        const replay = len -| t.window;
+        const last_end = @min(replay, len - 1) / t.grid * t.grid;
+        const x = if (t.on) t.cut(len) else 0;
+        while (f.at < len) {
+            const start: usize = f.at;
+            var n = @min(@as(usize, if (start < t.wide_from) t.grid else t.wide), len - start);
+            if (last_end > start and last_end < start + n) n = last_end - start;
+            if (x > start and start + n > x) n = x - start;
+            for (prompt[start..][0..n]) |tok| f.sum = f.sum *% 31 +% tok;
+            f.at += @intCast(n);
+            try t.ends.append(a, f.at);
+            if (f.at < len and f.at <= replay and (f.at == last_end or f.at == x)) _ = s.keep(prompt, f.at, null, &.{}, &.{});
+        }
+        return f.sum;
+    }
+};
+
+fn turnTokens(a: Allocator, len: usize, first: u32) ![]u32 {
+    const out = try a.alloc(u32, len);
+    for (out, 0..) |*t, i| t.* = if (i == 0) first else @intCast((i * 7919) % 50000 + 1);
+    return out;
+}
+
+fn turnAts(a: Allocator, s: *const Store) ![]u32 {
+    var out: std.ArrayList(u32) = .empty;
+    for (s.entries.items) |e| try out.append(a, e.at);
+    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+    return out.items;
+}
+
+test "turn keep: a turn keeps its replay cut, the next turn resumes there and equals a fresh pass" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa, .window = 128 };
+    var s = Store.init(gpa, f.checked(), .{ .lookahead = 1, .min_prompt = 0, .turn_grid = 2048 }, 1 << 30);
+    defer s.deinit();
+    var t: TurnPass = .{ .on = true };
+    const t2 = try turnTokens(a, 3050, 1);
+    const t1 = t2[0..3000];
+    // turn 1: pieces to the grid state, then to the cut (2872 = 3000 - 128), then the window
+    var p = try s.begin(a, t1, 0, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqual(@as(u32, 0), p.from);
+    try std.testing.expectEqual(fresh(t1), try t.run(a, &f, &s, t1, p));
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 2872, 3000 }, t.ends.items);
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 2872 }, try turnAts(a, &s));
+    try std.testing.expect(s.turnCut(s.entries.items[1]) and !s.turnCut(s.entries.items[0]));
+    // turn 2 (50 more tokens): it resumes at the cut and runs its growth to its own cut (2922), then the window
+    p = try s.begin(a, t2, 0, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqual(@as(u32, 2872), p.from);
+    try std.testing.expectEqual(fresh(t2), try t.run(a, &f, &s, t2, p));
+    try std.testing.expectEqualSlices(u32, &.{ 2922, 3050 }, t.ends.items);
+    try std.testing.expectEqual(@as(u64, 1), s.counts.hits);
+}
+
+test "turn keep: a new cut replaces the conversation's earlier one, and no other conversation's" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa, .window = 128 };
+    var s = Store.init(gpa, f.checked(), .{ .lookahead = 1, .min_prompt = 0, .turn_grid = 2048 }, 1 << 30);
+    defer s.deinit();
+    var t: TurnPass = .{ .on = true };
+    const a2 = try turnTokens(a, 3050, 1);
+    const b1 = try turnTokens(a, 2500, 2); // another conversation: its cut at 2372
+    _ = try t.run(a, &f, &s, a2[0..3000], try s.begin(a, a2[0..3000], 0, &.{}, &.{}, null, &.{}));
+    _ = try t.run(a, &f, &s, b1, try s.begin(a, b1, 0, &.{}, &.{}, null, &.{}));
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 2048, 2372, 2872 }, try turnAts(a, &s));
+    const evicted = s.counts.evicted;
+    _ = try t.run(a, &f, &s, a2, try s.begin(a, a2, 0, &.{}, &.{}, null, &.{}));
+    // 2872 went (the conversation's earlier cut), b's 2372 and both grid states stay
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 2048, 2372, 2922 }, try turnAts(a, &s));
+    try std.testing.expectEqual(evicted + 1, s.counts.evicted);
+    // a state borrowed by a lookup stays until it is released
+    const l = try s.lookup(a, b1, 0, &.{}, &.{}, &.{});
+    try std.testing.expectEqual(@as(u32, 2372), l.entry.?.at);
+    const b2 = try turnTokens(a, 2600, 2);
+    _ = try t.run(a, &f, &s, b2, .{}); // b's next turn from 0, its cut at 2472
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 2048, 2372, 2472, 2922 }, try turnAts(a, &s));
+    s.release(l.entry.?);
+}
+
+test "turn keep off: the served pieces and states, and off-grid states drop nothing" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa, .window = 128 };
+    var s = Store.init(gpa, f.checked(), .{ .lookahead = 1, .min_prompt = 0 }, 1 << 30);
+    defer s.deinit();
+    var t: TurnPass = .{ .on = false };
+    const t2 = try turnTokens(a, 3050, 1);
+    var p = try s.begin(a, t2[0..3000], 0, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqual(fresh(t2[0..3000]), try t.run(a, &f, &s, t2[0..3000], p));
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 3000 }, t.ends.items);
+    try std.testing.expectEqualSlices(u32, &.{2048}, try turnAts(a, &s));
+    p = try s.begin(a, t2, 0, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqual(@as(u32, 2048), p.from);
+    try std.testing.expectEqual(fresh(t2), try t.run(a, &f, &s, t2, p));
+    try std.testing.expectEqualSlices(u32, &.{3050}, t.ends.items);
+    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
+    // with no turn grid, states off the grid are plain states: a later one drops none
+    var g: Fake = .{ .gpa = gpa, .window = 128 };
+    var plain = Store.init(gpa, g.checked(), .{ .lookahead = 1, .min_prompt = 0 }, 1 << 30);
+    defer plain.deinit();
+    var on: TurnPass = .{ .on = true };
+    _ = try on.run(a, &g, &plain, t2[0..3000], try plain.begin(a, t2[0..3000], 0, &.{}, &.{}, null, &.{}));
+    _ = try on.run(a, &g, &plain, t2, try plain.begin(a, t2, 0, &.{}, &.{}, null, &.{}));
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 2872, 2922 }, try turnAts(a, &plain));
+    try std.testing.expectEqual(@as(u64, 0), plain.counts.evicted);
+}
+
+test "turn keep: the cut ends a 4096-row piece, and a resumed turn's pieces start off the grid" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa, .window = 128 };
+    var s = Store.init(gpa, f.checked(), .{ .lookahead = 1, .min_prompt = 0, .turn_grid = 2048 }, 1 << 30);
+    defer s.deinit();
+    var t: TurnPass = .{ .on = true };
+    // 10000 tokens: 2048-row pieces to 8192, then a 4096-row piece the cut (9872) ends early
+    const short = try turnTokens(a, 10000, 3);
+    _ = try t.run(a, &f, &s, short, try s.begin(a, short, 0, &.{}, &.{}, null, &.{}));
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 4096, 6144, 8192, 9872, 10000 }, t.ends.items);
+    // 12500 tokens: the 4096-row piece from 8192 ends at the grid state 12288, the next at the cut 12372
+    const t2 = try turnTokens(a, 16000, 1);
+    const t1 = t2[0..12500];
+    try std.testing.expectEqual(fresh(t1), try t.run(a, &f, &s, t1, try s.begin(a, t1, 0, &.{}, &.{}, null, &.{})));
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 4096, 6144, 8192, 12288, 12372, 12500 }, t.ends.items);
+    // the next turn resumes at 12372: its 4096-row piece ends at the grid state 14336 (the old cut goes there), the
+    // next at its own cut 15872
+    const p = try s.begin(a, t2, 0, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqual(@as(u32, 12372), p.from);
+    try std.testing.expectEqual(fresh(t2), try t.run(a, &f, &s, t2, p));
+    try std.testing.expectEqualSlices(u32, &.{ 14336, 15872, 16000 }, t.ends.items);
+    try std.testing.expectEqualSlices(u32, &.{ 8192, 9872, 12288, 14336, 15872 }, try turnAts(a, &s));
+}

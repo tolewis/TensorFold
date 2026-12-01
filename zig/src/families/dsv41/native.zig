@@ -51,6 +51,13 @@
 //!   TF_DS_SERVE_PROFILE=N                       a measurement: rank 0 prints its backend's times (send, forward, absorb,
 //!                                               logits, sample, the drafter pass, the rest of a round) to stderr every N
 //!                                               rounds; the forward is synchronized apart, so the rounds are a little slower
+//!   TF_DS_TURN_KEEP=1                           a prompt pass also keeps its state at the replay cut (the even floor of
+//!                                               len - window, memory only): the conversation's next turn resumes there
+//!                                               and runs its growth and the window. A new cut replaces the
+//!                                               conversation's earlier one. Unset or 0: the served pieces and states
+//!   TF_DS_PROMPT_GEMM_ROWS=N                    16 .. 128 (every rank alike): a prompt piece's dense linears take the
+//!                                               prefill GEMM over N rows (unset: 128). A low N keeps a short piece (the
+//!                                               window past a turn cut) on the GEMM a long pass's rows take
 //! The kernel set (TENSORFOLD_CUDA_KERNELS) is the recorded Triton set (aot_pack.py). The pool holds --context
 //! positions for every stream together (each takes an extent: its prompt, its max_tokens and a round's rows).
 //! TF_TP_WORLD=4: the four nodes of the exact 2D split (prompt2d.zig), ranks 1-3 `tf-dsv41-lanes` following on the
@@ -114,6 +121,8 @@ pub const Snaps = struct {
     /// Whether a kept state restores for a prompt of this many tokens, and whether it still holds its rows.
     resumes: *const fn (*anyopaque, *anyopaque, u32) bool,
     live: *const fn (*anyopaque, *anyopaque) bool,
+    /// TF_DS_TURN_KEEP: states off this grid are turn cuts (prompt_cache.Rules.turn_grid; 0: off).
+    turn_grid: u32 = 0,
 };
 
 /// The rank's model and the backend over it (what `open` hands the server, freed by `deinit`).
@@ -225,6 +234,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         }
     }
     st.lanes.full_at = if (getenv("TF_DS_T25_FULL_AT")) |v| lanes.config.parseFullAt(v) catch return error.BadFullAt else null;
+    st.lanes.turn_keep = if (getenv("TF_DS_TURN_KEEP")) |v| !std.mem.eql(u8, v, "0") else false;
     if (getenv("TF_DS_SERVE_PROFILE")) |v| {
         const every = try lanes_mod.parseServeProfile(v);
         if (every != 0) {
@@ -243,7 +253,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     st.lanes.vision = st.vision;
     // the pool is the model's (preallocated): a stream takes no device memory of its own
     const L = lanes_mod.Lanes;
-    const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn };
+    const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn, .turn_grid = if (st.lanes.turn_keep) model.resume_rows else 0 };
     // a follower that stops stops this server too, with a line that names it, instead of a wait on it for good
     st.m.watchPeers() catch |err| std.log.warn("dsv41: rank 0 cannot watch its followers: {s}", .{@errorName(err)});
     return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .lane_vision = if (st.vision) |v| v.hook() else null, .fill_rounds = if (st.lanes.fill_chunks > 0) fill_rounds else 0, .fill_drain = if (st.lanes.fill_chunks > 0) fill_drain else 0 };
@@ -264,6 +274,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NotPortedYet => "this request or setting takes a path the native DeepSeek-V4.1 engine does not run yet (the server log names the source line)",
         error.NoMaster, error.BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
         error.NoRdmaKernels => "TF_RDMA_DEVICES at world 4 needs TF_DS_RDMA_KERNELS (rdma_gather.cu's fatbin) in a build without the kernel images",
+        error.BadPromptGemmRows => @import("prompt_rows.zig").gemm_hint,
         error.InvalidRdmaGidIndex => "TF_RDMA_GID_INDEX (or its alias TF_RDMA_GID): the RoCE GID index, 0 .. 255 (unset: 5)",
         error.NoRankCache => "set TF_DS_RANK_CACHE to the lane's per-rank weight files",
         error.NoKit => "set TF_DS_KIT to the kernel kit (cubins/, the RoPE tables, engram.json)",

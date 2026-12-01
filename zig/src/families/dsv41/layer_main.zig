@@ -214,6 +214,7 @@ pub fn main(init: std.process.Init) !u8 {
     const port = try std.fmt.parseInt(u16, args[6], 10);
     const rec = args[7];
     try prompt.splitEnv(); // TF_DS_IDX_SPLIT: set the same on every rank
+    prompt.gemm_over = try dsv41.prompt_rows.gemmFromEnv(); // TF_DS_PROMPT_GEMM_ROWS: the same on every rank
     prompt.aliasEnv(); // TF_DS_PROMPT_ALIAS
     var layers: usize = 1;
     var chunks: usize = 1;

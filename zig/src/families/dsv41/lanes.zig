@@ -183,6 +183,39 @@ test "cutAtKeep ends a long pass at the resume point it keeps" {
     try std.testing.expectEqual(@as(usize, c), cutAtKeep(&.{@intCast(c)}, c, 10 * r, 10 * r, 0, c));
 }
 
+/// TF_DS_TURN_KEEP's replay cut of a prompt of `len` tokens: the even floor of len - window (an even position, as the
+/// ratio-2 layers' compressed rows need), the latest one the conversation's next turn resumes from. 0 when the pass
+/// keeps no cut: it starts at or past it, or the cut is the resume point the pass keeps anyway (`last_end`).
+pub fn replayCut(len: usize, window: usize, start: usize, last_end: usize) usize {
+    const x = (len -| window) & ~@as(usize, 1);
+    return if (x <= start or x == last_end) 0 else x;
+}
+
+/// A pass piece of `n` rows from `start`, ended at the replay cut `x` when it runs past it (0: no cut).
+fn pieceToCut(start: usize, n: usize, x: usize) usize {
+    return if (x > start and start + n > x) x - start else n;
+}
+
+test "TF_DS_TURN_KEEP: the replay cut and the pieces it ends, at 2048-row and 4096-row passes" {
+    const r = model.resume_rows;
+    const c = model.chunk_rows;
+    // 3000 tokens, window 128: the cut at 2872; a pass resumed at it or past it keeps none, nor one at its resume point
+    try std.testing.expectEqual(@as(usize, 2872), replayCut(3000, 128, 0, r));
+    try std.testing.expectEqual(@as(usize, 2872), replayCut(3001, 128, 0, r));
+    try std.testing.expectEqual(@as(usize, 0), replayCut(3000, 128, 2872, r));
+    try std.testing.expectEqual(@as(usize, 0), replayCut(2048 + 128, 128, 0, r));
+    try std.testing.expectEqual(@as(usize, 0), replayCut(100, 128, 0, 0));
+    // a 2048-row piece from 2048 ends at the cut; one before it, or after it, is whole
+    try std.testing.expectEqual(@as(usize, 824), pieceToCut(r, r, 2872));
+    try std.testing.expectEqual(@as(usize, r), pieceToCut(0, r, 2872));
+    try std.testing.expectEqual(@as(usize, 128), pieceToCut(2872, 128, 2872));
+    try std.testing.expectEqual(@as(usize, 5), pieceToCut(r, 5, 0));
+    // a 4096-row piece from 8192 of a 10000-token prompt ends at its cut 9872
+    try std.testing.expectEqual(@as(usize, 1680), pieceToCut(8192, cutAtKeep(&.{}, 8192, 9872, 10000, 8192, @min(c, 10000 - 8192)), replayCut(10000, 128, 0, 8192)));
+    // a piece that ends at the cut exactly needs no cut
+    try std.testing.expectEqual(@as(usize, c), pieceToCut(8192, c, 8192 + c));
+}
+
 /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
 pub const growth_rows = 16 * model.resume_rows;
 
@@ -372,6 +405,7 @@ pub const Snap = struct {
     stale: bool = false,
     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
+    turn_cut: bool = false, // TF_DS_TURN_KEEP: kept at a prompt's replay cut, off the resume rows (an even position)
 };
 
 /// Kept states this long or longer say so in the log when they go stale (their prompts then run again from 0).
@@ -407,7 +441,17 @@ fn noteRefusal(sn: *const Snap, len: usize, why: Refusal, then: []const u8) void
 }
 
 /// A prompt pass between its pieces: the chunk it runs next and what its chunk loop reads.
-const Fill = struct { s: *const lanes.Stream, slot: usize, len: usize, replay: usize, last_end: usize, start: usize, head: bool = false };
+const Fill = struct {
+    s: *const lanes.Stream,
+    slot: usize,
+    len: usize,
+    replay: usize,
+    last_end: usize,
+    start: usize,
+    head: bool = false,
+    replay_x: usize = 0, // TF_DS_TURN_KEEP: the replay cut the pass keeps a state at (0: none)
+    past_replay_cut: bool = false, // the pass kept it and runs on: no piece ends there again
+};
 
 /// A parked pass's image spans and rows (TF_FILL_MANY): set again when the pass resumes after another one's pieces.
 const Images = struct { spans: std.ArrayList(@import("prompt.zig").Span) = .empty, rows: std.ArrayList(u8) = .empty };
@@ -451,6 +495,10 @@ pub const Lanes = struct {
     solo_overhead: bool = false, // TF_DS_SOLO_OVERHEAD=1: a lone drafted stream's head windows cost the fixed draft allowance
     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
     full_at: ?f64 = null, // TF_DS_T25_FULL_AT: a lone stream whose kept share >= x verifies every held draft (unset: off)
+    // TF_DS_TURN_KEEP=1: a prompt pass also keeps its state at the replay cut (replayCut, memory only), which the
+    // conversation's next turn resumes from; the prompt cache drops the conversation's earlier cut (turn_grid). Off:
+    // the served pieces and states
+    turn_keep: bool = false,
     prof_every: u64 = 0, // TF_DS_SERVE_PROFILE=N: the served rank 0 prints `prof` every N rounds and starts it again (0: off)
     prof_last: u64 = 0, // the last round's start (Model.now)
     prof_period: u64 = 0, // the rounds' start-to-start times under a second, summed (ns), and their count
@@ -711,6 +759,25 @@ pub const Lanes = struct {
         return if (start < self.pass_from) model.resume_rows else self.pass_rows;
     }
 
+    /// TF_DS_TURN_KEEP: after the state at the replay cut was kept, the slot's own part (rings, RAW rows) comes back
+    /// from that copy on every rank, as a resume at the cut sets it, so the rest of this pass runs as the next turn's
+    /// resumed pass does. No copy kept (the cache had no room): nothing.
+    fn afterCut(self: *Lanes, f: *const Fill) !void {
+        const l = self.streams.getPtr(f.s) orelse return error.UnknownStream;
+        const sn = for (self.snaps.items) |x| {
+            if (x.turn_cut and !x.stale and x.at == f.replay_x and x.base == l.base) break x;
+        } else return;
+        if (try self.begin(.snap_restore)) {
+            try self.wire.int(self.gpa, u64, sn.id);
+            try self.wire.int(self.gpa, u32, @intCast(l.slot));
+            try self.wire.int(self.gpa, u64, l.base);
+            try self.wire.int(self.gpa, u64, l.base);
+            try self.wire.int(self.gpa, u64, sn.at);
+            try self.flush();
+        }
+        try self.m.snapCopy(l.slot, sn.buf.ptr, false);
+    }
+
     fn prefillPart(self: *Lanes, s: *lanes.Stream, chunks: usize) !bool {
         const m = self.m;
         const t0 = m.now();
@@ -737,7 +804,8 @@ pub const Lanes = struct {
             const start = f.start;
             const len = f.len;
             if (start > 0 and s.isCancelled()) return error.Cancelled;
-            const n = cutAtKeep(s.reuse.marks, f.last_end, f.replay, len, start, @min(self.passCap(start), len - start));
+            var n = cutAtKeep(s.reuse.marks, f.last_end, f.replay, len, start, @min(self.passCap(start), len - start));
+            if (!f.past_replay_cut) n = pieceToCut(start, n, f.replay_x);
             m.next_rows = self.passCap(start + n);
             if (try self.begin(.fill_chunk)) {
                 try self.wire.int(self.gpa, u64, start);
@@ -747,7 +815,12 @@ pub const Lanes = struct {
             }
             f.head = try m.fillChunk(seq[0 .. start + n], start, n, f.replay);
             f.start += n;
-            if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            const at_cut = f.replay_x > 0 and f.start == f.replay_x;
+            if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start) or at_cut)) k.at(k.ptr, s, @intCast(f.start));
+            if (at_cut and f.start < len) {
+                try self.afterCut(f);
+                f.past_replay_cut = true;
+            }
         }
         if (f.start < f.len) return false;
         const done = f.*;
@@ -896,7 +969,8 @@ pub const Lanes = struct {
         // where this pass keeps states: the cache's marks and its last resume point before the replay (the served lane's
         // kept prompt), each at the resume point at or before it
         const last_end = @min(replay, len - 1) / model.resume_rows * model.resume_rows;
-        self.fills[slot] = .{ .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start };
+        const replay_x = if (self.turn_keep) replayCut(len, m.cfg.window, start, last_end) else 0;
+        self.fills[slot] = .{ .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start, .replay_x = replay_x };
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
@@ -1135,7 +1209,7 @@ pub const Lanes = struct {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return .dropped;
         if (sn.stale) return .stale;
         if (sn.at == 0 or sn.at >= len) return .short;
-        if (sn.at % model.resume_rows != 0) return .off_chunk;
+        if (sn.at % model.resume_rows != 0 and !(sn.turn_cut and sn.at % 2 == 0)) return .off_chunk;
         if (sn.at > len -| self.m.cfg.window) return .near_end;
         return null;
     }
@@ -1210,10 +1284,11 @@ pub const Lanes = struct {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
-        if (at == 0 or at % model.resume_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+        const turn_cut = self.turn_keep and at % model.resume_rows != 0 and at % 2 == 0;
+        if (at == 0 or (at % model.resume_rows != 0 and !turn_cut) or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()) };
+        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .turn_cut = turn_cut };
         errdefer sn.buf.free();
         try self.snaps.append(self.gpa, sn);
         self.next_snap += 1;
