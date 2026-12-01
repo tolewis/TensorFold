@@ -73,6 +73,26 @@ pub const KvDtype = enum {
     pub fn positionBytes(kv: KvDtype) usize {
         return kv.rowBytes() + kv.scaleBytes();
     }
+
+    /// Bytes of one position's row of values for `heads` K/V heads (4 on a TP=2 rank, 8 on one card).
+    pub fn rowBytesFor(kv: KvDtype, heads: usize) usize {
+        return heads * ap.head_dim * @as(usize, switch (kv) {
+            .bf16 => 2,
+            .int8 => 1,
+        });
+    }
+
+    /// Bytes of one position's scales for `heads` K/V heads; none for bf16.
+    pub fn scaleBytesFor(kv: KvDtype, heads: usize) usize {
+        return switch (kv) {
+            .bf16 => 0,
+            .int8 => heads * 4,
+        };
+    }
+
+    pub fn positionBytesFor(kv: KvDtype, heads: usize) usize {
+        return kv.rowBytesFor(heads) + kv.scaleBytesFor(heads);
+    }
 };
 
 /// The K/V format a run asks for: `XPU_KV_INT8=1` selects int8. Unset or any other value keeps bf16, so the binary does
@@ -87,8 +107,13 @@ pub fn kvFromEnv() KvDtype {
 
 /// Byte offsets of a slot's four pieces: [K values][K scales][V values][V scales]. Scales are empty for bf16.
 pub fn slotOffsets(positions: usize, kv: KvDtype) [4]usize {
-    const val_bytes = positions * kv.rowBytes();
-    const scale_bytes = positions * kv.scaleBytes();
+    return slotOffsetsFor(positions, kv, kv_heads);
+}
+
+/// `slotOffsets` for a cache of `heads` K/V heads.
+pub fn slotOffsetsFor(positions: usize, kv: KvDtype, heads: usize) [4]usize {
+    const val_bytes = positions * kv.rowBytesFor(heads);
+    const scale_bytes = positions * kv.scaleBytesFor(heads);
     return .{ 0, val_bytes, val_bytes + scale_bytes, 2 * val_bytes + scale_bytes };
 }
 
@@ -107,11 +132,20 @@ pub fn partialStride(capacity: usize) usize {
 
 /// Bytes of every visit's K and V (values and scales) for a global capacity of `capacity` positions.
 pub fn kvBytes(capacity: usize, kv: KvDtype) usize {
-    return (40 * sliding_ring + 8 * globalSlots(capacity)) * 2 * kv.positionBytes();
+    return kvBytesFor(capacity, kv, kv_heads);
+}
+
+/// `kvBytes` for a cache of `heads` K/V heads: a TP=2 rank holds 4.
+pub fn kvBytesFor(capacity: usize, kv: KvDtype, heads: usize) usize {
+    return (40 * sliding_ring + 8 * globalSlots(capacity)) * 2 * kv.positionBytesFor(heads);
 }
 
 pub fn cacheBytes(capacity: usize, kv: KvDtype) usize {
-    return kvBytes(capacity, kv) + conv_bytes + taps_bytes + conv_bytes + vocabulary * 4;
+    return cacheBytesFor(capacity, kv, kv_heads);
+}
+
+pub fn cacheBytesFor(capacity: usize, kv: KvDtype, heads: usize) usize {
+    return kvBytesFor(capacity, kv, heads) + conv_bytes + taps_bytes + conv_bytes + vocabulary * 4;
 }
 
 /// Bytes one row takes in the scratch buffers the down epilogue reads a segment at. They are the `sizes` entries that grow
@@ -229,6 +263,8 @@ pub const Cache = struct {
     kv: KvDtype,
     /// Key and value convolution taps are written at this width. One card uses 1024. A split rank uses 512.
     kv_channels: usize = kv_width,
+    /// K/V heads the slots hold: 8 on one card, 4 on a TP=2 rank.
+    kv_heads: usize = kv_heads,
     tap: Tap = .{},
     last_tap: ?rt.Buffer = null,
     capacity: usize,
@@ -239,23 +275,30 @@ pub const Cache = struct {
     r: *rt.Runtime,
 
     pub fn init(r: *rt.Runtime, capacity: usize, schedule: *const plan.Plan, kv: KvDtype) !Cache {
+        return initFor(r, capacity, schedule, kv, kv_heads);
+    }
+
+    /// A cache whose slots hold `heads` K/V heads (`place.kvHeads()`). The kernels index each slot's
+    /// [head][ring][128] layout with the rank's K/V head count, so a TP=2 rank needs only its 4 heads.
+    pub fn initFor(r: *rt.Runtime, capacity: usize, schedule: *const plan.Plan, kv: KvDtype, heads: usize) !Cache {
         if (capacity == 0 or capacity > max_capacity or schedule.n_visits != visit_slots) return error.Inkling2CacheShape;
-        var out: Cache = .{ .slots = undefined, .conv = undefined, .taps = undefined, .backup = undefined, .logits = undefined, .kv = kv, .capacity = capacity, .r = r };
+        if (heads == 0 or heads > kv_heads) return error.Inkling2CacheShape;
+        var out: Cache = .{ .slots = undefined, .conv = undefined, .taps = undefined, .backup = undefined, .logits = undefined, .kv = kv, .kv_heads = heads, .kv_channels = heads * ap.head_dim, .capacity = capacity, .r = r };
         var made: usize = 0;
         errdefer for (out.slots[0..made]) |*s| s.buf.free();
         var total: usize = 0;
         for (0..visit_slots) |i| {
             const global = schedule.at(schedule.visit(@intCast(i)).layer).kind == .global;
             const positions: usize = if (global) globalSlots(capacity) else sliding_ring;
-            const val_bytes = positions * kv.rowBytes();
-            const scale_bytes = positions * kv.scaleBytes();
+            const val_bytes = positions * kv.rowBytesFor(heads);
+            const scale_bytes = positions * kv.scaleBytesFor(heads);
             const s = &out.slots[i];
-            const o = slotOffsets(positions, kv);
+            const o = slotOffsetsFor(positions, kv, heads);
             s.* = .{ .buf = try r.alloc(@max(2 * (val_bytes + scale_bytes), 16)), .ring = @intCast(positions), .global = global, .key_at = o[0], .key_scale_at = o[1], .value_at = o[2], .value_scale_at = o[3] };
             made += 1;
             total += 2 * (val_bytes + scale_bytes);
         }
-        std.debug.assert(total == kvBytes(capacity, kv));
+        std.debug.assert(total == kvBytesFor(capacity, kv, heads));
         out.conv = try r.alloc(conv_bytes);
         errdefer out.conv.free();
         out.taps = try r.alloc(taps_bytes);
@@ -627,4 +670,41 @@ test "a rank-width commit reads the accepted rows' taps at that width" {
     // the full width would read twice as far into the ring
     try t.expectEqual(base + kv_width * 2, commitFrom(slot, 0, 1, kv_width));
     try t.expect(commitFrom(slot, 0, 1, kv_width) - base == 2 * (commitFrom(slot, 0, 1, rank_width) - base));
+}
+
+test "a TP=2 rank's cache holds half the K/V heads in half the bytes" {
+    const t = std.testing;
+    for ([_]KvDtype{ .bf16, .int8 }) |kv| {
+        try t.expectEqual(kvBytesFor(131072, kv, 8), 2 * kvBytesFor(131072, kv, 4));
+        try t.expectEqual(kvBytes(131072, kv), kvBytesFor(131072, kv, 8));
+        try t.expectEqual(cacheBytes(131072, kv), cacheBytesFor(131072, kv, 8));
+        try t.expectEqual(kv.rowBytes(), kv.rowBytesFor(8));
+        try t.expectEqual(kv.scaleBytes(), kv.scaleBytesFor(8));
+        try t.expectEqual(kv.positionBytes(), 2 * kv.positionBytesFor(4));
+    }
+    // int8 at 131,072: 40 * 1088 + 8 * 131072 positions, K and V, (512 + 16) bytes a position on a rank
+    try t.expectEqual(@as(usize, (40 * 1088 + 8 * 131072) * 2 * (512 + 16)), kvBytesFor(131072, .int8, 4));
+    try t.expectEqual(@as(usize, 1153253376), kvBytesFor(131072, .int8, 4));
+    try t.expectEqual(@as(usize, 2306506752), kvBytesFor(131072, .int8, 8));
+}
+
+test "4-head slot offsets: non-overlapping, 64-byte aligned, exact total" {
+    const t = std.testing;
+    for ([_]usize{ sliding_ring, globalSlots(131072), globalSlots(4096) }) |ring| {
+        for ([_]KvDtype{ .bf16, .int8 }) |kv| {
+            const o = slotOffsetsFor(ring, kv, 4);
+            const val = ring * kv.rowBytesFor(4);
+            const sc = ring * kv.scaleBytesFor(4);
+            try t.expectEqual(@as(usize, 0), o[0]);
+            try t.expectEqual(val, o[1] - o[0]);
+            try t.expectEqual(sc, o[2] - o[1]);
+            try t.expectEqual(val, o[3] - o[2]);
+            try t.expectEqual(2 * (val + sc), o[3] + sc);
+            for (o) |x| try t.expectEqual(@as(usize, 0), x % 64);
+            // the 8-head wrapper equals the 8-head form, and each 4-head piece is half of it
+            const e = slotOffsets(ring, kv);
+            try t.expectEqual(e, slotOffsetsFor(ring, kv, 8));
+            for (o, e) |a, b| try t.expectEqual(b, 2 * a);
+        }
+    }
 }

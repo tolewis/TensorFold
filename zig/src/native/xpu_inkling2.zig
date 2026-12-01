@@ -123,19 +123,20 @@ const Draft = enum {
 };
 
 /// What `positions` of context cost beside the weights: the scratch, `streams` states and, with a drafter, its rings and scores.
-fn contextBytes(positions: usize, streams: u64, drafter: Draft) u64 {
+/// `kv_heads` is the rank's K/V head count (`place.kvHeads()`: 4 on a TP=2 rank, 8 on one card).
+fn contextBytes(positions: usize, streams: u64, drafter: Draft, kv_heads: usize) u64 {
     const lane: u64 = if (drafter != .none) streams * drafter.streamBytes(positions) + drafter.scoreBytes(positions) else 0;
-    return backend.scratchBytes(positions) + backend.streamBytes(positions) + lane;
+    return backend.scratchBytesFor(positions, kv_heads) + backend.streamBytesFor(positions, kv_heads) + lane;
 }
 
 /// The longest context (at most `most`) a budget of `bytes` holds with one stream; zero when none does.
-fn longest(bytes: u64, most: usize, streams: u64, drafter: Draft) usize {
-    if (contextBytes(1, streams, drafter) > bytes) return 0;
+fn longest(bytes: u64, most: usize, streams: u64, drafter: Draft, kv_heads: usize) usize {
+    if (contextBytes(1, streams, drafter, kv_heads) > bytes) return 0;
     var lo: usize = 1;
     var hi: usize = most;
     while (lo < hi) {
         const mid = lo + (hi - lo + 1) / 2;
-        if (contextBytes(mid, streams, drafter) <= bytes) lo = mid else hi = mid - 1;
+        if (contextBytes(mid, streams, drafter, kv_heads) <= bytes) lo = mid else hi = mid - 1;
     }
     return lo;
 }
@@ -274,7 +275,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const free = freeMemory(&h.ctx);
     const streams: u64 = @max(o.lanes, 1);
     const room: u64 = if (free > margin) free - margin else 0;
-    const fits = longest(room, h.model.config.text.max_context, streams, draft_kind);
+    const kv_heads: usize = place.kvHeads();
+    const fits = longest(room, h.model.config.text.max_context, streams, draft_kind, kv_heads);
     const window: i64 = o.context orelse @intCast(@min(fits, default_context));
     if (contextProblem(window, fits)) |why| {
         problem.* = why;
@@ -290,7 +292,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     }
     const context: usize = @intCast(window);
     // what the streams and the prompt cache share: the room, less the scratch and the drafter's rings
-    const fixed: u64 = backend.scratchBytes(context) + if (draft_kind != .none) streams * draft_kind.streamBytes(context) + draft_kind.scoreBytes(context) else 0;
+    const fixed: u64 = backend.scratchBytesFor(context, kv_heads) + if (draft_kind != .none) streams * draft_kind.streamBytes(context) + draft_kind.scoreBytes(context) else 0;
     const budget: u64 = room - @min(room, fixed);
     std.log.info("inkling2_loop: {d:.1} GiB free for stream and prompt state, context up to {d} tokens, {d} streams", .{ @as(f64, @floatFromInt(budget)) / (1 << 30), window, streams });
     h.lane = try backend.Xpu.init(gpa, h.model, .{ .capacity = context, .streams = @intCast(streams), .budget = budget });
@@ -356,12 +358,12 @@ test "Inkling XPU admission keeps DSpark opt-in and refuses learned modes" {
 
 test "Inkling XPU longest context accounts the scratch, the streams and the drafter's rings" {
     const gib: u64 = 1 << 30;
-    const fits = longest(8 * gib, 1048576, 4, .dspark);
+    const fits = longest(8 * gib, 1048576, 4, .dspark, 8);
     try std.testing.expect(fits > 1024);
-    try std.testing.expect(contextBytes(fits, 4, .dspark) <= 8 * gib);
-    try std.testing.expect(contextBytes(fits + 1, 4, .dspark) > 8 * gib or fits == 1048576);
-    try std.testing.expect(longest(8 * gib, 1048576, 4, .none) > fits);
-    try std.testing.expectEqual(@as(usize, 0), longest(1 << 20, 1048576, 1, .none));
+    try std.testing.expect(contextBytes(fits, 4, .dspark, 8) <= 8 * gib);
+    try std.testing.expect(contextBytes(fits + 1, 4, .dspark, 8) > 8 * gib or fits == 1048576);
+    try std.testing.expect(longest(8 * gib, 1048576, 4, .none, 8) > fits);
+    try std.testing.expectEqual(@as(usize, 0), longest(1 << 20, 1048576, 1, .none, 8));
 }
 
 /// Rank 1 loads its half and replays rank 0's forwards. It serves no HTTP.
@@ -504,16 +506,16 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                         std.log.err("inkling2_loop: rank 1 cache slot {d} ({s})", .{ e.slot, @errorName(err) });
                         return false;
                     };
-                    c.* = st.Cache.init(&rt, want, &model.weight_plan, kv) catch |err| {
+                    c.* = st.Cache.initFor(&rt, want, &model.weight_plan, kv, place.kvHeads()) catch |err| {
                         std.log.err("inkling2_loop: rank 1 cache slot {d} ({s})", .{ e.slot, @errorName(err) });
                         gpa.destroy(c);
                         return false;
                     };
                     // The follower's taps are packed at the rank width; a cache at the full width commits the wrong rows (S3).
-                    c.kv_channels = place.kvWidth();
+                    std.debug.assert(c.kv_channels == place.kvWidth());
                     caches[e.slot] = c;
                     // the format of the cache as built, so that the log is a proof of each slot's K/V format
-                    std.log.info("inkling2: rank 1 cache slot {d} built, kv {s}, {d} positions", .{ e.slot, @tagName(c.kv), want });
+                    std.log.info("inkling2: rank 1 cache slot {d} built, kv {s}, {d} kv heads, {d} positions", .{ e.slot, @tagName(c.kv), c.kv_heads, want });
                 }
             },
             .seek => |e| {
