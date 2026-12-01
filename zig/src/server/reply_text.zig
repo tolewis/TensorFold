@@ -191,15 +191,17 @@ fn inklingAnswer(a: Allocator, tail: []const u8, finished: bool) Allocator.Error
             const payload = pos + n + call_open.len;
             const at = find(tail[payload..], end);
             if (at) |m2| {
+                const seg = try inklingCallPayload(a, tail[payload .. payload + m2], call_open);
                 try out.appendSlice(a, "<tool_call>");
-                try out.appendSlice(a, tail[payload .. payload + m2]);
+                try out.appendSlice(a, seg);
                 try out.appendSlice(a, "</tool_call>");
                 pos = payload + m2 + end.len;
                 continue;
             }
             if (finished) {
+                const seg = try inklingCallPayload(a, tail[payload..], call_open);
                 try out.appendSlice(a, "<tool_call>");
-                try out.appendSlice(a, tail[payload..]);
+                try out.appendSlice(a, seg);
                 try out.appendSlice(a, "</tool_call>");
             }
             break;
@@ -209,6 +211,21 @@ fn inklingAnswer(a: Allocator, tail: []const u8, finished: bool) Allocator.Error
         break;
     }
     return out.items;
+}
+
+/// Recover an aborted Inkling 2 tool call that restarted with a nested `<|content_invoke_tool_json|>`:
+/// valid outer JSON stays untouched; invalid outer JSON recovers the valid JSON object after the last opener.
+fn inklingCallPayload(a: Allocator, seg: []const u8, call_open: []const u8) Allocator.Error![]const u8 {
+    const last = std.mem.lastIndexOf(u8, seg, call_open) orelse return seg;
+    var scratch: std.heap.ArenaAllocator = .init(a);
+    defer scratch.deinit();
+    const s = scratch.allocator();
+    if (try json.parseText(s, seg) == .ok) return seg;
+    const inner = seg[last + call_open.len ..];
+    return switch (try json.parseText(s, inner)) {
+        .ok => |v| if (v == .object) inner else seg,
+        .err => seg,
+    };
 }
 
 /// Tokens of the reasoning, the close token included; none when a reply of messages opens with its answer.
@@ -757,4 +774,33 @@ test "reply text: Inkling 2's thinking ends at its own end tag, and a tool messa
     try std.testing.expectEqualStrings("A B70 is a GPU.", prefilled.answer);
     const prefilled_live = try splitThinkingAt(a, "A B70 is a GPU.<|end_", false, m, .pending);
     try std.testing.expectEqualStrings("A B70 is a GPU.", prefilled_live.answer);
+}
+
+test "reply text: Inkling 2 recovers nested <|content_invoke_tool_json|> failures while leaving valid outer JSON untouched" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = inkling_markers;
+    // (a) Turn 78 nested failure: aborted bash call restarts mid-string with find_roots
+    const turn78 = "<|message_model|><|content_thinking|>Find roots.<|end_message|>" ++
+        "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"find_roots<|content_invoke_tool_json|>{\"name\":\"find_roots\",\"args\":{\"app\":\"bar\"}}<|end_message|><|content_model_end_sampling|>";
+    const r78 = try splitThinkingAt(a, turn78, true, m, .spelled);
+    try std.testing.expectEqualStrings("Find roots.", r78.reasoning);
+    try std.testing.expectEqualStrings("<tool_call>{\"name\":\"find_roots\",\"args\":{\"app\":\"bar\"}}</tool_call>", r78.answer);
+    // same nested failure when cut before <|end_message|> on a finished reply
+    const turn78_eof = "<|message_model|><|content_thinking|>Find roots.<|end_message|>" ++
+        "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"find_roots<|content_invoke_tool_json|>{\"name\":\"find_roots\",\"args\":{\"app\":\"bar\"}}";
+    const r78_eof = try splitThinkingAt(a, turn78_eof, true, m, .spelled);
+    try std.testing.expectEqualStrings("<tool_call>{\"name\":\"find_roots\",\"args\":{\"app\":\"bar\"}}</tool_call>", r78_eof.answer);
+    // (b) Nov 26 bash_bg nested failure: aborted bash_bg restarts with valid bash call
+    const nov26 = "<|message_model|><|content_thinking|>Run command.<|end_message|>" ++
+        "<|message_model|>bash_bg<|content_invoke_tool_json|>{\"name\":\"bash_bg\",\"args\":{\"command\":\"sleep 1<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"echo ok\",\"timeout\":3000}}<|end_message|>";
+    const r26 = try splitThinkingAt(a, nov26, true, m, .spelled);
+    try std.testing.expectEqualStrings("<tool_call>{\"name\":\"bash\",\"args\":{\"command\":\"echo ok\",\"timeout\":3000}}</tool_call>", r26.answer);
+    // (c) legitimate bash call whose valid JSON string contains literal <|content_invoke_tool_json|> stays untouched
+    const legit_payload = "{\"name\":\"bash\",\"args\":{\"command\":\"rg '<|content_invoke_tool_json|>' zig/src/server/reply_text.zig\"}}";
+    const legit = "<|message_model|><|content_thinking|>Search.<|end_message|>" ++
+        "<|message_model|>bash<|content_invoke_tool_json|>" ++ legit_payload ++ "<|end_message|>";
+    const rl = try splitThinkingAt(a, legit, true, m, .spelled);
+    try std.testing.expectEqualStrings("<tool_call>" ++ legit_payload ++ "</tool_call>", rl.answer);
 }

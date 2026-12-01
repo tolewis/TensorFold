@@ -313,6 +313,10 @@ pub const Constraint = struct {
         const bits = try a.alloc(u32, c.words);
         errdefer a.free(bits);
         try c.fill(bits, c.leftAt(0, null));
+        if (allAllowed(bits)) {
+            a.free(bits);
+            return null;
+        }
         return bits;
     }
 
@@ -393,7 +397,7 @@ pub const Constraint = struct {
             const row = try masks.addManyAsSlice(a, c.words);
             if (active and !free) {
                 try c.fill(row, c.leftAt(kept, opened));
-                filled = true;
+                filled = filled or !allAllowed(row);
             } else @memset(row, std.math.maxInt(u32));
             kept += 1;
         }
@@ -404,11 +408,14 @@ pub const Constraint = struct {
             for (drafts[0..n]) |t| {
                 if (!try c.rules.vtable.accept(c.rules.ptr, t)) break;
                 taken += 1;
-                try c.fill(try masks.addManyAsSlice(a, c.words), c.leftAt(kept + extra.len, opened));
+                const row = try masks.addManyAsSlice(a, c.words);
+                try c.fill(row, c.leftAt(kept + extra.len, opened));
+                filled = filled or !allAllowed(row);
                 extra = drafts[0 .. extra.len + 1];
             }
         }
         try c.rules.vtable.rollback(c.rules.ptr, taken);
+        if (!filled) masks.deinit(a);
         const rows = try a.alloc(u32, kept);
         const parents = try a.alloc(i32, kept);
         for (rows, parents, 0..) |*r, *p, i| {
@@ -430,8 +437,9 @@ pub const Constraint = struct {
         fn visit(w: *Walk, r: usize, active: bool, depth: usize, opened: ?usize) !void {
             const c = w.c;
             if (active) {
-                try c.fill(w.bits[r * c.words ..][0..c.words], c.leftAt(depth, opened));
-                w.filled = true;
+                const row = w.bits[r * c.words ..][0..c.words];
+                try c.fill(row, c.leftAt(depth, opened));
+                w.filled = w.filled or !allAllowed(row);
             }
             for (w.parents[1..], 1..) |p, child| {
                 if (p != @as(i32, @intCast(r))) continue;
@@ -450,6 +458,12 @@ pub const Constraint = struct {
         }
     };
 };
+
+/// Whether every bit in `bits` is set (an unconstrained row: no token is masked out).
+fn allAllowed(bits: []const u32) bool {
+    for (bits) |w| if (w != std.math.maxInt(u32)) return false;
+    return true;
+}
 
 /// Whether `token` is allowed by a row's bits.
 pub fn allows(bits: []const u32, token: usize) bool {
@@ -582,6 +596,90 @@ test "a chain grows past its last kept row with the grammar's own drafts, never 
     // forced rows never grow
     const f = try c.window(a, &.{ 9, 5 }, &.{ -1, 0 }, true, 16);
     try std.testing.expectEqual(@as(usize, 0), f.extra.len);
+}
+
+test "unconstrained all-ones rows drop masks in next, chain and tree, while any constrained row keeps exact masks" {
+    const Triggered = struct {
+        const Self = @This();
+        trigger: u32,
+        want: u32,
+        triggered: bool = false,
+        log: std.ArrayList(bool) = .empty,
+        gpa: Allocator,
+
+        fn rules(s: *Self) Rules {
+            return .{ .ptr = s, .vtable = &.{ .accept = acceptFn, .rollback = rollbackFn, .terminated = terminatedFn, .fill = fillFn, .drafts = draftsFn, .free = freeFn } };
+        }
+        fn cast(ptr: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn acceptFn(ptr: *anyopaque, token: u32) anyerror!bool {
+            const s = cast(ptr);
+            if (s.triggered and token != s.want) return false;
+            try s.log.append(s.gpa, s.triggered);
+            s.triggered = if (s.triggered) false else token == s.trigger;
+            return true;
+        }
+        fn rollbackFn(ptr: *anyopaque, n: usize) anyerror!void {
+            const s = cast(ptr);
+            for (0..n) |_| s.triggered = s.log.pop() orelse return error.Grammar;
+        }
+        fn terminatedFn(_: *anyopaque) bool {
+            return false;
+        }
+        fn fillFn(ptr: *anyopaque, words: []u32) anyerror!void {
+            const s = cast(ptr);
+            if (!s.triggered) {
+                @memset(words, std.math.maxInt(u32));
+                return;
+            }
+            @memset(words, 0);
+            words[s.want / 32] |= @as(u32, 1) << @intCast(s.want % 32);
+        }
+        fn draftsFn(_: *anyopaque, _: []u32) anyerror!usize {
+            return 0;
+        }
+        fn freeFn(ptr: *anyopaque) void {
+            cast(ptr).log.deinit(cast(ptr).gpa);
+        }
+    };
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trig: Triggered = .{ .trigger = 7, .want = 5, .gpa = gpa };
+    defer trig.log.deinit(gpa);
+    var c: Constraint = .init(trig.rules(), 2, null);
+    // unconstrained prose: next() returns null (and frees its buffer), chain and tree windows return empty masks
+    try std.testing.expect((try c.next(gpa)) == null);
+    const free_chain = try c.window(a, &.{ 1, 2, 3 }, &.{ -1, 0, 1 }, false, 3);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, free_chain.rows);
+    try std.testing.expectEqual(@as(usize, 0), free_chain.masks.len);
+    const free_tree = try c.window(a, &.{ 1, 2, 3 }, &.{ -1, 0, 0 }, false, 3);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, free_tree.rows);
+    try std.testing.expectEqual(@as(usize, 0), free_tree.masks.len);
+    // crossing trigger 7: row 0 (before 7) is all-ones, row 1 (after 7) is constrained to token 5
+    const mixed_chain = try c.window(a, &.{ 1, 7, 5, 4 }, &.{ -1, 0, 1, 2 }, false, 4);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, mixed_chain.rows);
+    try std.testing.expectEqualSlices(u32, &.{
+        std.math.maxInt(u32), std.math.maxInt(u32),
+        1 << 5,               0,
+        std.math.maxInt(u32), std.math.maxInt(u32),
+        std.math.maxInt(u32), std.math.maxInt(u32),
+    }, mixed_chain.masks);
+    // tree with one unconstrained branch (2) and one triggered branch (7)
+    const mixed_tree = try c.window(a, &.{ 1, 2, 7 }, &.{ -1, 0, 0 }, false, 3);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, mixed_tree.rows);
+    try std.testing.expectEqualSlices(u32, &.{
+        std.math.maxInt(u32), std.math.maxInt(u32),
+        std.math.maxInt(u32), std.math.maxInt(u32),
+        1 << 5,               0,
+    }, mixed_tree.masks);
+    // once triggered, next() returns the exact mask
+    try std.testing.expect(try c.follow(7));
+    const bits = (try c.next(gpa)).?;
+    defer gpa.free(bits);
+    try std.testing.expectEqualSlices(u32, &.{ 1 << 5, 0 }, bits);
 }
 
 test {
