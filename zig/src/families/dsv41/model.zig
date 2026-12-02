@@ -815,6 +815,9 @@ pub const Model = struct {
         // TF_DS_LOOP_ADAPTER (full; anchor_only's one pass): the core again on the decoder rows, each pass from the
         // entry of the anchor and the pass before, its rings its own (think_only: one pass, the rings filled after)
         const lc: ?*prompt.LoopScratch = if (ch.loop) |*x| x else null;
+        defer if (lc) |x| {
+            x.on = false;
+        }; // M3: an error exit never leaves on
         const T: usize = if (m.loop) |lp| (if (lp.s.mode == .full) lp.s.depth else 1) else 1;
         const anchor_only = if (m.loop) |lp| lp.s.mode == .anchor_only else false;
         var lpass: usize = 0;

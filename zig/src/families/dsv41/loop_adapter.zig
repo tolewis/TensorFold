@@ -764,6 +764,16 @@ fn rebase(off: u64, base: u64) u64 {
     return if (off == 0) 0 else base + off * 4;
 }
 
+/// The staged mixer with its offsets made device pointers. Keeps r and zero (M1: a lost zero ran the mixer on a zero bundle).
+fn rebaseMixer(x: Mixer, base: u64) Mixer {
+    var m = x;
+    m.a = rebase(x.a, base);
+    m.b = rebase(x.b, base);
+    m.g = rebase(x.g, base);
+    m.dk = rebase(x.dk, base);
+    return m;
+}
+
 fn rebaseLora(l: *Lora, base: u64) void {
     l.a = rebase(l.a, base);
     l.b = rebase(l.b, base);
@@ -841,7 +851,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, arena: *p
         e.a_na = rebase(se.a_na, base);
     }
     for (&lp.mixer, st.mixer) |*m, sm| if (sm) |x| {
-        m.* = .{ .a = rebase(x.a, base), .b = rebase(x.b, base), .g = rebase(x.g, base), .dk = rebase(x.dk, base), .r = x.r };
+        m.* = rebaseMixer(x, base);
     };
     var shared_needed: usize = 0;
     for (core_lo..coda_hi) |li| {
@@ -1191,6 +1201,17 @@ test "zero detection: a zero-B bundle's sites and slots are zero (G0's skips), o
     try std.testing.expect(e.args(.full).zero and e.args(.anchor_only).zero);
     const g: Entry = .{ .zero = false, .zero_anchor = true };
     try std.testing.expect(!g.args(.full).zero and g.args(.anchor_only).zero);
+}
+
+test "M1: a zero v2 mixer stays zero after the load's rebase; offsets become pointers" {
+    const z: Mixer = .{ .a = 16, .b = 32, .g = 48, .dk = 64, .r = 8, .zero = true };
+    const m = rebaseMixer(z, 0x1000);
+    try std.testing.expect(m.zero);
+    try std.testing.expectEqual(@as(u32, 8), m.r);
+    try std.testing.expectEqual(@as(u64, 0x1000 + 16 * 4), m.a);
+    try std.testing.expectEqual(@as(u64, 0x1000 + 64 * 4), m.dk);
+    try std.testing.expect(!rebaseMixer(.{ .a = 16, .r = 8 }, 0x1000).zero);
+    try std.testing.expectEqual(@as(u64, 0), rebaseMixer(.{}, 0x1000).g); // 0: none
 }
 
 test "synthetic bundle round trip: read from disk, shas checked, a changed byte refused" {

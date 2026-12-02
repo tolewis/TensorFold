@@ -1116,6 +1116,9 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     // TF_DS_LOOP_ADAPTER: the core (Loop.core_lo .. core_hi) again for passes 1 .. T - 1, each pass from the entry of
     // the anchor (the streams entering the core on pass 0) and the last pass's output, on rings of its own
     const lsr: ?*prompt.LoopScratch = if (rd.loop) |*x| x else null;
+    defer if (lsr) |x| {
+        x.on = false;
+    }; // M3: an error exit never leaves on
     const T: usize = if (lsr) |x| x.t else 1;
     const anchor_only = if (e.loop) |x| x.s.mode == .anchor_only else false;
     var pass: usize = 0;
