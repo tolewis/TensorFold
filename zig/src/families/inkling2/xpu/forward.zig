@@ -423,7 +423,17 @@ const Run = struct {
     fn dense(g: Run, weight: Tensor, input: Ptr, out: Ptr, wide: ?*anyopaque, rows: usize) !void {
         const k: u32 = @intCast(weight.shape[weight.rank - 1]);
         const n: u32 = @intCast(weight.shape[weight.rank - 2]);
-        if (weight.q8) return dense_q8_kernels.dense(&g.p.dense_q8, g.s, tensor(weight), input, out, wide, @intCast(rows), n, k);
+        if (weight.q8) {
+            // Single-launch padded Q8 matvec when scratch holds nextPow2(rows) <= 32: reads the matrix ONCE
+            // instead of splitting non-power-of-2 batches (e.g. 15 -> 8+4+2+1 = 4 reads per visit).
+            if (rows >= 3 and rows <= 32) {
+                const lead: u32 = std.math.ceilPowerOfTwoAssert(u32, @intCast(rows));
+                if (g.sc.rows >= lead) {
+                    return dense_q8_kernels.matvec(&g.p.dense_q8, g.s, lead, tensor(weight), input, out, wide, @intCast(rows), n, k, n);
+                }
+            }
+            return dense_q8_kernels.dense(&g.p.dense_q8, g.s, tensor(weight), input, out, wide, @intCast(rows), n, k);
+        }
         try dense_kernels.dense(&g.p.dense, g.s, tensor(weight), input, out, @intCast(rows), n, k);
     }
 
