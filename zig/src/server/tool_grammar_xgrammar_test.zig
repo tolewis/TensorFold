@@ -268,6 +268,71 @@ test "grammar compile through xgrammar: 8,000 optional properties are refused at
     try std.testing.expect(try l.admits(g, "{}"));
 }
 
+const colliding_defs_tools =
+    \\[{"type":"function","function":{"name":"tool_a","parameters":{"type":"object","$defs":{"Item":{"type":"string"},"Wrap":{"type":"object","properties":{"v":{"$ref":"#/$defs/Item"}},"required":["v"],"additionalProperties":false}},"definitions":{"Tag":{"enum":["v1","v2"]}},"properties":{"wrap":{"$ref":"#/$defs/Wrap"},"tag":{"$ref":"#/definitions/Tag"}},"required":["wrap","tag"],"additionalProperties":false}}},
+    \\ {"type":"function","function":{"name":"tool_b","parameters":{"type":"object","$defs":{"Item":{"type":"integer"}},"properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],"additionalProperties":false}}}]
+;
+
+test "inkling2 through xgrammar: colliding $defs/definitions hoist cleanly and optional/required handle thinking or skipped thinking" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try Lib.open(a);
+    defer l.f.close(l.h);
+    const tools = (try json.parse(a, colliding_defs_tools)).ok.array;
+    var err: [512]u8 = @splat(0);
+
+    // 1. Auto optional with colliding $defs/definitions across two offered tools (after = null)
+    const opt_text = try tool_grammar.optional(a, .inkling2, tools, true, false);
+    const opt_g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), opt_text.ptr, opt_text.len, &err, err.len) orelse {
+        std.debug.print("inkling2 defs optional compile: {s}\n", .{std.mem.sliceTo(&err, 0)});
+        return error.Grammar;
+    };
+    defer l.f.free(opt_g);
+    const call_a = "<|message_model|>tool_a<|content_invoke_tool_json|>{\"name\":\"tool_a\",\"args\":{\"wrap\":{\"v\":\"ok\"},\"tag\":\"v1\"}}<|end_message|>";
+    const call_b = "<|message_model|>tool_b<|content_invoke_tool_json|>{\"name\":\"tool_b\",\"args\":{\"item\":42}}<|end_message|>";
+    const think = "<|message_model|><|content_thinking|>Need to inspect.<|end_message|>";
+    const prose = "<|message_model|><|content_text|>Done.<|end_message|>";
+    // Both tools enforce their own distinct #/$defs/Item and #/definitions/Tag schemas
+    try std.testing.expect(try l.admits(opt_g, call_a));
+    try std.testing.expect(try l.admits(opt_g, call_b));
+    try std.testing.expect(!try l.admits(opt_g, "<|message_model|>tool_a<|content_invoke_tool_json|>{\"name\":\"tool_a\",\"args\":{\"wrap\":{\"v\":42},\"tag\":\"v1\"}}<|end_message|>"));
+    try std.testing.expect(!try l.admits(opt_g, "<|message_model|>tool_a<|content_invoke_tool_json|>{\"name\":\"tool_a\",\"args\":{\"wrap\":{\"v\":\"ok\"},\"tag\":\"v3\"}}<|end_message|>"));
+    try std.testing.expect(!try l.admits(opt_g, "<|message_model|>tool_b<|content_invoke_tool_json|>{\"name\":\"tool_b\",\"args\":{\"item\":\"bad\"}}<|end_message|>"));
+    // With after = null: thinking -> call, skipped thinking -> call, thinking -> plain text all work
+    try std.testing.expect(try l.admits(opt_g, think ++ call_a));
+    try std.testing.expect(try l.admits(opt_g, think ++ prose));
+    try std.testing.expect(!try l.admits(opt_g, call_a ++ call_b)); // stop_after_first = true
+
+    // 2. Single-tool required build with $defs + thinking = true (after = null)
+    for ([_]bool{ false, true }) |parallel| {
+        const req_text = try tool_grammar.buildWithThinking(a, .inkling2, tools, parallel, true);
+        err[0] = 0;
+        const req_g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), req_text.ptr, req_text.len, &err, err.len) orelse {
+            std.debug.print("inkling2 req thinking compile: {s}\n", .{std.mem.sliceTo(&err, 0)});
+            return error.Grammar;
+        };
+        defer l.f.free(req_g);
+        try std.testing.expect(try l.admits(req_g, think ++ call_a));
+        try std.testing.expect(try l.admits(req_g, call_b)); // skipped thinking -> single required call
+        try std.testing.expectEqual(parallel, try l.admits(req_g, think ++ call_a ++ call_b));
+        try std.testing.expectEqual(parallel, try l.admits(req_g, call_a ++ call_b));
+        try std.testing.expect(!try l.admits(req_g, prose));
+        try std.testing.expect(!try l.admits(req_g, think ++ prose));
+        try std.testing.expect(!try l.admits(req_g, think));
+    }
+    const named_text = try tool_grammar.buildWithThinking(a, .inkling2, tools[0..1], false, true);
+    err[0] = 0;
+    const named_g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), named_text.ptr, named_text.len, &err, err.len) orelse {
+        std.debug.print("inkling2 named $defs compile: {s}\n", .{std.mem.sliceTo(&err, 0)});
+        return error.Grammar;
+    };
+    defer l.f.free(named_g);
+    try std.testing.expect(try l.admits(named_g, think ++ call_a));
+    try std.testing.expect(try l.admits(named_g, call_a));
+    try std.testing.expect(!try l.admits(named_g, call_b));
+}
+
 const RealInkling = struct {
     const Special = struct { text: []const u8, id: u32 };
     f: lanes.grammar.Library,
@@ -420,11 +485,14 @@ test "inkling2 real tokenizer through xgrammar: prose unconstrained, calls admit
         const compile_ms = now() - began;
         std.debug.print("REAL_INKLING2 optional (parallel={}): compiled in {d} ms\n", .{ parallel, compile_ms });
 
-        // 1. Plain text admitted AND every step is unconstrained (all-ones mask -> null from next(), empty masks from window())
+        // 1. Plain text AND thinking + plain text admitted, and EVERY step is unconstrained (all-ones mask -> null/empty)
+        const think_prefix = "<|message_model|><|content_thinking|>Let me think about this.<|end_message|>";
         const prose = "<|message_model|><|content_text|>Hello<|end_message|>";
+        const think_then_prose = think_prefix ++ prose;
         try std.testing.expect(try r.admits(a, g, prose));
+        try std.testing.expect(try r.admits(a, g, think_then_prose));
         {
-            const prose_ids = try r.encode(a, prose);
+            const prose_ids = try r.encode(a, think_then_prose);
             const mh = f.matcher(g) orelse return error.Matcher;
             const matcher: lanes.grammar.Matcher = .{ .f = f, .h = mh };
             var c: lanes.grammar.Constraint = .init(matcher.rules(), wcount, null);
@@ -438,7 +506,7 @@ test "inkling2 real tokenizer through xgrammar: prose unconstrained, calls admit
                 try std.testing.expect(try c.follow(tok_id));
             }
             try std.testing.expect((try c.next(a)) == null);
-            // Multi-row verify window on unconstrained prose must also return empty masks (XPU_HEAD_LAZY_MR preserved)
+            // Multi-row verify window across both thinking and prose must return empty masks (XPU_HEAD_LAZY_MR preserved)
             const mh2 = f.matcher(g) orelse return error.Matcher;
             const m2: lanes.grammar.Matcher = .{ .f = f, .h = mh2 };
             var c2: lanes.grammar.Constraint = .init(m2.rules(), wcount, null);
@@ -452,13 +520,15 @@ test "inkling2 real tokenizer through xgrammar: prose unconstrained, calls admit
             try std.testing.expect(c.finished());
         }
 
-        // 2. Valid single & parallel Inkling 2 tool calls
+        // 2. Valid single, thinking -> call, skipped-thinking -> call, and parallel Inkling 2 tool calls (after = null)
         const single_call = "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls -la\"}}<|end_message|>";
-        try std.testing.expect(try r.admits(a, g, single_call));
+        try std.testing.expect(try r.admits(a, g, single_call)); // skipped thinking -> immediately constrained
+        try std.testing.expect(try r.admits(a, g, think_prefix ++ single_call)); // thinking -> tool call
         const text_then_call = "<|message_model|><|content_text|>Checking.<|end_message|>" ++ single_call;
         try std.testing.expect(try r.admits(a, g, text_then_call));
         const parallel_calls = single_call ++ "<|message_model|>find_roots<|content_invoke_tool_json|>{\"name\":\"find_roots\",\"args\":{\"app\":\"bar\"}}<|end_message|>";
         try std.testing.expectEqual(parallel, try r.admits(a, g, parallel_calls));
+        try std.testing.expectEqual(parallel, try r.admits(a, g, think_prefix ++ parallel_calls));
 
         // 3. Turn 78 attack: mid-string token 200049 (<|content_invoke_tool_json|>) MUST have bit = 0 and be rejected
         {
@@ -489,23 +559,56 @@ test "inkling2 real tokenizer through xgrammar: prose unconstrained, calls admit
         try std.testing.expect(!try r.admits(a, g, "<|message_model|>bash_bg<|content_invoke_tool_json|>{\"name\":\"bash_bg\",\"args\":{\"command\":\"sleep 1\"}}<|end_message|>"));
     }
 
-    // 7. Required/named calls via build(.inkling2)
+    // 7. Required/named calls via buildWithThinking(.inkling2, ..., thinking = true) with after = null
     for ([_]bool{ false, true }) |parallel| {
-        const text = try tool_grammar.build(a, .inkling2, real_tools, parallel);
+        const text = try tool_grammar.buildWithThinking(a, .inkling2, real_tools, parallel, true);
         err[0] = 0;
         const g = f.compile(h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
-            std.debug.print("real inkling2 required (parallel={}) compile: {s}\n", .{ parallel, std.mem.sliceTo(&err, 0) });
+            std.debug.print("real inkling2 required thinking (parallel={}) compile: {s}\n", .{ parallel, std.mem.sliceTo(&err, 0) });
             return error.Grammar;
         };
         defer f.free(g);
+        const think = "<|message_model|><|content_thinking|>Plan.<|end_message|>";
         const one = "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls\"}}<|end_message|>";
         const two = one ++ "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a\"}}<|end_message|>";
-        try std.testing.expect(try r.admits(a, g, one));
+        const text_reply = "<|message_model|><|content_text|>Hello<|end_message|>";
+        try std.testing.expect(try r.admits(a, g, think ++ one)); // thinking -> required call -> EOS
+        try std.testing.expect(try r.admits(a, g, one)); // skipped thinking -> required call -> EOS (no duplicate forced!)
+        try std.testing.expectEqual(parallel, try r.admits(a, g, think ++ two));
         try std.testing.expectEqual(parallel, try r.admits(a, g, two));
-        try std.testing.expect(!try r.admits(a, g, "<|message_model|><|content_text|>Hello<|end_message|>"));
+        try std.testing.expect(!try r.admits(a, g, text_reply));
+        try std.testing.expect(!try r.admits(a, g, think ++ text_reply));
+        try std.testing.expect(!try r.admits(a, g, think));
+        // Turn 78 mid-string token 200049 is also rejected inside required calls
+        const req_prefix = think ++ "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"find_roots";
+        const req_ids = try r.encode(a, req_prefix);
+        const rmh = f.matcher(g) orelse return error.Matcher;
+        defer f.matcher_free(rmh);
+        for (req_ids) |id| try std.testing.expectEqual(@as(c_int, 1), f.accept(rmh, @intCast(id)));
+        const rbits = try a.alloc(u32, wcount);
+        @memset(rbits, 0);
+        try std.testing.expectEqual(@as(c_int, 0), f.fill(rmh, @ptrCast(rbits.ptr), @intCast(wcount)));
+        try std.testing.expect(!lanes.grammar.allows(rbits, invoke_id));
+        try std.testing.expectEqual(@as(c_int, 0), f.accept(rmh, @intCast(invoke_id)));
     }
 
-    // 8. Scaling: 16 offered tools still compile well under the 2000 ms compile limit (single shared excludes FSM)
+    // 8. Colliding $defs / definitions across two offered tools on real Inkling 2 tokenizer
+    {
+        const defs_tools = (try json.parse(a, colliding_defs_tools)).ok.array;
+        const defs_text = try tool_grammar.optional(a, .inkling2, defs_tools, true, true);
+        err[0] = 0;
+        const dg = f.compile(h, @backingInt(lanes.grammar.Kind.structural_tag), defs_text.ptr, defs_text.len, &err, err.len) orelse {
+            std.debug.print("real inkling2 colliding $defs compile: {s}\n", .{std.mem.sliceTo(&err, 0)});
+            return error.Grammar;
+        };
+        defer f.free(dg);
+        try std.testing.expect(try r.admits(a, dg, "<|message_model|>tool_a<|content_invoke_tool_json|>{\"name\":\"tool_a\",\"args\":{\"wrap\":{\"v\":\"ok\"},\"tag\":\"v2\"}}<|end_message|>"));
+        try std.testing.expect(try r.admits(a, dg, "<|message_model|>tool_b<|content_invoke_tool_json|>{\"name\":\"tool_b\",\"args\":{\"item\":7}}<|end_message|>"));
+        try std.testing.expect(!try r.admits(a, dg, "<|message_model|>tool_a<|content_invoke_tool_json|>{\"name\":\"tool_a\",\"args\":{\"wrap\":{\"v\":7},\"tag\":\"v2\"}}<|end_message|>"));
+        try std.testing.expect(!try r.admits(a, dg, "<|message_model|>tool_b<|content_invoke_tool_json|>{\"name\":\"tool_b\",\"args\":{\"item\":\"bad\"}}<|end_message|>"));
+    }
+
+    // 9. Scaling: 16 offered tools still compile well under the 2000 ms compile limit (single shared excludes FSM)
     var many_buf: std.ArrayList(u8) = .empty;
     try many_buf.append(a, '[');
     for (0..16) |idx| {

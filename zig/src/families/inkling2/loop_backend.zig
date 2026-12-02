@@ -172,7 +172,6 @@ pub const Backend = struct {
         .prefill = prefill,
         .prefill_step = prefillStep,
         .first = first,
-        .first_masked = firstMasked,
         .queue = queue,
         .read = read,
         .verify = verify,
@@ -204,10 +203,6 @@ pub const Backend = struct {
         const h = b.next;
         try b.drawRows(l, l.last, 1, position, b.handle());
         return h;
-    }
-
-    fn firstMasked(_: *anyopaque, _: *lanes.Stream, _: u64, _: []const u32) anyerror!u64 {
-        return error.StructuresUnsupported;
     }
 
     fn feed(b: *Backend, value: be.Feed) !u32 {
