@@ -13,6 +13,7 @@ const qg = @import("qwen_group");
 const st = @import("state.zig");
 const snapshot = @import("snapshot.zig");
 
+const head_lazy = @import("head_lazy.zig");
 const D = place.hidden;
 const rows_max: u32 = 64;
 const slot_bytes = rows_max * D * 2;
@@ -21,7 +22,7 @@ const blk_flag = blk_slots;
 const blk_bytes = blk_flag + 64;
 const head_bytes = 100029 * 4;
 const shm_default = "/dev/shm/tf-tp-inkling2";
-const magic: u64 = 0x494E_4B32_5450_0003; // INK2TP, not the Qwen magic; 0003 carries the segment table and WP-2A's race fields
+const magic: u64 = 0x494E_4B32_5450_0004; // INK2TP; 0004 adds per-row multi-stream lazy race config (row_race[32])
 /// The magic's byte in the map: the first 128 bytes hold the done word and nothing else.
 const magic_at: usize = 8;
 
@@ -69,37 +70,58 @@ pub const Seg = extern struct { slot: u32 = 0, rows: u32 = 0, base: u32 = 0, cap
 pub const max_segs: u32 = 32;
 /// `n` is the rows of `ids` for a forward or a chunk. For `save`, `restore` and `drop` it is the snapshot id and `base`
 /// is the position a save takes. WP-2A (TP 2): `race_seed`, `race_pos` and `race_inv_t` carry the lazy head's Gumbel race
-/// to rank 1, so both ranks draw the same noise. They are 0 unless a lazy race flag is set.
-pub const Rec = extern struct { seq: u64, op: Op, n: u32, flags: u32, base: u32, nseg: u32, segs: [max_segs]Seg, ids: [2048]u32, race_seed: u64 = 0, race_pos: u32 = 0, race_inv_t: f32 = 0 };
+/// to rank 1, so both ranks draw the same noise. Multi-stream lazy head (`flag_lazy_rows`) carries per-row configs in
+/// `row_race[0..n]`.
+pub const Rec = extern struct {
+    seq: u64,
+    op: Op,
+    n: u32,
+    flags: u32,
+    base: u32,
+    nseg: u32,
+    segs: [max_segs]Seg,
+    ids: [2048]u32,
+    race_seed: u64 = 0,
+    race_pos: u32 = 0,
+    race_inv_t: f32 = 0,
+    row_race: [head_lazy.max_cfg_rows]head_lazy.RowRace = @splat(.{}),
+};
 
 /// The record's flag bits. 1 is logits for every row, 2 the prompt's deferred head, 4 a prompt chunk, 8 a verify
-/// transaction; WP-2A adds 16 (the lazy head draws the greedy token) and 32 (it draws the Gumbel race).
+/// transaction; WP-2A adds 16 (the lazy head draws the greedy token) and 32 (it draws the Gumbel race); 64 carries
+/// per-row lazy race/greedy configs (`row_race[0..n]`) for multi-stream / >8-row shared batches.
 pub const flag_all: u32 = 1;
 pub const flag_defer_head: u32 = 2;
 pub const flag_prefill: u32 = 4;
 pub const flag_txn: u32 = 8;
 pub const flag_lazy_greedy: u32 = 16;
 pub const flag_lazy_race: u32 = 32;
+pub const flag_lazy_rows: u32 = 64;
 
-/// WP-2A: the lazy head's decision for one forward, the same on both ranks. Rank 0 builds it from its options and sends
-/// it in the record; rank 1 rebuilds its options from the record. `greedy` and `race` are never both set.
+/// WP-2A + multi-stream: the lazy head's decision for one forward, the same on both ranks. Rank 0 builds it from its
+/// options and sends it in the record; rank 1 rebuilds its options from the record.
 pub const Lazy = struct {
     greedy: bool = false,
     race: bool = false,
     seed: u64 = 0,
     pos: u32 = 0,
     inv_t: f32 = 0,
+    row_race: []const head_lazy.RowRace = &.{},
 
-    /// The record's flag bit for this decision: the race wins when both are set, so the record never carries both.
+    /// The record's flag bit for this decision: per-row rows win, then race, then greedy.
     pub fn flags(l: Lazy) u32 {
+        if (l.row_race.len > 0) return flag_lazy_rows;
         if (l.race) return flag_lazy_race;
         return if (l.greedy) flag_lazy_greedy else 0;
     }
 };
 
-/// WP-2A: the lazy decision a follower reads from a record. Rank 1 passes matching options from it, so both ranks take
-/// the same head path and never wait on a peer that took the other.
-pub fn lazyOf(rec: Rec) Lazy {
+/// WP-2A + multi-stream: the lazy decision a follower reads from a record. Rank 1 passes matching options from it, so
+/// both ranks take the same head path and never wait on a peer that took the other.
+pub fn lazyOf(rec: *const Rec) Lazy {
+    if (rec.flags & flag_lazy_rows != 0 and rec.n > 0 and rec.n <= head_lazy.max_cfg_rows) {
+        return .{ .row_race = rec.row_race[0..rec.n] };
+    }
     const greedy = rec.flags & flag_lazy_greedy != 0;
     const race = rec.flags & flag_lazy_race != 0;
     return .{ .greedy = greedy and !race, .race = race, .seed = rec.race_seed, .pos = rec.race_pos, .inv_t = rec.race_inv_t };
@@ -412,6 +434,16 @@ pub const Group = struct {
         }
     }
 
+    pub fn logSeq() bool {
+        const S = struct {
+            var v: ?bool = null;
+        };
+        if (S.v == null) {
+            S.v = if (std.c.getenv("TF_TP_LOG_SEQ")) |p| std.mem.span(p).len > 0 and std.mem.span(p)[0] == '1' else false;
+        }
+        return S.v.?;
+    }
+
     /// Rank 0 tells rank 1 the next record. `segs` is the segment table of a forward or a prompt chunk: each slot with
     /// its rows, base and capacity. `keep` names a segment with the rows it accepts, `release` names the slot, and
     /// `save`, `restore` and `drop` put the snapshot id in `n` (`snap`) with a save's position in `base`. The ring holds
@@ -419,8 +451,9 @@ pub const Group = struct {
     /// together, so the wait is the only brake there.
     pub fn note(g: *Group, op: Op, ids: []const u32, flags: u32, segs: []const Seg, snap: u32, lazy: Lazy) !void {
         if (g.rank != 0) return;
-        if (ids.len > 2048 or segs.len > max_segs) return error.Inkling2Tp;
+        if (ids.len > 2048 or segs.len > max_segs or lazy.row_race.len > head_lazy.max_cfg_rows) return error.Inkling2Tp;
         var rec: Rec = .{ .seq = 0, .op = op, .n = @intCast(ids.len), .flags = flags | lazy.flags(), .base = 0, .nseg = @intCast(segs.len), .segs = @splat(.{ .slot = 0, .rows = 0, .base = 0, .capacity = 0, .accepted = 0 }), .ids = @splat(0), .race_seed = lazy.seed, .race_pos = lazy.pos, .race_inv_t = lazy.inv_t };
+        if (lazy.row_race.len > 0) @memcpy(rec.row_race[0..lazy.row_race.len], lazy.row_race);
         if (op == .save or op == .restore or op == .drop) rec.n = snap;
         if (segs.len > 0) rec.base = segs[0].base;
         @memcpy(rec.segs[0..segs.len], segs);
@@ -443,7 +476,7 @@ pub const Group = struct {
         const slot = g.recSlot(next);
         @memcpy(slot[0..@sizeOf(Rec)], std.mem.asBytes(&rec));
         g.recWord().* = next;
-        std.log.info("inkling2: note seq {d} op {d} base {d} n {d} segs {d}", .{ next, @intFromEnum(op), rec.base, rec.n, rec.nseg });
+        if (logSeq()) std.log.info("inkling2: note seq {d} op {d} base {d} n {d} segs {d}", .{ next, @intFromEnum(op), rec.base, rec.n, rec.nseg });
     }
 
     /// Rank 1 records the last record it finished, so that rank 0 keeps eight records in the ring and no more.
@@ -777,25 +810,36 @@ test "WP-2A: the lazy flags round-trip between rank 0 and rank 1, and do not col
     // Rank 0's decision is what rank 1 reads back from the record.
     const greedy = Lazy{ .greedy = true };
     const r0 = recOf(.forward, fwd_base | greedy.flags(), 1, &.{.{ .slot = 0, .rows = 1, .base = 3, .capacity = 64 }});
-    const back = lazyOf(r0);
+    const back = lazyOf(&r0);
     try t.expect(back.greedy and !back.race and back.seed == 0);
     const race = Lazy{ .race = true, .seed = 0xDEAD_BEEF_1234, .pos = 4242, .inv_t = 1.0 / 0.7 };
     var r1 = recOf(.forward, fwd_base | race.flags(), 1, &.{.{ .slot = 0, .rows = 1, .base = 3, .capacity = 64 }});
     r1.race_seed = race.seed;
     r1.race_pos = race.pos;
     r1.race_inv_t = race.inv_t;
-    const back1 = lazyOf(r1);
+    const back1 = lazyOf(&r1);
     try t.expect(back1.race and !back1.greedy);
     try t.expectEqual(race.seed, back1.seed);
     try t.expectEqual(race.pos, back1.pos);
     try t.expectEqual(race.inv_t, back1.inv_t);
     // No flags: both ranks take the full head.
-    const plain = lazyOf(recOf(.forward, fwd_base, 1, &.{.{ .slot = 0, .rows = 1, .base = 0, .capacity = 64 }}));
-    try t.expect(!plain.greedy and !plain.race);
+    const r_plain = recOf(.forward, fwd_base, 1, &.{.{ .slot = 0, .rows = 1, .base = 0, .capacity = 64 }});
+    const plain = lazyOf(&r_plain);
+    try t.expect(!plain.greedy and !plain.race and plain.row_race.len == 0);
     // Both bits set is the race: rank 1 must never take the greedy path there.
     try t.expectEqual(@as(u32, flag_lazy_race), (Lazy{ .greedy = true, .race = true }).flags());
-    const both = lazyOf(recOf(.forward, flag_lazy_greedy | flag_lazy_race, 1, &.{.{ .slot = 0, .rows = 1, .base = 0, .capacity = 64 }}));
+    const r_both = recOf(.forward, flag_lazy_greedy | flag_lazy_race, 1, &.{.{ .slot = 0, .rows = 1, .base = 0, .capacity = 64 }});
+    const both = lazyOf(&r_both);
     try t.expect(both.race and !both.greedy);
+    // Per-row multi-stream lazy config round-trips cleanly.
+    const rr_in = [_]head_lazy.RowRace{ head_lazy.rowRace(11, 100, 1.0), head_lazy.rowGreedy() };
+    try t.expectEqual(@as(u32, flag_lazy_rows), (Lazy{ .row_race = &rr_in }).flags());
+    var r_rows = recOf(.forward, fwd_base | flag_lazy_rows, 2, &.{ .{ .slot = 0, .rows = 1, .base = 100, .capacity = 256 }, .{ .slot = 1, .rows = 1, .base = 50, .capacity = 256 } });
+    @memcpy(r_rows.row_race[0..2], &rr_in);
+    const back_rows = lazyOf(&r_rows);
+    try t.expectEqual(@as(usize, 2), back_rows.row_race.len);
+    try t.expectEqual(rr_in[0].base, back_rows.row_race[0].base);
+    try t.expectEqual(@as(u32, 1), back_rows.row_race[1].greedy);
     // A record with the lazy bits still plans as a forward of one row with a transaction.
     var out: [40]Action = undefined;
     const acts = try plan(r1, &out);

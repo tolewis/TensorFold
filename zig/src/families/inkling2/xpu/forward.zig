@@ -164,12 +164,16 @@ pub const Ptr = ?*anyopaque;
 
 const launch_switch = @import("launch_switch.zig");
 
-/// TP 2 part 4 C4 (XPU_TP_ADD_FOLD, or its check XPU_TP_FOLD_CHECK): tp_add folds into the conv partial of a
-/// one-segment visit (the convFold branch, the one that reads the reduced row next). Off while a dump reads the reduced
-/// row before the conv (TF_TP_VDUMP, TF_TP_DUMP), so a dump sees what it sees without the switch.
+/// TP 2 part 4 C4 (XPU_TP_ADD_FOLD, or its check XPU_TP_FOLD_CHECK): tp_add folds into the conv partial (the convFold
+/// branch, the one that reads the reduced row next) for single- and multi-segment forwards. Off while a dump reads the
+/// reduced row before the conv (TF_TP_VDUMP, TF_TP_DUMP), so a dump sees what it sees without the switch.
 fn addFold(segments_n: usize) bool {
-    if (!launch_switch.on(.add_fold) and !launch_switch.on(.fold_check)) return false;
-    if (!fuse.convFold() or segments_n != 1) return false;
+    if (launch_switch.on(.fold_check)) {
+        if (!fuse.convFold() or segments_n != 1) return false;
+        return std.c.getenv("TF_TP_VDUMP") == null and std.c.getenv("TF_TP_DUMP") == null;
+    }
+    if (!launch_switch.on(.add_fold)) return false;
+    if (!fuse.convFold()) return false;
     return std.c.getenv("TF_TP_VDUMP") == null and std.c.getenv("TF_TP_DUMP") == null;
 }
 
@@ -314,11 +318,16 @@ pub const Options = struct {
     pick_rows: ?[]u32 = null,
     /// The same for the Gumbel race: the seed, the first row's position and the inverse temperature, and `rows` outputs.
     race_rows: ?RaceRows = null,
+    /// Multi-stream / >8-row generalized lazy proxy head: per-row greedy or Gumbel race config (`rows` 2..32).
+    row_race: ?RowRaceRows = null,
 };
 
 /// The race a caller asks the multi-row lazy head to draw (`Options.race_rows`): the first row's position `pos0`, row
 /// `r`'s position is `pos0 + r`, the same noise rule sample.cl's race takes.
 pub const RaceRows = struct { seed: u64, pos0: u32, inv_t: f32, out: []u32 };
+
+/// Per-row lazy head config (`Options.row_race`) for multi-stream and >8-row shared batches.
+pub const RowRaceRows = struct { rows: []const head_lazy.RowRace, out: []u32 };
 
 /// The race a caller asks the forward to draw with the lazy head (`Options.race`).
 pub const Race = struct { seed: u64, pos: u32, inv_t: f32, out: *u32 };
@@ -336,8 +345,13 @@ pub fn finalPlan(rows: usize, all: bool, taps: bool) FinalPlan {
     };
 }
 
-/// Rows the decode gather experts take in one call; more go through the grouped prompt kernels.
-pub const decode_rows = 16;
+/// Rows the decode gather experts take in one call (chunked in <=8-row grouped nGEN slices above 8 rows).
+pub const decode_rows = 32;
+
+/// Split 2..32 rows into chunks of 2..8 rows each (never 1): 9 -> 5 + 4, else min(8, rem).
+pub fn lazyChunk(rem: u32) u32 {
+    return if (rem == 9) 5 else @min(@as(u32, head_lazy.max_rows), rem);
+}
 
 /// Diagnostic, off by default: when set, every visit copies its routes (rows x 8 int32 expert ids) here, visit-major
 /// (`visit * rows * 8` ids), for the measurement of how many distinct experts a window reads.
@@ -934,20 +948,35 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             }, .{
                 g.projN(w.attn.wq), g.projN(w.attn.wk), g.projN(w.attn.wv), g.projN(w.attn.wr), g.projN(w.attn.gate),
             }, k);
-        } else if (segMr() and fuse.seg and seg4() and w.attn.wq.q8 and rows >= 2 and rows <= 8 and
-            ((rows <= 4 and s.rows >= 4) or (rows >= 5 and s.rows >= 8)))
+        } else if (segMr() and fuse.seg and seg4() and w.attn.wq.q8 and rows >= 2 and
+            ((rows <= 4 and s.rows >= 4) or (rows >= 5 and s.rows >= std.mem.alignForward(usize, rows, 8))))
         {
-            // WP-3B-1: the same five-segment launch for every verify row count; the kernel stores a row only when it is
-            // below `rows`, and the scratch's rows cover what the dot reads.
+            // WP-3B-1 + multi-stream: five-segment fused Q8 projection for 2..32 rows in <=8-row chunks so concurrent
+            // verify batches above 8 rows stay on dense_q8_seg4/seg8 instead of splitting into 5 launches per visit.
             xpu.profile.label = "wqkv";
             const k: u32 = @intCast(w.attn.wq.shape[w.attn.wq.rank - 1]);
-            const x = [5]?*anyopaque{ at(s.q_norm, 0), knorm, vnorm, at(s.q_norm, 0), at(s.q_norm, 0) };
             const wt = [5]?*anyopaque{ tensor(w.attn.wq), tensor(w.attn.wk), tensor(w.attn.wv), tensor(w.attn.wr), tensor(w.attn.gate) };
-            const out = [5]?*anyopaque{ at(s.q_raw, 0), at(s.k_raw, 0), at(s.v_raw, 0), at(s.rel_raw, 0), at(s.gate, 0) };
             const nn = [5]u32{ g.projN(w.attn.wq), g.projN(w.attn.wk), g.projN(w.attn.wv), g.projN(w.attn.wr), g.projN(w.attn.gate) };
-            if (rows <= 4) {
-                try dense_q8_kernels.seg4(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(rows));
-            } else try dense_q8_kernels.seg8(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(rows));
+            var r0: usize = 0;
+            while (r0 < rows) {
+                const rem = rows - r0;
+                const chunk: usize = if (rem == 9) 5 else @min(@as(usize, 8), rem);
+                const xoff = r0 * k * 2;
+                const x = [5]?*anyopaque{ at(s.q_norm, xoff), plus(knorm, xoff), plus(vnorm, xoff), at(s.q_norm, xoff), at(s.q_norm, xoff) };
+                const out = [5]?*anyopaque{
+                    at(s.q_raw, r0 * nn[0] * 2),
+                    at(s.k_raw, r0 * nn[1] * 2),
+                    at(s.v_raw, r0 * nn[2] * 2),
+                    at(s.rel_raw, r0 * nn[3] * 2),
+                    at(s.gate, r0 * nn[4] * 2),
+                };
+                if (chunk == 1) {
+                    try dense_q8_kernels.seg1(&g.p.dense_q8, g.s, x, wt, out, nn, k);
+                } else if (chunk <= 4) {
+                    try dense_q8_kernels.seg4(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(chunk));
+                } else try dense_q8_kernels.seg8(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(chunk));
+                r0 += chunk;
+            }
         } else if (fuse.seg and seg4() and rows == 4 and w.attn.wq.q8) {
             xpu.profile.label = "wqkv";
             const k: u32 = @intCast(w.attn.wq.shape[w.attn.wq.rank - 1]);
@@ -1016,46 +1045,55 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             }
         }
         var base: usize = 0;
-        if (fuse.convFold() and segments.len == 1) {
-            const seg = segments[0];
+        if (fuse.convFold() and (segments.len == 1 or !launch_switch.on(.fold_check))) {
             const channels: u32 = @intCast(state.convWidth(2));
             const commit1: u32 = g.commitArg(rows);
             if (commit1 != 0) if (g.wrote) |mask| {
                 mask[v.cache_slot] = mask[v.cache_slot] | 0x4;
             };
             const boundary: u32 = if (lp.boundary) lp.blocks_in + 1 else 0;
-            const hist = seg.cache.history(v.cache_slot, 2).ptr();
-            const staged_w = seg.cache.staged(v.cache_slot, 2, 0).ptr();
-            if (attn_peer) |pr| {
-                if (launch_switch.on(.fold_check)) {
-                    // Review J1-J3: the folded kernel with the served commit1 on scratch copies of the history, the
-                    // taps and the blocks (the base path reads none of the scratch), then tp_add and the base kernel,
-                    // which serve; then every output the fold writes: conv out, partial, taps, history, blocks.
-                    const n = rows * channels;
-                    const tap_n = (rows + 3) * channels;
-                    const hist_n = 3 * channels;
-                    const blk_n = rows * 4 * channels;
-                    const sc = try foldScratch(g.m.r, n * 2 + n * 4 + tap_n * 2 + hist_n * 2 + blk_n * 2);
-                    const sc_conv = sc;
-                    const sc_part = plus(sc, n * 2);
-                    const sc_taps = plus(sc, n * 6);
-                    const sc_hist = plus(sc, n * 6 + tap_n * 2);
-                    const sc_blk = plus(sc, n * 6 + tap_n * 2 + hist_n * 2);
-                    try devCopy(g.m.r, sc_taps, staged_w, tap_n * 2);
-                    try devCopy(g.m.r, sc_hist, hist, hist_n * 2);
-                    try devCopy(g.m.r, sc_blk, at(s.blocks, 0), blk_n * 2);
-                    try fuse.convAttnPartialTp(&g.p.fuse, g.s, sc_hist, at(s.attn_dense, 0), pr, sc_taps, tensor(w.attn_conv), sc_conv, at(s.p, 0), sc_blk, sc_part, @intCast(rows), channels, boundary, commit1);
-                    const gp = group.live.?;
-                    try gp.reduceAdd(at(s.attn_dense, 0).?, pr, @intCast(rows));
-                    try fuse.convAttnPartial(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
-                    var d = try differ(g.m.r, sc_conv, at(s.attn_conv, 0), n, 2);
-                    d += try differ(g.m.r, sc_part, at(s.partial, 0), n, 4);
-                    d += try differ(g.m.r, sc_taps, staged_w, tap_n, 2);
-                    d += try differ(g.m.r, sc_hist, hist, hist_n, 2);
-                    d += try differ(g.m.r, sc_blk, at(s.blocks, 0), blk_n, 2);
-                    foldNote(0, g.m.options.place.rank, 2 * n + tap_n + hist_n + blk_n, d, foldWrote(rows, commit1, boundary));
-                } else try fuse.convAttnPartialTp(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), pr, staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
-            } else try fuse.convAttnPartial(&g.p.fuse, g.s, hist, at(s.attn_dense, 0), staged_w, tensor(w.attn_conv), at(s.attn_conv, 0), at(s.p, 0), at(s.blocks, 0), at(s.partial, 0), @intCast(rows), channels, boundary, commit1);
+            var b: usize = 0;
+            for (segments) |seg| {
+                const hist = seg.cache.history(v.cache_slot, 2).ptr();
+                const staged_w = seg.cache.staged(v.cache_slot, 2, 0).ptr();
+                const cur = at(s.attn_dense, b * channels * 2);
+                const cvo = at(s.attn_conv, b * channels * 2);
+                const pin = at(s.p, b * channels * 2);
+                const blks = at(s.blocks, b * state.block_slots * channels * 2);
+                const part = at(s.partial, b * channels * 4);
+                if (attn_peer) |pr| {
+                    const peer_seg = plus(pr, b * channels * 2);
+                    if (launch_switch.on(.fold_check)) {
+                        // Review J1-J3: the folded kernel with the served commit1 on scratch copies of the history, the
+                        // taps and the blocks (the base path reads none of the scratch), then tp_add and the base kernel,
+                        // which serve; then every output the fold writes: conv out, partial, taps, history, blocks.
+                        const n = rows * channels;
+                        const tap_n = (rows + 3) * channels;
+                        const hist_n = 3 * channels;
+                        const blk_n = rows * 4 * channels;
+                        const sc = try foldScratch(g.m.r, n * 2 + n * 4 + tap_n * 2 + hist_n * 2 + blk_n * 2);
+                        const sc_conv = sc;
+                        const sc_part = plus(sc, n * 2);
+                        const sc_taps = plus(sc, n * 6);
+                        const sc_hist = plus(sc, n * 6 + tap_n * 2);
+                        const sc_blk = plus(sc, n * 6 + tap_n * 2 + hist_n * 2);
+                        try devCopy(g.m.r, sc_taps, staged_w, tap_n * 2);
+                        try devCopy(g.m.r, sc_hist, hist, hist_n * 2);
+                        try devCopy(g.m.r, sc_blk, blks, blk_n * 2);
+                        try fuse.convAttnPartialTp(&g.p.fuse, g.s, sc_hist, cur, peer_seg, sc_taps, tensor(w.attn_conv), sc_conv, pin, sc_blk, sc_part, @intCast(seg.rows), channels, boundary, commit1);
+                        const gp = group.live.?;
+                        try gp.reduceAdd(cur.?, peer_seg.?, @intCast(seg.rows));
+                        try fuse.convAttnPartial(&g.p.fuse, g.s, hist, cur, staged_w, tensor(w.attn_conv), cvo, pin, blks, part, @intCast(seg.rows), channels, boundary, commit1);
+                        var d = try differ(g.m.r, sc_conv, cvo, n, 2);
+                        d += try differ(g.m.r, sc_part, part, n, 4);
+                        d += try differ(g.m.r, sc_taps, staged_w, tap_n, 2);
+                        d += try differ(g.m.r, sc_hist, hist, hist_n, 2);
+                        d += try differ(g.m.r, sc_blk, blks, blk_n, 2);
+                        foldNote(0, g.m.options.place.rank, 2 * n + tap_n + hist_n + blk_n, d, foldWrote(rows, commit1, boundary));
+                    } else try fuse.convAttnPartialTp(&g.p.fuse, g.s, hist, cur, peer_seg, staged_w, tensor(w.attn_conv), cvo, pin, blks, part, @intCast(seg.rows), channels, boundary, commit1);
+                } else try fuse.convAttnPartial(&g.p.fuse, g.s, hist, cur, staged_w, tensor(w.attn_conv), cvo, pin, blks, part, @intCast(seg.rows), channels, boundary, commit1);
+                b += seg.rows;
+            }
         } else {
             for (segments) |seg| {
                 try g.staticPostConv(seg.cache, v.cache_slot, 2, s.attn_dense, w.attn_conv, s.attn_conv, base, seg.rows);
@@ -1137,40 +1175,48 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
                 } else try fuse.downEpilogue(&g.p.fuse, g.s, down, ids, wts, hist, staged, tensor(w.mlp_conv), cur, cvo, part, pout, state.hidden, 8, channels, seg_rows, commit1);
                 b += seg.rows;
             }
-        } else if (fuse.convFold() and segments.len == 1) {
-            const seg = segments[0];
+        } else if (fuse.convFold() and (segments.len == 1 or !launch_switch.on(.fold_check))) {
             const channels: u32 = @intCast(state.convWidth(3));
             const commit1: u32 = g.commitArg(rows);
             if (commit1 != 0) if (g.wrote) |mask| {
                 mask[v.cache_slot] = mask[v.cache_slot] | 0x8;
             };
-            const hist = seg.cache.history(v.cache_slot, 3).ptr();
-            const staged_w = seg.cache.staged(v.cache_slot, 3, 0).ptr();
-            if (mlp_peer) |pr| {
-                if (launch_switch.on(.fold_check)) {
-                    // as the attention check (review J1, J3): the served commit1 on scratch copies of the history and
-                    // the taps; compare conv out, p, taps and history
-                    const n = rows * channels;
-                    const tap_n = (rows + 3) * channels;
-                    const hist_n = 3 * channels;
-                    const sc = try foldScratch(g.m.r, n * 2 + n * 2 + tap_n * 2 + hist_n * 2);
-                    const sc_conv = sc;
-                    const sc_p = plus(sc, n * 2);
-                    const sc_taps = plus(sc, n * 4);
-                    const sc_hist = plus(sc, n * 4 + tap_n * 2);
-                    try devCopy(g.m.r, sc_taps, staged_w, tap_n * 2);
-                    try devCopy(g.m.r, sc_hist, hist, hist_n * 2);
-                    try fuse.convMlpPartialTp(&g.p.fuse, g.s, sc_hist, at(s.mlp_out, 0), pr, sc_taps, tensor(w.mlp_conv), sc_conv, at(s.partial, 0), sc_p, @intCast(rows), channels, commit1);
-                    const gp = group.live.?;
-                    try gp.reduceAdd(at(s.mlp_out, 0).?, pr, @intCast(rows));
-                    try fuse.convMlpPartial(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
-                    var d = try differ(g.m.r, sc_conv, at(s.mlp_conv, 0), n, 2);
-                    d += try differ(g.m.r, sc_p, at(s.p, 0), n, 2);
-                    d += try differ(g.m.r, sc_taps, staged_w, tap_n, 2);
-                    d += try differ(g.m.r, sc_hist, hist, hist_n, 2);
-                    foldNote(1, g.m.options.place.rank, 2 * n + tap_n + hist_n, d, foldWrote(rows, commit1, 0));
-                } else try fuse.convMlpPartialTp(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), pr, staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
-            } else try fuse.convMlpPartial(&g.p.fuse, g.s, hist, at(s.mlp_out, 0), staged_w, tensor(w.mlp_conv), at(s.mlp_conv, 0), at(s.partial, 0), at(s.p, 0), @intCast(rows), channels, commit1);
+            var b: usize = 0;
+            for (segments) |seg| {
+                const hist = seg.cache.history(v.cache_slot, 3).ptr();
+                const staged_w = seg.cache.staged(v.cache_slot, 3, 0).ptr();
+                const cur = at(s.mlp_out, b * channels * 2);
+                const cvo = at(s.mlp_conv, b * channels * 2);
+                const part = at(s.partial, b * channels * 4);
+                const pout = at(s.p, b * channels * 2);
+                if (mlp_peer) |pr| {
+                    const peer_seg = plus(pr, b * channels * 2);
+                    if (launch_switch.on(.fold_check)) {
+                        // as the attention check (review J1, J3): the served commit1 on scratch copies of the history and
+                        // the taps; compare conv out, p, taps and history
+                        const n = rows * channels;
+                        const tap_n = (rows + 3) * channels;
+                        const hist_n = 3 * channels;
+                        const sc = try foldScratch(g.m.r, n * 2 + n * 2 + tap_n * 2 + hist_n * 2);
+                        const sc_conv = sc;
+                        const sc_p = plus(sc, n * 2);
+                        const sc_taps = plus(sc, n * 4);
+                        const sc_hist = plus(sc, n * 4 + tap_n * 2);
+                        try devCopy(g.m.r, sc_taps, staged_w, tap_n * 2);
+                        try devCopy(g.m.r, sc_hist, hist, hist_n * 2);
+                        try fuse.convMlpPartialTp(&g.p.fuse, g.s, sc_hist, cur, peer_seg, sc_taps, tensor(w.mlp_conv), sc_conv, part, sc_p, @intCast(seg.rows), channels, commit1);
+                        const gp = group.live.?;
+                        try gp.reduceAdd(cur.?, peer_seg.?, @intCast(seg.rows));
+                        try fuse.convMlpPartial(&g.p.fuse, g.s, hist, cur, staged_w, tensor(w.mlp_conv), cvo, part, pout, @intCast(seg.rows), channels, commit1);
+                        var d = try differ(g.m.r, sc_conv, cvo, n, 2);
+                        d += try differ(g.m.r, sc_p, pout, n, 2);
+                        d += try differ(g.m.r, sc_taps, staged_w, tap_n, 2);
+                        d += try differ(g.m.r, sc_hist, hist, hist_n, 2);
+                        foldNote(1, g.m.options.place.rank, 2 * n + tap_n + hist_n, d, foldWrote(rows, commit1, 0));
+                    } else try fuse.convMlpPartialTp(&g.p.fuse, g.s, hist, cur, peer_seg, staged_w, tensor(w.mlp_conv), cvo, part, pout, @intCast(seg.rows), channels, commit1);
+                } else try fuse.convMlpPartial(&g.p.fuse, g.s, hist, cur, staged_w, tensor(w.mlp_conv), cvo, part, pout, @intCast(seg.rows), channels, commit1);
+                b += seg.rows;
+            }
         } else {
             for (segments) |seg| {
                 try g.staticPostConv(seg.cache, v.cache_slot, 3, s.mlp_out, w.mlp_conv, s.mlp_conv, base, seg.rows);
@@ -1506,14 +1552,18 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     // WP-2A (TP 2): the head plan is fixed before the visit loop, so the lazy decision can go into rank 1's record.
     const final = finalPlan(rows, options.all, options.taps != null);
     const lazy_row = final.logits_rows == 1 and (!options.all or rows == 1);
-    // WP-3A (XPU_HEAD_LAZY_MR=1): a verify window of 2 to 8 rows of one segment, at consecutive positions, whose caller
-    // asks for every row's token (pick_rows or race_rows). Both ranks of a split placement run it: rank 0 asks with
-    // pick_rows or race_rows, rank 1 with the record's lazy bits, and both derive `rows` from their own segments.
-    const lazy_mr = head_lazy.mr() and head_lazy.on() and m.weights.unembed_q4 != null and
-        rows >= 2 and rows <= 8 and segments.len == 1 and final.work_rows == rows and
+    // WP-3A + multi-stream (XPU_HEAD_LAZY_MR=1): a verify batch of 2 to 32 rows (single or multiple segments) whose
+    // caller asks for every row's token (pick_rows, race_rows, or generalized per-row row_race). Both ranks of a split
+    // placement run it identically: rank 0 sends lazy_note in the shm record, rank 1 passes matching options.
+    const lazy_mr_single = rows >= 2 and rows <= 8 and segments.len == 1 and
         (options.pick_rows != null or options.race_rows != null or (m.options.place.split() and (options.pick != null or options.race != null))) and
         (options.pick_rows == null or options.pick_rows.?.len >= rows) and
         (options.race_rows == null or (options.race_rows.?.inv_t > 0 and options.race_rows.?.out.len >= rows));
+    const lazy_mr_gen = rows >= 2 and rows <= head_lazy.max_cfg_rows and
+        options.row_race != null and options.row_race.?.rows.len == rows and
+        (m.options.place.rank != 0 or options.row_race.?.out.len >= rows);
+    const lazy_mr = head_lazy.mr() and head_lazy.on() and m.weights.unembed_q4 != null and
+        final.work_rows == rows and (lazy_mr_single or lazy_mr_gen);
     const lazy_common = head_lazy.on() and lazy_row and m.weights.unembed_q4 != null and
         (options.pick != null or options.race != null) and (options.race == null or options.race.?.inv_t > 0);
     const lazy = lazy_common and !lazy_mr and !m.options.place.split();
@@ -1522,6 +1572,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     const lazy_split = lazy_common and !lazy_mr and m.options.place.split() and !head_lazy.keepRow();
     const lazy_note: group.Lazy = blk: {
         if (lazy_mr and m.options.place.split()) {
+            if (options.row_race) |rr| break :blk .{ .row_race = rr.rows };
             if (options.race_rows) |rr| break :blk .{ .race = true, .seed = rr.seed, .pos = rr.pos0, .inv_t = rr.inv_t };
             if (options.race) |rc| break :blk .{ .race = true, .seed = rc.seed, .pos = rc.pos, .inv_t = rc.inv_t };
             break :blk .{ .greedy = true };
@@ -1590,15 +1641,48 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (!m.options.place.split()) {
         const vocab_n: u32 = m.config.text.unpadded_vocab;
         if (lazy_mr) {
-            // WP-3A: every row's token from the proxy head's multi-row kernels; no logits row is written.
+            // WP-3A + multi-stream: every row's token from the proxy head's multi-row kernels in <=8-row chunks; no logits row.
             const sc = head_lazy.mrScratchOf(s.lazy.ptr);
             const q4 = tensor(m.weights.unembed_q4.?);
             const n_rows: u32 = @intCast(rows);
-            if (options.race_rows) |rr| {
-                try head_lazy.pickRaceRows(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc, rr.seed, rr.pos0, rr.inv_t, n_rows);
-            } else try head_lazy.pickGreedyRows(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc, n_rows);
-            if (s.pick == null) s.pick = try m.r.allocHost(64);
-            try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.out_tok, .len = n_rows * 4 }, n_rows * 4);
+            const need_host = @max(@as(usize, 64), @as(usize, n_rows) * 4);
+            if (s.pick == null or s.pick.?.len < need_host) {
+                if (s.pick) |*b| b.free();
+                s.pick = try m.r.allocHost(need_host);
+            }
+            if (options.row_race) |rr| {
+                var any_sampled = false;
+                for (rr.rows) |rc| if (rc.greedy == 0) {
+                    any_sampled = true;
+                    break;
+                };
+                if (any_sampled) {
+                    const cfg_bytes = rr.rows.len * @sizeOf(head_lazy.RowRace);
+                    try m.r.upload(.{ .rt = s.lazy.rt, .ptr = sc.row_cfg, .len = cfg_bytes }, std.mem.sliceAsBytes(rr.rows));
+                }
+                var r0: u32 = 0;
+                while (r0 < n_rows) {
+                    const chunk = lazyChunk(n_rows - r0);
+                    const h_off = plus(head_input, @as(usize, r0) * state.hidden * 2);
+                    var chunk_sampled = false;
+                    for (rr.rows[r0 .. r0 + chunk]) |rc| if (rc.greedy == 0) {
+                        chunk_sampled = true;
+                        break;
+                    };
+                    if (chunk_sampled) {
+                        const cfg_off = plus(sc.row_cfg, @as(usize, r0) * @sizeOf(head_lazy.RowRace));
+                        try head_lazy.pickGenRows(&p.head_lazy, stream, h_off, q4, tensor(m.weights.unembed), vocab_n, sc, cfg_off, chunk);
+                    } else try head_lazy.pickGreedyRows(&p.head_lazy, stream, h_off, q4, tensor(m.weights.unembed), vocab_n, sc, chunk);
+                    const dst_host = rt.Buffer{ .rt = m.r, .ptr = plus(s.pick.?.ptr, @as(usize, r0) * 4), .len = chunk * 4, .host = true };
+                    try m.r.copy(dst_host, .{ .rt = s.lazy.rt, .ptr = sc.out_tok, .len = chunk * 4 }, chunk * 4);
+                    r0 += chunk;
+                }
+            } else {
+                if (options.race_rows) |rr| {
+                    try head_lazy.pickRaceRows(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc, rr.seed, rr.pos0, rr.inv_t, n_rows);
+                } else try head_lazy.pickGreedyRows(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc, n_rows);
+                try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.out_tok, .len = n_rows * 4 }, n_rows * 4);
+            }
             lazy_ran = true;
             logits_written = false;
             lazyNoRow();
@@ -1648,46 +1732,87 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         }
     } else if (group.live) |gp| {
         if (lazy_mr) {
-            // WP-3A: each rank runs the proxy head on its own vocabulary slice, writes a 16-byte winner a row, and the
-            // winners cross in rows * 16 bytes; rank 0 merges them per row into the global token. No logits row.
+            // WP-3A + multi-stream: each rank runs the proxy head on its own vocabulary slice in <=8-row chunks,
+            // writes a 16-byte winner a row, and the winners cross in chunk * 16 bytes; rank 0 merges them per row.
             const pl = m.options.place;
             const vocab_n: u32 = pl.vocabCount();
             const vocab_base: u32 = pl.vocabBase();
             const sc = head_lazy.mrScratchOf(s.lazy.ptr);
             const q4 = tensor(m.weights.unembed_q4.?);
             const n_rows: u32 = @intCast(rows);
-            if (options.race_rows) |rr| {
-                try head_lazy.pickRaceRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, rr.seed, rr.pos0, rr.inv_t, n_rows);
-            } else if (options.race) |rc| {
-                try head_lazy.pickRaceRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, rc.seed, rc.pos, rc.inv_t, n_rows);
-            } else try head_lazy.pickGreedyRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, n_rows);
-            try gp.headPull(sc.win16.?, sc.peer_win16.?, n_rows * 4, false);
             if (pl.rank == 0) {
-                // Both ranks' winners arrive: this rank's row winners in sc.win16, the peer's in sc.peer_win16, each a
-                // 16-byte record a row. Each list is copied to its own half of the host buffer, and row r merges own[r]
-                // with peer[r]; the two lists are not one contiguous run, so no flat 32-byte stride.
-                const bytes = n_rows * 32;
+                const bytes = @max(@as(usize, 64), @as(usize, n_rows) * 32);
                 if (s.pick == null or s.pick.?.len < bytes) {
                     if (s.pick) |*b| b.free();
                     s.pick = try m.r.allocHost(bytes);
                 }
-                try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.win16, .len = n_rows * 16 }, n_rows * 16);
-                const peer_host = rt.Buffer{
-                    .rt = m.r,
-                    .ptr = @ptrFromInt(@intFromPtr(s.pick.?.ptr.?) + n_rows * 16),
-                    .len = n_rows * 16,
-                    .host = true,
+            }
+            if (options.row_race) |rr| {
+                var any_sampled = false;
+                for (rr.rows) |rc| if (rc.greedy == 0) {
+                    any_sampled = true;
+                    break;
                 };
-                try m.r.copy(peer_host, .{ .rt = s.lazy.rt, .ptr = sc.peer_win16, .len = n_rows * 16 }, n_rows * 16);
+                if (any_sampled) {
+                    const cfg_bytes = rr.rows.len * @sizeOf(head_lazy.RowRace);
+                    try m.r.upload(.{ .rt = s.lazy.rt, .ptr = sc.row_cfg, .len = cfg_bytes }, std.mem.sliceAsBytes(rr.rows));
+                }
+                var r0: u32 = 0;
+                while (r0 < n_rows) {
+                    const chunk = lazyChunk(n_rows - r0);
+                    const h_off = plus(head_input, @as(usize, r0) * state.hidden * 2);
+                    var chunk_sampled = false;
+                    for (rr.rows[r0 .. r0 + chunk]) |rc| if (rc.greedy == 0) {
+                        chunk_sampled = true;
+                        break;
+                    };
+                    if (chunk_sampled) {
+                        const cfg_off = plus(sc.row_cfg, @as(usize, r0) * @sizeOf(head_lazy.RowRace));
+                        try head_lazy.pickGenRowsSlice(&p.head_lazy, stream, h_off, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, cfg_off, chunk);
+                    } else try head_lazy.pickGreedyRowsSlice(&p.head_lazy, stream, h_off, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, chunk);
+                    try gp.headPull(sc.win16.?, sc.peer_win16.?, chunk * 4, false);
+                    if (pl.rank == 0) {
+                        const own_host = rt.Buffer{ .rt = m.r, .ptr = plus(s.pick.?.ptr, @as(usize, r0) * 16), .len = chunk * 16, .host = true };
+                        const peer_host = rt.Buffer{ .rt = m.r, .ptr = plus(s.pick.?.ptr, (@as(usize, n_rows) + r0) * 16), .len = chunk * 16, .host = true };
+                        try m.r.copy(own_host, .{ .rt = s.lazy.rt, .ptr = sc.win16, .len = chunk * 16 }, chunk * 16);
+                        try m.r.copy(peer_host, .{ .rt = s.lazy.rt, .ptr = sc.peer_win16, .len = chunk * 16 }, chunk * 16);
+                    }
+                    r0 += chunk;
+                }
                 try stream.synchronize();
-                const w: [*]const head_lazy.Winner = @ptrCast(@alignCast(s.pick.?.ptr.?));
-                const tok: [*]u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
-                const race = options.race_rows != null or options.race != null;
-                var r: u32 = 0;
-                while (r < n_rows) : (r += 1) tok[r] = head_lazy.pickWinner(w[r], w[n_rows + r], race);
-                lazy_ran = true;
+                if (pl.rank == 0) {
+                    const w: [*]const head_lazy.Winner = @ptrCast(@alignCast(s.pick.?.ptr.?));
+                    const tok: [*]u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
+                    var r: u32 = 0;
+                    while (r < n_rows) : (r += 1) tok[r] = head_lazy.pickWinner(w[r], w[n_rows + r], rr.rows[r].greedy == 0);
+                    lazy_ran = true;
+                }
             } else {
-                try stream.synchronize();
+                if (options.race_rows) |rr| {
+                    try head_lazy.pickRaceRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, rr.seed, rr.pos0, rr.inv_t, n_rows);
+                } else if (options.race) |rc| {
+                    try head_lazy.pickRaceRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, rc.seed, rc.pos, rc.inv_t, n_rows);
+                } else try head_lazy.pickGreedyRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, n_rows);
+                try gp.headPull(sc.win16.?, sc.peer_win16.?, n_rows * 4, false);
+                if (pl.rank == 0) {
+                    try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.win16, .len = n_rows * 16 }, n_rows * 16);
+                    const peer_host = rt.Buffer{
+                        .rt = m.r,
+                        .ptr = @ptrFromInt(@intFromPtr(s.pick.?.ptr.?) + n_rows * 16),
+                        .len = n_rows * 16,
+                        .host = true,
+                    };
+                    try m.r.copy(peer_host, .{ .rt = s.lazy.rt, .ptr = sc.peer_win16, .len = n_rows * 16 }, n_rows * 16);
+                    try stream.synchronize();
+                    const w: [*]const head_lazy.Winner = @ptrCast(@alignCast(s.pick.?.ptr.?));
+                    const tok: [*]u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
+                    const race = options.race_rows != null or options.race != null;
+                    var r: u32 = 0;
+                    while (r < n_rows) : (r += 1) tok[r] = head_lazy.pickWinner(w[r], w[n_rows + r], race);
+                    lazy_ran = true;
+                } else {
+                    try stream.synchronize();
+                }
             }
             logits_written = false;
             lazyNoRow();
@@ -1826,12 +1951,15 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (picked and s.pick != null) options.pick.?.* = @as(*const u32, @ptrCast(@alignCast(s.pick.?.ptr.?))).*;
     if (lazy_ran) {
         const tok: *const u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
-        if (lazy_mr and (options.pick_rows != null or options.race_rows != null)) {
-            // WP-3A: every row's token into the caller's arrays, in row order (rank 0 of a split placement merged them).
+        if (lazy_mr and (options.pick_rows != null or options.race_rows != null or options.row_race != null)) {
+            // WP-3A + multi-stream: every row's token into the caller's arrays, in row order (rank 0 merged them).
             const host: [*]const u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
             for (0..rows) |i| {
                 if (options.pick_rows) |pr| pr[i] = host[i];
                 if (options.race_rows) |rr| rr.out[i] = host[i];
+                if (options.row_race) |rr| if (i < rr.out.len) {
+                    rr.out[i] = host[i];
+                };
             }
         }
         if (options.race) |rc| rc.out.* = tok.*;
@@ -1873,4 +2001,18 @@ test "the final plan unembeds one row unless all rows or taps are asked" {
     try t.expectEqual(FinalPlan{ .work_rows = 1, .logits_rows = 1, .logits_row = 0, .capture_rows = 0 }, finalPlan(5, false, false));
     try t.expectEqual(FinalPlan{ .work_rows = 5, .logits_rows = 5, .logits_row = 0, .capture_rows = 0 }, finalPlan(5, true, false));
     try t.expectEqual(FinalPlan{ .work_rows = 5, .logits_rows = 1, .logits_row = 4, .capture_rows = 5 }, finalPlan(5, false, true));
+}
+
+test "lazyChunk splits 2..32 rows into 2..8-row chunks without ever leaving a 1-row tail" {
+    const t = std.testing;
+    var rows: u32 = 2;
+    while (rows <= 32) : (rows += 1) {
+        var r0: u32 = 0;
+        while (r0 < rows) {
+            const c = lazyChunk(rows - r0);
+            try t.expect(c >= 2 and c <= head_lazy.max_rows);
+            r0 += c;
+        }
+        try t.expectEqual(rows, r0);
+    }
 }

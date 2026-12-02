@@ -479,7 +479,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
             std.log.err("inkling2_loop: rank 1 record ({s})", .{@errorName(e)});
             return false;
         };
-        std.log.info("inkling2: follow seq {d} op {d} n {d} segs {d}", .{ rec.seq, @intFromEnum(rec.op), rec.n, rec.nseg });
+        if (ink.group.Group.logSeq()) std.log.info("inkling2: follow seq {d} op {d} n {d} segs {d}", .{ rec.seq, @intFromEnum(rec.op), rec.n, rec.nseg });
         const profile_one = std.c.getenv("TF_TP_PROFILE") != null and xpu.profile.active == null;
         var prof: xpu.profile.Profile = undefined;
         if (profile_one) {
@@ -577,13 +577,14 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                     std.log.err("inkling2_loop: rank 1 forward rows {d} n {d}", .{ rows, rec.n });
                     return false;
                 }
-                // WP-2A: rank 0's record says whether it takes the lazy head (bits 16 and 32) and with which race.
-                // This rank must take the same path, so it passes the matching options: a dummy pick, or the race.
-                const lazy = ink.group.lazyOf(rec);
+                // WP-2A + multi-stream: rank 0's record says whether it takes the lazy head (bits 16, 32, or 64) and
+                // with which per-row race config. This rank passes matching options so both ranks run the same path.
+                const lazy = ink.group.lazyOf(&rec);
                 var dummy_pick: u32 = std.math.maxInt(u32);
                 var dummy_race: u32 = std.math.maxInt(u32);
                 const race_opt: ?ink.forward.Race = if (lazy.race) .{ .seed = lazy.seed, .pos = lazy.pos, .inv_t = lazy.inv_t, .out = &dummy_race } else null;
-                ink.forward.runShared(model, &scratch, segs[0..rec.nseg], rec.ids[0..rec.n], .{ .all = rec.flags & 1 != 0, .pick = if (lazy.greedy) &dummy_pick else null, .race = race_opt }) catch |e| {
+                const row_race_opt: ?ink.forward.RowRaceRows = if (lazy.row_race.len > 0) .{ .rows = lazy.row_race, .out = &.{} } else null;
+                ink.forward.runShared(model, &scratch, segs[0..rec.nseg], rec.ids[0..rec.n], .{ .all = rec.flags & 1 != 0, .pick = if (lazy.greedy) &dummy_pick else null, .race = race_opt, .row_race = row_race_opt }) catch |e| {
                     std.log.err("inkling2_loop: rank 1 forward ({s})", .{@errorName(e)});
                     return false;
                 };

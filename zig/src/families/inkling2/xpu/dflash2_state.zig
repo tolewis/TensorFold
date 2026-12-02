@@ -102,7 +102,9 @@ pub const Lane = struct {
     v: [layers]xpu.DeviceBuffer,
     from: u64 = 0,
     end: u64 = 0,
+    anchor: u64 = 0,
     held: [7]u32 = @splat(0),
+    own_logp: [7]f64 = @splat(0),
     held_len: u32 = 0,
 
     pub fn init(ctx: *const xpu.Context) !Lane {

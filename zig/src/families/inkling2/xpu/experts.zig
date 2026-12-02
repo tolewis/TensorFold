@@ -388,11 +388,49 @@ pub const Kernels = struct {
         };
     }
 
+    fn ptrOff(p: Ptr, off: usize) Ptr {
+        return @ptrFromInt(@intFromPtr(p.?) + off);
+    }
+
+    /// Split a >8-row NVFP4 decode call into <=8-row grouped nGEN chunks (5+4 for 9 rows, else 8 + rem) so
+    /// concurrent multi-stream batches up to 32 rows stay on the fast nGEN kernels instead of falling back to OpenCL.
+    fn nvfp4Chunk(rem: u32) u32 {
+        return if (rem == 9) 5 else @min(@as(u32, 8), rem);
+    }
+
+    fn canChunkNgenMr(self: *const Kernels, c: Call, is_gu: bool) bool {
+        if (c.rows <= 8 or owned_routes != null or nvfp4FastMode() != 3 or !nvfp4Mr()) return false;
+        if (c.format != .nvfp4 or c.k % 128 != 0 or c.k / 2 >= 1 << 16 or c.experts >= 1 << 16) return false;
+        if (c.topk > ngen_mr_max_routes / 8) return false;
+        const rows_total: u64 = if (is_gu) 2 * @as(u64, c.n) else c.n;
+        if (rows_total * (c.k / 2) >= 1 << 32) return false;
+        return self.ngen[@intFromEnum(if (is_gu) NgenOp.gu_mr else NgenOp.down_mr)] != null and
+            self.ngen[@intFromEnum(if (is_gu) NgenOp.gu else NgenOp.down)] != null;
+    }
+
     /// Packed NVFP4 GU: X [rows,k] BF16, ids [rows,topk] i32, Y [rows*topk,n] BF16 (the activation).
     /// `XPU_NVFP4_FAST` 1, 2 or 3 takes the factored kernels for a one-row call; 0 keeps the baseline.
     pub fn nvfp4Gu(self: *const Kernels, s: xpu.Stream, x: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (self.canChunkNgenMr(c, true)) {
+            var r0: u32 = 0;
+            while (r0 < c.rows) {
+                const chunk = nvfp4Chunk(c.rows - r0);
+                var sub = c;
+                sub.rows = chunk;
+                const sx = ptrOff(x, @as(usize, r0) * c.k * 2);
+                const sids = ptrOff(ids, @as(usize, r0) * c.topk * 4);
+                const sout = ptrOff(out, @as(usize, r0) * c.topk * c.n * 2);
+                if (self.mrFor(sub, true)) |k| {
+                    try dispatchMr(k, s, sx, w, scales, amax, den, sids, sout, sub, true);
+                } else if (self.fastFor(sub, true)) |k| {
+                    try xpu.launch.dispatch(k, s, .{ tiles(sub, true), routes(sub), 1 }, .{ sx, w, scales, amax, den, sids, sout, sub.k, sub.n, sub.topk, sub.experts });
+                } else try self.nvfp4GuBase(s, sx, w, scales, amax, den, sids, sout, sub);
+                r0 += chunk;
+            }
+            return;
+        }
         if (self.mrFor(c, true)) |k| return dispatchMr(k, s, x, w, scales, amax, den, ids, out, c, true);
         if (self.fastFor(c, true)) |k| return xpu.launch.dispatch(k, s, .{ tiles(c, true), routes(c), 1 }, .{ x, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
         return self.nvfp4GuBase(s, x, w, scales, amax, den, ids, out, c);
@@ -434,6 +472,24 @@ pub const Kernels = struct {
     pub fn nvfp4Down(self: *const Kernels, s: xpu.Stream, act: Ptr, w: Ptr, scales: Ptr, amax: Ptr, den: Ptr, ids: Ptr, out: Ptr, c: Call) !void {
         if (c.format != .nvfp4) return error.WrongExpertFormat;
         try check(c);
+        if (self.canChunkNgenMr(c, false)) {
+            var r0: u32 = 0;
+            while (r0 < c.rows) {
+                const chunk = nvfp4Chunk(c.rows - r0);
+                var sub = c;
+                sub.rows = chunk;
+                const sact = ptrOff(act, @as(usize, r0) * c.topk * c.k * 2);
+                const sids = ptrOff(ids, @as(usize, r0) * c.topk * 4);
+                const sout = ptrOff(out, @as(usize, r0) * c.topk * c.n * 2);
+                if (self.mrFor(sub, false)) |k| {
+                    try dispatchMr(k, s, sact, w, scales, amax, den, sids, sout, sub, false);
+                } else if (self.fastFor(sub, false)) |k| {
+                    try xpu.launch.dispatch(k, s, .{ tiles(sub, false), routes(sub), 1 }, .{ sact, w, scales, amax, den, sids, sout, sub.k, sub.n, sub.topk, sub.experts });
+                } else try self.nvfp4DownBase(s, sact, w, scales, amax, den, sids, sout, sub);
+                r0 += chunk;
+            }
+            return;
+        }
         if (self.mrFor(c, false)) |k| return dispatchMr(k, s, act, w, scales, amax, den, ids, out, c, false);
         if (self.fastFor(c, false)) |k| return xpu.launch.dispatch(k, s, .{ tiles(c, false), routes(c), 1 }, .{ act, w, scales, amax, den, ids, out, c.k, c.n, c.topk, c.experts });
         return self.nvfp4DownBase(s, act, w, scales, amax, den, ids, out, c);
