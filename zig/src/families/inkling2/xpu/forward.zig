@@ -949,10 +949,10 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
                 g.projN(w.attn.wq), g.projN(w.attn.wk), g.projN(w.attn.wv), g.projN(w.attn.wr), g.projN(w.attn.gate),
             }, k);
         } else if (segMr() and fuse.seg and seg4() and w.attn.wq.q8 and rows >= 2 and
-            ((rows <= 4 and s.rows >= 4) or (rows >= 5 and s.rows >= std.mem.alignForward(usize, rows, 8))))
+            ((rows <= 4 and s.rows >= 4) or (rows <= 8 and s.rows >= 8) or (rows > 8 and s.rows >= std.mem.alignForward(usize, rows, 16))))
         {
-            // WP-3B-1 + multi-stream: five-segment fused Q8 projection for 2..32 rows in <=8-row chunks so concurrent
-            // verify batches above 8 rows stay on dense_q8_seg4/seg8 instead of splitting into 5 launches per visit.
+            // WP-3B-1 + multi-stream: five-segment fused Q8 projection for 2..32 rows in <=16-row chunks (seg16 reads
+            // all five matrices once for 9..16 rows instead of re-reading them in two seg8 passes).
             xpu.profile.label = "wqkv";
             const k: u32 = @intCast(w.attn.wq.shape[w.attn.wq.rank - 1]);
             const wt = [5]?*anyopaque{ tensor(w.attn.wq), tensor(w.attn.wk), tensor(w.attn.wv), tensor(w.attn.wr), tensor(w.attn.gate) };
@@ -960,7 +960,7 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
             var r0: usize = 0;
             while (r0 < rows) {
                 const rem = rows - r0;
-                const chunk: usize = if (rem == 9) 5 else @min(@as(usize, 8), rem);
+                const chunk: usize = @min(@as(usize, 16), rem);
                 const xoff = r0 * k * 2;
                 const x = [5]?*anyopaque{ at(s.q_norm, xoff), plus(knorm, xoff), plus(vnorm, xoff), at(s.q_norm, xoff), at(s.q_norm, xoff) };
                 const out = [5]?*anyopaque{
@@ -974,7 +974,9 @@ fn finishExperts(g: Run, down: Ptr, ids: Ptr, weights: Ptr, call: experts.Call) 
                     try dense_q8_kernels.seg1(&g.p.dense_q8, g.s, x, wt, out, nn, k);
                 } else if (chunk <= 4) {
                     try dense_q8_kernels.seg4(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(chunk));
-                } else try dense_q8_kernels.seg8(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(chunk));
+                } else if (chunk <= 8) {
+                    try dense_q8_kernels.seg8(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(chunk));
+                } else try dense_q8_kernels.seg16(&g.p.dense_q8, g.s, x, wt, out, nn, k, @intCast(chunk));
                 r0 += chunk;
             }
         } else if (fuse.seg and seg4() and rows == 4 and w.attn.wq.q8) {
@@ -1641,10 +1643,10 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (!m.options.place.split()) {
         const vocab_n: u32 = m.config.text.unpadded_vocab;
         if (lazy_mr) {
-            // WP-3A + multi-stream: every row's token from the proxy head's multi-row kernels in <=8-row chunks; no logits row.
-            const sc = head_lazy.mrScratchOf(s.lazy.ptr);
-            const q4 = tensor(m.weights.unembed_q4.?);
+            // WP-3A + multi-stream: every row's token from the proxy head in ONE pass (2..32 rows, L2-shared batch above 8).
             const n_rows: u32 = @intCast(rows);
+            const sc = if (n_rows <= head_lazy.max_rows) head_lazy.mrScratchOf(s.lazy.ptr) else head_lazy.batchScratchOf(s.lazy.ptr);
+            const q4 = tensor(m.weights.unembed_q4.?);
             const need_host = @max(@as(usize, 64), @as(usize, n_rows) * 4);
             if (s.pick == null or s.pick.?.len < need_host) {
                 if (s.pick) |*b| b.free();
@@ -1656,27 +1658,12 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
                     any_sampled = true;
                     break;
                 };
-                if (any_sampled) {
+                if (any_sampled or n_rows > head_lazy.max_rows) {
                     const cfg_bytes = rr.rows.len * @sizeOf(head_lazy.RowRace);
                     try m.r.upload(.{ .rt = s.lazy.rt, .ptr = sc.row_cfg, .len = cfg_bytes }, std.mem.sliceAsBytes(rr.rows));
-                }
-                var r0: u32 = 0;
-                while (r0 < n_rows) {
-                    const chunk = lazyChunk(n_rows - r0);
-                    const h_off = plus(head_input, @as(usize, r0) * state.hidden * 2);
-                    var chunk_sampled = false;
-                    for (rr.rows[r0 .. r0 + chunk]) |rc| if (rc.greedy == 0) {
-                        chunk_sampled = true;
-                        break;
-                    };
-                    if (chunk_sampled) {
-                        const cfg_off = plus(sc.row_cfg, @as(usize, r0) * @sizeOf(head_lazy.RowRace));
-                        try head_lazy.pickGenRows(&p.head_lazy, stream, h_off, q4, tensor(m.weights.unembed), vocab_n, sc, cfg_off, chunk);
-                    } else try head_lazy.pickGreedyRows(&p.head_lazy, stream, h_off, q4, tensor(m.weights.unembed), vocab_n, sc, chunk);
-                    const dst_host = rt.Buffer{ .rt = m.r, .ptr = plus(s.pick.?.ptr, @as(usize, r0) * 4), .len = chunk * 4, .host = true };
-                    try m.r.copy(dst_host, .{ .rt = s.lazy.rt, .ptr = sc.out_tok, .len = chunk * 4 }, chunk * 4);
-                    r0 += chunk;
-                }
+                    try head_lazy.pickGenRows(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc, sc.row_cfg, n_rows);
+                } else try head_lazy.pickGreedyRows(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc, n_rows);
+                try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.out_tok, .len = n_rows * 4 }, n_rows * 4);
             } else {
                 if (options.race_rows) |rr| {
                     try head_lazy.pickRaceRows(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, sc, rr.seed, rr.pos0, rr.inv_t, n_rows);
@@ -1732,14 +1719,14 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         }
     } else if (group.live) |gp| {
         if (lazy_mr) {
-            // WP-3A + multi-stream: each rank runs the proxy head on its own vocabulary slice in <=8-row chunks,
-            // writes a 16-byte winner a row, and the winners cross in chunk * 16 bytes; rank 0 merges them per row.
+            // WP-3A + multi-stream: each rank runs the proxy head on its own vocabulary slice in ONE pass (2..32 rows),
+            // writes a 16-byte winner a row, and the winners cross in one `n_rows * 16` byte headPull; rank 0 merges.
             const pl = m.options.place;
             const vocab_n: u32 = pl.vocabCount();
             const vocab_base: u32 = pl.vocabBase();
-            const sc = head_lazy.mrScratchOf(s.lazy.ptr);
-            const q4 = tensor(m.weights.unembed_q4.?);
             const n_rows: u32 = @intCast(rows);
+            const sc = if (n_rows <= head_lazy.max_rows) head_lazy.mrScratchOf(s.lazy.ptr) else head_lazy.batchScratchOf(s.lazy.ptr);
+            const q4 = tensor(m.weights.unembed_q4.?);
             if (pl.rank == 0) {
                 const bytes = @max(@as(usize, 64), @as(usize, n_rows) * 32);
                 if (s.pick == null or s.pick.?.len < bytes) {
@@ -1753,39 +1740,24 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
                     any_sampled = true;
                     break;
                 };
-                if (any_sampled) {
+                if (any_sampled or n_rows > head_lazy.max_rows) {
                     const cfg_bytes = rr.rows.len * @sizeOf(head_lazy.RowRace);
                     try m.r.upload(.{ .rt = s.lazy.rt, .ptr = sc.row_cfg, .len = cfg_bytes }, std.mem.sliceAsBytes(rr.rows));
-                }
-                var r0: u32 = 0;
-                while (r0 < n_rows) {
-                    const chunk = lazyChunk(n_rows - r0);
-                    const h_off = plus(head_input, @as(usize, r0) * state.hidden * 2);
-                    var chunk_sampled = false;
-                    for (rr.rows[r0 .. r0 + chunk]) |rc| if (rc.greedy == 0) {
-                        chunk_sampled = true;
-                        break;
-                    };
-                    if (chunk_sampled) {
-                        const cfg_off = plus(sc.row_cfg, @as(usize, r0) * @sizeOf(head_lazy.RowRace));
-                        try head_lazy.pickGenRowsSlice(&p.head_lazy, stream, h_off, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, cfg_off, chunk);
-                    } else try head_lazy.pickGreedyRowsSlice(&p.head_lazy, stream, h_off, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, chunk);
-                    try gp.headPull(sc.win16.?, sc.peer_win16.?, chunk * 4, false);
-                    if (pl.rank == 0) {
-                        const own_host = rt.Buffer{ .rt = m.r, .ptr = plus(s.pick.?.ptr, @as(usize, r0) * 16), .len = chunk * 16, .host = true };
-                        const peer_host = rt.Buffer{ .rt = m.r, .ptr = plus(s.pick.?.ptr, (@as(usize, n_rows) + r0) * 16), .len = chunk * 16, .host = true };
-                        try m.r.copy(own_host, .{ .rt = s.lazy.rt, .ptr = sc.win16, .len = chunk * 16 }, chunk * 16);
-                        try m.r.copy(peer_host, .{ .rt = s.lazy.rt, .ptr = sc.peer_win16, .len = chunk * 16 }, chunk * 16);
-                    }
-                    r0 += chunk;
-                }
-                try stream.synchronize();
+                    try head_lazy.pickGenRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, sc.row_cfg, n_rows);
+                } else try head_lazy.pickGreedyRowsSlice(&p.head_lazy, stream, head_input, q4, tensor(m.weights.unembed), vocab_n, vocab_base, sc, n_rows);
+                try gp.headPull(sc.win16.?, sc.peer_win16.?, n_rows * 4, false);
                 if (pl.rank == 0) {
+                    try m.r.copy(s.pick.?, .{ .rt = s.lazy.rt, .ptr = sc.win16, .len = n_rows * 16 }, n_rows * 16);
+                    const peer_host = rt.Buffer{ .rt = m.r, .ptr = plus(s.pick.?.ptr, @as(usize, n_rows) * 16), .len = n_rows * 16, .host = true };
+                    try m.r.copy(peer_host, .{ .rt = s.lazy.rt, .ptr = sc.peer_win16, .len = n_rows * 16 }, n_rows * 16);
+                    try stream.synchronize();
                     const w: [*]const head_lazy.Winner = @ptrCast(@alignCast(s.pick.?.ptr.?));
                     const tok: [*]u32 = @ptrCast(@alignCast(s.pick.?.ptr.?));
                     var r: u32 = 0;
                     while (r < n_rows) : (r += 1) tok[r] = head_lazy.pickWinner(w[r], w[n_rows + r], rr.rows[r].greedy == 0);
                     lazy_ran = true;
+                } else {
+                    try stream.synchronize();
                 }
             } else {
                 if (options.race_rows) |rr| {

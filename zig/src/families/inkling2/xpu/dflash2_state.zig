@@ -12,6 +12,10 @@ pub const intermediate = 6912;
 pub const rank = 256;
 pub const block = 8;
 pub const layers = 5;
+/// Maximum concurrent streams batched through one DFlash 2 hold pass (8 streams = 64 block rows, 56 draft rows).
+pub const max_batch = 8;
+pub const batch_rows = block * max_batch;
+pub const max_draft_rows = (block - 1) * max_batch;
 /// The window: a block row sees the 2,047 rows before it, and the ring holds one more.
 pub const ring = k.window;
 /// Rows one absorb launch takes.
@@ -22,18 +26,20 @@ pub const lists = k.topk_groups * k.topk;
 
 const fields = [_][]const u8{
     "ids",  "x",   "resid", "next_resid", "y",    "conv", "dyn",  "q_raw", "k_raw", "v_raw", "q", "kb",
-    "attn", "out", "gate",  "up",         "act",  "final", "sel", "base",  "part",  "top_v", "top_i",
-    "fc",   "hn",  "ck",    "cv",         "junk",
+    "attn", "out", "gate",  "up",         "act",  "final", "draft_h", "sel", "base",  "part",  "top_v", "top_i",
+    "fc",   "hn",  "ck",    "cv",         "junk", "taps_batch",
 };
 
 fn sizes() [fields.len]usize {
     const r = block;
+    const mb = batch_rows;
+    const md = max_draft_rows;
     const a = absorb_rows;
     const b = 2;
     return .{
-        r * 4,                           r * hidden * b, r * hidden * b,        r * hidden * b,       r * hidden * b,    r * hidden * b, r * weights.dyn * b, r * query * b, r * kv * b, r * kv * b, r * query * b, r * kv * b,
-        r * query * b,                   r * hidden * b, r * intermediate * b,  r * intermediate * b, r * intermediate * b, r * hidden * b, r * rank * b, (r - 1) * 201024 * b, r * k.kv_heads * k.max_chunks * k.part_floats * 4, r * lists * 4, r * lists * 4,
-        a * hidden * b,                  a * hidden * b, a * kv * b,            a * kv * b,           a * hidden * b,
+        mb * 4,                          mb * hidden * b, mb * hidden * b,       mb * hidden * b,      mb * hidden * b,   mb * hidden * b, mb * weights.dyn * b, mb * query * b, mb * kv * b, mb * kv * b, mb * query * b, mb * kv * b,
+        mb * query * b,                  mb * hidden * b, mb * intermediate * b, mb * intermediate * b, mb * intermediate * b, mb * hidden * b, md * hidden * b, md * rank * b, (r - 1) * 201024 * b, r * k.kv_heads * k.max_chunks * k.part_floats * 4, md * lists * 4, md * lists * 4,
+        a * hidden * b,                  a * hidden * b,  a * kv * b,            a * kv * b,           a * hidden * b,    a * 4 * hidden * b,
     };
 }
 
@@ -62,6 +68,7 @@ pub const Scratch = struct {
     up: xpu.DeviceBuffer,
     act: xpu.DeviceBuffer,
     final: xpu.DeviceBuffer,
+    draft_h: xpu.DeviceBuffer,
     sel: xpu.DeviceBuffer,
     base: xpu.DeviceBuffer,
     part: xpu.DeviceBuffer,
@@ -72,6 +79,7 @@ pub const Scratch = struct {
     ck: xpu.DeviceBuffer,
     cv: xpu.DeviceBuffer,
     junk: xpu.DeviceBuffer,
+    taps_batch: xpu.DeviceBuffer,
 
     pub fn init(ctx: *const xpu.Context) !Scratch {
         @setEvalBranchQuota(10_000);

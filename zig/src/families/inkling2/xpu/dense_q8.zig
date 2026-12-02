@@ -23,6 +23,8 @@ pub const Kernels = struct {
     seg4: xpu.Kernel,
     /// The drafter's block: five segments, eight rows of x each (`dense_q8.cl`).
     seg8: xpu.Kernel,
+    /// Multi-stream shared verify: five segments, up to 16 rows of x in one launch (`dense_q8.cl`).
+    seg16: xpu.Kernel,
     /// The head tile kernel. One sub-group, 16 columns. Dense stays on `head`.
     head_dpas: xpu.Kernel,
     /// The drafter's dense projections on the int8 DPAS path, one 16-column tile a sub-group.
@@ -54,7 +56,7 @@ pub const Kernels = struct {
             made_draft[dn] = try module.kernel(symbol("draft_head", rows, control), .{ threads, 1, 1 });
             dn += 1;
         }
-        var out: Kernels = .{ .dense = undefined, .head = undefined, .draft_head = undefined, .seg1 = undefined, .seg4 = undefined, .seg8 = undefined, .head_dpas = undefined, .dense_dpas = undefined, .quant = undefined, .columns = threads / 16 };
+        var out: Kernels = .{ .dense = undefined, .head = undefined, .draft_head = undefined, .seg1 = undefined, .seg4 = undefined, .seg8 = undefined, .seg16 = undefined, .head_dpas = undefined, .dense_dpas = undefined, .quant = undefined, .columns = threads / 16 };
         for (0..variants.len) |i| {
             out.dense[i] = made[2 * i];
             out.head[i] = made[2 * i + 1];
@@ -66,6 +68,8 @@ pub const Kernels = struct {
         out.seg4 = try module.kernel(seg4_name, .{ threads, 1, 1 });
         const seg8_name = if (control) "tf_ctl_ink2_dense_q8_seg8" else "tf_ink2_dense_q8_seg8";
         out.seg8 = try module.kernel(seg8_name, .{ threads, 1, 1 });
+        const seg16_name = if (control) "tf_ctl_ink2_dense_q8_seg16" else "tf_ink2_dense_q8_seg16";
+        out.seg16 = try module.kernel(seg16_name, .{ threads, 1, 1 });
         const dpas_name = if (control) "tf_ctl_ink2_head_dpas" else "tf_ink2_head_dpas";
         const qname = if (control) "tf_ctl_ink2_q8_quant" else "tf_ink2_q8_quant";
         out.head_dpas = try module.kernel(dpas_name, .{ 16, 1, 1 });
@@ -78,6 +82,7 @@ pub const Kernels = struct {
         p.seg1.deinit();
         p.seg4.deinit();
         p.seg8.deinit();
+        p.seg16.deinit();
         p.head_dpas.deinit();
         p.dense_dpas.deinit();
         p.quant.deinit();
@@ -160,6 +165,18 @@ pub fn seg8(p: *const Kernels, s: xpu.Stream, x: [5]Ref, w: [5]Ref, y: [5]Ref, n
     for (n) |ni| max_n = @max(max_n, ni);
     const cols = (max_n + p.columns - 1) / p.columns;
     try xpu.launch.dispatch(p.seg8, s, .{ cols, 5, 1 }, .{
+        x[0], x[1], x[2], x[3], x[4], w[0], w[1], w[2], w[3], w[4], y[0], y[1], y[2], y[3], y[4],
+        n[0], n[1], n[2], n[3], n[4], k, rows,
+    });
+}
+
+/// Five projections of up to 16 rows in one launch; reads all five Q8 weight matrices once.
+pub fn seg16(p: *const Kernels, s: xpu.Stream, x: [5]Ref, w: [5]Ref, y: [5]Ref, n: [5]u32, k: u32, rows: u32) !void {
+    std.debug.assert(rows > 0 and rows <= 16);
+    var max_n: u32 = 0;
+    for (n) |ni| max_n = @max(max_n, ni);
+    const cols = (max_n + p.columns - 1) / p.columns;
+    try xpu.launch.dispatch(p.seg16, s, .{ cols, 5, 1 }, .{
         x[0], x[1], x[2], x[3], x[4], w[0], w[1], w[2], w[3], w[4], y[0], y[1], y[2], y[3], y[4],
         n[0], n[1], n[2], n[3], n[4], k, rows,
     });

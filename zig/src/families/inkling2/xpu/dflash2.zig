@@ -183,7 +183,7 @@ pub const Drafter = struct {
     index: ?[]u32 = null,
     capacity: usize = 1,
     contexts: std.AutoHashMapUnmanaged(*Stream, state.Lane) = .empty,
-    host_ids: [2]u32 = .{ 0, mask_token },
+    host_ids: [state.max_batch + 1]u32 = @splat(mask_token),
     top_v: []f32,
     top_i: []i32,
     sel: []u16,
@@ -365,11 +365,11 @@ pub const Drafter = struct {
         }
         var scratch = try state.Scratch.init(ctx);
         errdefer scratch.deinit();
-        const top_v = try gpa.alloc(f32, 7 * state.lists);
+        const top_v = try gpa.alloc(f32, state.max_draft_rows * state.lists);
         errdefer gpa.free(top_v);
-        const top_i = try gpa.alloc(i32, 7 * state.lists);
+        const top_i = try gpa.alloc(i32, state.max_draft_rows * state.lists);
         errdefer gpa.free(top_i);
-        const sel = try gpa.alloc(u16, 7 * state.rank);
+        const sel = try gpa.alloc(u16, state.max_draft_rows * state.rank);
         errdefer gpa.free(sel);
         d.* = .{ .gpa = gpa, .target = target, .ctx = ctx, .stream = stream, .weights = weights, .module = module, .kernels = kernels, .spark_module = spark_module, .spark = spark, .scratch = scratch, .top_v = top_v, .top_i = top_i, .sel = sel, .unembed = own_unembed, .unembed_q8 = own_unembed_q8, .index = d_index, .vocab = d_vocab, .head_check = head_check, .unembed_q4 = if (borrow_q4) |q| q else if (own_unembed_q4) |b| b.ptr else null, .unembed_q4_owned = own_unembed_q4 != null, .lazy_module = lazy_module, .lazy_kernels = lazy_kernels, .fast_module = fast_module, .fast = fast };
         d.times = .{ .on = std.c.getenv("TF_DFLASH2_TIMES") != null };
@@ -636,7 +636,7 @@ pub const Drafter = struct {
             try dense_nvfp4.project(&p.dense_nvfp4, d.stream, input, &.{ .{ .w = r(layer.q), .y = q, .n = state.query }, .{ .w = r(layer.k), .y = kk, .n = state.kv }, .{ .w = r(layer.v), .y = v, .n = state.kv } }, hidden, @intCast(rows));
             return true;
         }
-        if (!d.fuse or layer.q.dpas or !(layer.q.q8 and layer.k.q8 and layer.v.q8)) return false;
+        if (!d.fuse or rows > 8 or layer.q.dpas or !(layer.q.q8 and layer.k.q8 and layer.v.q8)) return false;
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
         try dense_q8.seg8(&p.dense_q8, d.stream, .{ input, input, input, null, null }, .{ r(layer.q), r(layer.k), r(layer.v), null, null }, .{ q, kk, v, null, null }, .{ state.query, state.kv, state.kv, 0, 0 }, hidden, @intCast(rows));
         return true;
@@ -649,7 +649,7 @@ pub const Drafter = struct {
             try dense_nvfp4.project(&p.dense_nvfp4, d.stream, input, &.{ .{ .w = r(layer.gate), .y = gate, .n = state.intermediate }, .{ .w = r(layer.up), .y = up, .n = state.intermediate } }, hidden, @intCast(rows));
             return true;
         }
-        if (!d.fuse or layer.gate.dpas or !(layer.gate.q8 and layer.up.q8)) return false;
+        if (!d.fuse or rows > 8 or layer.gate.dpas or !(layer.gate.q8 and layer.up.q8)) return false;
         const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
         try dense_q8.seg8(&p.dense_q8, d.stream, .{ input, input, null, null, null }, .{ r(layer.gate), r(layer.up), null, null, null }, .{ gate, up, null, null, null }, .{ state.intermediate, state.intermediate, 0, 0, 0 }, hidden, @intCast(rows));
         return true;
@@ -692,6 +692,73 @@ pub const Drafter = struct {
         };
         const row_bytes = 4 * hidden * 2;
         var need_sync = d.times.on or d.trace != null;
+        // Fast batched multi-stream absorb: project all streams' committed taps through fc and each layer's k/v once,
+        // then scatter each stream's rows into its own context ring.
+        var can_batch = items.len >= 2 and d.trace == null;
+        var total_rows: usize = 0;
+        if (can_batch) {
+            for (items) |item| {
+                const lane = d.contexts.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+                const features = item.features;
+                if (features.space != .device or features.dtype != .bf16 or features.row_bytes != row_bytes) return error.DraftFeaturesUnsupported;
+                if (item.rows != null) return error.TreesNotBuilt;
+                if (features.rows == 0 or features.rows > 1048576) return error.DraftFeaturesUnsupported;
+                if (item.start < lane.end) return error.DraftContextGap;
+                const end = item.start + features.rows;
+                if (end > 1048576) return error.DraftContextGap;
+                if (item.prompt) can_batch = false;
+                if (item.prompt or !item.propose) need_sync = true;
+                total_rows += features.rows;
+            }
+            if (total_rows == 0 or total_rows > state.absorb_rows) can_batch = false;
+        }
+        if (can_batch) {
+            const s = d.stream;
+            const sc = &d.scratch;
+            const w = &d.weights.weights;
+            var dst_row: usize = 0;
+            for (items) |item| {
+                const lane = d.contexts.getPtr(item.stream).?;
+                d.observe(lane, item);
+                if (item.start > lane.end) lane.from = item.start;
+                const source: Ref = @ptrFromInt(item.features.buffer);
+                const rows: usize = @intCast(item.features.rows);
+                try s.copy(at(sc.taps_batch, dst_row * row_bytes), offset(source, item.features.offset), rows * row_bytes);
+                dst_row += rows;
+            }
+            const n: u32 = @intCast(total_rows);
+            try d.project(w.fc, at(sc.taps_batch, 0), at(sc.fc, 0), total_rows, hidden, 4 * hidden);
+            if (d.fast) |*f| {
+                try fk.residualNorm(f, s, at(sc.fc, 0), at(sc.fc, 0), r(w.hidden_norm), at(sc.junk, 0), at(sc.hn, 0), n, true);
+            } else try ds.residualNorm(&d.spark, s, at(sc.fc, 0), at(sc.fc, 0), r(w.hidden_norm), at(sc.junk, 0), at(sc.hn, 0), n, true);
+            for (w.layers, 0..) |layer, i| {
+                if (d.fuse and layer.k.q4 and layer.v.q4) {
+                    const p = if (d.target.pipelines) |*x| x else return error.Inkling2NoKernels;
+                    try dense_nvfp4.project(&p.dense_nvfp4, s, at(sc.hn, 0), &.{ .{ .w = r(layer.k), .y = at(sc.ck, 0), .n = state.kv }, .{ .w = r(layer.v), .y = at(sc.cv, 0), .n = state.kv } }, hidden, n);
+                } else {
+                    try d.project(layer.k, at(sc.hn, 0), at(sc.ck, 0), total_rows, state.kv, hidden);
+                    try d.project(layer.v, at(sc.hn, 0), at(sc.cv, 0), total_rows, state.kv, hidden);
+                }
+                var off_row: usize = 0;
+                for (items) |item| {
+                    const lane = d.contexts.getPtr(item.stream).?;
+                    const rows: u32 = @intCast(item.features.rows);
+                    const kv_off = off_row * state.kv * 2;
+                    if (d.fast) |*f| {
+                        try fk.commitContext(f, s, at(sc.ck, kv_off), at(sc.cv, kv_off), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), @intCast(item.start), rows, state.ring);
+                    } else try k.commitContext(&d.kernels, s, at(sc.ck, kv_off), at(sc.cv, kv_off), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), @intCast(item.start), rows, state.ring);
+                    off_row += rows;
+                }
+            }
+            for (items) |item| {
+                const lane = d.contexts.getPtr(item.stream).?;
+                lane.end = item.start + item.features.rows;
+                lane.held_len = 0;
+                d.trace_absorbs += 1;
+            }
+            if (need_sync) try d.stream.synchronize();
+            return;
+        }
         for (items) |item| {
             const lane = d.contexts.getPtr(item.stream) orelse return error.DraftStreamUnknown;
             const features = item.features;
@@ -745,7 +812,8 @@ pub const Drafter = struct {
             .raw => try ds.initializeRows(&d.spark, s, offset(table, @as(usize, pending) * row_bytes), offset(table, @as(usize, mask_token) * row_bytes), at(sc.x, 0)),
             .normed => {
                 d.host_ids[0] = pending;
-                try sc.ids.upload(s, 0, std.mem.sliceAsBytes(&d.host_ids));
+                d.host_ids[1] = mask_token;
+                try sc.ids.upload(s, 0, std.mem.sliceAsBytes(d.host_ids[0..2]));
                 try glue.embedNorm(&p.glue, s, at(sc.ids, 0), table, target.weights.embed_norm.buf.ptr, at(sc.y, 0), 2);
                 try ds.initializeRows(&d.spark, s, at(sc.y, 0), at(sc.y, row_bytes), at(sc.x, 0));
             },
@@ -948,9 +1016,190 @@ pub const Drafter = struct {
         std.log.info("dflash2 headcheck: row 0 top-list ids {d}/{d} match the bf16 head, mean |dv| {d:.3}, committed {d}", .{ same, state.lists, sum / @as(f64, @floatFromInt(state.lists)), lane.end });
     }
 
+    /// Batched multi-stream hold pass for 2..state.max_batch streams: runs all 5 NVFP4 layers, the 4-bit proxy draft
+    /// head, selector, and host download ONCE for all streams together (reading every weight matrix once in L2/HBM and
+    /// synchronizing once instead of once per stream). Per-stream blockQk + attend loop over each stream's own ring.
+    fn holdBatch(d: *Drafter, items: []const dr.Hold) anyerror!void {
+        const S = items.len;
+        std.debug.assert(S >= 2 and S <= state.max_batch);
+        var stream_lanes: [state.max_batch]*state.Lane = undefined;
+        var anchors: [state.max_batch]u64 = undefined;
+        var offered: [state.max_batch]u32 = undefined;
+        var depths: [state.max_batch]u32 = undefined;
+        var total_drafts: u32 = 0;
+        for (items, 0..) |item, si| {
+            const lane = d.contexts.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+            if (item.depth == 0 or item.position == 0) return error.DraftDepth;
+            const anchor = item.position - 1;
+            if (lane.end != anchor) return error.DraftContextGap;
+            const off: u32 = @min(item.depth, 7);
+            const dep: u32 = if (d.full) 7 else off;
+            stream_lanes[si] = lane;
+            anchors[si] = anchor;
+            offered[si] = off;
+            depths[si] = dep;
+            total_drafts += dep;
+        }
+        const s = d.stream;
+        const sc = &d.scratch;
+        const w = &d.weights.weights;
+        const target = d.target;
+        const p = if (target.pipelines) |*x| x else return error.Inkling2NoKernels;
+        const table = target.weights.embed.buf.ptr.?;
+        const row_bytes: usize = hidden * 2;
+        const M: u32 = @intCast(S * state.block);
+        const fast: ?*const fk.Kernels = if (d.fast) |*f| f else null;
+        const t0 = nowNs();
+        switch (d.embed_mode) {
+            .raw => {
+                for (items, 0..) |item, si| {
+                    try ds.initializeRows(&d.spark, s, offset(table, @as(usize, item.pending) * row_bytes), offset(table, @as(usize, mask_token) * row_bytes), at(sc.x, si * state.block * row_bytes));
+                }
+            },
+            .normed => {
+                for (items, 0..) |item, si| d.host_ids[si] = item.pending;
+                d.host_ids[S] = mask_token;
+                try sc.ids.upload(s, 0, std.mem.sliceAsBytes(d.host_ids[0 .. S + 1]));
+                try glue.embedNorm(&p.glue, s, at(sc.ids, 0), table, target.weights.embed_norm.buf.ptr, at(sc.y, 0), @intCast(S + 1));
+                const mask_row = at(sc.y, S * row_bytes);
+                for (0..S) |si| {
+                    try ds.initializeRows(&d.spark, s, at(sc.y, si * row_bytes), mask_row, at(sc.x, si * state.block * row_bytes));
+                }
+            },
+        }
+        if (fast) |f| {
+            try fk.residualNorm(f, s, at(sc.x, 0), at(sc.resid, 0), r(w.layers[0].input_norm), at(sc.resid, 0), at(sc.y, 0), M, true);
+        } else try ds.residualNorm(&d.spark, s, at(sc.x, 0), at(sc.resid, 0), r(w.layers[0].input_norm), at(sc.resid, 0), at(sc.y, 0), M, true);
+        const t_layers = nowNs();
+        const l0 = xpu.profile.launches;
+        for (w.layers, 0..) |layer, i| {
+            try d.project(layer.attn_kernel, at(sc.y, 0), at(sc.dyn, 0), M, k.dyn_width, hidden);
+            try k.conv(&d.kernels, s, at(sc.y, 0), at(sc.dyn, 0), r(layer.attn_base), at(sc.conv, 0), M);
+            if (!(try d.projectQkv(layer, at(sc.conv, 0), at(sc.q_raw, 0), at(sc.k_raw, 0), at(sc.v_raw, 0), M))) {
+                try d.project(layer.q, at(sc.conv, 0), at(sc.q_raw, 0), M, state.query, hidden);
+                try d.project(layer.k, at(sc.conv, 0), at(sc.k_raw, 0), M, state.kv, hidden);
+                try d.project(layer.v, at(sc.conv, 0), at(sc.v_raw, 0), M, state.kv, hidden);
+            }
+            for (0..S) |si| {
+                const lane = stream_lanes[si];
+                const q_off = si * state.block * state.query * 2;
+                const kv_off = si * state.block * state.kv * 2;
+                const committed: u32 = @intCast(lane.end);
+                const from: u32 = @intCast(lane.from);
+                if (fast) |f| {
+                    try fk.blockQk(f, s, at(sc.q_raw, q_off), at(sc.k_raw, kv_off), r(layer.q_norm), r(layer.k_norm), at(sc.q, q_off), at(sc.kb, kv_off), @intCast(anchors[si]));
+                    try fk.attend(f, s, at(sc.q, q_off), at(sc.kb, kv_off), at(sc.v_raw, kv_off), at(lane.k[i], 0), at(lane.v[i], 0), at(sc.part, 0), at(sc.attn, q_off), committed, state.ring, from);
+                } else {
+                    try k.blockQk(&d.kernels, s, at(sc.q_raw, q_off), at(sc.k_raw, kv_off), r(layer.q_norm), r(layer.k_norm), at(sc.q, q_off), at(sc.kb, kv_off), @intCast(anchors[si]));
+                    try k.attend(&d.kernels, s, at(sc.q, q_off), at(sc.kb, kv_off), at(sc.v_raw, kv_off), at(lane.k[i], 0), at(lane.v[i], 0), at(sc.part, 0), at(sc.attn, q_off), committed, state.ring, from);
+                }
+            }
+            try d.project(layer.o, at(sc.attn, 0), at(sc.out, 0), M, hidden, state.query);
+            if (fast) |f| {
+                try fk.convResidualNorm(f, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.attn_base), 2 * hidden * 2), at(sc.resid, 0), r(layer.post_norm), at(sc.next_resid, 0), at(sc.y, 0), M);
+            } else {
+                try k.conv(&d.kernels, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.attn_base), 2 * hidden * 2), at(sc.conv, 0), M);
+                try ds.residualNorm(&d.spark, s, at(sc.conv, 0), at(sc.resid, 0), r(layer.post_norm), at(sc.next_resid, 0), at(sc.y, 0), M, false);
+            }
+            try d.project(layer.mlp_kernel, at(sc.y, 0), at(sc.dyn, 0), M, k.dyn_width, hidden);
+            try k.conv(&d.kernels, s, at(sc.y, 0), at(sc.dyn, 0), r(layer.mlp_base), at(sc.conv, 0), M);
+            if (!(try d.projectGateUp(layer, at(sc.conv, 0), at(sc.gate, 0), at(sc.up, 0), M))) {
+                try d.project(layer.gate, at(sc.conv, 0), at(sc.gate, 0), M, state.intermediate, hidden);
+                try d.project(layer.up, at(sc.conv, 0), at(sc.up, 0), M, state.intermediate, hidden);
+            }
+            try xpu.launch.dispatch(d.spark.swiglu, s, .{ (M * state.intermediate + 255) / 256, 1, 1 }, .{ at(sc.gate, 0), at(sc.up, 0), at(sc.act, 0), M * state.intermediate });
+            try d.project(layer.down, at(sc.act, 0), at(sc.out, 0), M, hidden, state.intermediate);
+            const last = i + 1 == w.layers.len;
+            const next_norm = if (last) w.norm else w.layers[i + 1].input_norm;
+            if (fast) |f| {
+                try fk.convResidualNorm(f, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.mlp_base), 2 * hidden * 2), at(sc.next_resid, 0), r(next_norm), at(sc.resid, 0), if (last) at(sc.final, 0) else at(sc.y, 0), M);
+            } else {
+                try k.conv(&d.kernels, s, at(sc.out, 0), at(sc.dyn, 288 * 2), offset(r(layer.mlp_base), 2 * hidden * 2), at(sc.conv, 0), M);
+                try ds.residualNorm(&d.spark, s, at(sc.conv, 0), at(sc.next_resid, 0), r(next_norm), at(sc.resid, 0), if (last) at(sc.final, 0) else at(sc.y, 0), M, false);
+            }
+        }
+        // Compact each stream's draft rows [1 .. 1 + depth] into sc.draft_h[0 .. total_drafts]
+        var drow: usize = 0;
+        for (0..S) |si| {
+            const n_d: usize = depths[si];
+            try s.copy(at(sc.draft_h, drow * row_bytes), at(sc.final, (si * state.block + 1) * row_bytes), n_d * row_bytes);
+            drow += n_d;
+        }
+        if (d.times.split) try d.stream.synchronize();
+        const t_head = nowNs();
+        if (d.times.split) {
+            d.times.layers += t_head - t_layers;
+            d.times.holds_split += S;
+        }
+        const lk = if (d.lazy_kernels) |*x| x else return error.Inkling2NoKernels;
+        try head_lazy.draftHeadQ4TopkBatch(lk, s, at(sc.draft_h, 0), d.unembed_q4.?, at(sc.top_v, 0), at(sc.top_i, 0), d.vocab, total_drafts);
+        if (d.times.split) try d.stream.synchronize();
+        const t_sel = nowNs();
+        if (d.times.split) d.times.head += t_sel - t_head;
+        try d.project(w.selector, at(sc.draft_h, 0), at(sc.sel, 0), total_drafts, state.rank, hidden);
+        try sc.top_v.downloadAsync(s, 0, std.mem.sliceAsBytes(d.top_v[0 .. total_drafts * state.lists]));
+        try sc.top_i.downloadAsync(s, 0, std.mem.sliceAsBytes(d.top_i[0 .. total_drafts * state.lists]));
+        try sc.sel.downloadAsync(s, 0, std.mem.sliceAsBytes(d.sel[0 .. total_drafts * state.rank]));
+        try d.stream.synchronize();
+        if (d.times.split) d.times.selector += nowNs() - t_sel;
+        if (d.times.on) d.times.launches += xpu.profile.launches - l0;
+        const t1 = nowNs();
+        var row_base: usize = 0;
+        for (items, 0..) |item, si| {
+            const lane = stream_lanes[si];
+            const depth = depths[si];
+            var previous = item.pending;
+            const base_position = std.math.cast(u32, item.position) orelse return error.DraftDepth;
+            for (0..depth) |step| {
+                const position = std.math.add(u32, base_position, @intCast(step)) catch return error.DraftDepth;
+                const drawn = try d.draw(row_base + step, previous, item.sampling, position);
+                previous = drawn.token;
+                if (previous >= state.vocabulary) return error.DraftNonfinite;
+                lane.held[step] = previous;
+                lane.own_logp[step] = drawn.own_logp;
+            }
+            if (d.fuzz) |seed| {
+                for (0..depth) |step| lane.held[step] = fuzzId(seed, item.position, step);
+            }
+            lane.anchor = anchors[si];
+            lane.held_len = offered[si];
+            row_base += depth;
+        }
+        if (d.times.on) {
+            const prev = d.times.holds;
+            d.times.holds += S;
+            d.times.block += t1 - t0;
+            d.times.chain += nowNs() - t1;
+            if ((d.times.holds / 50) > (prev / 50)) {
+                const t = d.times;
+                const ms = struct {
+                    fn of(ns: u64, n: u64) f64 {
+                        return @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(@max(n, 1)));
+                    }
+                }.of;
+                std.log.info("dflash2 times: holds {d} | per hold: block + download {d:.2} ms, host chain {d:.2} ms | absorb {d:.2} ms each ({d})", .{ t.holds, ms(t.block, t.holds), ms(t.chain, t.holds), ms(t.absorb, t.absorbs), t.absorbs });
+                if (t.split and t.holds_split > 0) std.log.info("dflash2 split: holds {d} | per hold: layers {d:.2} ms, head {d:.2} ms, selector and download {d:.2} ms | launches {d} ({d:.1} us each)", .{ t.holds_split, ms(t.layers, t.holds_split), ms(t.head, t.holds_split), ms(t.selector, t.holds_split), t.launches / t.holds_split, @as(f64, @floatFromInt(t.block)) / 1e3 / @as(f64, @floatFromInt(@max(t.launches, 1))) });
+            }
+        }
+    }
+
     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
         const d = cast(ptr);
         errdefer d.stream.synchronize() catch {};
+        if (items.len >= 2 and d.unembed_q4 != null and d.trace == null and !d.head_check) {
+            var pos: usize = 0;
+            while (pos < items.len) {
+                const take = @min(state.max_batch, items.len - pos);
+                if (take >= 2) {
+                    try d.holdBatch(items[pos .. pos + take]);
+                    pos += take;
+                    continue;
+                }
+                break;
+            }
+            if (pos == items.len) return;
+            return holdFn(ptr, items[pos..]);
+        }
         for (items) |item| {
             const lane = d.contexts.getPtr(item.stream) orelse return error.DraftStreamUnknown;
             if (item.depth == 0 or item.position == 0) return error.DraftDepth;

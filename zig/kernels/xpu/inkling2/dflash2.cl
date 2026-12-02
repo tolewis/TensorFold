@@ -79,7 +79,7 @@ KERNEL(256) void DF_NAME(conv)(global const ushort *x, global const ushort *dyn,
   const uint g = c0 / DF_GROUP;
   float sum = 0.0f;
   for (uint off = 0; off < 2; ++off) {
-    if (row < off) continue;
+    if ((row & 7u) < off) continue;
     const float k = DF_CONV_KERNEL(bf2f(base[off * DF_H + c0]), bf2f(dyn[row * DF_DYN + off * DF_GROUPS + g]));
     sum += k * bf2f(x[(row - off) * DF_H + c0]);
   }

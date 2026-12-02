@@ -112,13 +112,13 @@ pub fn ngenFits(c: Call, is_gu: bool) bool {
     return rows_total * (c.k / 2) < 1 << 32;
 }
 
-/// The most routes the grouped nGEN kernels read (their route list is 4 registers of 16).
-pub const ngen_mr_max_routes: u32 = 64;
+/// The most routes the grouped nGEN kernels read (256-bit route mask in rMASK ud 0..7 -> up to 32 rows x topk 8).
+pub const ngen_mr_max_routes: u32 = 256;
 
-/// The shapes the grouped nGEN kernels take: 2 to 8 rows, at most 64 routes, and the one-row kernels' k, expert and
+/// The shapes the grouped nGEN kernels take: 2 to 32 rows, at most 256 routes, and the one-row kernels' k, expert and
 /// offset limits. The route count is the launch's grid height and the kernels' last argument.
 pub fn ngenMrFits(c: Call, is_gu: bool) bool {
-    if (c.format != .nvfp4 or c.rows < 2 or c.rows > 8 or c.k % 128 != 0 or c.k / 2 >= 1 << 16) return false;
+    if (c.format != .nvfp4 or c.rows < 2 or c.rows > 32 or c.k % 128 != 0 or c.k / 2 >= 1 << 16) return false;
     const r = routes(c);
     if (r == 0 or r > ngen_mr_max_routes or c.experts >= 1 << 16) return false;
     const rows_total: u64 = if (is_gu) 2 * @as(u64, c.n) else c.n;
@@ -392,16 +392,15 @@ pub const Kernels = struct {
         return @ptrFromInt(@intFromPtr(p.?) + off);
     }
 
-    /// Split a >8-row NVFP4 decode call into <=8-row grouped nGEN chunks (5+4 for 9 rows, else 8 + rem) so
-    /// concurrent multi-stream batches up to 32 rows stay on the fast nGEN kernels instead of falling back to OpenCL.
+    /// Split a >32-row NVFP4 decode call into <=32-row grouped nGEN chunks (only hit if rows > 32).
     fn nvfp4Chunk(rem: u32) u32 {
-        return if (rem == 9) 5 else @min(@as(u32, 8), rem);
+        return if (rem == 33) 17 else @min(@as(u32, 32), rem);
     }
 
     fn canChunkNgenMr(self: *const Kernels, c: Call, is_gu: bool) bool {
-        if (c.rows <= 8 or owned_routes != null or nvfp4FastMode() != 3 or !nvfp4Mr()) return false;
+        if (c.rows <= 32 or owned_routes != null or nvfp4FastMode() != 3 or !nvfp4Mr()) return false;
         if (c.format != .nvfp4 or c.k % 128 != 0 or c.k / 2 >= 1 << 16 or c.experts >= 1 << 16) return false;
-        if (c.topk > ngen_mr_max_routes / 8) return false;
+        if (c.topk > ngen_mr_max_routes / 32) return false;
         const rows_total: u64 = if (is_gu) 2 * @as(u64, c.n) else c.n;
         if (rows_total * (c.k / 2) >= 1 << 32) return false;
         return self.ngen[@intFromEnum(if (is_gu) NgenOp.gu_mr else NgenOp.down_mr)] != null and
@@ -669,16 +668,16 @@ test "the nGEN decode kernels take both one-row model shapes and refuse the othe
     try std.testing.expect(!ngenFits(.{ .rows = 1, .k = hidden, .n = intermediate, .format = .mxfp8 }, true));
 }
 
-test "the grouped nGEN decode kernels take 2 to 8 model rows and refuse the others" {
-    for ([_]u32{ 2, 4, 8 }) |rows| {
+test "the grouped nGEN decode kernels take 2 to 32 model rows and refuse the others" {
+    for ([_]u32{ 2, 4, 8, 12, 16, 24, 32 }) |rows| {
         try std.testing.expect(ngenMrFits(.{ .rows = rows, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
         try std.testing.expect(ngenMrFits(.{ .rows = rows, .k = intermediate, .n = hidden, .format = .nvfp4 }, false));
     }
     try std.testing.expect(!ngenMrFits(.{ .rows = 1, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
-    try std.testing.expect(!ngenMrFits(.{ .rows = 9, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
+    try std.testing.expect(!ngenMrFits(.{ .rows = 33, .k = hidden, .n = intermediate, .format = .nvfp4 }, true));
     try std.testing.expect(!ngenMrFits(.{ .rows = 4, .k = hidden, .n = intermediate, .format = .mxfp8 }, true));
     try std.testing.expect(!ngenMrFits(.{ .rows = 4, .k = 64, .n = 8, .format = .nvfp4 }, false));
-    try std.testing.expect(!ngenMrFits(.{ .rows = 2, .k = hidden, .n = intermediate, .topk = 40, .experts = 128, .format = .nvfp4 }, true));
+    try std.testing.expect(!ngenMrFits(.{ .rows = 8, .k = hidden, .n = intermediate, .topk = 40, .experts = 128, .format = .nvfp4 }, true));
     try std.testing.expectEqualStrings("tf_ink2_nvfp4_gu_ngen_mr", NgenOp.gu_mr.symbol());
     try std.testing.expectEqualStrings("tf_ink2_nvfp4_down_ngen_mr", NgenOp.down_mr.symbol());
 }
