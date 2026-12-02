@@ -155,6 +155,7 @@ pub const Mixer = struct {
     g: u64 = 0,
     dk: u64 = 0,
     r: u32 = 0,
+    zero: bool = false, // g and dk all 0: x unchanged (the launch skipped, G0 bit-exact)
 
     pub fn args(m: Mixer) loop_kernels.MixerArgs {
         return .{ .a = m.a, .b = m.b, .g = m.g, .dk = m.dk, .r = m.r };
@@ -727,7 +728,8 @@ pub fn stage(gpa: std.mem.Allocator, b: *const Bundle, c: Config, rank: u32, wor
             const kbias = try std.fmt.bufPrint(&nb[2], "blocks.{d}.ffn.gate.router_bias", .{li});
             if (st.has(kbias)) {
                 const bias = try st.f32s(kbias, &.{ b.meta.passes, c.experts });
-                lay.router_bias = try bd.copy(bias, c.experts, 0, b.meta.passes, 0, c.experts); // load() adds gate_b
+                // (all zero: gate_b itself, no pointer swap: G0 bit-exact)
+                if (!allZero(bias)) lay.router_bias = try bd.copy(bias, c.experts, 0, b.meta.passes, 0, c.experts); // load() adds gate_b
             }
         }
         out.layers[li] = lay;
@@ -750,7 +752,7 @@ pub fn stage(gpa: std.mem.Allocator, b: *const Bundle, c: Config, rank: u32, wor
             const B = try st.f32s(try std.fmt.bufPrint(&nb[1], "loop.mixer.p{d}.b", .{p}), &.{ rr, D });
             const g = try st.f32s(try std.fmt.bufPrint(&nb[2], "loop.mixer.p{d}.g", .{p}), &.{ c.hc, D });
             const dk = try st.f32s(try std.fmt.bufPrint(&nb[3], "loop.mixer.p{d}.dk", .{p}), &.{ c.hc, D });
-            out.mixer[p] = .{ .a = try bd.copy(A, rr, 0, D, 0, rr), .b = try bd.copy(B, D, 0, rr, 0, D), .g = try bd.copy(g, D, 0, c.hc, 0, D), .dk = try bd.copy(dk, D, 0, c.hc, 0, D), .r = @intCast(rr) };
+            out.mixer[p] = .{ .a = try bd.copy(A, rr, 0, D, 0, rr), .b = try bd.copy(B, D, 0, rr, 0, D), .g = try bd.copy(g, D, 0, c.hc, 0, D), .dk = try bd.copy(dk, D, 0, c.hc, 0, D), .r = @intCast(rr), .zero = allZero(g) and allZero(dk) };
         }
     }
     out.floats = bd.floats;

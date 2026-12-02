@@ -148,6 +148,7 @@ pub const Spec = struct {
     think_close: []const u32 = &.{},
     think_end: i64 = -1,
     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+    think_track: bool = false, // open with a think_end too, budget or none (an engine that reads think_open: Info.think_track)
     loop_guard: bool = false,
     loop_windows: u32 = 0, // the guard's novelty signal: this many dry windows in a row close thinking (0: cycles only)
     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
@@ -259,7 +260,7 @@ pub const Stream = struct {
             .think_budget = spec.think_budget,
             .think_close = spec.think_close,
             .think_end = spec.think_end,
-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.loop_guard or spec.think_track) and spec.think_end >= 0)),
             .loop_guard = spec.loop_guard,
             .novelty = if (spec.loop_guard and spec.loop_windows > 0) .{ .windows = spec.loop_windows } else null,
             .chunks = spec.chunks,
@@ -702,4 +703,21 @@ test "shares: a stepped pass ends its step with no hook, runs on while its hook 
     try std.testing.expect(!s.shares());
     waits = true;
     try std.testing.expect(s.shares());
+}
+
+test "think_track: the think block open from the start with no budget or guard, closed at think_end; off: as before" {
+    const gpa = std.testing.allocator;
+    var off = try Stream.init(gpa, .{ .id = "plain", .prompt = &.{1}, .max_new = 8, .think_end = 91 });
+    defer off.deinit(gpa);
+    try std.testing.expect(!off.think_open); // no budget, no guard, no track: closed, as served
+    var none = try Stream.init(gpa, .{ .id = "no end", .prompt = &.{1}, .max_new = 8, .think_track = true });
+    defer none.deinit(gpa);
+    try std.testing.expect(!none.think_open); // no think_end (the request does not think): closed
+    var s = try Stream.init(gpa, .{ .id = "track", .prompt = &.{1}, .max_new = 8, .think_end = 91, .think_track = true });
+    defer s.deinit(gpa);
+    try std.testing.expect(s.think_open and !s.guarding() and !s.budgetActive());
+    _ = try s.commit(gpa, &.{ 5, 6 }, &.{});
+    try std.testing.expect(s.think_open);
+    _ = try s.commit(gpa, &.{ 91, 7 }, &.{});
+    try std.testing.expect(!s.think_open and !s.finished);
 }

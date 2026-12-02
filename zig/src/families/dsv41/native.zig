@@ -61,6 +61,20 @@
 //!   TF_DS_PROMPT_GEMM_ROWS=N                    16 .. 128 (every rank alike): a prompt piece's dense linears take the
 //!                                               prefill GEMM over N rows (unset: 128). A low N keeps a short piece (the
 //!                                               window past a turn cut) on the GEMM a long pass's rows take
+//!   TF_DS_LOOP_ADAPTER=DIR                      the DeepSeek-V4.1 loop adapter (a sushi-dsv41-loop-v1 bundle: loop.json,
+//!                                               entry.safetensors, core/ and coda/ adapters): layers 24 .. 35 run
+//!                                               again as extra passes with LoRA sites and a learned entry, the coda
+//!                                               36 .. 39 with its LoRA. TP2 only. Unset or empty: off, no byte and no
+//!                                               launch of it. Every rank the same (the followers: --loop-adapter);
+//!                                               the bundle's sha256s are checked at the start
+//!   TF_DS_LOOP_DEPTH=T                          (with the adapter) the passes a round runs, 1 .. loop.json passes (2)
+//!   TF_DS_LOOP_MODE=M                           full (every row loops), anchor_only (one LoRA pass from the anchor, no
+//!                                               extra rings) or think_only (only rows inside <think> loop) (full)
+//!   TF_DS_LOOP_CD_OMEGA=X, TF_DS_LOOP_CD_REF=R  LoopCD on the last pass's exit: omega (0: off) and its reference, prev
+//!                                               or first (prev)
+//!   TF_DS_LOOP_SCALE=S                          the LoRA scale (unset: the bundle's alpha / rank)
+//!                                               Followers: --loop-depth, --loop-mode, --loop-cd-omega, --loop-cd-ref,
+//!                                               --loop-scale. A rank that differs from rank 0 stops at the start
 //! The kernel set (TENSORFOLD_CUDA_KERNELS) is the recorded Triton set (aot_pack.py). The pool holds --context
 //! positions for every stream together (each takes an extent: its prompt, its max_tokens and a round's rows).
 //! TF_TP_WORLD=4: the four nodes of the exact 2D split (prompt2d.zig), ranks 1-3 `tf-dsv41-lanes` following on the
@@ -75,6 +89,7 @@ const round = @import("round.zig");
 const link = @import("link.zig");
 const rank_cache = @import("rank_cache.zig");
 const vision_mod = @import("vision.zig");
+const loop_adapter = @import("loop_adapter.zig");
 
 pub const model_type = "deepseek_v41";
 pub const formats: []const []const u8 = &.{"exl3-mul1"};
@@ -113,6 +128,8 @@ pub const Loaded = struct {
     fill_rounds: u32 = 0,
     /// The rows of whole one-step passes started before a round (TF_FILL_DRAIN; 0 while passes run whole).
     fill_drain: u32 = 0,
+    /// TF_DS_LOOP_MODE=think_only: the streams' think block state (Info.think_track), so only rows inside it loop.
+    think_track: bool = false,
 };
 
 pub const Snaps = struct {
@@ -187,6 +204,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     if (window < o.context) return error.BadWindow;
     const tower = try visionOn(getenv("TF_DS_VISION")); // (read before the weights load: a bad value fails in seconds)
     _ = try @import("rdma_env.zig").servedGidIndex(); // (as TF_DS_VISION: a bad GID index fails before the weights load)
+    const loop = try loop_adapter.Settings.fromEnv(); // TF_DS_LOOP_*: null when TF_DS_LOOP_ADAPTER is unset (I0)
     const st = try gpa.create(State);
     errdefer gpa.destroy(st);
     st.gpa = gpa;
@@ -215,6 +233,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .round_rows = if (getenv("TF_DS_ROUND_ROWS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadRoundRows else round.default_rows,
         .round_ms = if (getenv("TF_DS_ROUND_MS")) |v| lanes_mod.parseMs(std.heap.page_allocator, v) catch return error.BadRoundMs else null,
         .streams = if (getenv("TF_DS_STREAMS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadStreams else model.max_streams_default,
+        .loop = loop,
     });
     errdefer st.m.close();
     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
@@ -260,7 +279,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn, .turn_grid = if (st.lanes.turn_keep) model.resume_rows else 0 };
     // a follower that stops stops this server too, with a line that names it, instead of a wait on it for good
     st.m.watchPeers() catch |err| std.log.warn("dsv41: rank 0 cannot watch its followers: {s}", .{@errorName(err)});
-    return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .lane_vision = if (st.vision) |v| v.hook() else null, .fill_rounds = if (st.lanes.fill_chunks > 0) fill_rounds else 0, .fill_drain = if (st.lanes.fill_chunks > 0) fill_drain else 0 };
+    return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .lane_vision = if (st.vision) |v| v.hook() else null, .fill_rounds = if (st.lanes.fill_chunks > 0) fill_rounds else 0, .fill_drain = if (st.lanes.fill_chunks > 0) fill_drain else 0, .think_track = if (loop) |l| l.mode == .think_only else false };
 }
 
 fn deinitFn(ptr: *anyopaque) void {
@@ -289,7 +308,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
         error.BadFill => "TF_FILL_CHUNKS, TF_FILL_FIRST and TF_FILL_ROUNDS: whole numbers (a prompt piece's chunks of 2,048 tokens, the first piece's, the other streams' rounds between two pieces)",
         error.BadWindow => "TF_DS_WINDOW: the streams' shared positions, at least --context",
-        error.SettingsDiffer => "a follower rank runs other settings than this server (the line above says which): give every rank the same TF_DS_STREAMS (the followers: --streams), TF_DS_ROUND_ROWS (--round-rows), RDMA devices, drafter, TF_DS_REPLAY_FLOOR and TF_DS_IDX_SPLIT, and every follower a --pool of at least the window (--context, or TF_DS_WINDOW)",
+        error.SettingsDiffer => "a follower rank runs other settings than this server (the line above says which): give every rank the same TF_DS_STREAMS (the followers: --streams), TF_DS_ROUND_ROWS (--round-rows), RDMA devices, drafter, TF_DS_REPLAY_FLOOR, TF_DS_IDX_SPLIT and TF_DS_LOOP_* (--loop-*), and every follower a --pool of at least the window (--context, or TF_DS_WINDOW)",
         error.ContextFull => "the streams' prompts and budgets fill the context's pool: lower max_tokens, or retry when a stream ends",
         error.PromptTooLong => "the prompt and its max_tokens do not fit the context window",
         error.NoVisionKit => "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
@@ -297,6 +316,16 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadFullAt => "TF_DS_T25_FULL_AT: a kept share from 0.5 to 1.0 (unset: off)",
         error.BadServeProfile => "TF_DS_SERVE_PROFILE: the rounds between two profile lines, a whole number (0: off)",
         error.BadVision => "TF_DS_VISION: 0 serves a vision checkpoint text only (no tower; image inputs refused), 1 or unset loads the tower",
+        error.BadLoopSetting => "TF_DS_LOOP_*: TF_DS_LOOP_ADAPTER a bundle directory, TF_DS_LOOP_DEPTH 1 .. 4, TF_DS_LOOP_MODE full, anchor_only or think_only, TF_DS_LOOP_CD_OMEGA and TF_DS_LOOP_SCALE finite numbers, TF_DS_LOOP_CD_REF prev or first (followers: the --loop-* flags)",
+        error.LoopBundleShape => "TF_DS_LOOP_ADAPTER: the bundle is not a sushi-dsv41-loop-v1/v2 bundle for this checkpoint (loop.json or adapter_config.json: format, hidden, hc, core [24, 36), coda 36 .. 39, rank, targets; the log names the field)",
+        error.LoopBundleSha => "TF_DS_LOOP_ADAPTER: a safetensors file of the bundle does not match loop.json's sha256 (a partial copy or a mixed bundle; the log names the file)",
+        error.LoopTensor => "TF_DS_LOOP_ADAPTER: a tensor of the bundle is missing, not F32, or of the wrong shape (the log names the key)",
+        error.LoopSuhZero => "TF_DS_LOOP_ADAPTER: a wo_a sign vector (suh) of the weights has a 0: the rank cache does not fit the loop adapter's A_rot",
+        error.LoopNeedsTP2 => "TF_DS_LOOP_ADAPTER runs tensor parallel over two GPUs only: set TF_TP_WORLD=2, or unset TF_DS_LOOP_ADAPTER",
+        error.LoopDepth => "TF_DS_LOOP_DEPTH: at most the bundle's passes (loop.json \"passes\")",
+        error.LoopShape => "TF_DS_LOOP_ADAPTER: a shape the loop wiring does not take (a wo_a group not of 4,096 inputs, a prompt piece past the loop's rows); the log names it",
+        error.LoopSharedLinears => "TF_DS_LOOP_ADAPTER: a non-zero shared-expert LoRA needs the shared expert's own linears, which this rank did not load",
+        error.NoLoopKernels => "TF_DS_LOOP_ADAPTER needs the dsv41_loop kernels: this build has no kernel images",
         else => null,
     };
 }
@@ -309,6 +338,10 @@ test "refusals name what to set" {
     // the world check has its own error: a path not ported yet does not tell the user to change TF_TP_WORLD
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.UnsupportedWorld).?, "TF_TP_WORLD=2 or 4") != null);
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.NotPortedYet).?, "TF_TP_WORLD") == null);
+    // every loop adapter refusal says what to set
+    for ([_]anyerror{ error.BadLoopSetting, error.LoopBundleShape, error.LoopBundleSha, error.LoopTensor, error.LoopSuhZero, error.LoopNeedsTP2, error.LoopDepth, error.LoopShape, error.LoopSharedLinears, error.NoLoopKernels }) |err|
+        try std.testing.expect(std.mem.indexOf(u8, explain(null, err).?, "TF_DS_LOOP_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.LoopNeedsTP2).?, "TF_TP_WORLD=2") != null);
 }
 
 /// TF_DS_PASS_ROWS: a multiple of the resume grid, at most the build's pass rows.

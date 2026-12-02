@@ -192,6 +192,10 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
             return cx.refuse("thinking_budget is not supported by this native engine");
         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
         request.loop_windows = srv.config.loop_windows;
+        if (srv.info.think_track and srv.think_close.len > 0) {
+            request.think_track = true;
+            request.think_end = srv.think_close_end;
+        }
         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
             if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
             request.think_close = srv.think_close;

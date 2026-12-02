@@ -93,6 +93,9 @@ pub const Request = struct {
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
     think_end: ?u32 = null,
+    /// Follow the think block on the stream (open from the start, closed at ``think_end``) without a budget or a loop
+    /// guard: set when ``Info.think_track`` and the request thinks.
+    think_track: bool = false,
     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
     tools_json: []const u8 = "",
     /// Set only when ``Info`` says the engine enforces it.
@@ -257,6 +260,9 @@ pub const Info = struct {
     loop_guard: bool = false,
     /// The engine enforces a token budget while the think block is open.
     thinking_budget: bool = true,
+    /// The engine reads each stream's think block state (open or closed) with no budget or guard (dsv41's
+    /// TF_DS_LOOP_MODE=think_only loops only the rows inside it): a thinking request sets ``think_track``.
+    think_track: bool = false,
     structures: bool = false,
     /// Requests may ask for ``logprobs`` (the engine's lanes give the target's rows).
     logprobs: bool = false,

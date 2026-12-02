@@ -28,6 +28,8 @@ const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 const graph_cache = @import("graph_cache.zig");
+const loop_adapter = @import("loop_adapter.zig");
+const loop_kernels = @import("loop_kernels.zig");
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
@@ -77,6 +79,7 @@ pub const Rows = struct {
     bases: ?[]const i64 = null,
     ends: ?[]const i64 = null,
     windows: ?[]const Window = null,
+    think: ?[]const u8 = null, // each row's stream's think block is open (TF_DS_LOOP_MODE=think_only: its rows loop)
 
     fn slotOf(r: Rows, i: usize) i64 {
         return if (r.slots) |v| v[i] else 0;
@@ -202,6 +205,7 @@ pub const Round = struct {
     clk_ratio: ?u8 = null, // phase clocks only in the layers of this compress ratio (TF_DS_CLOCK_MARKS=3: ratio 2)
     cur_ratio: u8 = 0, // the layer a stretch is on (its compress ratio) // clocks at every phase mark too (Model.useClock(true)), not only around the stretches
     clk: u64 = 0, // [1 + 2 * max_clocks] u64: the count, then each clock and its phase (PhaseTimer.Phase or clock_*)
+    loop: ?prompt.LoopScratch = null, // TF_DS_LOOP_ADAPTER: the round's loop scratch and passes (setGlue sets t)
 
     pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, pool_cap: usize) !Round {
         const c = e.c;
@@ -339,6 +343,8 @@ pub const Round = struct {
         rd.par_join = null;
         rd.pf_out = false;
         rd.timer = null;
+        rd.loop = null;
+        if (e.loop) |lp| rd.loop = try prompt.LoopScratch.init(e, a, lp, R);
         return rd;
     }
 
@@ -516,6 +522,47 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
     try prompt.upload(e, rd.inputs, &in, 5 * R * 8);
     rd.ids = rd.inputs;
     rd.pos = rd.inputs + R * 8;
+    if (rd.loop) |*ls| try loopGlue(e, ls, rows);
+}
+
+/// The round's passes and its sites' mask (TF_DS_LOOP_ADAPTER): full, depth passes on every row; anchor_only, one
+/// (its entry and LoRA pass); think_only, depth passes with each row's think flag as the mask when a row thinks, else
+/// one (the stock pass and the hole fill).
+fn loopGlue(e: *const Engine, ls: *prompt.LoopScratch, rows: Rows) !void {
+    const lp = e.loop orelse return;
+    const R = rows.ids.len;
+    ls.mask_on = 0;
+    switch (lp.s.mode) {
+        .full => ls.t = lp.s.depth,
+        .anchor_only => ls.t = 1,
+        .think_only => {
+            var m: [max_rows]f32 = @splat(0);
+            var any = false;
+            if (rows.think) |th| {
+                if (th.len != R) return error.BadRound;
+                for (th, 0..) |x, i| {
+                    m[i] = if (x != 0) 1 else 0;
+                    any = any or x != 0;
+                }
+            }
+            ls.t = if (any) lp.s.depth else 1;
+            if (any) {
+                try prompt.upload(e, ls.mask, &m, R * 4);
+                ls.mask_on = ls.mask;
+            }
+        },
+    }
+}
+
+/// think_only's hole fill on a round of one pass: the core layer's new ring rows (the base ring's, as q_kv_norm wrote
+/// them at wslot) copied into every pass ring at the same rows, so a later looped round reads pass-0 K/V there.
+fn holeFill(e: *const Engine, rd: *const Round, ls: *const prompt.LoopScratch, ch: *const Chunk, ring: u64, li: usize) !void {
+    const lp = e.loop orelse return;
+    if (lp.s.mode != .think_only or ls.t != 1 or e.loop_rings.len < 2) return;
+    if (li < lp.core_lo or li >= lp.core_hi) return;
+    const hd = e.c.head_dim;
+    try e.ops.gatherRows(e.s, ring, e.loop_ring_rows, rd.g(.wslot), ls.dq, hd * 2, rd.r, ch.invalid);
+    for (1..e.loop_rings.len) |p| try e.ops.scatterRows(e.s, ls.dq, hd * 2, rd.g(.wslot), e.loopRings(p)[li], hd * 2, hd * 2, rd.r);
 }
 
 /// The layer's RoPE table rows (model.py _cs: the compressed table for a compressed layer).
@@ -575,6 +622,13 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         const ldxs = [_]usize{ c.hidden, c.hidden, c.hidden, c.hidden };
         try prompt.grouped(e, ch, R, ls[0..n], xs[0..n], ldxs[0..n], outs[0..n], lds[0..n], dts[0..n]);
     }
+    // TF_DS_LOOP_ADAPTER: the layer's LoRA sites on a loop pass, each a launch of its own adding into a stock buffer
+    const lsc: ?*const prompt.LoopScratch = if (rd.loop) |*x| x else null;
+    const st = if (lsc) |x| x.sites(e, li) else null;
+    if (st) |s| {
+        try lsc.?.site(e, s.lp, s.ll.wq_a, false, rd.x, c.hidden, .bf16, rd.qa, lay.wq_a.n, .bf16, s.scale, R); // S1
+        try lsc.?.site(e, s.lp, s.ll.wkv, false, rd.x, c.hidden, .bf16, rd.ykv, hd, .bf16, s.scale, R); // S2
+    }
     try rd.mark(e, .a_in);
     // the indexer's top-k takes every entry it scans (short contexts): its selection needs no scores
     const has_idx = ratio != 0 and lay.idx_wq_b != null;
@@ -600,6 +654,16 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..n], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
         try prompt.groupedRotated(e, ch, R, calls[0..n]);
     }
+    if (st) |s| if (!s.ll.wq_b.zero) {
+        // S3: wq_b's epilogue ropes q, so the delta is roped apart and added (bf16) on the rows on
+        const nq = hl * hd;
+        const dq = lsc.?.dq;
+        try prompt.fill(e, dq, 0, R * nq * 2);
+        try lsc.?.site(e, s.lp, s.ll.wq_b, false, rd.qr, lay.wq_a.n, .bf16, dq, nq, .bf16, s.scale, R);
+        try tri_norm.ropeHeads(t, dq, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
+        try loop_kernels.addMaskedBf16(&s.lp.k, e.s, rd.q, nq, dq, nq, nq, R, lsc.?.mask_on);
+    };
+    if (lsc) |x| try holeFill(e, rd, x, ch, ring, li);
     // the prefetch: this layer's wo_a and wo_b behind q's linears
     {
         var r: [5][2]u64 = @splat(.{ 0, 0 });
@@ -747,11 +811,31 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         off += R * wo.k;
     }
     try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+    if (st) |s| {
+        // S4: each group's site on its rotated fp16 rows (A_rot) into du; u and wo_b's rotated input rows take it
+        if (s.ll.groups != lay.groups) return error.LoopShape;
+        var any = false;
+        for (s.ll.wo_a[0..lay.groups]) |l| any = any or !l.zero;
+        if (any) {
+            const du = lsc.?.du;
+            try prompt.fill(e, du, 0, R * uw * 2);
+            var cl: usize = 0;
+            var of: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                try lsc.?.site(e, s.lp, s.ll.wo_a[gi], true, rd.xhwo + of * 2, wo.k, .f16, du + cl * 2, uw, .bf16, s.scale, R);
+                cl += wo.n;
+                of += R * wo.k;
+            }
+            try loop_kernels.addMaskedBf16(&s.lp.k, e.s, rd.u, uw, du, uw, uw, R, lsc.?.mask_on);
+            try loop_kernels.rotAddF16(&s.lp.k, e.s, du, uw, lay.wo_b.suh, rd.xb, lay.wo_b.k, 0, uw, R, lsc.?.mask_on);
+        }
+    }
     try rd.mark(e, .a_woa);
     if (e.two) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
     var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
     try prompt.groupedRotated(e, ch, R, &cb_call);
+    if (st) |s| try lsc.?.site(e, s.lp, s.ll.wo_b, false, rd.u, uw, .bf16, rd.pa, c.hidden, .f32, s.scale, R); // S5
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
     if (l2_skip & 2 == 0) try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, l2_mb[1] << 20);
 }
@@ -764,7 +848,14 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const R = rd.r;
     const sl = e.slots();
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
+    // TF_DS_LOOP_ADAPTER: the layer's sites on a loop pass (v2 router; the shared expert's separate path, S6-S8)
+    const lsc: ?*const prompt.LoopScratch = if (rd.loop) |*x| x else null;
+    const st = if (lsc) |x| x.sites(e, li) else null;
+    var bias = lay.gate_b;
+    if (st) |s| if (try lsc.?.router(e, s.lp, s.ll, rd.x, rd.gl, @max(kc, 1) * c.experts, s.scale, R)) |b| {
+        bias = b;
+    };
+    try tri_norm.route(e.t, rd.gl, kc, bias, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
     if (e.two) |tw| if (tw.ir != 0) {
         // 2D with the parity split: the rest's gate / up in the main launch (else beside it), the packs exchanged and
@@ -784,7 +875,11 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
+    } else {
+        if (st) |s| try lsc.?.sharedBefore(e, s.lp, s.ll, rd.mw, R);
+        try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
+        if (st) |s| try lsc.?.sharedAfter(e, ch, s.lp, s.ll, li, rd.x, rd.pm, s.scale, R);
+    }
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
@@ -892,7 +987,7 @@ pub const Graphs = struct {
     gpa: std.mem.Allocator,
     lru: graph_cache.Lru(Key, Entry),
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, loop: u32 = 0 }; // loop: the round's passes (0: no adapter)
     const Entry = struct { exec: cuda.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator, cap: usize) Graphs {
@@ -985,7 +1080,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs) |g| {
-            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn }, e, rd, ch, cs, rings, &cy, li, end);
+            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .loop = if (rd.loop) |x| x.t else 0 }, e, rd, ch, cs, rings, &cy, li, end);
         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
         try rd.clock(e, Round.clock_tail);
         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
@@ -1018,9 +1113,21 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
     var pending: ?u64 = null;
-    for (li..end) |l| {
+    // TF_DS_LOOP_ADAPTER: the core (Loop.core_lo .. core_hi) again for passes 1 .. T - 1, each pass from the entry of
+    // the anchor (the streams entering the core on pass 0) and the last pass's output, on rings of its own
+    const lsr: ?*prompt.LoopScratch = if (rd.loop) |*x| x else null;
+    const T: usize = if (lsr) |x| x.t else 1;
+    const anchor_only = if (e.loop) |x| x.s.mode == .anchor_only else false;
+    var pass: usize = 0;
+    var l = li;
+    while (l < end) : (l += 1) {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
+        const ring_tab = if (pass > 0) e.loopRings(pass) else rings;
+        if (lsr) |x| {
+            x.on = e.loop.?.on(l, pass, T);
+            x.pass = @intCast(pass);
+        }
         if (lay.engram_wkv) |ew| {
             if (pending) |gp| {
                 try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
@@ -1037,16 +1144,34 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             std.mem.swap(u64, &h, &spare);
             try rd.mark(e, .engram);
         }
+        // the core's entry on pass 0: its input pre kept (the side work's, joined) before the mix, the posted streams
+        // after it (pass 0 reads them as stock)
+        const enter = lsr != null and l == e.loop.?.core_lo and pass == 0 and (T > 1 or anchor_only);
+        if (enter and !anchor_only) {
+            try rd.joinSide(e);
+            try copyDev(e, lsr.?.anchor_pre, pre, R * c.hc * 4);
+        }
         // the attention mixes, the pending post fused in (pre_mix)
         h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
+        if (enter) {
+            const x = lsr.?;
+            const lp = e.loop.?;
+            if (anchor_only) {
+                // its one pass from entry(anchor, anchor), the mix again (non-posted) on what the entry wrote
+                try loop_kernels.entry(&lp.k, e.s, lp.entryFor(1).args(.anchor_only), .anchor_only, h, h, spare, d, d, c.hc, R, x.mask_on, .{ .st = x.est, .z = x.ez });
+                std.mem.swap(u64, &h, &spare);
+                h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
+            } else try copyDev(e, x.anchor, h, R * c.hc * d * 2);
+        }
         try rd.mark(e, .mix_attn);
-        if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
+        // a tap layer inside the core taps its last pass alone
+        if (pass + 1 >= T and std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
             // one launch a tap, straight into its block of the taps buffer
             try tri_basic.tap(t, h, rd.taps + ntap * d * 2, c.dspark_taps.slice().len * d, R, d);
             ntap += 1;
         }
         try Probe.check(probe, .attn_in, l, rd.x);
-        try attention(e, rd, ch, cs, rings, &sh, l);
+        try attention(e, rd, ch, cs, ring_tab, &sh, l);
         try rd.mark(e, .attn);
         try Probe.check(probe, .attn_out, l, rd.pa);
         if (e.two) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try e.gatherF32(rd.pa, rd.ga, R * d);
@@ -1065,7 +1190,35 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .moe_gather, l, rd.gm);
         pending = rd.gm;
         std.mem.swap(u64, &pre, &pre_f);
+        // the core's exit on a round of T > 1 passes: the pass's output posted into s[pass]; then the next pass's
+        // entry from the anchor and it (its pre the anchor's), or after the last LoopCD (omega 0: the post stays
+        // pending, L36's mix fuses it as stock)
+        if (lsr) |x| if (T > 1 and l + 1 == e.loop.?.core_hi) {
+            const lp = e.loop.?;
+            if (lp.core_lo < li) return error.LoopShape; // (the core in one stretch: no Engram layer inside it)
+            try rd.joinSide(e);
+            const last = pass + 1 == T;
+            if (!last or lp.s.omega != 0) {
+                try tri_basic.hcPost(t, pending.?, h, rd.post, rd.comb, x.s[pass], e.world, R, d);
+                pending = null;
+            }
+            if (!last) {
+                const np = pass + 1;
+                const sc: loop_kernels.EntryScratch = .{ .st = x.est, .z = x.ez };
+                try loop_kernels.entry(&lp.k, e.s, lp.entryFor(np).args(.full), .full, x.anchor, x.s[pass], h, d, d, c.hc, R, x.mask_on, sc);
+                if (lp.mixer[np]) |mx| if (!mx.zero) try loop_kernels.entryMixer(&lp.k, e.s, mx.args(), h, x.s[pass], d, d, c.hc, R, x.mask_on, sc);
+                try copyDev(e, pre, x.anchor_pre, R * c.hc * 4);
+                pass = np;
+                l = lp.core_lo - 1; // (the loop's step makes it core_lo)
+                continue;
+            }
+            if (lp.s.omega != 0) {
+                const ref = if (lp.s.cd_ref == .first) x.s[0] else x.s[pass - 1];
+                try loop_kernels.loopCd(&lp.k, e.s, x.s[pass], ref, d, lp.s.omega, d, c.hc, R, x.mask_on, h);
+            }
+        };
     }
+    if (lsr) |x| x.on = false;
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     try rd.joinPrefetch(e);
     if (pending) |gp| try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
@@ -1084,6 +1237,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try rd.mark(e, .head);
     try Probe.check(probe, .logits, w.layers.len, rd.logits);
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
+}
+
+/// A device copy in the stream's order (graph safe: a memcpy node in a capture).
+fn copyDev(e: *const Engine, dst: u64, src: u64, bytes: usize) !void {
+    try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, e.s.handle), "cuMemcpyDtoDAsync");
 }
 
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
@@ -1180,6 +1338,22 @@ test "context buckets as graph.py makes them" {
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(4096, 1 << 20));
     try std.testing.expectEqual(@as(usize, 8192), bucketFor(4097, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(5000, 4096));
+}
+
+test "TF_DS_LOOP_ADAPTER: the round's passes key its graphs apart, and 0 is the stock key" {
+    const gpa = std.testing.allocator;
+    var lru = graph_cache.Lru(Graphs.Key, u32).init(8);
+    defer lru.deinit(gpa);
+    const base: Graphs.Key = .{ .rows = 4, .bucket = 4096, .stretch = 1 };
+    try std.testing.expectEqual(@as(u32, 0), base.loop);
+    _ = try lru.put(gpa, base, 10);
+    _ = try lru.put(gpa, .{ .rows = 4, .bucket = 4096, .stretch = 1, .loop = 1 }, 11);
+    _ = try lru.put(gpa, .{ .rows = 4, .bucket = 4096, .stretch = 1, .loop = 3 }, 13);
+    try std.testing.expectEqual(@as(usize, 3), lru.count());
+    try std.testing.expectEqual(@as(u32, 10), lru.get(base).?.*);
+    try std.testing.expectEqual(@as(u32, 11), lru.get(.{ .rows = 4, .bucket = 4096, .stretch = 1, .loop = 1 }).?.*);
+    try std.testing.expectEqual(@as(u32, 13), lru.get(.{ .rows = 4, .bucket = 4096, .stretch = 1, .loop = 3 }).?.*);
+    try std.testing.expect(lru.get(.{ .rows = 4, .bucket = 4096, .stretch = 1, .loop = 2 }) == null);
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

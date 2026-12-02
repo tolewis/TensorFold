@@ -146,6 +146,14 @@ pub const Settings = extern struct {
     idx_split: u32 = 0, // TF_DS_IDX_SPLIT (prompt.split_from): the same (the keyed indexer layers all-gather inside)
     neighbor_rdma: u32 = 0, // TF_DS_NEIGHBOR_RDMA: the same exchange path on every rank
     gemm_rows: u32 = 0, // TF_DS_PROMPT_GEMM_ROWS (prompt.gemm_over; 0: unset, the served 128): the same
+    // TF_DS_LOOP_ADAPTER (loop_adapter.zig): all 0 when unset; else the same on every rank. Six u32 after the ten
+    // above: 64 bytes, so pool stays 8-aligned and every rank builds the same layout
+    loop_depth: u32 = 0, // TF_DS_LOOP_DEPTH (0: no adapter)
+    loop_mode: u32 = 0, // TF_DS_LOOP_MODE (loop_adapter.Mode)
+    loop_sha: u32 = 0, // the bundle's handshake word (loop_adapter.Loop.sha32: its three sha256)
+    loop_omega: u32 = 0, // TF_DS_LOOP_CD_OMEGA's f32 bits
+    loop_ref: u32 = 0, // TF_DS_LOOP_CD_REF (loop_adapter.CdRef)
+    loop_scale: u32 = 0, // the resolved LoRA scale's f32 bits (TF_DS_LOOP_SCALE, else the bundle's alpha / rank)
     pool: u64, // rank 0's --context (a follower's --pool): a follower's holds rank 0's
 
     pub const tag: u32 = 0x31345344; // "DS41"
@@ -174,11 +182,40 @@ pub const Settings = extern struct {
             w.print("{s}rank {d} has TF_DS_NEIGHBOR_RDMA={d} and rank 0 {d}: set the same on every rank", .{ sepIf(&w, sep), rank, mine.neighbor_rdma, lead.neighbor_rdma }) catch {};
         if (mine.gemm_rows != lead.gemm_rows)
             w.print("{s}rank {d} has TF_DS_PROMPT_GEMM_ROWS={d} and rank 0 {d} (0: unset): set the same on every rank", .{ sepIf(&w, sep), rank, mine.gemm_rows, lead.gemm_rows }) catch {};
+        if (mine.loop_sha != lead.loop_sha)
+            w.print("{s}rank {d} loads loop bundle {x:0>8} and rank 0 {x:0>8} (TF_DS_LOOP_ADAPTER, 0: unset): give every rank the same bundle", .{ sepIf(&w, sep), rank, mine.loop_sha, lead.loop_sha }) catch {};
+        if (mine.loop_depth != lead.loop_depth)
+            w.print("{s}rank {d} has TF_DS_LOOP_DEPTH={d} and rank 0 {d} (0: no adapter): set the same on every rank", .{ sepIf(&w, sep), rank, mine.loop_depth, lead.loop_depth }) catch {};
+        if (mine.loop_mode != lead.loop_mode)
+            w.print("{s}rank {d} has TF_DS_LOOP_MODE={s} and rank 0 {s}: set the same on every rank", .{ sepIf(&w, sep), rank, loopModeName(mine.loop_mode), loopModeName(lead.loop_mode) }) catch {};
+        if (mine.loop_omega != lead.loop_omega)
+            w.print("{s}rank {d} has TF_DS_LOOP_CD_OMEGA={d} and rank 0 {d}: set the same on every rank", .{ sepIf(&w, sep), rank, @as(f32, @bitCast(mine.loop_omega)), @as(f32, @bitCast(lead.loop_omega)) }) catch {};
+        if (mine.loop_ref != lead.loop_ref)
+            w.print("{s}rank {d} has TF_DS_LOOP_CD_REF={s} and rank 0 {s}: set the same on every rank", .{ sepIf(&w, sep), rank, loopRefName(mine.loop_ref), loopRefName(lead.loop_ref) }) catch {};
+        if (mine.loop_scale != lead.loop_scale)
+            w.print("{s}rank {d} runs the loop LoRA at scale {d} and rank 0 at {d} (TF_DS_LOOP_SCALE): set the same on every rank", .{ sepIf(&w, sep), rank, @as(f32, @bitCast(mine.loop_scale)), @as(f32, @bitCast(lead.loop_scale)) }) catch {};
         return w.buffered();
     }
 
     fn sepIf(w: *const std.Io.Writer, sep: []const u8) []const u8 {
         return if (w.end > 0) sep else "";
+    }
+
+    fn loopModeName(v: u32) []const u8 {
+        return switch (v) {
+            0 => "full",
+            1 => "anchor_only",
+            2 => "think_only",
+            else => "?",
+        };
+    }
+
+    fn loopRefName(v: u32) []const u8 {
+        return switch (v) {
+            0 => "prev",
+            1 => "first",
+            else => "?",
+        };
     }
 };
 
@@ -493,7 +530,7 @@ test "a follower splits the keyed indexer rows as rank 0 does, or says to set th
     lead.idx_split = 32768;
     try std.testing.expectEqualStrings("", lead.differ(lead, 2, &buf));
     try std.testing.expectEqualStrings("rank 2 splits the keyed indexer rows from 0 columns and rank 0 from 32768 (TF_DS_IDX_SPLIT, 0: unset): set the same on every rank", served.differ(lead, 2, &buf));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Settings));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(Settings));
 }
 
 test "a follower takes the dense GEMM from the rows rank 0 does, or says to set the same" {
@@ -503,7 +540,7 @@ test "a follower takes the dense GEMM from the rows rank 0 does, or says to set 
     lead.gemm_rows = 16;
     try std.testing.expectEqualStrings("", lead.differ(lead, 1, &buf));
     try std.testing.expectEqualStrings("rank 1 has TF_DS_PROMPT_GEMM_ROWS=0 and rank 0 16 (0: unset): set the same on every rank", served.differ(lead, 1, &buf));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Settings));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(Settings));
 }
 
 test "rank 0's settings go with NCCL's id: the follower answers, and an older rank 0's id alone is taken as before" {
@@ -576,4 +613,40 @@ test "startup settings reject mixed neighbor modes before communicator creation"
     try std.testing.expectEqualStrings("", on.differ(on, 1, &buf));
     try std.testing.expectEqualStrings("rank 1 has TF_DS_NEIGHBOR_RDMA=0 and rank 0 1: set the same on every rank", off.differ(on, 1, &buf));
     try std.testing.expectEqualStrings("rank 1 has TF_DS_NEIGHBOR_RDMA=1 and rank 0 0: set the same on every rank", on.differ(off, 1, &buf));
+}
+
+test "a follower loads the loop adapter as rank 0 does, or says what to set (every field's message)" {
+    const off: Settings = .{ .world = 2, .streams = 8, .round_rows = 16, .rails = 2, .drafts = 1, .replay_floor = 1, .pool = 1 << 19 };
+    var buf: [2048]u8 = undefined;
+    // six u32 before pool: 64 bytes in, pool 8-aligned, 72 bytes in all; unset: zeros
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(Settings, "pool"));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(Settings));
+    for ([_]u32{ off.loop_depth, off.loop_mode, off.loop_sha, off.loop_omega, off.loop_ref, off.loop_scale }) |v| try std.testing.expectEqual(@as(u32, 0), v);
+    var on = off;
+    on.loop_depth = 2;
+    on.loop_mode = 2;
+    on.loop_sha = 0x3761fc24;
+    on.loop_omega = @bitCast(@as(f32, 0.5));
+    on.loop_ref = 1;
+    on.loop_scale = @bitCast(@as(f32, 2));
+    try std.testing.expectEqualStrings("", on.differ(on, 1, &buf));
+    try std.testing.expectEqualStrings("", off.differ(off, 1, &buf));
+    const Case = struct { field: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .field = "loop_sha", .want = "rank 1 loads loop bundle 00000000 and rank 0 3761fc24 (TF_DS_LOOP_ADAPTER, 0: unset): give every rank the same bundle" },
+        .{ .field = "loop_depth", .want = "rank 1 has TF_DS_LOOP_DEPTH=0 and rank 0 2 (0: no adapter): set the same on every rank" },
+        .{ .field = "loop_mode", .want = "rank 1 has TF_DS_LOOP_MODE=full and rank 0 think_only: set the same on every rank" },
+        .{ .field = "loop_omega", .want = "rank 1 has TF_DS_LOOP_CD_OMEGA=0 and rank 0 0.5: set the same on every rank" },
+        .{ .field = "loop_ref", .want = "rank 1 has TF_DS_LOOP_CD_REF=prev and rank 0 first: set the same on every rank" },
+        .{ .field = "loop_scale", .want = "rank 1 runs the loop LoRA at scale 0 and rank 0 at 2 (TF_DS_LOOP_SCALE): set the same on every rank" },
+    };
+    inline for (cases) |cs| {
+        var mine = on;
+        @field(mine, cs.field) = @field(off, cs.field);
+        try std.testing.expectEqualStrings(cs.want, mine.differ(on, 1, &buf));
+    }
+    // a follower without the adapter against rank 0 with it: every loop line, five separators
+    const words = off.differ(on, 1, &buf);
+    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, words, "; "));
+    for (cases) |cs| try std.testing.expect(std.mem.indexOf(u8, words, cs.want) != null);
 }

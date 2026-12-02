@@ -479,6 +479,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .lane_vision = if (@hasField(@TypeOf(loaded), "lane_vision")) loaded.lane_vision else null,
         .fill_rounds = if (@hasField(@TypeOf(loaded), "fill_rounds")) loaded.fill_rounds else 0,
         .fill_drain = if (@hasField(@TypeOf(loaded), "fill_drain")) loaded.fill_drain else 0,
+        .think_track = if (@hasField(@TypeOf(loaded), "think_track")) loaded.think_track else false,
         .efforts = familyEfforts(F),
     }, .{ .ctx = loaded.ctx, .text = F.explain });
     opened = true;

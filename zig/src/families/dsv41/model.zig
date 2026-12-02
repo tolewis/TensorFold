@@ -32,6 +32,9 @@ const rdma_env = @import("rdma_env.zig");
 const neighbor = @import("neighbor.zig");
 const prompt_rows = @import("prompt_rows.zig");
 const q4_head = @import("q4_head.zig");
+const loop_adapter = @import("loop_adapter.zig");
+const loop_kernels = @import("loop_kernels.zig");
+const tri_basic = @import("tri_basic.zig");
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 4096;
@@ -72,6 +75,7 @@ pub const Options = struct {
     streams: usize = draft.default_streams, // the pool's streams (--parallel; the four-node lane's 16)
     round_ms: ?[]const f64 = null, // the lane core's round costs by rows (TF_DS_ROUND_MS; null: the served ROUND_MS)
     vision_bias: ?[]const u8 = null, // gate_bias_vl.safetensors (null: the kit's vision/): the image-span routing bias
+    loop: ?loop_adapter.Settings = null, // TF_DS_LOOP_ADAPTER and its switches (null: unset, the stock engine)
 };
 
 /// TF_DS_2D_GU=parity (the served switch): the 2D split's experts with half the gate / up blocks a pair and the ninth by
@@ -123,6 +127,10 @@ pub const Model = struct {
     comm: comm_mod.Comm,
     rdma_mod: ?cuda.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
     q4_mod: ?cuda.Module = null, // TF_DS_DRAFT_HEAD_Q4=1: the drafter head's Q4 kernels (q4_head.cu)
+    loop: ?*loop_adapter.Loop = null, // TF_DS_LOOP_ADAPTER: the loaded bundle
+    loop_arena: ?prompt.Arena = null, // its tensors (loaded before the ranks' check, so before m.arena)
+    rings_pass: []const []const u64 = &.{}, // the loop's ring tables by pass (0: m.rings; full and think_only, depth >= 2)
+    ring_view_pass: [][]u64 = &.{}, // a filling stream's slot of them
     ring: ?*rdma.Ring = null,
     set: cuda.aot.Set,
     pf: exl3_prefill.Kernels,
@@ -235,6 +243,10 @@ pub const Model = struct {
         m.eh = null;
         m.rdma_mod = null;
         m.q4_mod = null;
+        m.loop = null;
+        m.loop_arena = null;
+        m.rings_pass = &.{};
+        m.ring_view_pass = &.{};
         m.ring = null;
         m.graphs = null;
         m.pgraphs = null;
@@ -258,9 +270,23 @@ pub const Model = struct {
         errdefer m.cache_file.close(io);
         var sp = try prompt2d.split(o.rank, o.world);
         sp.parity = sp.pair != null and parityGU(); // TF_DS_2D_GU=parity: the balanced experts split
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts);
+        // (TF_DS_LOOP_ADAPTER: the shared experts of the loop's layers as linears too, its separate shared path's)
+        m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, .{ .dspark = o.drafts, .want_shared = o.loop != null });
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
+
+        // TF_DS_LOOP_ADAPTER: the bundle (TP2 only), before the ranks' check so its hash goes into it
+        errdefer if (m.loop_arena) |*x| x.deinit();
+        errdefer if (m.loop) |lp| lp.deinit(gpa);
+        if (o.loop) |ls| {
+            if (o.world != 2 or sp.pair != null) return error.LoopNeedsTP2;
+            m.loop_arena = try prompt.Arena.init(d, 0);
+            m.loop = try loop_adapter.load(gpa, io, d, &m.loop_arena.?, m.stream, c.*, ls, o.rank, o.world, &m.w);
+            const lp = m.loop.?;
+            std.log.info("TF_DS_LOOP_ADAPTER={s}: mode {s}, depth {d} of {d} passes, scale {d}, CD omega {d} ({s}), {d} bytes, bundle {x:0>8}", .{ ls.dir, @tagName(ls.mode), ls.depth, lp.passes, lp.scale, ls.omega, @tagName(ls.cd_ref), lp.bytes, lp.sha32 });
+            if (o.graphs and o.graph_cap > 0 and o.graph_cap < 128 and ls.mode != .anchor_only)
+                std.log.warn("TF_DS_LOOP_ADAPTER: TF_DS_GRAPH_CAP={d} with the loop's graph keys (the round's passes in each key): a cap below the working set recaptures (watch the CUDA graphs log line)", .{o.graph_cap});
+        }
 
         const neighbor_rdma = try neighbor.configured();
         if (neighbor_rdma and o.world != 4) return error.NotFourNodes;
@@ -281,6 +307,12 @@ pub const Model = struct {
             .idx_split = @intCast(prompt.split_from),
             .neighbor_rdma = @intFromBool(neighbor_rdma),
             .gemm_rows = prompt_rows.wire(prompt.gemm_over),
+            .loop_depth = if (o.loop) |ls| ls.depth else 0,
+            .loop_mode = if (o.loop) |ls| @intFromEnum(ls.mode) else 0,
+            .loop_sha = if (m.loop) |lp| lp.sha32 else 0,
+            .loop_omega = if (o.loop) |ls| @bitCast(ls.omega) else 0,
+            .loop_ref = if (o.loop) |ls| @intFromEnum(ls.cd_ref) else 0,
+            .loop_scale = if (m.loop) |lp| @bitCast(lp.scale) else 0,
             .pool = o.pool,
         });
         errdefer m.comm.deinit();
@@ -370,6 +402,7 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         m.eng.round_rows = o.round_rows;
         if (m.par) |*x| m.eng.par = x;
+        m.eng.loop = m.loop; // (before the chunk and the round: their loop scratch)
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.ctx_cap); // a stream's keys at most
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try cublas.Blas.open(m.stream, m.ch.blas_ws);
@@ -381,6 +414,29 @@ pub const Model = struct {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try d.check(d.api.cuMemsetD8Async(r.*, 0, m.streams * m.eng.ringBytes(), m.stream.handle), "cuMemsetD8Async");
         }
+        if (m.loop) |lp| if (lp.s.mode != .anchor_only and lp.s.depth >= 2) {
+            // the loop's passes 1 .. depth - 1: rings of their own for the core layers, the base rings' layout
+            const rb = m.streams * m.eng.ringBytes();
+            const tabs = try a.alloc([]const u64, lp.s.depth);
+            m.ring_view_pass = try a.alloc([]u64, lp.s.depth);
+            tabs[0] = m.rings;
+            m.ring_view_pass[0] = m.ring_view;
+            for (1..lp.s.depth) |p| {
+                const t = try a.alloc(u64, c.layers);
+                @memcpy(t, m.rings);
+                for (lp.core_lo..lp.core_hi) |li| {
+                    t[li] = try m.arena.take(rb);
+                    try d.check(d.api.cuMemsetD8Async(t[li], 0, rb, m.stream.handle), "cuMemsetD8Async");
+                }
+                tabs[p] = t;
+                m.ring_view_pass[p] = try a.alloc(u64, c.layers);
+                @memset(m.ring_view_pass[p], 0);
+            }
+            m.rings_pass = tabs;
+            m.eng.loop_rings = tabs;
+            m.eng.loop_ring_rows = m.streams * (c.window + prompt.ring_extra);
+            std.log.info("TF_DS_LOOP_ADAPTER: {d} pass rings of {d} layers, {d} bytes", .{ lp.s.depth - 1, lp.core_hi - lp.core_lo, (lp.s.depth - 1) * (lp.core_hi - lp.core_lo) * rb });
+        };
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.ctx_cap); // a round's deepest bucket: a stream's context
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
@@ -486,6 +542,8 @@ pub const Model = struct {
         }
         if (m.rdma_mod) |*x| x.unload();
         if (m.q4_mod) |*x| x.unload();
+        if (m.loop) |lp| lp.deinit(m.gpa);
+        if (m.loop_arena) |*x| x.deinit();
         m.comm.deinit();
         m.watch.stop(); // (still watching up to here: a wait above on a rank that went ends this process)
         m.fan.close();
@@ -578,11 +636,24 @@ pub const Model = struct {
         m.ahead = null;
     }
 
+    /// TF_DS_LOOP_MODE=think_only: only rows inside a think block loop (their flag goes on the round's wire).
+    pub fn thinkOnly(m: *const Model) bool {
+        return if (m.loop) |lp| lp.s.mode == .think_only else false;
+    }
+
+    /// The loop's core layers [lo, hi): its pass rings' (0, 0 without the loop).
+    fn loopCore(m: *const Model) [2]usize {
+        const lp = m.loop orelse return .{ 0, 0 };
+        return .{ lp.core_lo, lp.core_hi };
+    }
+
     /// A kept prompt state's own bytes (the prompt cache's snapshots; the compressed plane stays in the stream's
     /// extent): one slot's window ring of every layer and positional stores of every ratio-2 layer.
     pub fn snapBytes(m: *const Model) usize {
         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
         var n: usize = m.rings.len * m.eng.ringBytes();
+        const core = loopCore(m);
+        if (m.rings_pass.len > 1) n += (m.rings_pass.len - 1) * (core[1] - core[0]) * m.eng.ringBytes(); // the loop's pass rings
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
             if (k != 0) n += pb;
             if (sc != 0) n += pb;
@@ -600,6 +671,11 @@ pub const Model = struct {
             try m.copyState(r + slot * rb, at, rb, save);
             at += rb;
         }
+        // the loop's pass rings, pass after pass (none without them)
+        if (m.rings_pass.len > 1) for (m.rings_pass[1..]) |tab| for (tab[loopCore(m)[0]..loopCore(m)[1]]) |r| {
+            try m.copyState(r + slot * rb, at, rb, save);
+            at += rb;
+        };
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
             for ([_]u64{ k, sc }) |live| if (live != 0) {
                 try m.copyState(live + slot * pb, at, pb, save);
@@ -687,6 +763,9 @@ pub const Model = struct {
         m.ch.spans = &.{};
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
+        if (m.rings_pass.len > 1) for (m.rings_pass[1..], m.ring_view_pass[1..]) |tab, view| {
+            for (tab, view) |r, *v| v.* = r + slot * m.eng.ringBytes();
+        };
         m.fill_slot = slot;
     }
 
@@ -733,7 +812,20 @@ pub const Model = struct {
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
             }
         }
-        for (0..c.layers) |li| {
+        // TF_DS_LOOP_ADAPTER (full; anchor_only's one pass): the core again on the decoder rows, each pass from the
+        // entry of the anchor and the pass before, its rings its own (think_only: one pass, the rings filled after)
+        const lc: ?*prompt.LoopScratch = if (ch.loop) |*x| x else null;
+        const T: usize = if (m.loop) |lp| (if (lp.s.mode == .full) lp.s.depth else 1) else 1;
+        const anchor_only = if (m.loop) |lp| lp.s.mode == .anchor_only else false;
+        var lpass: usize = 0;
+        var li: usize = 0;
+        while (li < c.layers) : (li += 1) {
+            if (lc) |x| {
+                x.on = m.loop.?.on(li, lpass, T);
+                x.pass = @intCast(lpass);
+                x.t = @intCast(T);
+                x.mask_on = 0; // every prompt row
+            }
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
@@ -771,11 +863,27 @@ pub const Model = struct {
                 }
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
-            // a DSpark tap reads the streams after the layer's Engram (_forward_k's order)
-            if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            // a DSpark tap reads the streams after the layer's Engram (_forward_k's order); in the core, its last lpass's
+            if (taps and lpass + 1 >= T) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            const enter = lc != null and li == m.loop.?.core_lo and lpass == 0 and (T > 1 or anchor_only);
+            if (enter) {
+                if (ch.n > lc.?.rows) return error.LoopShape;
+                if (!anchor_only) try copyDev(e, lc.?.anchor_pre, ch.pre, ch.n * c.hc * 4);
+            }
             try prompt.attnMixes(e, ch, li);
+            if (enter) {
+                const x = lc.?;
+                const lp = m.loop.?;
+                if (anchor_only) {
+                    // its one lpass from entry(anchor, anchor), the mix again (non-posted) on what the entry wrote
+                    try loop_kernels.entry(&lp.k, e.s, lp.entryFor(1).args(.anchor_only), .anchor_only, ch.h, ch.h, ch.h_alt, c.hidden, c.hidden, c.hc, ch.n, 0, .{ .st = x.est, .z = x.ez });
+                    std.mem.swap(u64, &ch.h, &ch.h_alt);
+                    try prompt.attnMixes(e, ch, li);
+                } else try copyDev(e, x.anchor, ch.h, ch.n * c.hc * c.hidden * 2);
+            }
             if (pt) |t| try t.mark(m.stream, .mix_attn);
-            try prompt.attention(e, ch, &m.view, &shared, li, m.ring_view[li], floor, kv_done != null and kv_done.? == li);
+            const ring = if (lpass > 0) m.ring_view_pass[lpass][li] else m.ring_view[li];
+            try prompt.attention(e, ch, &m.view, &shared, li, ring, floor, kv_done != null and kv_done.? == li);
             if (pt) |t| try t.mark(m.stream, .attn);
             try prompt.gather(e, ch, ch.pa, ch.ga);
             if (pt) |t| try t.mark(m.stream, .gather_a);
@@ -786,6 +894,38 @@ pub const Model = struct {
             try prompt.gather(e, ch, ch.pm, ch.gm);
             if (pt) |t| try t.mark(m.stream, .gather_m);
             prompt.endLayer(ch);
+            // the core's exit (decode's rule, round.stretch): the lpass's output posted into s[lpass]; the next lpass's
+            // entry, or after the last LoopCD (omega 0: the post stays pending for L36's mix)
+            if (lc) |x| if (T > 1 and li + 1 == m.loop.?.core_hi) {
+                const lp = m.loop.?;
+                const rows = ch.n;
+                const last = lpass + 1 == T;
+                if (!last or lp.s.omega != 0) {
+                    try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, x.s[lpass], e.world, rows, c.hidden);
+                    ch.pending = false;
+                }
+                if (!last) {
+                    const np = lpass + 1;
+                    const sc: loop_kernels.EntryScratch = .{ .st = x.est, .z = x.ez };
+                    try loop_kernels.entry(&lp.k, e.s, lp.entryFor(np).args(.full), .full, x.anchor, x.s[lpass], ch.h, c.hidden, c.hidden, c.hc, rows, 0, sc);
+                    if (lp.mixer[np]) |mx| if (!mx.zero) try loop_kernels.entryMixer(&lp.k, e.s, mx.args(), ch.h, x.s[lpass], c.hidden, c.hidden, c.hc, rows, 0, sc);
+                    try copyDev(e, ch.pre, x.anchor_pre, rows * c.hc * 4);
+                    lpass = np;
+                    li = lp.core_lo - 1; // (the loop's step makes it core_lo)
+                    continue;
+                }
+                if (lp.s.omega != 0) {
+                    const ref = if (lp.s.cd_ref == .first) x.s[0] else x.s[lpass - 1];
+                    try loop_kernels.loopCd(&lp.k, e.s, x.s[lpass], ref, c.hidden, lp.s.omega, c.hidden, c.hc, rows, 0, ch.h);
+                }
+            };
+        }
+        if (lc) |x| x.on = false;
+        // think_only: the decoder chunk's base rings of the core copied into every lpass ring of the slot (lpass-0 K/V
+        // where a later looped round reads them)
+        if (m.thinkOnly() and m.rings_pass.len > 1) {
+            const core = loopCore(m);
+            for (m.ring_view_pass[1..]) |view| for (core[0]..core[1]) |l| try copyDev(e, view[l], m.ring_view[l], e.ringBytes());
         }
         try prompt.head(e, ch);
         if (pt) |t| try t.mark(m.stream, .head);
@@ -803,6 +943,11 @@ pub const Model = struct {
             try t.finish();
         }
         return true;
+    }
+
+    /// The loop's device copies in the stream's order.
+    fn copyDev(e: *const prompt.Engine, dst: u64, src: u64, bytes: usize) !void {
+        try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, e.s.handle), "cuMemcpyDtoDAsync");
     }
 
     /// The prompt's logits (its last row's, the ranks' columns in rank order) after a fill's last chunk.

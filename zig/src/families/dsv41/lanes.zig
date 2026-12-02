@@ -99,8 +99,9 @@ pub const Reader = struct {
 };
 
 /// A window of a round as both ranks build it: its stream's slot and extent, its first position, whether its rows'
-/// taps go into the drafter, its rows' ids.
-pub const Win = struct { slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32 };
+/// taps go into the drafter, its rows' ids; think: its stream's think block is open (TF_DS_LOOP_MODE=think_only: its
+/// rows loop; false otherwise, and never on the wire then).
+pub const Win = struct { slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32, think: bool = false };
 
 /// The rows of a round (round.Rows' slices point here).
 pub const Built = struct {
@@ -111,6 +112,7 @@ pub const Built = struct {
     ends: [max_rows]i64 = undefined,
     wins: [max_streams]round.Window = undefined,
     absorb: [max_streams]bool = undefined,
+    think: [max_rows]u8 = undefined, // each row's window's think flag (round.Rows.think)
     r: usize = 0,
     n: usize = 0,
 
@@ -133,13 +135,14 @@ pub const Built = struct {
                 b.slots[b.r + j] = @intCast(w.slot);
                 b.bases[b.r + j] = @intCast(w.base);
                 b.ends[b.r + j] = @intCast(w.end);
+                b.think[b.r + j] = @intFromBool(w.think);
             }
             b.wins[i] = .{ .row = b.r, .n = w.ids.len, .seq = seq.items[0 .. w.start + w.ids.len] };
             b.absorb[i] = w.absorb;
             b.r += w.ids.len;
         }
         const R = b.r;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .think = b.think[0..R] };
     }
 };
 
@@ -1050,7 +1053,7 @@ pub const Lanes = struct {
             ids[k][0] = @intCast(w.pending);
             for (l.held[0..w.held], 0..) |t, j| ids[k][1 + j] = @intCast(t);
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
-            wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
+            wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows], .think = m.thinkOnly() and w.stream.think_open };
         }
         const t0 = m.now();
         if (self.prof_every != 0) {
@@ -1069,6 +1072,7 @@ pub const Lanes = struct {
                 try self.wire.int(gpa, u64, w.end);
                 try self.wire.int(gpa, u64, w.start);
                 try self.wire.int(gpa, u8, @intFromBool(w.absorb));
+                if (m.thinkOnly()) try self.wire.int(gpa, u8, @intFromBool(w.think)); // (think_only alone: the frame is unchanged otherwise)
                 try self.wire.ids(gpa, w.ids);
             }
             try self.flush();
@@ -1459,8 +1463,9 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                     const end: usize = @intCast(try r.int(u64));
                     const start: usize = @intCast(try r.int(u64));
                     const absorb = try r.int(u8) != 0;
+                    const think = if (m.thinkOnly()) try r.int(u8) != 0 else false; // (the handshake made the modes equal)
                     try r.ids(gpa, &win_ids[k]);
-                    wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
+                    wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items, .think = think };
                 }
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
                 m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
@@ -1615,6 +1620,12 @@ test "a round's rows: each window at its positions, its ids written over the rej
     try std.testing.expectEqualSlices(i32, &.{ 10, 11, 12, 13, 14, 15 }, rows.windows.?[0].seq);
     try std.testing.expectEqualSlices(i32, &.{ 20, 21, 22 }, rows.windows.?[1].seq);
     try std.testing.expectEqual(@as(usize, 2), rows.windows.?[1].row);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, rows.think.?); // no think flag: every row 0
+    const th = try b.build(gpa, &seqs, &.{
+        .{ .slot = 0, .base = 0, .end = 4096, .start = 4, .absorb = true, .ids = &.{ 14, 15 }, .think = true },
+        .{ .slot = 2, .base = 4096, .end = 8192, .start = 2, .absorb = false, .ids = &.{22} },
+    });
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 0 }, th.think.?); // think_only: a window's flag on each of its rows
     try std.testing.expectError(error.SequenceGap, b.build(gpa, &seqs, &.{.{ .slot = 1, .base = 0, .end = 2048, .start = 3, .absorb = false, .ids = &.{1} }}));
 }
 

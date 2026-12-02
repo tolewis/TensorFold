@@ -36,6 +36,8 @@ const exl3_linear = @import("exl3_linear.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
 const prompt_rows = @import("prompt_rows.zig");
+const loop_adapter = @import("loop_adapter.zig");
+const loop_kernels = @import("loop_kernels.zig");
 
 /// The indexer's [rows, n_comp] keys a row block holds at most (model.py: rb * n_comp <= 2^26 / 4 past 16 rows).
 const key_elems: usize = 1 << 24;
@@ -182,6 +184,9 @@ pub const Engine = struct {
     two: ?*const prompt2d.Two = null, // a node of the four-node 2D split (prompt2d.zig); `world` stays TP2's
     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     par: ?*const exl3_experts2d.ParKernels = null, // the parity split's gate / up in one launch (null: the served two)
+    loop: ?*const loop_adapter.Loop = null, // TF_DS_LOOP_ADAPTER (null: unset, and no loop hook runs)
+    loop_rings: []const []const u64 = &.{}, // pass p's ring table ([layers], the core's its own; 0: the base rings)
+    loop_ring_rows: usize = 0, // a layer's ring rows over every stream (streams * (window + RING_EXTRA))
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
     /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
@@ -202,6 +207,126 @@ pub const Engine = struct {
     /// A sequence's window ring for one layer: bf16 [window + RING_EXTRA, head_dim].
     pub fn ringBytes(e: *const Engine) usize {
         return (e.c.window + ring_extra) * e.c.head_dim * 2;
+    }
+
+    /// Pass p's ring table (every layer; the core layers' rings of pass p >= 1 its own, the rest the base rings').
+    /// Only with the loop's extra rings (full and think_only at depth >= 2).
+    pub fn loopRings(e: *const Engine, p: usize) []const u64 {
+        return e.loop_rings[p];
+    }
+};
+
+/// The loop adapter's scratch for `rows` rows (Chunk.loop for the prompt's decoder rows, round.Round.loop for a
+/// round's): made only with TF_DS_LOOP_ADAPTER. `on`, `pass`, `t` and `mask` say what the sites of the layer running
+/// now do (the caller sets them around each layer; off: no site runs).
+pub const LoopScratch = struct {
+    rows: usize,
+    anchor: u64, // bf16 [rows, hc, D]: the streams entering the core on pass 0
+    anchor_pre: u64, // fp32 [rows, hc]: their pre
+    s: [loop_adapter.max_passes]u64 = @splat(0), // bf16 [rows, hc, D]: each pass's core output (pass < depth)
+    ones: u64, // fp32 [rows]: 1 a row (the mask of full and anchor_only rounds)
+    mask: u64, // fp32 [rows]: think_only's row flags (round.setGlue); the prompt's rows all on
+    z: u64, // fp32 loraZFloats(rows, D, lora rank): a site's down partials
+    est: u64, // fp32 [rows hc, 4]: the entry's stats
+    ez: u64, // fp32 entryZFloats(rows hc, D, entry rank)
+    dq: u64, // bf16 [rows, heads, head_dim]: decode S3's delta (roped apart)
+    du: u64, // bf16 [rows, groups o_lora]: decode S4's delta
+    sg: u64, // fp32 [rows, shared width]: the shared path's gate
+    su: u64, // fp32 [rows, shared width]: its up
+    sh: u64, // fp16 [rows, shared width]: its act
+    sy: u64, // fp32 [rows, D]: its down
+    wsh: u64, // fp32 [rows]: the shared slot's weights the fused path no longer adds
+    on: bool = false, // the running layer's sites run (Loop.on)
+    pass: u8 = 0,
+    t: u8 = 1, // the passes of this chunk or round
+    mask_on: u64 = 0, // the sites' mask now: 0 (every row) or `mask`
+
+    pub fn init(e: *const Engine, a: *Arena, lp: *const loop_adapter.Loop, rows: usize) !LoopScratch {
+        const c = e.c;
+        const d = c.hidden;
+        const hc = c.hc;
+        const l0 = e.w.layers[0];
+        var sw: usize = 0; // the shared linears' width on this rank
+        for (lp.shared) |o| if (o) |shl| {
+            sw = @max(sw, shl.w1.n);
+        };
+        sw = @max(sw, 1);
+        var ls: LoopScratch = .{
+            .rows = rows,
+            .anchor = try a.take(rows * hc * d * 2),
+            .anchor_pre = try a.take(rows * hc * 4),
+            .ones = try a.take(rows * 4),
+            .mask = try a.take(rows * 4),
+            .z = try a.take(loop_kernels.loraZFloats(rows, d, @max(lp.lora_r, 1)) * 4),
+            .est = try a.take(rows * hc * 4 * 4),
+            .ez = try a.take(loop_kernels.entryZFloats(rows * hc, d, @max(lp.rank, 1)) * 4),
+            .dq = try a.take(rows * e.heads() * c.head_dim * 2),
+            .du = try a.take(rows * l0.groups * l0.wo_a[0].n * 2),
+            .sg = try a.take(rows * sw * 4),
+            .su = try a.take(rows * sw * 4),
+            .sh = try a.take(rows * sw * 2),
+            .sy = try a.take(rows * d * 4),
+            .wsh = try a.take(rows * 4),
+        };
+        for (0..lp.s.depth) |p| ls.s[p] = try a.take(rows * hc * d * 2);
+        const ones = try std.heap.page_allocator.alloc(f32, rows);
+        defer std.heap.page_allocator.free(ones);
+        @memset(ones, 1);
+        try upload(e, ls.ones, ones.ptr, rows * 4);
+        try upload(e, ls.mask, ones.ptr, rows * 4);
+        try e.s.synchronize(); // (the host copy is freed next)
+        return ls;
+    }
+
+    /// The running layer's LoRA sites (null: none runs on it).
+    pub fn sites(ls: *const LoopScratch, e: *const Engine, li: usize) ?struct { lp: *const loop_adapter.Loop, ll: *const loop_adapter.LayerLoras, scale: f32 } {
+        if (!ls.on) return null;
+        const lp = e.loop orelse return null;
+        const ll = if (lp.layers[li]) |*x| x else return null;
+        return .{ .lp = lp, .ll = ll, .scale = lp.passScale(ls.t, ls.pass) };
+    }
+
+    /// One LoRA site on `rows` rows: out += scale mask (x @ A) @ B (none when its B is all zero).
+    pub fn site(ls: *const LoopScratch, e: *const Engine, lp: *const loop_adapter.Loop, l: loop_adapter.Lora, rot: bool, x: u64, ldx: usize, x_dt: loop_kernels.Dt, out: u64, ldo: usize, out_dt: loop_kernels.Dt, lscale: f32, rows: usize) !void {
+        if (l.zero) return;
+        if (rows > ls.rows) return error.LoopShape;
+        try loop_kernels.loraAdd(&lp.k, e.s, x, ldx, x_dt, if (rot) l.siteRot() else l.site(), out, ldo, out_dt, lscale, ls.mask_on, rows, ls.z);
+    }
+
+    /// The shared expert's separate path for the rows on (DESIGN 2.4): before the fused experts, `before` takes the
+    /// shared slot's weight out of mw for them (wsh keeps it); after them, `after` adds wsh (W2 act(W1 x, W3 x) with
+    /// the S6 / S7 / S8 deltas) into the partial pm. None when the three shared sites are zero (shared_zero).
+    pub fn sharedBefore(ls: *const LoopScratch, e: *const Engine, lp: *const loop_adapter.Loop, ll: *const loop_adapter.LayerLoras, mw: u64, rows: usize) !void {
+        if (ll.shared_zero) return;
+        if (rows > ls.rows) return error.LoopShape;
+        const sl = e.slots();
+        try loop_kernels.maskSlot(&lp.k, e.s, mw, sl, sl - 1, ls.wsh, rows, ls.mask_on);
+    }
+
+    pub fn sharedAfter(ls: *const LoopScratch, e: *const Engine, ch: *const Chunk, lp: *const loop_adapter.Loop, ll: *const loop_adapter.LayerLoras, li: usize, x: u64, pm: u64, lscale: f32, rows: usize) !void {
+        if (ll.shared_zero) return;
+        const sh = lp.shared[li] orelse return error.LoopSharedLinears;
+        const c = e.c;
+        const d = c.hidden;
+        const n = sh.w1.n;
+        if (sh.w3.n != n or sh.w2.k != n) return error.LoopShape;
+        // gate and up of x (fp32), their deltas added in place
+        try mmRowsX(e, ch, rows, sh.w1, x, d, .bf16, ls.sg, .fp32, n);
+        try mmRowsX(e, ch, rows, sh.w3, x, d, .bf16, ls.su, .fp32, n);
+        try ls.site(e, lp, ll.sh_w1, false, x, d, .bf16, ls.sg, n, .f32, lscale, rows);
+        try ls.site(e, lp, ll.sh_w3, false, x, d, .bf16, ls.su, n, .f32, lscale, rows);
+        // the act as the fused path's ACT_F32 (its rows fp16, as the fused down's rotated input)
+        try loop_kernels.sharedAct(&lp.k, e.s, ls.sg, ls.su, 0, 0, n, c.swiglu_limit, ls.sh, n, .f16, n, rows, ls.mask_on);
+        try mmRowsX(e, ch, rows, sh.w2, ls.sh, n, .f16, ls.sy, .fp32, d);
+        try ls.site(e, lp, ll.sh_w2, false, ls.sh, n, .f16, ls.sy, d, .f32, lscale, rows);
+        try loop_kernels.addScaledF32(&lp.k, e.s, pm, d, ls.sy, d, ls.wsh, d, rows, ls.mask_on);
+    }
+
+    /// v2: the router's LoRA into the gate's logits (fp32, row stride ldo) and pass p's bias (null: gate_b).
+    pub fn router(ls: *const LoopScratch, e: *const Engine, lp: *const loop_adapter.Loop, ll: *const loop_adapter.LayerLoras, x: u64, logits: u64, ldo: usize, lscale: f32, rows: usize) !?u64 {
+        if (ll.router) |r| try ls.site(e, lp, r, false, x, e.c.hidden, .bf16, logits, ldo, .f32, lscale, rows);
+        if (ll.router_bias) |b| return b + @as(u64, ls.pass) * e.c.experts * 4;
+        return null;
     }
 };
 
@@ -313,7 +438,7 @@ pub const Chunk = struct {
     // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
     gxh: u64 = 0, // fp16 [128, the largest group's sum of K]
     gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
-    counters: [640]Counter = undefined,
+    counters: [704]Counter = undefined, // (the loop adapter's shared linears take 48 more)
     n_counters: usize = 0,
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
     // the DSpark taps and the head
@@ -322,6 +447,7 @@ pub const Chunk = struct {
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
     head_g: u64 = 0, // fp32 [world, 1, columns]: their gather (the prompt's logits, rank after rank)
     pending: bool = false, // gm holds a MoE gather whose post is not in h yet
+    loop: ?LoopScratch = null, // TF_DS_LOOP_ADAPTER: the decoder rows' loop scratch (model.fillChunk sets its state)
 
     /// Every buffer for `cap` rows from `a`, the compressed layers' for chunks ending by position `tokens`; the scratch
     /// the served build zeros (or fills with -1) is set the same.
@@ -368,6 +494,7 @@ pub const Chunk = struct {
         ch.n = 0;
         ch.start = 0;
         ch.pending = false;
+        ch.loop = null;
         ch.ids = try a.take(cap * 8);
         ch.pos0 = try a.take(cap * 8);
         ch.pos = ch.pos0;
@@ -538,6 +665,15 @@ pub const Chunk = struct {
             max_gz = @max(max_gz, exl3_linear.zFloats(kv[0..ds.blocks.len], 128));
             try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
         }
+        if (e.loop) |lp| {
+            // the loop adapter's separate shared path: its layers' shared linears, gate and up as one group's sizes
+            for (lp.shared) |o| if (o) |shl| {
+                const gu = [_]weights.Linear{ shl.w1, shl.w3 };
+                max_gk = @max(max_gk, shl.w1.k + shl.w3.k);
+                max_gz = @max(max_gz, exl3_linear.zFloats(&gu, 128));
+                for ([_]weights.Linear{ shl.w1, shl.w3, shl.w2 }) |l| try addLinear(e, &ch, a, l, &max_gk, &max_gz);
+            };
+        }
         try rg.take(a, 1, &ch.taps, @max(c.dspark_taps.slice().len, 1) * cap * d * 2);
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
@@ -550,6 +686,8 @@ pub const Chunk = struct {
         var had: [128 * 128]u16 = undefined;
         exl3_prefill.hadamard(&had);
         try upload(e, ch.ws.h, &had, had.len * 2);
+        // the loop's prompt rows: the decoder's after the replay cut (at most a window and its extra)
+        if (e.loop) |lp| ch.loop = try LoopScratch.init(e, a, lp, @min(cap, c.window + ring_extra));
         return ch;
     }
 };
@@ -805,6 +943,18 @@ fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u6
     try grouped(e, ch, m, &.{l}, &.{x}, &.{ldx}, &.{out}, &.{os}, &.{dt});
 }
 
+/// mmRows with x of x_dt (bf16 or fp16): the loop adapter's shared path (its act in fp16).
+fn mmRowsX(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, x_dt: exl3_linear.DType, out: u64, out_type: tri_markov.OutType, os: usize) !void {
+    if (prompt_rows.denseOnGemm(m, gemm_over)) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, x_dt, ldx, out, out_type, os, m);
+    if (m == 0 or m > 128) return error.NotADecodeWindow;
+    var calls = [_]exl3_linear.Call{.{ .layer = l, .x = x, .ldx = @intCast(ldx), .x_dtype = x_dt, .xh = ch.gxh, .y = out, .ldy = @intCast(os), .y_dtype = switch (out_type) {
+        .bf16 => .bf16,
+        .fp32 => .f32,
+    }, .counters = try counterOf(ch, l) }};
+    try exl3_linear.rotMany(e.lin, e.s, &calls, m, true);
+    try exl3_linear.glinear(e.lin, e.s, &calls, m, ch.gz, true, true);
+}
+
 /// mm of the chunk's rows.
 pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     try mmRows(e, ch, ch.n, l, x, ldx, out, out_type, os);
@@ -904,8 +1054,16 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
+    // TF_DS_LOOP_ADAPTER: the layer's LoRA sites on a loop pass (each its own launch adding into the stock buffer)
+    const ls: ?*const LoopScratch = if (ch.loop) |*x| x else null;
+    const st = if (ls) |x| x.sites(e, li) else null;
+    if (st) |s| {
+        try ls.?.site(e, s.lp, s.ll.wq_a, false, ch.x, c.hidden, .bf16, ch.qa, lay.wq_a.n, .bf16, s.scale, n); // S1
+        try ls.?.site(e, s.lp, s.ll.wkv, false, ch.x, c.hidden, .bf16, ch.y, hd, .bf16, s.scale, n); // S2
+    }
     try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
     try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
+    if (st) |s| try ls.?.site(e, s.lp, s.ll.wq_b, false, ch.qr, lay.wq_a.n, .bf16, ch.q, hl * hd, .bf16, s.scale, n); // S3 (roped with q)
     try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
@@ -1008,8 +1166,17 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
+    if (st) |s| { // S4: each group's site on its block of o into its block of u
+        if (s.ll.groups != groups) return error.LoopShape;
+        var cl: usize = 0;
+        for (lay.wo_a[0..groups], 0..) |wo, g| {
+            try ls.?.site(e, s.lp, s.ll.wo_a[g], false, ch.o + g * gk * 2, hl * hd, .bf16, ch.u + cl * 2, uw, .bf16, s.scale, n);
+            cl += wo.n;
+        }
+    }
     if (e.two) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.pa, .fp32, c.hidden);
+    if (st) |s| try ls.?.site(e, s.lp, s.ll.wo_b, false, ch.u, uw, .bf16, ch.pa, c.hidden, .f32, s.scale, n); // S5
 }
 
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
@@ -1218,22 +1385,37 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const d = c.hidden;
     const sl = e.slots();
     const shared_id = lay.experts.count - 1;
+    // TF_DS_LOOP_ADAPTER: the layer's sites on a loop pass (v2 router; the shared expert's separate path, S6-S8)
+    const ls: ?*const LoopScratch = if (ch.loop) |*x| x else null;
+    const st = if (ls) |x| x.sites(e, li) else null;
+    var bias = lay.gate_b;
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
         kc = try tri_norm.rowmmGate(e.t, ch.x, d, lay.gate_w, ch.gl, n, d, c.experts);
-        try tri_norm.route(e.t, ch.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+        if (st) |s| if (try ls.?.router(e, s.lp, s.ll, ch.x, ch.gl, @max(kc, 1) * c.experts, s.scale, n)) |b| {
+            bias = b;
+        };
+        try tri_norm.route(e.t, ch.gl, kc, bias, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     } else {
         try e.ops.toF32(e.s, ch.x, ch.xf, n * d);
         try e.ops.f16ToF32(e.s, lay.gate_w, ch.gate_f, c.experts * d);
         try e.blas.xwTRows(ch.xf, ch.gate_f, ch.logits, n, d, c.experts, gemm_rows);
-        try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+        if (st) |s| if (try ls.?.router(e, s.lp, s.ll, ch.x, ch.logits, c.experts, s.scale, n)) |b| {
+            bias = b;
+        };
+        try tri_norm.route(e.t, ch.logits, 0, bias, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
+    if (st) |s| try ls.?.sharedBefore(e, s.lp, s.ll, ch.wts, n);
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
-    if (n < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
-    try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+    if (n < exl3_experts.exact_rows) {
+        try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+    } else {
+        try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+    }
+    if (st) |s| try ls.?.sharedAfter(e, ch, s.lp, s.ll, li, ch.x, ch.pm, s.scale, n);
 }
 
 /// The VL routing (Gate.forward's bias = where(image_mask, bias_vl, bias)) as the served build runs it (recording v0's

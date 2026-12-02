@@ -17,7 +17,7 @@ const cuda = @import("cuda");
 const dsv41 = @import("dsv41");
 const lanes = @import("lanes");
 
-const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--context C] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--graphs 0|1 [--graph-cap N]] [--fix-k K] [--round-rows R] [--streams S]\n";
+const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--context C] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--graphs 0|1 [--graph-cap N]] [--fix-k K] [--round-rows R] [--streams S] [--loop-adapter DIR [--loop-depth T] [--loop-mode full|anchor_only|think_only] [--loop-cd-omega X] [--loop-cd-ref prev|first] [--loop-scale S]]\n";
 
 const Request = struct {
     name: []const u8 = "",
@@ -69,6 +69,11 @@ pub fn main(init: std.process.Init) !u8 {
     // every rank takes TF_DS_GRAPH_CAP from its environment (--graph-cap still wins): the ranks keep and drop the same
     // captured stretches only with the same cap
     if (std.c.getenv("TF_DS_GRAPH_CAP")) |v| o.graph_cap = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadGraphCap;
+    // every rank takes TF_DS_LOOP_* from its environment too (the --loop-* flags still win): the ranks check the
+    // adapter, its bundle and its settings against rank 0's at the start
+    var loop_txt: [6]?[]const u8 = undefined; // adapter, depth, mode, omega, ref, scale
+    for (&loop_txt, [_][:0]const u8{ "TF_DS_LOOP_ADAPTER", "TF_DS_LOOP_DEPTH", "TF_DS_LOOP_MODE", "TF_DS_LOOP_CD_OMEGA", "TF_DS_LOOP_CD_REF", "TF_DS_LOOP_SCALE" }) |*t, name|
+        t.* = if (std.c.getenv(name)) |v| std.mem.span(v) else null;
     var requests_file: ?[]const u8 = null;
     var parallel: ?usize = null; // default: every stream of the pool
     var arena_gib: ?usize = null;
@@ -130,8 +135,11 @@ pub fn main(init: std.process.Init) !u8 {
             o.vision_bias = val;
         } else if (std.mem.eql(u8, key, "--logits-sha")) {
             dsv41.lanes.logits_sha = !std.mem.eql(u8, val, "0");
+        } else if (loopFlag(key)) |i| {
+            loop_txt[i] = val;
         } else return error.BadArgument;
     }
+    o.loop = try loopSettings(loop_txt);
     const par = parallel orelse o.streams;
     if (par == 0 or par > o.streams or o.streams > dsv41.model.max_streams) return error.BadArgument;
     o.arena_bytes = (arena_gib orelse 0) << 30; // (0: the arena grows as the buffers ask)
@@ -365,4 +373,33 @@ fn printClock(w: *std.Io.Writer, rank: u32, m: *const dsv41.model.Model) !void {
     }
     try w.print("}}}}\n", .{});
     try w.flush();
+}
+
+/// The --loop-* flag's slot in loop_txt (adapter, depth, mode, omega, ref, scale), null for any other key.
+fn loopFlag(key: []const u8) ?usize {
+    const flags = [_][]const u8{ "--loop-adapter", "--loop-depth", "--loop-mode", "--loop-cd-omega", "--loop-cd-ref", "--loop-scale" };
+    for (flags, 0..) |f, i| if (std.mem.eql(u8, key, f)) return i;
+    return null;
+}
+
+/// The loop adapter's settings from TF_DS_LOOP_* and the --loop-* flags (null: no adapter, or an empty directory).
+fn loopSettings(t: [6]?[]const u8) !?dsv41.loop_adapter.Settings {
+    const dir = t[0] orelse return null;
+    if (dir.len == 0) return null;
+    return try dsv41.loop_adapter.Settings.parse(dir, t[1], t[2], t[3], t[4], t[5]);
+}
+
+test "the --loop-* flags: their slots, the adapter's settings, unset or empty: none" {
+    try std.testing.expectEqual(@as(?usize, 0), loopFlag("--loop-adapter"));
+    try std.testing.expectEqual(@as(?usize, 5), loopFlag("--loop-scale"));
+    try std.testing.expectEqual(@as(?usize, null), loopFlag("--graph-cap"));
+    try std.testing.expectEqual(@as(?dsv41.loop_adapter.Settings, null), try loopSettings(@splat(null)));
+    try std.testing.expectEqual(@as(?dsv41.loop_adapter.Settings, null), try loopSettings(.{ "", "3", null, null, null, null }));
+    const s = (try loopSettings(.{ "/b", "3", "think_only", "0.25", "first", "1.5" })).?;
+    try std.testing.expectEqual(@as(u8, 3), s.depth);
+    try std.testing.expectEqual(dsv41.loop_adapter.Mode.think_only, s.mode);
+    try std.testing.expectEqual(@as(f32, 0.25), s.omega);
+    try std.testing.expectEqual(dsv41.loop_adapter.CdRef.first, s.cd_ref);
+    try std.testing.expectEqual(@as(?f32, 1.5), s.scale);
+    try std.testing.expectError(error.BadLoopSetting, loopSettings(.{ "/b", "x", null, null, null, null }));
 }
