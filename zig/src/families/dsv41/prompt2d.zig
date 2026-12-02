@@ -147,6 +147,7 @@ pub const Settings = extern struct {
     neighbor_rdma: u32 = 0, // TF_DS_NEIGHBOR_RDMA: the same exchange path on every rank
     gemm_rows: u32 = 0, // TF_DS_PROMPT_GEMM_ROWS (prompt.gemm_over; 0: unset, the served 128): the same
     pool: u64, // rank 0's --context (a follower's --pool): a follower's holds rank 0's
+    draft_overlay_sha: u64 = 0, // TF_DS_DRAFT_OVERLAY (--draft-overlay): exact overlay content hash (0: unset)
 
     pub const tag: u32 = 0x31345344; // "DS41"
 
@@ -174,6 +175,8 @@ pub const Settings = extern struct {
             w.print("{s}rank {d} has TF_DS_NEIGHBOR_RDMA={d} and rank 0 {d}: set the same on every rank", .{ sepIf(&w, sep), rank, mine.neighbor_rdma, lead.neighbor_rdma }) catch {};
         if (mine.gemm_rows != lead.gemm_rows)
             w.print("{s}rank {d} has TF_DS_PROMPT_GEMM_ROWS={d} and rank 0 {d} (0: unset): set the same on every rank", .{ sepIf(&w, sep), rank, mine.gemm_rows, lead.gemm_rows }) catch {};
+        if (mine.draft_overlay_sha != lead.draft_overlay_sha)
+            w.print("{s}rank {d} has TF_DS_DRAFT_OVERLAY={x:0>16} and rank 0 {x:0>16} (0: unset): set the same on every rank (--draft-overlay)", .{ sepIf(&w, sep), rank, mine.draft_overlay_sha, lead.draft_overlay_sha }) catch {};
         return w.buffered();
     }
 
@@ -493,7 +496,7 @@ test "a follower splits the keyed indexer rows as rank 0 does, or says to set th
     lead.idx_split = 32768;
     try std.testing.expectEqualStrings("", lead.differ(lead, 2, &buf));
     try std.testing.expectEqualStrings("rank 2 splits the keyed indexer rows from 0 columns and rank 0 from 32768 (TF_DS_IDX_SPLIT, 0: unset): set the same on every rank", served.differ(lead, 2, &buf));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Settings));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(Settings));
 }
 
 test "a follower takes the dense GEMM from the rows rank 0 does, or says to set the same" {
@@ -503,7 +506,18 @@ test "a follower takes the dense GEMM from the rows rank 0 does, or says to set 
     lead.gemm_rows = 16;
     try std.testing.expectEqualStrings("", lead.differ(lead, 1, &buf));
     try std.testing.expectEqualStrings("rank 1 has TF_DS_PROMPT_GEMM_ROWS=0 and rank 0 16 (0: unset): set the same on every rank", served.differ(lead, 1, &buf));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Settings));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(Settings));
+}
+
+test "a follower checks TF_DS_DRAFT_OVERLAY digest against rank 0" {
+    const served: Settings = .{ .world = 2, .streams = 8, .round_rows = 16, .rails = 2, .drafts = 1, .replay_floor = 1, .pool = 1 << 19 };
+    var buf: [1024]u8 = undefined;
+    var lead = served;
+    lead.draft_overlay_sha = 0x0123456789abcdef;
+    try std.testing.expectEqualStrings("", lead.differ(lead, 1, &buf));
+    const msg = served.differ(lead, 1, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "TF_DS_DRAFT_OVERLAY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "--draft-overlay") != null);
 }
 
 test "rank 0's settings go with NCCL's id: the follower answers, and an older rank 0's id alone is taken as before" {

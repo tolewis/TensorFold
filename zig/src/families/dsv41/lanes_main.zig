@@ -17,7 +17,7 @@ const cuda = @import("cuda");
 const dsv41 = @import("dsv41");
 const lanes = @import("lanes");
 
-const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--context C] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--graphs 0|1 [--graph-cap N]] [--fix-k K] [--round-rows R] [--streams S]\n";
+const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--context C] [--drafts 0|1] [--draft-overlay FILE] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--graphs 0|1 [--graph-cap N]] [--fix-k K] [--round-rows R] [--streams S]\n";
 
 const Request = struct {
     name: []const u8 = "",
@@ -66,9 +66,16 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.c.getenv("TF_DS_STREAMS")) |v| o.streams = try std.fmt.parseInt(usize, std.mem.span(v), 10);
         if (std.c.getenv("TF_DS_ROUND_ROWS")) |v| o.round_rows = try std.fmt.parseInt(usize, std.mem.span(v), 10);
     }
-    // every rank takes TF_DS_GRAPH_CAP from its environment (--graph-cap still wins): the ranks keep and drop the same
-    // captured stretches only with the same cap
+    // every rank takes TF_DS_GRAPH_CAP and TF_DS_DRAFT_OVERLAY from its environment (flags still win): the ranks must match
     if (std.c.getenv("TF_DS_GRAPH_CAP")) |v| o.graph_cap = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadGraphCap;
+    if (std.c.getenv("TF_DS_DRAFT_OVERLAY")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) o.draft_overlay = s;
+    }
+    const draft_step_ms: ?f64 = if (std.c.getenv("TF_DS_DRAFT_STEP_MS")) |v| blk: {
+        const s = std.mem.span(v);
+        break :blk if (s.len > 0) try dsv41.lanes.parseDraftStepMs(s) else null;
+    } else null;
     var requests_file: ?[]const u8 = null;
     var parallel: ?usize = null; // default: every stream of the pool
     var arena_gib: ?usize = null;
@@ -99,6 +106,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.context = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, key, "--drafts")) {
             o.drafts = !std.mem.eql(u8, val, "0");
+        } else if (std.mem.eql(u8, key, "--draft-overlay")) {
+            o.draft_overlay = if (val.len > 0) val else null;
         } else if (std.mem.eql(u8, key, "--arena-gib")) {
             arena_gib = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, key, "--aio")) {
@@ -198,6 +207,10 @@ pub fn main(init: std.process.Init) !u8 {
     const reqs = (try std.json.parseFromSliceLeaky(Requests, a, text, .{ .ignore_unknown_fields = true })).requests;
     var ln = dsv41.lanes.Lanes.init(gpa, m);
     defer ln.deinit();
+    if (draft_step_ms) |ms| {
+        ln.draft_step_ms = ms;
+        std.log.info("TF_DS_DRAFT_STEP_MS={d:.3}: mtp_step_ms and solo_head_overhead_ms overridden (default {d:.1})", .{ ms, dsv41.draft.draft_ms });
+    }
     ln.fix_k = fix_k;
     if (profile) {
         ln.prof = .{};

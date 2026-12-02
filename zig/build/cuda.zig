@@ -217,6 +217,13 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_lanes.addImport("cuda", cuda);
     ds_lanes.addImport("lanes", mods.lanes);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
+    // TP2 DSpark prefill tap and collapsed hidden state dumper
+    const ds_tap_dump = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/tap_dump_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_tap_dump.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_tap_dump.addImport("cuda", cuda);
+    const ds_tap_dump_install = b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-tap-dump", .root_module = ds_tap_dump }), .{});
+    b.getInstallStep().dependOn(&ds_tap_dump_install.step);
+    b.step("tf-dsv41-tap-dump", "TP2 DSpark tap and final_xc prefill dumper").dependOn(&ds_tap_dump_install.step);
     const controls = if (nvcc) |tool| fatbin(b, tool, version.?, .{ .name = "contract_controls", .flags = &.{"-O3"} }, sms) else null;
     @import("kernel_contract.zig").cuda(b, runner_exe, controls);
     nativeServer(b, target, optimize, cuda, mods.core, mods.lanes, mods.nemotron, mods.heat, mods.tokenizer, build_options, true).root_module.strip = strip;

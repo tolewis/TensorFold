@@ -32,6 +32,7 @@ const rdma_env = @import("rdma_env.zig");
 const neighbor = @import("neighbor.zig");
 const prompt_rows = @import("prompt_rows.zig");
 const q4_head = @import("q4_head.zig");
+const tap_dump_mod = @import("tap_dump.zig");
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 4096;
@@ -72,6 +73,7 @@ pub const Options = struct {
     streams: usize = draft.default_streams, // the pool's streams (--parallel; the four-node lane's 16)
     round_ms: ?[]const f64 = null, // the lane core's round costs by rows (TF_DS_ROUND_MS; null: the served ROUND_MS)
     vision_bias: ?[]const u8 = null, // gate_bias_vl.safetensors (null: the kit's vision/): the image-span routing bias
+    draft_overlay: ?[]const u8 = null, // TF_DS_DRAFT_OVERLAY: optional plain DSpark drafter overlay safetensors
 };
 
 /// TF_DS_2D_GU=parity (the served switch): the 2D split's experts with half the gate / up blocks a pair and the ninth by
@@ -185,6 +187,8 @@ pub const Model = struct {
     neighbor_gather: ?neighbor.Gather = null,
     // watchPeers: a peer rank that stops stops this one too (link.Watch)
     watch: link.Watch = .{},
+    force_taps: bool = false,
+    tap_dump: ?*tap_dump_mod.Capture = null,
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
@@ -242,6 +246,8 @@ pub const Model = struct {
         m.rdma_rings = null;
         m.neighbor_gather = null;
         m.watch = .{};
+        m.force_taps = false;
+        m.tap_dump = null;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -258,7 +264,7 @@ pub const Model = struct {
         errdefer m.cache_file.close(io);
         var sp = try prompt2d.split(o.rank, o.world);
         sp.parity = sp.pair != null and parityGU(); // TF_DS_2D_GU=parity: the balanced experts split
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts);
+        m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, .{ .draft_overlay = o.draft_overlay, .io = io, .rank = o.rank });
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
@@ -282,6 +288,7 @@ pub const Model = struct {
             .neighbor_rdma = @intFromBool(neighbor_rdma),
             .gemm_rows = prompt_rows.wire(prompt.gemm_over),
             .pool = o.pool,
+            .draft_overlay_sha = m.w.draft_overlay_sha,
         });
         errdefer m.comm.deinit();
         // TP2: the decode gathers' RDMA ring (both ranks connect before either returns)
@@ -709,7 +716,7 @@ pub const Model = struct {
         try prompt.begin(e, ch, m.ids64[0..n], start, m.host_pos);
         if (ch.spans.len > 0) try prompt.embedSpans(e, ch);
         if (pt) |t| try t.mark(m.stream, .embed);
-        const taps = m.dr != null;
+        const taps = m.dr != null or m.force_taps;
         var floor: usize = 0;
         var kv_done: ?usize = null;
         // Engram rows read ahead on a thread while the GPU runs the layers before them (the served reader pool's
@@ -788,6 +795,7 @@ pub const Model = struct {
             prompt.endLayer(ch);
         }
         try prompt.head(e, ch);
+        if (m.tap_dump) |td| try td.captureChunk(e, ch);
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
             // its taps (the tap layers side by side) into the slot's drafter rings

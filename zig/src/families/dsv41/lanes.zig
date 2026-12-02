@@ -381,6 +381,13 @@ pub fn parseServeProfile(text: []const u8) !u64 {
     return std.fmt.parseInt(u64, std.mem.trim(u8, text, " "), 10) catch error.BadServeProfile;
 }
 
+/// TF_DS_DRAFT_STEP_MS: finite, from 0.0 to 20.0 (unset: draft.draft_ms).
+pub fn parseDraftStepMs(text: []const u8) !f64 {
+    const v = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " ")) catch return error.BadDraftStepMs;
+    if (!std.math.isFinite(v) or v < 0.0 or v > 20.0) return error.BadDraftStepMs;
+    return v;
+}
+
 /// A round-cost table "30.0,35.2,..." (TF_DS_ROUND_MS's form): ms by rows from 1.
 pub fn parseMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
     var out: std.ArrayList(f64) = .empty;
@@ -536,6 +543,7 @@ pub const Lanes = struct {
     // bits at any: a pass ends on the resume grid either way
     pass_rows: usize = model.chunk_rows,
     pass_from: usize = pass_from_default,
+    draft_step_ms: f64 = draft.draft_ms, // TF_DS_DRAFT_STEP_MS: mtp_step_ms (and solo_head_overhead_ms when enabled)
     // structured output: the prompt's last row of the last stream with a grammar prefilled (its first token may be
     // drawn again among the grammar's tokens), and a row with the disallowed tokens at -inf
     first_row: []f32 = &.{},
@@ -699,8 +707,8 @@ pub const Lanes = struct {
             .speculate_early = false,
             .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
             .window_costs = self.wc[0..],
-            .mtp_step_ms = draft.draft_ms,
-            .solo_head_overhead_ms = if (drafting and self.solo_overhead) draft.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
+            .mtp_step_ms = self.draft_step_ms,
+            .solo_head_overhead_ms = if (drafting and self.solo_overhead) self.draft_step_ms else null, // opt-in: the Python engine's fixed draft allowance
             .full_at = self.full_at,
             .fix_k = if (self.fix_k) |k| @intCast(k) else null,
             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
@@ -1874,4 +1882,30 @@ test "top_k 0, top_p 1, min_p 0 (sampled.py's request): the keyed draw over the 
         }
         try std.testing.expect(distinct.count() > 1); // a sampled draw, not the argmax
     }
+}
+
+test "TF_DS_DRAFT_STEP_MS: parses finite values in 0..20 and drives facts()" {
+    try std.testing.expectEqual(@as(f64, 0.0), try parseDraftStepMs("0"));
+    try std.testing.expectEqual(@as(f64, 2.25), try parseDraftStepMs(" 2.25 "));
+    try std.testing.expectEqual(@as(f64, 20.0), try parseDraftStepMs("20.0"));
+    for ([_][]const u8{ "-0.1", "20.1", "nan", "inf", "-inf", "", "x" }) |bad| {
+        try std.testing.expectError(error.BadDraftStepMs, parseDraftStepMs(bad));
+    }
+    var m: Model = undefined;
+    m.round_ms = &.{ 30.0, 35.0 };
+    m.eng = .{ .d = undefined, .s = undefined, .t = undefined, .blas = undefined, .comm = undefined, .pf = undefined, .lin = undefined, .ex = undefined, .ops = undefined, .exact = undefined, .c = undefined, .w = undefined, .world = 2, .plain = undefined, .compressed = undefined, .round_rows = 16 };
+    m.streams = 4;
+    m.dr = @as(draft.Drafter, undefined);
+    m.dr.?.n = 5;
+    var ln = Lanes.init(std.testing.allocator, &m);
+    m.world = 1; // prevent deinit from calling m.unwatch/send on undefined m
+    ln.peer = null;
+    defer ln.deinit();
+    try std.testing.expectEqual(draft.draft_ms, ln.facts().mtp_step_ms);
+    try std.testing.expectEqual(@as(?f64, null), ln.facts().solo_head_overhead_ms);
+    ln.solo_overhead = true;
+    try std.testing.expectEqual(@as(?f64, draft.draft_ms), ln.facts().solo_head_overhead_ms);
+    ln.draft_step_ms = 1.75;
+    try std.testing.expectEqual(@as(f64, 1.75), ln.facts().mtp_step_ms);
+    try std.testing.expectEqual(@as(?f64, 1.75), ln.facts().solo_head_overhead_ms);
 }

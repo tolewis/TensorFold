@@ -51,6 +51,7 @@ pub const markov_tokens = @import("markov_tokens.zig");
 pub const q4_head = @import("q4_head.zig");
 pub const draft = @import("draft.zig");
 pub const sampling = @import("sampling.zig");
+pub const tap_dump = @import("tap_dump.zig");
 pub const model = @import("model.zig");
 pub const lanes = @import("lanes.zig");
 
@@ -103,6 +104,7 @@ test {
     refAll(q4_head);
     refAll(draft);
     refAll(sampling);
+    refAll(tap_dump);
     refAll(model);
     refAll(lanes);
 }

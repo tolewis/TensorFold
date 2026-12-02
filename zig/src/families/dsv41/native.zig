@@ -61,6 +61,9 @@
 //!   TF_DS_PROMPT_GEMM_ROWS=N                    16 .. 128 (every rank alike): a prompt piece's dense linears take the
 //!                                               prefill GEMM over N rows (unset: 128). A low N keeps a short piece (the
 //!                                               window past a turn cut) on the GEMM a long pass's rows take
+//!   TF_DS_DRAFT_OVERLAY=FILE                    safetensors of plain DSpark mtp.* tensors overlaid after load (every
+//!                                               rank alike)
+//!   TF_DS_DRAFT_STEP_MS=X                       0.0 .. 20.0: override mtp_step_ms and solo_head_overhead_ms (unset: 3.5)
 //! The kernel set (TENSORFOLD_CUDA_KERNELS) is the recorded Triton set (aot_pack.py). The pool holds --context
 //! positions for every stream together (each takes an extent: its prompt, its max_tokens and a round's rows).
 //! TF_TP_WORLD=4: the four nodes of the exact 2D split (prompt2d.zig), ranks 1-3 `tf-dsv41-lanes` following on the
@@ -187,6 +190,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     if (window < o.context) return error.BadWindow;
     const tower = try visionOn(getenv("TF_DS_VISION")); // (read before the weights load: a bad value fails in seconds)
     _ = try @import("rdma_env.zig").servedGidIndex(); // (as TF_DS_VISION: a bad GID index fails before the weights load)
+    const draft_step_ms: ?f64 = if (nonEmpty(getenv("TF_DS_DRAFT_STEP_MS"))) |v| try lanes_mod.parseDraftStepMs(v) else null;
     const st = try gpa.create(State);
     errdefer gpa.destroy(st);
     st.gpa = gpa;
@@ -215,9 +219,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .round_rows = if (getenv("TF_DS_ROUND_ROWS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadRoundRows else round.default_rows,
         .round_ms = if (getenv("TF_DS_ROUND_MS")) |v| lanes_mod.parseMs(std.heap.page_allocator, v) catch return error.BadRoundMs else null,
         .streams = if (getenv("TF_DS_STREAMS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadStreams else model.max_streams_default,
+        .draft_overlay = nonEmpty(getenv("TF_DS_DRAFT_OVERLAY")),
     });
     errdefer st.m.close();
     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
+    if (draft_step_ms) |ms| {
+        st.lanes.draft_step_ms = ms;
+        std.log.info("TF_DS_DRAFT_STEP_MS={d:.3}: mtp_step_ms and solo_head_overhead_ms overridden (default {d:.1})", .{ ms, @import("draft.zig").draft_ms });
+    }
     if (getenv("TF_DS_FIX_K")) |t| st.lanes.fix_k = std.fmt.parseInt(usize, t, 10) catch return error.BadFixK;
     if (getenv("TF_DS_SERVED_K")) |t| st.lanes.served_k = if (std.mem.eql(u8, t, "1") or std.mem.eql(u8, t, "all")) .all else if (std.mem.eql(u8, t, "solo")) .solo else .off;
     if (getenv("TF_FILL_CHUNKS")) |t| st.lanes.fill_chunks = std.fmt.parseInt(usize, t, 10) catch return error.BadFill;
@@ -289,7 +298,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
         error.BadFill => "TF_FILL_CHUNKS, TF_FILL_FIRST and TF_FILL_ROUNDS: whole numbers (a prompt piece's chunks of 2,048 tokens, the first piece's, the other streams' rounds between two pieces)",
         error.BadWindow => "TF_DS_WINDOW: the streams' shared positions, at least --context",
-        error.SettingsDiffer => "a follower rank runs other settings than this server (the line above says which): give every rank the same TF_DS_STREAMS (the followers: --streams), TF_DS_ROUND_ROWS (--round-rows), RDMA devices, drafter, TF_DS_REPLAY_FLOOR and TF_DS_IDX_SPLIT, and every follower a --pool of at least the window (--context, or TF_DS_WINDOW)",
+        error.SettingsDiffer => "a follower rank runs other settings than this server (the line above says which): give every rank the same TF_DS_STREAMS (the followers: --streams), TF_DS_ROUND_ROWS (--round-rows), RDMA devices, drafter, TF_DS_DRAFT_OVERLAY, TF_DS_REPLAY_FLOOR and TF_DS_IDX_SPLIT, and every follower a --pool of at least the window (--context, or TF_DS_WINDOW)",
         error.ContextFull => "the streams' prompts and budgets fill the context's pool: lower max_tokens, or retry when a stream ends",
         error.PromptTooLong => "the prompt and its max_tokens do not fit the context window",
         error.NoVisionKit => "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
@@ -297,6 +306,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadFullAt => "TF_DS_T25_FULL_AT: a kept share from 0.5 to 1.0 (unset: off)",
         error.BadServeProfile => "TF_DS_SERVE_PROFILE: the rounds between two profile lines, a whole number (0: off)",
         error.BadVision => "TF_DS_VISION: 0 serves a vision checkpoint text only (no tower; image inputs refused), 1 or unset loads the tower",
+        error.BadDraftOverlay => "TF_DS_DRAFT_OVERLAY: safetensors of plain DSpark mtp.* tensors whose dtypes and shapes match the loaded checkpoint",
+        error.BadDraftStepMs => "TF_DS_DRAFT_STEP_MS: a finite number from 0.0 to 20.0 (unset: 3.5)",
         else => null,
     };
 }
@@ -309,6 +320,8 @@ test "refusals name what to set" {
     // the world check has its own error: a path not ported yet does not tell the user to change TF_TP_WORLD
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.UnsupportedWorld).?, "TF_TP_WORLD=2 or 4") != null);
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.NotPortedYet).?, "TF_TP_WORLD") == null);
+    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.BadDraftOverlay).?, "TF_DS_DRAFT_OVERLAY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.BadDraftStepMs).?, "TF_DS_DRAFT_STEP_MS") != null);
 }
 
 /// TF_DS_PASS_ROWS: a multiple of the resume grid, at most the build's pass rows.

@@ -3,11 +3,14 @@
 //! loader keeps it. Every device tensor is listed by the Python engine's name for digests against its weights.
 const std = @import("std");
 const cuda = @import("cuda");
-const Config = @import("config.zig").Config;
+const config = @import("config.zig");
+const Config = config.Config;
 const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
 const checkpoint = @import("checkpoint.zig");
-const dio = @import("core").direct_io;
+const core = @import("core");
+const dio = core.direct_io;
+const st = core.safetensors;
 
 /// The largest stretch of the rank cache read whole for one layer's experts.
 const max_span = 4 << 30;
@@ -112,6 +115,7 @@ pub const Weights = struct {
     vocab_hi: usize = 0,
     layers: []Layer = &.{},
     dspark: ?DSpark = null,
+    draft_overlay_sha: u64 = 0,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
     bytes: u64 = 0,
@@ -131,6 +135,28 @@ pub const Weights = struct {
 pub const Source = union(enum) {
     cache: struct { file: std.Io.File, index: *const rank_cache.Index, io: std.Io, pf: ?*Prefetch = null },
     shards: *const checkpoint.Shards,
+
+    pub const Entry = struct {
+        dtype: rank_cache.DType,
+        rank: u8,
+        shape: [st.max_rank]usize,
+        bytes: usize,
+    };
+
+    pub fn entryInfo(s: Source, key: []const u8) !Entry {
+        return switch (s) {
+            .cache => |c| blk: {
+                const e = c.index.get(key) orelse return error.MissingEntry;
+                var sh: [st.max_rank]usize = @splat(1);
+                @memcpy(sh[0..e.rank], e.shape[0..e.rank]);
+                break :blk .{ .dtype = e.dtype, .rank = e.rank, .shape = sh, .bytes = @intCast(e.bytes) };
+            },
+            .shards => |sh| blk: {
+                const d = try checkpoint.describe(sh, key);
+                break :blk .{ .dtype = d.dtype, .rank = d.rank, .shape = d.shape, .bytes = d.bytes };
+            },
+        };
+    }
 
     pub fn size(s: Source, key: []const u8) !usize {
         return switch (s) {
@@ -689,8 +715,203 @@ const Loader = struct {
     }
 };
 
+pub const LoadOptions = struct {
+    draft_overlay: ?[]const u8 = null,
+    io: ?std.Io = null,
+    rank: ?u32 = null,
+};
+
+const DraftSpec = struct {
+    dtype: ?rank_cache.DType,
+    slice_heads: bool = false,
+};
+
+/// Allowed plain DSpark drafter tensors (the weights this loader copies whole or by TP2 head span onto `w.dspark`),
+/// with the loader's dtype override and head-slice flag. Null rejects any other name.
+pub fn draftPlainSpec(c: Config, name: []const u8) ?DraftSpec {
+    if (c.draft_layers == 0) return null;
+    if (std.mem.eql(u8, name, "mtp.0.main_norm.weight")) return .{ .dtype = null };
+    var pbuf: [32]u8 = undefined;
+    const last = std.fmt.bufPrint(&pbuf, "mtp.{d}.", .{c.draft_layers - 1}) catch return null;
+    if (std.mem.startsWith(u8, name, last)) {
+        const tail = name[last.len..];
+        for ([_][]const u8{ "norm.weight", "markov_head.embed.weight", "markov_head.head.weight", "confidence_head.proj.weight" }) |want| {
+            if (std.mem.eql(u8, tail, want)) return .{ .dtype = null };
+        }
+    }
+    if (!std.mem.startsWith(u8, name, "mtp.")) return null;
+    const rest = name["mtp.".len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    const blk = std.fmt.parseInt(usize, rest[0..dot], 10) catch return null;
+    if (blk >= c.draft_layers) return null;
+    const sub = rest[dot + 1 ..];
+    for ([_][]const u8{ "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "ffn.gate.bias" }) |f32s| {
+        if (std.mem.eql(u8, sub, f32s)) return .{ .dtype = .f32 };
+    }
+    if (std.mem.eql(u8, sub, "ffn.gate.weight")) return .{ .dtype = .f16 };
+    if (std.mem.eql(u8, sub, "attn.attn_sink")) return .{ .dtype = .f32, .slice_heads = true };
+    for ([_][]const u8{ "attn_norm.weight", "ffn_norm.weight", "attn.q_norm.weight", "attn.kv_norm.weight" }) |same| {
+        if (std.mem.eql(u8, sub, same)) return .{ .dtype = null };
+    }
+    return null;
+}
+
+fn dtypeFromSt(d: st.DType) ?rank_cache.DType {
+    return switch (d) {
+        .bf16 => .bf16,
+        .f16 => .f16,
+        .f32 => .f32,
+        .i16 => .i16,
+        .i32 => .i32,
+        .i64 => .i64,
+        .u8 => .u8,
+        .f8_e4m3 => .f8e4m3,
+        else => null,
+    };
+}
+
+fn findNamed(named: []const Named, name: []const u8) ?Named {
+    for (named) |n| if (std.mem.eql(u8, n.name, name)) return n;
+    return null;
+}
+
+pub const OverlayItem = struct {
+    name: []const u8,
+    dtype: rank_cache.DType,
+    file_begin: usize,
+    file_end: usize,
+    src_off: usize,
+    copy_len: usize,
+    dst_ptr: u64,
+};
+
+/// Validates every tensor in an overlay safetensors header against the allowed plain DSpark names, the source entry's
+/// dtype and shape, and the loaded rank buffers in `named`, returning sorted copy items without touching the device.
+pub fn planDraftOverlay(gpa: std.mem.Allocator, hdr: *const st.Header, src: Source, c: Config, tp2: plan.Split, named: []const Named, why: *config.Why) ![]OverlayItem {
+    var out: std.ArrayList(OverlayItem) = .empty;
+    errdefer out.deinit(gpa);
+    var kb: [256]u8 = undefined;
+    var it = hdr.iterator();
+    while (it.next()) |kv| {
+        const name = kv.key_ptr.*;
+        const e = kv.value_ptr.*;
+        const spec = draftPlainSpec(c, name) orelse {
+            why.set("unsupported tensor {s}", .{name});
+            return error.BadDraftOverlay;
+        };
+        const key = try plan.plainKey(&kb, name, spec.dtype);
+        const want = src.entryInfo(key) catch |err| {
+            why.set("source entry {s} missing ({t})", .{ key, err });
+            return error.BadDraftOverlay;
+        };
+        const got_dt = dtypeFromSt(e.dtype) orelse {
+            why.set("tensor {s} has unsupported dtype {t}", .{ name, e.dtype });
+            return error.BadDraftOverlay;
+        };
+        if (got_dt != want.dtype) {
+            why.set("tensor {s} dtype mismatch: expected {s}, got {s}", .{ name, want.dtype.name(), got_dt.name() });
+            return error.BadDraftOverlay;
+        }
+        if (e.rank != want.rank or !std.mem.eql(usize, e.shape[0..e.rank], want.shape[0..want.rank]) or e.end - e.begin != want.bytes) {
+            why.set("tensor {s} shape mismatch against loaded checkpoint", .{name});
+            return error.BadDraftOverlay;
+        }
+        var src_off: usize = 0;
+        var copy_len: usize = want.bytes;
+        if (spec.slice_heads) {
+            const hs = tp2.headSpan(c);
+            const es = want.dtype.size();
+            if (want.rank != 1 or hs[0] + hs[1] > want.shape[0]) {
+                why.set("tensor {s} head span out of range", .{name});
+                return error.BadDraftOverlay;
+            }
+            src_off = hs[0] * es;
+            copy_len = hs[1] * es;
+        }
+        const target = findNamed(named, name) orelse {
+            why.set("loaded tensor {s} not found", .{name});
+            return error.BadDraftOverlay;
+        };
+        if (target.len != copy_len) {
+            why.set("tensor {s} device size {d} does not match slice {d}", .{ name, target.len, copy_len });
+            return error.BadDraftOverlay;
+        }
+        try out.append(gpa, .{
+            .name = name,
+            .dtype = want.dtype,
+            .file_begin = e.begin,
+            .file_end = e.end,
+            .src_off = src_off,
+            .copy_len = copy_len,
+            .dst_ptr = target.ptr,
+        });
+    }
+    std.mem.sort(OverlayItem, out.items, {}, struct {
+        fn lt(_: void, a: OverlayItem, b: OverlayItem) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lt);
+    return out.toOwnedSlice(gpa);
+}
+
+fn overlayDigestUpdate(h: *std.crypto.hash.sha2.Sha256, item: OverlayItem, full_bytes: []const u8) void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, item.name.len, .little);
+    h.update(&len_buf);
+    h.update(item.name);
+    h.update(&.{@intFromEnum(item.dtype)});
+    std.mem.writeInt(u64, &len_buf, full_bytes.len, .little);
+    h.update(&len_buf);
+    h.update(full_bytes);
+}
+
+fn finalizeOverlayDigest(h: *std.crypto.hash.sha2.Sha256) u64 {
+    var dg: [32]u8 = undefined;
+    h.final(&dg);
+    const raw = std.mem.readInt(u64, dg[0..8], .little);
+    return if (raw == 0) 1 else raw;
+}
+
+fn applyDraftOverlay(L: *Loader, c: Config, tp2: plan.Split, io: std.Io, path: []const u8, rank: u32) !u64 {
+    var f = try st.File.open(L.gpa, io, path);
+    defer {
+        f.release();
+        f.close(io);
+    }
+    var why: config.Why = .{};
+    const items = planDraftOverlay(L.gpa, &f.names, L.src, c, tp2, L.w.named.items, &why) catch |err| {
+        if (why.len > 0) std.log.err("TF_DS_DRAFT_OVERLAY {s}: {s}", .{ path, why.text() });
+        return err;
+    };
+    defer L.gpa.free(items);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var cnt_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &cnt_buf, items.len, .little);
+    hasher.update(&cnt_buf);
+    var total_bytes: usize = 0;
+    for (items) |it| {
+        const mapped = f.map.memory[f.data + it.file_begin .. f.data + it.file_end];
+        // Stage through anonymous host memory once (direct mmap HtoD crawls on GB10) before hashing and HtoD.
+        try L.host.resize(L.gpa, mapped.len);
+        @memcpy(L.host.items, mapped);
+        overlayDigestUpdate(&hasher, it, L.host.items);
+        if (it.copy_len > 0) {
+            try L.d.check(L.d.api.cuMemcpyHtoD_v2(it.dst_ptr, L.host.items[it.src_off..].ptr, it.copy_len), "cuMemcpyHtoD");
+        }
+        total_bytes += it.copy_len;
+    }
+    try L.d.check(L.d.api.cuStreamSynchronize(null), "cuStreamSynchronize");
+    std.log.info("TF_DS_DRAFT_OVERLAY {s}: overlaid {d} drafter tensors ({d} bytes) on rank {d}", .{ path, items.len, total_bytes, rank });
+    return finalizeOverlayDigest(&hasher);
+}
+
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order).
 pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool) !Weights {
+    return loadWith(gpa, d, src, c, s, dspark, .{});
+}
+
+/// load with optional post-load DSpark drafter overlay (`opts.draft_overlay`). Unset keeps load bit-exact.
+pub fn loadWith(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, opts: LoadOptions) !Weights {
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
@@ -736,7 +957,16 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
             .markov_head = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.head.weight", .{last}), null),
             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
         };
-    }
+        if (opts.draft_overlay) |path| if (path.len > 0) {
+            const io = opts.io orelse switch (src) {
+                .cache => |rc| rc.io,
+                .shards => return error.MissingIo,
+            };
+            w.draft_overlay_sha = try applyDraftOverlay(&L, c, tp2, io, path, opts.rank orelse s.rank);
+        };
+    } else if (opts.draft_overlay) |path| if (path.len > 0) {
+        std.log.warn("TF_DS_DRAFT_OVERLAY {s} ignored: drafter is not loaded", .{path});
+    };
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
     return w;
 }
@@ -976,4 +1206,198 @@ test "load read-ahead: a chunk past the file's end is read as far as the file go
     defer std.testing.allocator.free(out);
     try src.read("a|None", out);
     for (out) |x| try std.testing.expectEqual(@as(u8, 7), x);
+}
+
+const TestStEntry = struct { name: []const u8, dtype: []const u8, shape: []const usize, fill: u8 };
+
+fn writeTestSt(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, entries: []const TestStEntry) !void {
+    var hdr: std.ArrayList(u8) = .empty;
+    var body: std.ArrayList(u8) = .empty;
+    try hdr.append(a, '{');
+    for (entries, 0..) |e, i| {
+        const dt = st.DType.parse(e.dtype).?;
+        var n: usize = dt.size();
+        for (e.shape) |d| n *= d;
+        const begin = body.items.len;
+        for (0..n) |k| try body.append(a, @truncate(e.fill +% k));
+        if (i > 0) try hdr.appendSlice(a, ", ");
+        try hdr.print(a, "\"{s}\": {{\"dtype\": \"{s}\", \"shape\": [", .{ e.name, e.dtype });
+        for (e.shape, 0..) |d, j| try hdr.print(a, "{s}{d}", .{ if (j > 0) ", " else "", d });
+        try hdr.print(a, "], \"data_offsets\": [{d}, {d}]}}", .{ begin, begin + n });
+    }
+    try hdr.append(a, '}');
+    var file: std.ArrayList(u8) = .empty;
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, hdr.items.len, .little);
+    try file.appendSlice(a, &len_buf);
+    try file.appendSlice(a, hdr.items);
+    try file.appendSlice(a, body.items);
+    try dir.writeFile(io, .{ .sub_path = name, .data = file.items });
+}
+
+test "TF_DS_DRAFT_OVERLAY: draftPlainSpec admits only the 44 plain DSpark tensors" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var why: @import("config.zig").Why = .{};
+    const c = try @import("config.zig").parse(arena.allocator(), @import("config.zig").test_config, &why);
+    var n: usize = 0;
+    const expected = [_]struct { []const u8, ?rank_cache.DType, bool }{
+        .{ "mtp.0.main_norm.weight", null, false },
+        .{ "mtp.2.norm.weight", null, false },
+        .{ "mtp.2.markov_head.embed.weight", null, false },
+        .{ "mtp.2.markov_head.head.weight", null, false },
+        .{ "mtp.2.confidence_head.proj.weight", null, false },
+    };
+    for (expected) |e| {
+        const s = draftPlainSpec(c, e[0]).?;
+        try std.testing.expectEqual(e[1], s.dtype);
+        try std.testing.expectEqual(e[2], s.slice_heads);
+        n += 1;
+    }
+    for (0..3) |j| {
+        const pats = [_]struct { []const u8, ?rank_cache.DType, bool }{
+            .{ "hc_attn_fn", .f32, false },        .{ "hc_attn_scale", .f32, false },    .{ "hc_attn_base", .f32, false },
+            .{ "hc_ffn_fn", .f32, false },         .{ "hc_ffn_scale", .f32, false },     .{ "hc_ffn_base", .f32, false },
+            .{ "attn_norm.weight", null, false },  .{ "ffn_norm.weight", null, false },  .{ "attn.q_norm.weight", null, false },
+            .{ "attn.kv_norm.weight", null, false }, .{ "attn.attn_sink", .f32, true },  .{ "ffn.gate.weight", .f16, false },
+            .{ "ffn.gate.bias", .f32, false },
+        };
+        for (pats) |p| {
+            const nm = try std.fmt.allocPrint(arena.allocator(), "mtp.{d}.{s}", .{ j, p[0] });
+            const s = draftPlainSpec(c, nm).?;
+            try std.testing.expectEqual(p[1], s.dtype);
+            try std.testing.expectEqual(p[2], s.slice_heads);
+            n += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 44), n);
+    for ([_][]const u8{
+        "layers.0.attn_norm.weight",
+        "mtp.0.main_proj.weight",
+        "mtp.0.norm.weight",
+        "mtp.1.markov_head.head.weight",
+        "mtp.3.attn_norm.weight",
+        "mtp.0.ffn.experts.0.w1",
+        "embed.weight",
+    }) |bad| try std.testing.expect(draftPlainSpec(c, bad) == null);
+}
+
+test "TF_DS_DRAFT_OVERLAY: plans, validates shapes and dtypes, and slices attn_sink by TP2 rank" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var why: @import("config.zig").Why = .{};
+    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
+
+    // Toy source entries matching real DSpark dtypes and attn_sink [64] head count.
+    try rank_cache.writeFake(a, io, tmp.dir, "rank0of2-test.bin", &.{
+        .{ .key = "mtp.0.main_norm.weight|None", .dtype = "bfloat16", .shape = &.{16}, .fill = 1 },
+        .{ .key = "mtp.2.norm.weight|None", .dtype = "bfloat16", .shape = &.{16}, .fill = 2 },
+        .{ .key = "mtp.2.markov_head.embed.weight|None", .dtype = "bfloat16", .shape = &.{ 8, 4 }, .fill = 3 },
+        .{ .key = "mtp.2.markov_head.head.weight|None", .dtype = "float16", .shape = &.{ 8, 4 }, .fill = 4 },
+        .{ .key = "mtp.2.confidence_head.proj.weight|None", .dtype = "float16", .shape = &.{ 1, 12 }, .fill = 5 },
+        .{ .key = "mtp.0.attn.attn_sink|torch.float32", .dtype = "float32", .shape = &.{64}, .fill = 6 },
+        .{ .key = "mtp.1.ffn.gate.weight|torch.float16", .dtype = "float16", .shape = &.{ 4, 16 }, .fill = 7 },
+        .{ .key = "mtp.1.ffn.gate.bias|torch.float32", .dtype = "float32", .shape = &.{4}, .fill = 8 },
+    });
+    var ix = try rank_cache.open(std.testing.allocator, io, tmp.dir, "rank0of2-test.bin");
+    defer ix.deinit();
+    var cache_f = try tmp.dir.openFile(io, "rank0of2-test.bin", .{});
+    defer cache_f.close(io);
+    const src: Source = .{ .cache = .{ .file = cache_f, .index = &ix, .io = io } };
+
+    const overlay_entries = [_]TestStEntry{
+        .{ .name = "mtp.2.markov_head.head.weight", .dtype = "F16", .shape = &.{ 8, 4 }, .fill = 10 },
+        .{ .name = "mtp.2.markov_head.embed.weight", .dtype = "BF16", .shape = &.{ 8, 4 }, .fill = 20 },
+        .{ .name = "mtp.2.confidence_head.proj.weight", .dtype = "F16", .shape = &.{ 1, 12 }, .fill = 30 },
+        .{ .name = "mtp.0.attn.attn_sink", .dtype = "F32", .shape = &.{64}, .fill = 40 },
+        .{ .name = "mtp.1.ffn.gate.weight", .dtype = "F16", .shape = &.{ 4, 16 }, .fill = 50 },
+        .{ .name = "mtp.1.ffn.gate.bias", .dtype = "F32", .shape = &.{4}, .fill = 60 },
+    };
+    try writeTestSt(a, io, tmp.dir, "good.safetensors", &overlay_entries);
+    // Same tensors in reversed header order must hash to the same overlay digest.
+    const rev_entries = [_]TestStEntry{
+        overlay_entries[5], overlay_entries[4], overlay_entries[3], overlay_entries[2], overlay_entries[1], overlay_entries[0],
+    };
+    try writeTestSt(a, io, tmp.dir, "good_rev.safetensors", &rev_entries);
+
+    const good_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "good.safetensors" });
+    const rev_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "good_rev.safetensors" });
+    var st_good = try st.File.open(std.testing.allocator, io, good_path);
+    defer st_good.close(io);
+    var st_rev = try st.File.open(std.testing.allocator, io, rev_path);
+    defer st_rev.close(io);
+
+    const named = [_]Named{
+        .{ .name = @constCast("mtp.0.main_norm.weight"), .ptr = 0x1000, .len = 32 },
+        .{ .name = @constCast("mtp.2.markov_head.embed.weight"), .ptr = 0x2000, .len = 64 },
+        .{ .name = @constCast("mtp.2.markov_head.head.weight"), .ptr = 0x3000, .len = 64 },
+        .{ .name = @constCast("mtp.2.confidence_head.proj.weight"), .ptr = 0x4000, .len = 24 },
+        .{ .name = @constCast("mtp.0.attn.attn_sink"), .ptr = 0x5000, .len = 128 },
+        .{ .name = @constCast("mtp.1.ffn.gate.weight"), .ptr = 0x6000, .len = 128 },
+        .{ .name = @constCast("mtp.1.ffn.gate.bias"), .ptr = 0x7000, .len = 16 },
+    };
+
+    var why_ov: config.Why = .{};
+    const p0 = try planDraftOverlay(std.testing.allocator, &st_good.names, src, c, .{ .rank = 0, .world = 2 }, &named, &why_ov);
+    defer std.testing.allocator.free(p0);
+    const p1 = try planDraftOverlay(std.testing.allocator, &st_good.names, src, c, .{ .rank = 1, .world = 2 }, &named, &why_ov);
+    defer std.testing.allocator.free(p1);
+    const pr = try planDraftOverlay(std.testing.allocator, &st_rev.names, src, c, .{ .rank = 0, .world = 2 }, &named, &why_ov);
+    defer std.testing.allocator.free(pr);
+
+    try std.testing.expectEqual(@as(usize, 6), p0.len);
+    // attn_sink is first alphabetically (mtp.0.attn.attn_sink): rank 0 reads [0..128), rank 1 reads [128..256).
+    try std.testing.expectEqualStrings("mtp.0.attn.attn_sink", p0[0].name);
+    try std.testing.expectEqual(@as(usize, 0), p0[0].src_off);
+    try std.testing.expectEqual(@as(usize, 128), p0[0].copy_len);
+    try std.testing.expectEqual(@as(usize, 128), p1[0].src_off);
+    try std.testing.expectEqual(@as(usize, 128), p1[0].copy_len);
+    // confidence_head (24 B) and markov_head.{embed,head} (64 B each) remain replicated [0..len) on both ranks.
+    try std.testing.expectEqualStrings("mtp.2.confidence_head.proj.weight", p1[3].name);
+    try std.testing.expectEqual(@as(usize, 24), p1[3].copy_len);
+    try std.testing.expectEqual(@as(usize, 0), p1[3].src_off);
+    try std.testing.expectEqualStrings("mtp.2.markov_head.embed.weight", p1[4].name);
+    try std.testing.expectEqual(@as(usize, 64), p1[4].copy_len);
+    try std.testing.expectEqual(@as(usize, 0), p1[4].src_off);
+    try std.testing.expectEqualStrings("mtp.2.markov_head.head.weight", p1[5].name);
+    try std.testing.expectEqual(@as(usize, 64), p1[5].copy_len);
+    try std.testing.expectEqual(@as(usize, 0), p1[5].src_off);
+
+    const digest = struct {
+        fn run(f: *const st.File, items: []const OverlayItem) u64 {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            var cb: [8]u8 = undefined;
+            std.mem.writeInt(u64, &cb, items.len, .little);
+            h.update(&cb);
+            for (items) |it| overlayDigestUpdate(&h, it, f.map.memory[f.data + it.file_begin .. f.data + it.file_end]);
+            return finalizeOverlayDigest(&h);
+        }
+    }.run;
+    const d0 = digest(&st_good, p0);
+    try std.testing.expect(d0 != 0);
+    try std.testing.expectEqual(d0, digest(&st_good, p1));
+    try std.testing.expectEqual(d0, digest(&st_rev, pr));
+
+    // Reject unknown tensor, wrong dtype, and wrong shape (including pre-sliced attn_sink).
+    const bad_cases = [_]struct { []const u8, []const u8, []const usize }{
+        .{ "layers.0.attn_norm.weight", "BF16", &.{16} },
+        .{ "mtp.2.markov_head.head.weight", "F32", &.{ 8, 4 } },
+        .{ "mtp.1.ffn.gate.weight", "BF16", &.{ 4, 16 } },
+        .{ "mtp.0.attn.attn_sink", "F32", &.{32} },
+        .{ "mtp.2.markov_head.embed.weight", "BF16", &.{ 4, 4 } },
+    };
+    for (bad_cases, 0..) |bc, idx| {
+        const fname = try std.fmt.allocPrint(a, "bad-{d}.safetensors", .{idx});
+        try writeTestSt(a, io, tmp.dir, fname, &.{.{ .name = bc[0], .dtype = bc[1], .shape = bc[2], .fill = 1 }});
+        const fpath = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, fname });
+        var sf = try st.File.open(std.testing.allocator, io, fpath);
+        defer sf.close(io);
+        why_ov = .{};
+        try std.testing.expectError(error.BadDraftOverlay, planDraftOverlay(std.testing.allocator, &sf.names, src, c, .{ .rank = 0, .world = 2 }, &named, &why_ov));
+        try std.testing.expect(std.mem.indexOf(u8, why_ov.text(), bc[0]) != null);
+    }
 }
