@@ -311,13 +311,13 @@ pub const LoopScratch = struct {
         const n = sh.w1.n;
         if (sh.w3.n != n or sh.w2.k != n) return error.LoopShape;
         // gate and up of x (fp32), their deltas added in place
-        try mmRowsX(e, ch, rows, sh.w1, x, d, .bf16, ls.sg, .fp32, n);
-        try mmRowsX(e, ch, rows, sh.w3, x, d, .bf16, ls.su, .fp32, n);
+        try mmRowsGlinear(e, ch, rows, sh.w1, x, d, .bf16, ls.sg, .fp32, n);
+        try mmRowsGlinear(e, ch, rows, sh.w3, x, d, .bf16, ls.su, .fp32, n);
         try ls.site(e, lp, ll.sh_w1, false, x, d, .bf16, ls.sg, n, .f32, lscale, rows);
         try ls.site(e, lp, ll.sh_w3, false, x, d, .bf16, ls.su, n, .f32, lscale, rows);
         // the act as the fused path's ACT_F32 (its rows fp16, as the fused down's rotated input)
         try loop_kernels.sharedAct(&lp.k, e.s, ls.sg, ls.su, 0, 0, n, c.swiglu_limit, ls.sh, n, .f16, n, rows, ls.mask_on);
-        try mmRowsX(e, ch, rows, sh.w2, ls.sh, n, .f16, ls.sy, .fp32, d);
+        try mmRowsGlinear(e, ch, rows, sh.w2, ls.sh, n, .f16, ls.sy, .fp32, d);
         try ls.site(e, lp, ll.sh_w2, false, ls.sh, n, .f16, ls.sy, d, .f32, lscale, rows);
         try loop_kernels.addScaledF32(&lp.k, e.s, pm, d, ls.sy, d, ls.wsh, d, rows, ls.mask_on);
     }
@@ -943,16 +943,31 @@ fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u6
     try grouped(e, ch, m, &.{l}, &.{x}, &.{ldx}, &.{out}, &.{os}, &.{dt});
 }
 
-/// mmRows with x of x_dt (bf16 or fp16): the loop adapter's shared path (its act in fp16).
-fn mmRowsX(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, x_dt: exl3_linear.DType, out: u64, out_type: tri_markov.OutType, os: usize) !void {
-    if (prompt_rows.denseOnGemm(m, gemm_over)) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, x_dt, ldx, out, out_type, os, m);
-    if (m == 0 or m > 128) return error.NotADecodeWindow;
-    var calls = [_]exl3_linear.Call{.{ .layer = l, .x = x, .ldx = @intCast(ldx), .x_dtype = x_dt, .xh = ch.gxh, .y = out, .ldy = @intCast(os), .y_dtype = switch (out_type) {
+/// The loop adapter's shared path (x bf16 or fp16, its act in fp16): rotMany + glinear only, in chunks of at
+/// most 128 rows (the rows gxh and gz hold). Never the prompt GEMM: the AOT kit has no _gemm for these strides.
+fn mmRowsGlinear(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, x_dt: exl3_linear.DType, out: u64, out_type: tri_markov.OutType, os: usize) !void {
+    const max_rows: usize = 128;
+    const x_eb: usize = switch (x_dt) {
+        .bf16, .f16 => 2,
+        .f32 => 4,
+    };
+    const o_eb: usize = switch (out_type) {
+        .bf16 => 2,
+        .fp32 => 4,
+    };
+    const y_dt: exl3_linear.DType = switch (out_type) {
         .bf16 => .bf16,
         .fp32 => .f32,
-    }, .counters = try counterOf(ch, l) }};
-    try exl3_linear.rotMany(e.lin, e.s, &calls, m, true);
-    try exl3_linear.glinear(e.lin, e.s, &calls, m, ch.gz, true, true);
+    };
+    const counters = try counterOf(ch, l);
+    var off: usize = 0;
+    while (off < m) {
+        const r = @min(max_rows, m - off);
+        var calls = [_]exl3_linear.Call{.{ .layer = l, .x = x + off * ldx * x_eb, .ldx = @intCast(ldx), .x_dtype = x_dt, .xh = ch.gxh, .y = out + off * os * o_eb, .ldy = @intCast(os), .y_dtype = y_dt, .counters = counters }};
+        try exl3_linear.rotMany(e.lin, e.s, &calls, r, true);
+        try exl3_linear.glinear(e.lin, e.s, &calls, r, ch.gz, true, true);
+        off += r;
+    }
 }
 
 /// mm of the chunk's rows.
