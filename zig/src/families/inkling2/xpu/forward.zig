@@ -1575,6 +1575,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         options.row_race != null and options.row_race.?.rows.len == rows and
         (m.options.place.rank != 0 or options.row_race.?.out.len >= rows);
     const lazy_mr = head_lazy.mr() and head_lazy.on() and m.weights.unembed_q4 != null and
+        s.lazy.len >= head_lazy.scratch_bytes and
         final.work_rows == rows and (lazy_mr_single or lazy_mr_gen);
     const lazy_common = head_lazy.on() and lazy_row and m.weights.unembed_q4 != null and
         (options.pick != null or options.race != null) and (options.race == null or options.race.?.inv_t > 0);
