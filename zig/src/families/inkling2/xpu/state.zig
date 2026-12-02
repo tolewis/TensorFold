@@ -4,6 +4,7 @@ const std = @import("std");
 const xpu = @import("xpu");
 const plan = @import("../plan.zig");
 const ap = @import("attention_plan.zig");
+const head_lazy = @import("head_lazy.zig");
 
 const rt = xpu.rt;
 
@@ -425,8 +426,8 @@ pub const fields = [_][]const u8{
     "inv",      "xs",        "xp",        "kstage",    "vstage",    "lazy",
 };
 
-/// XPU_HEAD_LAZY=1's scratch (head_lazy.scratch_bytes): 32 KiB holds the multi-row layout of eight rows.
-pub const lazy_bytes: usize = 32 << 10;
+/// XPU_HEAD_LAZY=1's scratch (`head_lazy.scratch_bytes`): 128 KiB holds up to 32 multi-stream rows plus `[32]RowRace`.
+pub const lazy_bytes: usize = head_lazy.scratch_bytes;
 
 fn sizes(rows: usize, capacity: usize) [fields.len]usize {
     const r = rows;
@@ -707,4 +708,10 @@ test "4-head slot offsets: non-overlapping, 64-byte aligned, exact total" {
             for (o, e) |a, b| try t.expectEqual(b, 2 * a);
         }
     }
+}
+
+test "lazy scratch allocation holds full multi-stream batch layout and row_cfg" {
+    const t = std.testing;
+    try t.expectEqual(head_lazy.scratch_bytes, lazy_bytes);
+    try t.expect(lazy_bytes >= head_lazy.row_cfg_offset + head_lazy.max_cfg_rows * @sizeOf(head_lazy.RowRace));
 }
