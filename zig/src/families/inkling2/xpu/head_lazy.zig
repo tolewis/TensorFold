@@ -196,6 +196,8 @@ pub const Kernels = struct {
     draft_topk: [7]xpu.Kernel,
     /// Multi-stream batched draft head top-16 for >=8 rows (`grid = (ceil(rows/8), 256, 1)`).
     draft_topk_batch: xpu.Kernel,
+    /// XMX DPAS batched 4-bit draft head top-16 for arbitrary rows (`grid = (ceil(rows/16), 256, 1)`).
+    draft_topk_dpas: xpu.Kernel,
 
     /// The kernels of a loaded image (the `head_lazy` production image, at 256 GRF a thread).
     pub fn loadModule(module: xpu.Module) !Kernels {
@@ -247,10 +249,13 @@ pub const Kernels = struct {
         }
         out.draft_topk_batch = try module.kernel("tf_ink2_draft_head_q4_topk_batch", .{ groups, 1, 1 });
         errdefer out.draft_topk_batch.deinit();
+        out.draft_topk_dpas = try module.kernel("tf_ink2_draft_head_q4_dpas_batch", .{ groups, 1, 1 });
+        errdefer out.draft_topk_dpas.deinit();
         return out;
     }
 
     pub fn deinit(p: *Kernels) void {
+        p.draft_topk_dpas.deinit();
         p.draft_topk_batch.deinit();
         for (&p.draft_topk) |*kk| kk.deinit();
         p.race_pick_mr.deinit();
@@ -468,6 +473,13 @@ pub fn draftHeadQ4TopkBatch(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, t
     if (rows <= 7) return draftHeadQ4Topk(p, s, h, w4, top_v, top_i, vocab, rows);
     const tiles = (rows + 7) / 8;
     try xpu.launch.dispatch(p.draft_topk_batch, s, .{ tiles, draft_groups, 1 }, .{ h, w4, top_v, top_i, vocab, rows });
+}
+
+/// XMX DPAS batched 4-bit draft head top-16: 16 draft rows per pass over DPAS-tiled 4-bit proxy, 4 KiB SLM.
+pub fn draftHeadQ4DpasBatch(p: *const Kernels, s: xpu.Stream, h: Ref, w4_dpas: Ref, top_v: Ref, top_i: Ref, vocab: u32, rows: u32) !void {
+    std.debug.assert(vocab > 0 and rows >= 1);
+    const tiles = (rows + 15) / 16;
+    try xpu.launch.dispatch(p.draft_topk_dpas, s, .{ tiles, draft_groups, 1 }, .{ h, w4_dpas, top_v, top_i, vocab, rows });
 }
 
 /// The proxy's bytes for `n` rows of `k` values (codes then scales).

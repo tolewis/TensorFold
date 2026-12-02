@@ -991,3 +991,122 @@ HL_KERNEL(HL_WG) void tf_ink2_draft_head_q4_topk_batch(global const ushort *h, g
     }
   }
 }
+
+// XMX DPAS batched 4-bit draft head top-16: reads proxy4 DPAS tile-16 layout (16 vocab rows per sub-group, 1 row/lane),
+// computes up to 16 draft rows per pass using BF16xBF16->FP32 XMX DPAS, only 4 KiB SLM, and exact parallel top-16 merge.
+// Grid = (ceil(rows / 16), HL_TOPK_WG=256, 1): for <=16 rows reads the 259 MB matrix ONCE; for 17..32 rows two tiles
+// run side-by-side per 1 MB vocab slice in L2 cache.
+#define HL_DPAS_PAIR(dst, w, s) \
+  (dst) = (int)as_uint(intel_convert_bfloat162_as_ushort2((float2)(((float)((w) & 0xFu) - 8.0f) * (s), ((float)(((w) >> 4) & 0xFu) - 8.0f) * (s))))
+
+HL_KERNEL(HL_WG) void tf_ink2_draft_head_q4_dpas_batch(global const ushort *h, global const uchar *w4_dpas,
+                                                       global float *top_v, global int *top_i,
+                                                       uint vocab, uint rows) {
+  local float sg_v[HL_SG][16][4];
+  local uint sg_i[HL_SG][16][4];
+  const uint tile_r = get_group_id(0), slice = get_group_id(1);
+  const uint r0 = tile_r * 16u;
+  const uint live = min(16u, rows - r0);
+  const uint lid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  if (lane < 4u) {
+    for (uint r = 0; r < 16u; ++r) {
+      sg_v[sg][r][lane] = -INFINITY;
+      sg_i[sg][r][lane] = HL_NONE;
+    }
+  }
+  sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+  const uint n_vtiles = (vocab + 15u) / 16u;
+  const uint vt_chunk = (n_vtiles + HL_TOPK_WG - 1u) / HL_TOPK_WG;
+  const uint vt0 = slice * vt_chunk, vt1 = min(vt0 + vt_chunk, n_vtiles);
+  global const ushort *scales = (global const ushort *)(w4_dpas + (ulong)n_vtiles * 16u * HL_ROWBYTES);
+
+  for (uint vt = vt0 + sg; vt < vt1; vt += HL_SG) {
+    float8 acc0 = (float8)(0.0f);
+    float8 acc1 = (float8)(0.0f);
+    for (uint b = 0; b < HL_NB; ++b) {
+      const ulong tb = (ulong)vt * HL_NB + b;
+      const uint4 cw = ((global const uint4 *)(w4_dpas + tb * 256u))[lane];
+      const float sc = (float)as_half(scales[tb * 16u + lane]);
+      int8 b0, b1;
+      HL_DPAS_PAIR(b0.s0, cw.x,       sc);
+      HL_DPAS_PAIR(b0.s1, cw.x >> 8,  sc);
+      HL_DPAS_PAIR(b0.s2, cw.x >> 16, sc);
+      HL_DPAS_PAIR(b0.s3, cw.x >> 24, sc);
+      HL_DPAS_PAIR(b0.s4, cw.y,       sc);
+      HL_DPAS_PAIR(b0.s5, cw.y >> 8,  sc);
+      HL_DPAS_PAIR(b0.s6, cw.y >> 16, sc);
+      HL_DPAS_PAIR(b0.s7, cw.y >> 24, sc);
+      HL_DPAS_PAIR(b1.s0, cw.z,       sc);
+      HL_DPAS_PAIR(b1.s1, cw.z >> 8,  sc);
+      HL_DPAS_PAIR(b1.s2, cw.z >> 16, sc);
+      HL_DPAS_PAIR(b1.s3, cw.z >> 24, sc);
+      HL_DPAS_PAIR(b1.s4, cw.w,       sc);
+      HL_DPAS_PAIR(b1.s5, cw.w >> 8,  sc);
+      HL_DPAS_PAIR(b1.s6, cw.w >> 16, sc);
+      HL_DPAS_PAIR(b1.s7, cw.w >> 24, sc);
+      short8 a0, a1;
+      _Pragma("unroll") for (uint r = 0; r < 8u; ++r) {
+        const uint gr = min(r0 + r, rows - 1u);
+        a0[r] = (short)intel_sub_group_block_read_us(h + (size_t)gr * HL_HIDDEN + b * 32u);
+        a1[r] = (short)intel_sub_group_block_read_us(h + (size_t)gr * HL_HIDDEN + b * 32u + 16u);
+      }
+      acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, acc0);
+      acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, acc0);
+      if (live > 8u) {
+        _Pragma("unroll") for (uint r = 0; r < 8u; ++r) {
+          const uint gr = min(r0 + 8u + r, rows - 1u);
+          a0[r] = (short)intel_sub_group_block_read_us(h + (size_t)gr * HL_HIDDEN + b * 32u);
+          a1[r] = (short)intel_sub_group_block_read_us(h + (size_t)gr * HL_HIDDEN + b * 32u + 16u);
+        }
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, acc1);
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, acc1);
+      }
+    }
+    const uint j = vt * 16u + lane;
+    for (uint r = 0; r < live; ++r) {
+      float v = (j < vocab) ? hl_bf2f(hl_f2bf((r < 8u) ? acc0[r] : acc1[r - 8u])) : -INFINITY;
+      if (isnan(v)) v = -INFINITY;
+      for (uint pass = 0; pass < 4u; ++pass) {
+        const float mx = sub_group_reduce_max(v);
+        const float thresh = sub_group_broadcast(sg_v[sg][r][3], 0);
+        if (mx == -INFINITY || mx < thresh) break;
+        const uint win_lane = sub_group_reduce_min((v == mx) ? lane : 16u);
+        if (win_lane >= 16u) break;
+        if (lane == 0u) {
+          float bb[4];
+          uint bi[4];
+          _Pragma("unroll") for (uint q = 0; q < 4u; ++q) { bb[q] = sg_v[sg][r][q]; bi[q] = sg_i[sg][r][q]; }
+          hl_take4(mx, vt * 16u + win_lane, bb, bi);
+          _Pragma("unroll") for (uint q = 0; q < 4u; ++q) { sg_v[sg][r][q] = bb[q]; sg_i[sg][r][q] = bi[q]; }
+        }
+        if (lane == win_lane) v = -INFINITY;
+      }
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // Parallel merge: 16 work-items merge the 16 rows simultaneously (32 candidates -> top 16 each).
+  if (lid < live) {
+    const uint r = lid;
+    const ulong base = ((ulong)(r0 + r) * HL_TOPK_WG + slice) * HL_TOPK;
+    for (uint i = 0; i < HL_TOPK; ++i) {
+      uint best_s = HL_SG, best_q = 0, bx = 0;
+      float bv = -INFINITY;
+      for (uint s = 0; s < HL_SG; ++s) {
+        for (uint q = 0; q < 4u; ++q) {
+          const uint id = sg_i[s][r][q];
+          if (id == HL_NONE) continue;
+          const float val = sg_v[s][r][q];
+          if (val > bv || (val == bv && id < bx)) { bv = val; bx = id; best_s = s; best_q = q; }
+        }
+      }
+      if (best_s == HL_SG) {
+        top_v[base + i] = -INFINITY;
+        top_i[base + i] = 0x7FFFFFFF;
+      } else {
+        top_v[base + i] = bv;
+        top_i[base + i] = (int)bx;
+        sg_i[best_s][r][best_q] = HL_NONE;
+      }
+    }
+  }
+}
