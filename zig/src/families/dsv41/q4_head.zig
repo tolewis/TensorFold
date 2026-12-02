@@ -15,7 +15,7 @@ pub const group = 128;
 /// The most rows a call takes (four row tiles of 8); a wider pass keeps the EXL3 head.
 pub const max_rows = 32;
 /// 128-column blocks a load chunk converts (the fp32 workspace: chunk_blocks * 128 * K * 4 bytes).
-pub const chunk_blocks = 8;
+pub const chunk_blocks: usize = 8;
 /// q4_head.cu's gemv: 16-row tiles a block (8 warps of 2), threads a block.
 const tiles_block = 16;
 const threads = 256;
@@ -41,6 +41,12 @@ pub fn scaleBytes(n: usize, k: usize) usize {
 /// Bytes of the load's fp32 workspace at K inputs.
 pub fn workspaceBytes(k: usize) usize {
     return chunk_blocks * 128 * k * 4;
+}
+
+/// Column blocks in the load chunk at block nb0 of nb: chunk_blocks, the last chunk the rest.
+pub fn chunkBlocks(nb: usize, nb0: usize) usize {
+    const nbc: usize = @min(chunk_blocks, nb - nb0); // typed: @min with comptime bound narrows (u4: nbc * 8 wraps to 0)
+    return nbc;
 }
 
 /// The gemv's row tiles for R rows (1 to 4), null past max_rows.
@@ -99,7 +105,7 @@ pub const Head = struct {
         const nb: usize = l.n / 128;
         var nb0: usize = 0;
         while (nb0 < nb) : (nb0 += chunk_blocks) {
-            const nbc = @min(chunk_blocks, nb - nb0);
+            const nbc: usize = chunkBlocks(nb, nb0);
             var a: cuda.Args = .{};
             a.add(l.words);
             a.add(l.svh);
@@ -167,6 +173,27 @@ test "Q4 head rows, grid and shapes" {
     var narrow = head;
     narrow.k = 5120 - 128;
     try std.testing.expect(!supported(narrow));
+}
+
+test "Q4 head load chunks at the TP2 head's 505 blocks" {
+    // 64,640 / 128 = 505 blocks: 63 chunks of 8 and one of 1; the quantize grid's y (nbc * 8 rows of 16) never 0
+    const nb: usize = 64640 / 128;
+    var nb0: usize = 0;
+    var chunks: usize = 0;
+    var covered: usize = 0;
+    while (nb0 < nb) : (nb0 += chunk_blocks) {
+        const nbc = chunkBlocks(nb, nb0);
+        const y: u32 = @intCast(nbc * 8);
+        try std.testing.expect(y == 64 or y == 8);
+        try std.testing.expectEqual(@as(u32, if (nb0 == 504) 8 else 64), y);
+        const row0: c_int = @intCast(nb0 * 8); // the quantize kernel's first row tile, exact
+        try std.testing.expectEqual(nb0 * 8, @as(usize, @intCast(row0)));
+        covered += nbc;
+        chunks += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 64), chunks);
+    try std.testing.expectEqual(nb, covered);
+    try std.testing.expectEqual(@as(usize, 4032), (nb0 - chunk_blocks) * 8);
 }
 
 test "TF_DS_DRAFT_HEAD_Q4 is off unless 1" {
