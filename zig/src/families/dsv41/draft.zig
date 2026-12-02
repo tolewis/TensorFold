@@ -24,6 +24,7 @@ const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
+const q4_head = @import("q4_head.zig");
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
@@ -213,6 +214,7 @@ pub const Drafter = struct {
     xc: u64, // bf16 [R, D]: the collapsed streams (pre-norm: the confidence head reads them)
     xn: u64,
     local: u64, // fp32 [R, this rank's vocabulary columns]
+    q4: ?q4_head.Head = null, // TF_DS_DRAFT_HEAD_Q4=1: the head's Q4 copy (Model sets it after init; null: the EXL3 head)
     // the Markov loop
     mk: tri_markov.Markov,
     msc: tri_markov.Scratch,
@@ -264,6 +266,7 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
+        dr.q4 = null;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -528,7 +531,7 @@ pub const Drafter = struct {
         // the head on every row (this rank's columns: the Markov loop scores them without a gather)
         try tri_basic.collapse(t, h, pre, dr.xc, R, d);
         try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
-        try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+        try dr.head(e, ch, R);
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
@@ -547,6 +550,19 @@ pub const Drafter = struct {
         try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
         try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
         try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
+    }
+
+    /// The head on every row into dr.local: the EXL3 linear, or with TF_DS_DRAFT_HEAD_Q4=1 and at most
+    /// q4_head.max_rows rows, the same rotated rows (rot_many) through the Q4 copy.
+    fn head(dr: *Drafter, e: *const Engine, ch: *const Chunk, R: usize) !void {
+        const d = e.c.hidden;
+        const l = e.w.head;
+        if (dr.q4) |*q| if (R <= q4_head.max_rows) {
+            const call: exl3_linear.Call = .{ .layer = l, .x = dr.xn, .ldx = @intCast(d), .x_dtype = .bf16, .xh = ch.gxh, .y = dr.local, .ldy = @intCast(l.n), .y_dtype = .f32, .counters = 0 };
+            try exl3_linear.rotMany(e.lin, e.s, &.{call}, R, true);
+            return q.forward(e.s, ch.gxh, l.k, R, dr.local, l.n);
+        };
+        try prompt.grouped(e, ch, R, &.{l}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{l.n}, &.{.f32});
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare

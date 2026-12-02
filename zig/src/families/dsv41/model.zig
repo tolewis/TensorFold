@@ -31,6 +31,7 @@ const rdma = @import("rdma.zig");
 const rdma_env = @import("rdma_env.zig");
 const neighbor = @import("neighbor.zig");
 const prompt_rows = @import("prompt_rows.zig");
+const q4_head = @import("q4_head.zig");
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 4096;
@@ -120,6 +121,7 @@ pub const Model = struct {
     fan: prompt2d.Fan,
     comm: comm_mod.Comm,
     rdma_mod: ?cuda.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
+    q4_mod: ?cuda.Module = null, // TF_DS_DRAFT_HEAD_Q4=1: the drafter head's Q4 kernels (q4_head.cu)
     ring: ?*rdma.Ring = null,
     set: cuda.aot.Set,
     pf: exl3_prefill.Kernels,
@@ -231,6 +233,7 @@ pub const Model = struct {
         m.paio = null;
         m.eh = null;
         m.rdma_mod = null;
+        m.q4_mod = null;
         m.ring = null;
         m.graphs = null;
         m.pgraphs = null;
@@ -293,6 +296,7 @@ pub const Model = struct {
         }
         errdefer if (m.ring) |r| r.destroy(gpa);
         errdefer if (m.rdma_mod) |*x| x.unload();
+        errdefer if (m.q4_mod) |*x| x.unload();
 
         // kernels: the recorded Triton set, the served extension cubins, the torch-op images
         m.set = try cuda.aot.Set.load(gpa, io, d, ctx.device, o.aot_dir orelse try std.fs.path.join(a, &.{ o.kit_dir, "aot" }));
@@ -385,6 +389,17 @@ pub const Model = struct {
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
+            if (q4_head.draftOn()) {
+                // the drafter's head as a Q4 copy of this rank's EXL3 head (the target keeps the EXL3 head)
+                const hw = m.w.head;
+                if (!q4_head.supported(hw)) return error.UnsupportedQ4Head;
+                m.q4_mod = try cuda.Module.load(d, cuda.kernels.dsv41_q4_head);
+                const qk = try q4_head.Kernels.load(m.q4_mod.?);
+                // one piece (an arena block of its own, its exact size): the words, then the scales
+                const words = try m.arena.take(q4_head.wordBytes(hw.n, hw.k) + q4_head.scaleBytes(hw.n, hw.k));
+                m.dr.?.q4 = try q4_head.Head.build(d, m.stream, qk, hw, words, words + q4_head.wordBytes(hw.n, hw.k));
+                std.log.info("TF_DS_DRAFT_HEAD_Q4=1: the drafter's head in Q4, {d} x {d}, {d} bytes of words and scales (passes of up to {d} rows)", .{ hw.n, hw.k, q4_head.wordBytes(hw.n, hw.k) + q4_head.scaleBytes(hw.n, hw.k), q4_head.max_rows });
+            }
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;
@@ -469,6 +484,7 @@ pub const Model = struct {
             r.destroy(m.gpa);
         }
         if (m.rdma_mod) |*x| x.unload();
+        if (m.q4_mod) |*x| x.unload();
         m.comm.deinit();
         m.watch.stop(); // (still watching up to here: a wait above on a rank that went ends this process)
         m.fan.close();

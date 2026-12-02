@@ -51,6 +51,7 @@ pub const dsv41_torch: []const u8 = if (available) &Blob("fatbin_dsv41_torch").b
 pub const dsv41_rdma: []const u8 = if (available) &Blob("fatbin_dsv41_rdma").bytes else &.{};
 pub const dsv41_experts_par: []const u8 = if (available) &Blob("fatbin_dsv41_experts_par").bytes else &.{};
 pub const dsv41_x3gm: []const u8 = if (available) &Blob("fatbin_dsv41_x3gm").bytes else &.{};
+pub const dsv41_q4_head: []const u8 = if (available) &Blob("fatbin_dsv41_q4_head").bytes else &.{};
 pub const nemotron_norms: []const u8 = if (available) &Blob("fatbin_nemotron_norms").bytes else &.{};
 pub const nemotron_route: []const u8 = if (available) &Blob("fatbin_nemotron_route").bytes else &.{};
 pub const nemotron_mamba: []const u8 = if (available) &Blob("fatbin_nemotron_mamba").bytes else &.{};
