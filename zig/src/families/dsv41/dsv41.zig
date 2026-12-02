@@ -53,6 +53,7 @@ pub const loop_adapter = @import("loop_adapter.zig");
 pub const loop_kernels = @import("loop_kernels.zig");
 pub const draft = @import("draft.zig");
 pub const sampling = @import("sampling.zig");
+pub const dump = @import("dump.zig");
 pub const model = @import("model.zig");
 pub const lanes = @import("lanes.zig");
 
@@ -107,6 +108,7 @@ test {
     refAll(loop_kernels);
     refAll(draft);
     refAll(sampling);
+    refAll(dump);
     refAll(model);
     refAll(lanes);
 }

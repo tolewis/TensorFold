@@ -35,6 +35,7 @@ const q4_head = @import("q4_head.zig");
 const loop_adapter = @import("loop_adapter.zig");
 const loop_kernels = @import("loop_kernels.zig");
 const tri_basic = @import("tri_basic.zig");
+const dump_mod = @import("dump.zig");
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 4096;
@@ -129,6 +130,7 @@ pub const Model = struct {
     q4_mod: ?cuda.Module = null, // TF_DS_DRAFT_HEAD_Q4=1: the drafter head's Q4 kernels (q4_head.cu)
     loop: ?*loop_adapter.Loop = null, // TF_DS_LOOP_ADAPTER: the loaded bundle
     loop_arena: ?prompt.Arena = null, // its tensors (loaded before the ranks' check, so before m.arena)
+    dump: ?*dump_mod.Capture = null, // tf-dsv41-dump on rank 0: fillChunk's states captured (null: serving, no capture)
     rings_pass: []const []const u64 = &.{}, // the loop's ring tables by pass (0: m.rings; full and think_only, depth >= 2)
     ring_view_pass: [][]u64 = &.{}, // a filling stream's slot of them
     ring: ?*rdma.Ring = null,
@@ -245,6 +247,7 @@ pub const Model = struct {
         m.q4_mod = null;
         m.loop = null;
         m.loop_arena = null;
+        m.dump = null;
         m.rings_pass = &.{};
         m.ring_view_pass = &.{};
         m.ring = null;
@@ -775,6 +778,8 @@ pub const Model = struct {
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head.
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        // dump mode: no bounded replay, every row through every layer (null: the caller's replay, as served)
+        const rp = if (m.dump != null) 0 else replay;
         const e = &m.eng;
         const c = e.c;
         const ch = &m.ch;
@@ -830,7 +835,7 @@ pub const Model = struct {
                 x.mask_on = 0; // every prompt row
             }
             if (li == c.layers / 2) {
-                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
+                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, rp, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
                     // run while this one's last layers do; the profile alone waits
                     if (pt) |t| {
@@ -839,8 +844,15 @@ pub const Model = struct {
                     }
                     return false;
                 }
-                floor = replay;
+                floor = rp;
                 kv_done = li;
+                // dump mode: the kv source's new rows (ratio 1: one a position) as fp4_store got them, RoPE'd latents
+                // and index keys (bf16, before FP4)
+                if (m.dump) |dc| {
+                    if (li != dc.kv_layer or e.w.layers[li].ratio != 1) return error.DumpLayout;
+                    try dc.grab(e, .kv, ch.lat2, ch.start, ch.n);
+                    try dc.grab(e, .ik, ch.ik, ch.start, ch.n);
+                }
             }
             if (e.w.layers[li].engram_wkv != null) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
@@ -873,7 +885,10 @@ pub const Model = struct {
                 if (ch.n > lc.?.rows) return error.LoopShape;
                 if (!anchor_only) try copyDev(e, lc.?.anchor_pre, ch.pre, ch.n * c.hc * 4);
             }
+            const anchor_dump = if (m.dump) |dc| li == dc.anchor_layer and lpass == 0 else false;
+            if (anchor_dump) try m.dump.?.grab(e, .anchor_pre, ch.pre, ch.start, ch.n); // L24's pre_lag
             try prompt.attnMixes(e, ch, li);
+            if (anchor_dump) try m.dump.?.grab(e, .anchor_h, ch.h, ch.start, ch.n); // L23's output, posted
             if (enter) {
                 const x = lc.?;
                 const lp = m.loop.?;
@@ -897,6 +912,15 @@ pub const Model = struct {
             try prompt.gather(e, ch, ch.pm, ch.gm);
             if (pt) |t| try t.mark(m.stream, .gather_m);
             prompt.endLayer(ch);
+            if (m.dump) |dc| if (li == dc.exit_layer and (lpass == 0 or lpass == dc.last_pass)) {
+                // dump mode: the exit's posted streams into the capture's own buffer (the post stays pending) and its
+                // FFN pre_out: s0 on pass 0, the loop's last pass's before LoopCD
+                if (ch.n > dc.post_rows) return error.DumpShape;
+                try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, dc.post, e.world, ch.n, c.hidden);
+                const last = lpass > 0;
+                try dc.grab(e, if (last) .r_h else .s0_h, dc.post, ch.start, ch.n);
+                try dc.grab(e, if (last) .r_pre else .s0_pre, ch.pre, ch.start, ch.n);
+            };
             // the core's exit (decode's rule, round.stretch): the lpass's output posted into s[lpass]; the next lpass's
             // entry, or after the last LoopCD (omega 0: the post stays pending for L36's mix)
             if (lc) |x| if (T > 1 and li + 1 == m.loop.?.core_hi) {

@@ -218,6 +218,13 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_lanes.addImport("cuda", cuda);
     ds_lanes.addImport("lanes", mods.lanes);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
+    // the Loop Adapter v2 training rows (dump.zig): both ranks' prompt passes with no replay, rank 0's states per row
+    const ds_dump = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/dump_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_dump.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_dump.addImport("cuda", cuda);
+    const ds_dump_exe = b.addExecutable(.{ .name = "tf-dsv41-dump", .root_module = ds_dump });
+    b.installArtifact(ds_dump_exe);
+    b.step("tf-dsv41-dump", "tf-dsv41-dump alone (Loop Adapter v2 training rows)").dependOn(&b.addInstallArtifact(ds_dump_exe, .{}).step);
     const controls = if (nvcc) |tool| fatbin(b, tool, version.?, .{ .name = "contract_controls", .flags = &.{"-O3"} }, sms) else null;
     @import("kernel_contract.zig").cuda(b, runner_exe, controls);
     nativeServer(b, target, optimize, cuda, mods.core, mods.lanes, mods.nemotron, mods.heat, mods.tokenizer, build_options, true).root_module.strip = strip;
