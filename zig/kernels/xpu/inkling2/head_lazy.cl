@@ -510,6 +510,68 @@ static inline void hl_take4(float v, uint id, float *b, uint *ix) {
     }                                                                                                                \
   }
 
+// Per-row race config for multi-stream / mixed-sampling lazy head (`XPU_HEAD_LAZY_MR=1` with multiple windows or >8 rows).
+// `base` is pre-mixed hl_mix(hl_mix(seed + 0x9E3779B97F4A7C15UL) ^ ((ulong)pos * 0xD1B54A32D192ED03UL)).
+// When `greedy != 0`, row `r` runs greedy (score = logit, key = 0), matching tf_ink2_head_q4_cand_mr / rescore_mr bit-for-bit.
+typedef struct { ulong base; float inv_t; uint greedy; } hl_row_race;
+
+#define HL_CAND_RACE_GEN_MR(NAME, ROWS)                                                                              \
+  HL_KERNEL(HL_WG) void NAME(global const ushort *h, global const uchar *w4, global uint *cand_ids, uint vocab,       \
+                             global const hl_row_race *row_cfg, uint vocab_base) {                                   \
+    local ushort hs[ROWS][HL_HIDDEN];                                                                                \
+    local hl_row_race cfg[ROWS];                                                                                     \
+    local float top_v[ROWS * 2 * HL_SG];                                                                             \
+    local uint top_i[ROWS * 2 * HL_SG];                                                                              \
+    local uint top_k[ROWS * 2 * HL_SG];                                                                              \
+    const uint t = get_local_id(0), lane = get_sub_group_local_id();                                                 \
+    for (uint i = t; i < ROWS * HL_HIDDEN; i += HL_WG) hs[i / HL_HIDDEN][i % HL_HIDDEN] = h[i];                      \
+    if (t < ROWS) cfg[t] = row_cfg[t];                                                                               \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                                    \
+    const uint chunk = (vocab + HL_WG - 1u) / HL_WG;                                                                 \
+    const uint j0 = get_group_id(0) * chunk, j1 = min(j0 + chunk, vocab);                                            \
+    const uint sg = get_sub_group_id();                                                                              \
+    global const ushort *scales = (global const ushort *)(w4 + (ulong)vocab * HL_ROWBYTES);                          \
+    float b0[ROWS], b1[ROWS];                                                                                        \
+    uint k0[ROWS], k1[ROWS], i0[ROWS], i1[ROWS];                                                                     \
+    _Pragma("unroll") for (uint r = 0; r < ROWS; ++r) {                                                              \
+      b0[r] = -INFINITY; b1[r] = -INFINITY; k0[r] = 0; k1[r] = 0; i0[r] = HL_NONE; i1[r] = HL_NONE;                  \
+    }                                                                                                                \
+    for (uint j = j0 + sg; j < j1; j += HL_SG) {                                                                     \
+      global const uchar *codes = w4 + (ulong)j * HL_ROWBYTES;                                                       \
+      global const ushort *sc = scales + (ulong)j * HL_NB;                                                           \
+      float acc[ROWS];                                                                                               \
+      _Pragma("unroll") for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0f;                                               \
+      for (uint p = 0; p < HL_PLANES; ++p) HL_PLANE_MR(acc, codes, sc, p, lane, &hs[0][0], ROWS)                     \
+      _Pragma("unroll") for (uint r = 0; r < ROWS; ++r) {                                                            \
+        const float dot = sub_group_reduce_add(acc[r]);                                                              \
+        if (lane == 0) {                                                                                             \
+          if (cfg[r].greedy) {                                                                                       \
+            hl_take2_race(dot, 0u, j, &b0[r], &k0[r], &i0[r], &b1[r], &k1[r], &i1[r]);                               \
+          } else {                                                                                                   \
+            const float v = hl_cap(dot, 30.0f) * cfg[r].inv_t;                                                       \
+            const ulong x = hl_mix(cfg[r].base ^ (ulong)(vocab_base + j));                                           \
+            const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));           \
+            const float score = v - log(-log(u));                                                                    \
+            hl_take2_race(score, hl_key(v), j, &b0[r], &k0[r], &i0[r], &b1[r], &k1[r], &i1[r]);                      \
+          }                                                                                                          \
+        }                                                                                                            \
+      }                                                                                                              \
+    }                                                                                                                \
+    if (lane == 0) _Pragma("unroll") for (uint r = 0; r < ROWS; ++r) {                                               \
+      top_v[r * 2 * HL_SG + 2 * sg] = b0[r]; top_i[r * 2 * HL_SG + 2 * sg] = i0[r]; top_k[r * 2 * HL_SG + 2 * sg] = k0[r]; \
+      top_v[r * 2 * HL_SG + 2 * sg + 1] = b1[r]; top_i[r * 2 * HL_SG + 2 * sg + 1] = i1[r]; top_k[r * 2 * HL_SG + 2 * sg + 1] = k1[r]; \
+    }                                                                                                                \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                                    \
+    if (t == 0) _Pragma("unroll") for (uint r = 0; r < ROWS; ++r) {                                                  \
+      float w0 = -INFINITY, w1 = -INFINITY;                                                                          \
+      uint wi0 = HL_NONE, wi1 = HL_NONE, wk0 = 0, wk1 = 0;                                                           \
+      hl_merge2(top_v + r * 2 * HL_SG, top_i + r * 2 * HL_SG, top_k + r * 2 * HL_SG, 2 * HL_SG, 1,                   \
+                &w0, &wi0, &w1, &wi1, &wk0, &wk1);                                                                   \
+      cand_ids[r * HL_CAND + get_group_id(0) * 2] = wi0;                                                             \
+      cand_ids[r * HL_CAND + get_group_id(0) * 2 + 1] = wi1;                                                         \
+    }                                                                                                                \
+  }
+
 HL_CAND_MR(tf_ink2_head_q4_cand_mr2, 2)
 HL_CAND_MR(tf_ink2_head_q4_cand_mr3, 3)
 HL_CAND_MR(tf_ink2_head_q4_cand_mr4, 4)
@@ -525,6 +587,14 @@ HL_CAND_RACE_MR(tf_ink2_head_q4_cand_race_mr5, 5)
 HL_CAND_RACE_MR(tf_ink2_head_q4_cand_race_mr6, 6)
 HL_CAND_RACE_MR(tf_ink2_head_q4_cand_race_mr7, 7)
 HL_CAND_RACE_MR(tf_ink2_head_q4_cand_race_mr8, 8)
+
+HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr2, 2)
+HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr3, 3)
+HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr4, 4)
+HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr5, 5)
+HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr6, 6)
+HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr7, 7)
+HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr8, 8)
 
 // Kernel 2A/2B for a verify window: grid (32, rows), one row a work-group row. Row `r`'s candidates are rescored
 // against the resident bf16 head at `h + r * HL_HIDDEN`, the same dot and epilogue as the one-row kernels.
@@ -583,6 +653,48 @@ HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore_race_mr(global const ushort *h, 
       const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));
       score = isnan(v) ? -INFINITY : v - log(-log(u));
       key = hl_key(v);
+    }
+  }
+  if (lane == 0) {
+    cand_val[cb] = score;
+    cand_key[cb] = key;
+  }
+}
+
+// Per-row generalized BF16 rescore for multi-stream / mixed-sampling batches (greedy or per-row Gumbel race).
+HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore_race_gen_mr(global const ushort *h, global const ushort *unembed,
+                                                            global const uint *cand_ids, global float *cand_val,
+                                                            global uint *cand_key, uint n_cand, uint vocab,
+                                                            global const hl_row_race *row_cfg, uint vocab_base) {
+  local float hs[HL_HIDDEN];
+  const uint t = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  const uint r = get_group_id(1);
+  const size_t hb = (size_t)r * HL_HIDDEN;
+  for (uint i = t; i < HL_HIDDEN; i += HL_WG) hs[i] = hl_bf2f(h[hb + i]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const hl_row_race rc = row_cfg[r];
+  const uint c = get_group_id(0) * HL_SG + get_sub_group_id();
+  if (c >= n_cand) return;
+  const size_t cb = (size_t)r * HL_CAND + c;
+  const uint id = cand_ids[cb];
+  float score = -INFINITY;
+  uint key = 0;
+  if (id < vocab) {
+    float s;
+    HL_RESCORE_ROW(unembed, hs, id, lane, s)
+    if (lane == 0) {
+      const float logit = hl_cap(hl_bf2f(hl_f2bf(s)), 30.0f);
+      if (rc.greedy) {
+        score = isnan(logit) ? -INFINITY : logit;
+        key = 0u;
+      } else {
+        const float v = logit * rc.inv_t;
+        const ulong x = hl_mix(rc.base ^ (ulong)(vocab_base + id));
+        const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));
+        score = isnan(v) ? -INFINITY : v - log(-log(u));
+        key = hl_key(v);
+      }
     }
   }
   if (lane == 0) {

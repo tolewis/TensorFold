@@ -150,8 +150,16 @@ pub const Xpu = struct {
         return cache;
     }
 
+    fn batchRows() u32 {
+        if (std.c.getenv("TF_XPU_BATCH_ROWS")) |v| {
+            const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch fwd.decode_rows;
+            return std.math.clamp(n, 8, st.batch_rows);
+        }
+        return fwd.decode_rows;
+    }
+
     pub fn facts(self: *const Xpu) lanes.Model {
-        return .{ .exact_width = st.window_rows, .gpu_tokens = false, .hidden_rows = true, .batch_rows = fwd.decode_rows, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true };
+        return .{ .exact_width = st.window_rows, .gpu_tokens = false, .hidden_rows = true, .batch_rows = batchRows(), .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true };
     }
 
     fn prepareFn(ptr: *anyopaque, taps: []const u32) !void {
@@ -561,31 +569,65 @@ pub const Xpu = struct {
             }
         }
         const t_fwd = verifyNow();
-        // WP-3A (XPU_HEAD_LAZY_MR=1): a window of 2 to 8 unmasked rows with no logprobs, greedy or the base race's
-        // sampling, has every row's token drawn on the device by the lazy proxy head's multi-row kernels, so no
-        // 800 KB row is downloaded and no host draw runs. The tokens are the caller's sentinels until the forward
-        // writes them, so a gate that fails inside the forward keeps the host path.
+        // WP-3A + multi-stream (XPU_HEAD_LAZY_MR=1): any batch of 2 to 32 unmasked rows with no logprobs, where every
+        // stream is either greedy or base Gumbel race (top_k=0, top_p>=1, min_p=0), draws every row's token on the device
+        // with the 4-bit lazy proxy head in <=8-row chunks (no 800 KB row download, no full BF16 head).
         var lazy_toks: [st.batch_rows]u32 = @splat(std.math.maxInt(u32));
+        var lazy_row_cfg: [st.batch_rows]head_lazy.RowRace = undefined;
         var lazy_mr = false;
         var lazy_pick_rows: ?[]u32 = null;
         var lazy_race_rows: ?fwd.RaceRows = null;
-        if (head_lazy.mr() and head_lazy.on() and windows.len == 1 and total >= 2 and total <= 8 and
-            windows[0].masks.len < words and out[0].rows.len != 1)
-        {
-            if (sampled(windows[0].stream.sampling)) |t0m| {
-                if (oneSampling(windows) and t0m.top_k == 0 and t0m.top_p >= 1.0 and t0m.min_p == 0.0) {
-                    const itm: f32 = @floatCast(1.0 / @max(t0m.temperature, 1e-6));
-                    if (itm > 0) {
-                        lazy_mr = true;
-                        lazy_race_rows = .{ .seed = t0m.seed, .pos0 = @intCast(windows[0].positions[0]), .inv_t = itm, .out = lazy_toks[0..total] };
+        var lazy_row_race: ?fwd.RowRaceRows = null;
+        if (head_lazy.mr() and head_lazy.on() and total >= 2 and total <= st.batch_rows) {
+            if (windows.len == 1 and total <= 8 and windows[0].masks.len < words and out[0].rows.len == 0) {
+                if (sampled(windows[0].stream.sampling)) |t0m| {
+                    if (t0m.top_k == 0 and t0m.top_p >= 1.0 and t0m.min_p == 0.0) {
+                        const itm: f32 = @floatCast(1.0 / @max(t0m.temperature, 1e-6));
+                        if (itm > 0) {
+                            lazy_mr = true;
+                            lazy_race_rows = .{ .seed = t0m.seed, .pos0 = @intCast(windows[0].positions[0]), .inv_t = itm, .out = lazy_toks[0..total] };
+                        }
                     }
+                } else {
+                    lazy_mr = true;
+                    lazy_pick_rows = lazy_toks[0..total];
                 }
             } else {
-                lazy_mr = true;
-                lazy_pick_rows = lazy_toks[0..total];
+                var ok_all = true;
+                var ri: usize = 0;
+                for (windows, out) |w, o| {
+                    if (w.masks.len >= words or o.rows.len > 0) {
+                        ok_all = false;
+                        break;
+                    }
+                    if (sampled(w.stream.sampling)) |tm| {
+                        if (tm.top_k != 0 or tm.top_p < 1.0 or tm.min_p != 0.0) {
+                            ok_all = false;
+                            break;
+                        }
+                        const itm: f32 = @floatCast(1.0 / @max(tm.temperature, 1e-6));
+                        if (!(itm > 0)) {
+                            ok_all = false;
+                            break;
+                        }
+                        for (w.positions) |pos_row| {
+                            lazy_row_cfg[ri] = head_lazy.rowRace(tm.seed, @intCast(pos_row), itm);
+                            ri += 1;
+                        }
+                    } else {
+                        for (0..w.rows()) |_| {
+                            lazy_row_cfg[ri] = head_lazy.rowGreedy();
+                            ri += 1;
+                        }
+                    }
+                }
+                if (ok_all and ri == total) {
+                    lazy_mr = true;
+                    lazy_row_race = .{ .rows = lazy_row_cfg[0..total], .out = lazy_toks[0..total] };
+                }
             }
         }
-        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = self.tapPtr(), .txn = true, .pick = if (greedy) &pick else null, .race = if (race_on) fwd.Race{ .seed = race_seed, .pos = race_pos, .inv_t = race_inv, .out = &race_tok } else null, .pick_rows = lazy_pick_rows, .race_rows = lazy_race_rows });
+        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = self.tapPtr(), .txn = true, .pick = if (greedy) &pick else null, .race = if (race_on) fwd.Race{ .seed = race_seed, .pos = race_pos, .inv_t = race_inv, .out = &race_tok } else null, .pick_rows = lazy_pick_rows, .race_rows = lazy_race_rows, .row_race = lazy_row_race });
         var lazy_drawn = lazy_mr;
         if (lazy_drawn) {
             for (lazy_toks[0..total]) |t| {
@@ -622,7 +664,9 @@ pub const Xpu = struct {
         if (lazy_drawn) whole = false;
         var raced: ?[]const u32 = null;
         var race_one: [1]u32 = undefined;
-        if (race_on and race_tok < v) {
+        if (lazy_drawn) {
+            // Every row's token came directly from the lazy proxy head; logits_all was not written, so skip sampler.
+        } else if (race_on and race_tok < v) {
             // The forward drew the race with the lazy head. XPU_HEAD_LAZY_CHECK=1 also draws it with the base race over the
             // row the forward wrote (head_lazy.keepRow), and counts the differences.
             race_one[0] = race_tok;
@@ -681,7 +725,7 @@ pub const Xpu = struct {
                 }
             }
         }
-        const set = if (raced == null and any) try self.sampler.select(self.scratch.logits_all.ptr, @intCast(v), picks[0..total]) else undefined;
+        const set = if (!lazy_drawn and raced == null and any) try self.sampler.select(self.scratch.logits_all.ptr, @intCast(v), picks[0..total]) else undefined;
         var fetched = whole;
         if (whole) {
             try r.download(std.mem.sliceAsBytes(all), self.scratch.logits_all);

@@ -204,8 +204,20 @@ pub const Drafter = struct {
     depth_cap: u32 = 3,
     /// `TF_DFLASH2_FORCE=1`: seven drafts every round. Unset keeps the scheduler. Code wins, chat loses (2026-11-24).
     force: bool = false,
-    /// `TF_DFLASH2_PRICE=0`: the old 1/2/3 scheduler, for a control run.
+    /// `TF_DFLASH2_PRICE=0`: omit built-in window_costs so shared rounds are not throttled by the 968102c8a table.
     price: bool = true,
+    /// `TF_DFLASH2_PLAIN_GUARD=0`: disable plain-round competition guard.
+    plain_guard: bool = true,
+    /// `TF_DFLASH2_BATCHED=0`: disable batched shared absorb+hold calls (default on).
+    batched: bool = true,
+    /// `TF_DFLASH2_CHANCES=1`: report calibrated landing probabilities for held drafts (`chancesFn`).
+    chances_on: bool = false,
+    /// `TF_DFLASH2_CHANCES_SHARED=1`: report calibrated chances on shared multi-stream rounds too.
+    chances_shared: bool = false,
+    /// `TF_DFLASH2_CONFIDENCE=<0..1>`: confidence floor for verifying drafts (implies chances + chances_shared).
+    confidence: ?f64 = null,
+    /// Empirical landing calibration table (greedy vs sampled, 16 half-nat bins) matching CUDA mini_dflash.
+    landing: lanes.draft_tree.Landing = .{},
     /// WP-3A (TF_DFLASH2_ROUND_MS): the round costs the depth rule prices, by window rows; `TF_DFLASH2_ROUND_MS` overrides
     /// them with eight comma-separated floats for an A/B.
     round_costs: [8]lanes.config.Cost = round_ms,
@@ -370,6 +382,22 @@ pub const Drafter = struct {
         }
         if (std.c.getenv("TF_DFLASH2_FORCE")) |v| d.force = !std.mem.eql(u8, std.mem.span(v), "0") and std.mem.span(v).len != 0;
         if (std.c.getenv("TF_DFLASH2_PRICE")) |v| d.price = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (std.c.getenv("TF_DFLASH2_PLAIN_GUARD")) |v| d.plain_guard = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (std.c.getenv("TF_DFLASH2_BATCHED")) |v| d.batched = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (std.c.getenv("TF_DFLASH2_CONFIDENCE")) |v| {
+            const c = std.fmt.parseFloat(f64, std.mem.trim(u8, std.mem.span(v), " \t")) catch null;
+            if (c) |cf| if (std.math.isFinite(cf) and cf >= 0 and cf <= 1) {
+                d.confidence = cf;
+            };
+        }
+        d.chances_on = if (std.c.getenv("TF_DFLASH2_CHANCES")) |v|
+            std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1'
+        else
+            d.confidence != null;
+        d.chances_shared = if (std.c.getenv("TF_DFLASH2_CHANCES_SHARED")) |v|
+            std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1'
+        else
+            d.confidence != null;
         if (std.c.getenv("TF_DFLASH2_ROUND_MS")) |v| {
             var ms: [8]f32 = undefined;
             if (parseRoundMs(std.mem.span(v), &ms)) {
@@ -377,7 +405,15 @@ pub const Drafter = struct {
                 std.log.info("dflash2: round ms {d:.1},{d:.1},{d:.1},{d:.1},{d:.1},{d:.1},{d:.1},{d:.1}", .{ ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7] });
             } else std.log.warn("dflash2: TF_DFLASH2_ROUND_MS needs eight positive comma-separated floats; the built-in costs stay", .{});
         }
-        std.log.info("dflash2: {s}", .{if (d.force) "seven drafts a round" else if (d.price) "scheduler depth, deeper only when this request pays" else "scheduler depth"});
+        std.log.info("dflash2: depth_cap {d}, {s}, batched {s}, chances {s}, shared {s}, conf {?d:.2}, plain_guard {s}", .{
+            d.depth_cap,
+            if (d.force) "force" else if (d.price) "priced" else "unpriced",
+            if (d.batched) "on" else "off",
+            if (d.chances_on) "on" else "off",
+            if (d.chances_shared) "on" else "off",
+            d.confidence,
+            if (d.plain_guard) "on" else "off",
+        });
         std.log.info("dflash2: dense weights {s}", .{if (d.weights.weights.fc.q4) "nvfp4 (ngen)" else if (d.weights.weights.fc.dpas) "q8 DPAS tiles" else if (d.weights.weights.fc.q8) "q8" else "bf16"});
         if (d.fast != null) std.log.info("dflash2: fast kernels on (coalesced 8-row attn, fused conv+norm, parallel qk)", .{});
         if (d.unembed_q4 != null) std.log.info("dflash2: draft head 4-bit proxy, {d} rows ({s})", .{ d.vocab, if (d.unembed_q4_owned) "this drafter's" else "borrowed from the target" });
@@ -465,7 +501,7 @@ pub const Drafter = struct {
     }
 
     pub fn drafter(d: *Drafter) dr.Drafter {
-        return .{ .kind = "DFlash 2", .ptr = d, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
+        return .{ .kind = "DFlash 2", .ptr = d, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn } };
     }
 
     fn cast(ptr: *anyopaque) *Drafter {
@@ -491,16 +527,58 @@ pub const Drafter = struct {
     const accept_prior = [_]f64{ 0.90, 0.88, 0.86, 0.84, 0.82, 0.80, 0.78 };
 
     fn factsFn(ptr: *anyopaque) dr.Facts {
+        const d = cast(ptr);
         return .{
             .fixed_block = true,
-            .depth = cast(ptr).depth_cap,
+            .depth = d.depth_cap,
             .step_ms = 0,
-            .plain_guard = true,
-            .force_depth = cast(ptr).force,
+            .plain_guard = d.plain_guard,
+            .batched = d.batched,
+            .force_depth = d.force,
             .prior = &accept_prior,
-            .window_costs = if (cast(ptr).price) &cast(ptr).round_costs else &.{},
+            .window_costs = if (d.price) &d.round_costs else &.{},
             .stream_bytes = @intCast(state.laneBytes()),
+            .chances = d.chances_on,
+            .slack = if (d.chances_on) d.depth_cap else 0,
+            .confidence_floor = d.confidence,
         };
+    }
+
+    fn chancesFn(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+        const d = cast(ptr);
+        if (!d.chances_on) return false;
+        const lane = d.contexts.getPtr(s) orelse return false;
+        if (d.contexts.count() > 1 and !d.chances_shared) return false;
+        if (out.len == 0) return true;
+        if (lane.held_len == 0) {
+            // Restored-whole prompt cache hit using filler rows: report 0 chance so confidence_floor keeps only 1 row
+            // instead of raising NoDraftProbabilities.
+            if (d.confidence == null) return false;
+            @memset(out, 0.0);
+            return true;
+        }
+        if (out.len > lane.held_len and d.confidence == null) return false;
+        const sampled = s.sampling != null;
+        var run: f64 = 1.0;
+        for (out, 0..) |*o, i| {
+            if (i < lane.held_len) {
+                run *= d.landing.chance(sampled, lane.own_logp[i]);
+                o.* = run;
+            } else {
+                o.* = 0.0;
+            }
+        }
+        return true;
+    }
+
+    fn observe(d: *Drafter, lane: *const state.Lane, item: dr.Absorb) void {
+        if (!d.chances_on or lane.held_len == 0 or item.start != lane.anchor or item.prompt) return;
+        const rows: usize = @intCast(item.features.rows);
+        if (rows == 0) return;
+        const kept = @min(rows - 1, lane.held_len);
+        const sampled = item.stream.sampling != null;
+        for (0..kept) |i| d.landing.observe(sampled, lane.own_logp[i], true);
+        if (kept < lane.held_len and item.follow.len > kept) d.landing.observe(sampled, lane.own_logp[kept], item.follow[kept] == lane.held[kept]);
     }
 
     fn openFn(ptr: *anyopaque, stream: *Stream) anyerror!void {
@@ -613,6 +691,7 @@ pub const Drafter = struct {
             d.times.absorbs += 1;
         };
         const row_bytes = 4 * hidden * 2;
+        var need_sync = d.times.on or d.trace != null;
         for (items) |item| {
             const lane = d.contexts.getPtr(item.stream) orelse return error.DraftStreamUnknown;
             const features = item.features;
@@ -620,6 +699,8 @@ pub const Drafter = struct {
             if (item.rows != null) return error.TreesNotBuilt;
             if (features.rows == 0 or features.rows > 1048576) return error.DraftFeaturesUnsupported;
             if (item.start < lane.end) return error.DraftContextGap;
+            if (item.prompt or !item.propose) need_sync = true;
+            d.observe(lane, item);
             if (item.start > lane.end) lane.from = item.start;
             const end = item.start + features.rows;
             if (end > 1048576) return error.DraftContextGap;
@@ -645,7 +726,7 @@ pub const Drafter = struct {
             lane.held_len = 0;
             d.trace_absorbs += 1;
         }
-        try d.stream.synchronize();
+        if (need_sync) try d.stream.synchronize();
     }
 
     /// One block: the pending token at `anchor` and seven masks through the five layers, then the candidates of `rows`
@@ -789,9 +870,21 @@ pub const Drafter = struct {
         }
     }
 
+    const DrawOut = struct { token: u32, own_logp: f64 };
+
+    /// Log-softmax probability of candidate `picked` among `scores` (capped 30*tanh scale, matching CUDA mini_dflash).
+    fn ownLogp(scores: [topk]f32, picked: usize) f64 {
+        var s_max: f32 = -std.math.inf(f32);
+        for (scores) |sc_| s_max = @max(s_max, sc_);
+        var z_prob: f64 = 0;
+        for (scores) |sc_| z_prob += @exp(@as(f64, sc_ - s_max));
+        const lp = @as(f64, scores[picked] - s_max) - @log(@max(z_prob, 1e-30));
+        return if (std.math.isFinite(lp)) @min(@as(f64, 0.0), lp) else -20.0;
+    }
+
     /// One draft: the 16 candidates of row `row`, scored by the logit plus the pair term with the previous token (the
     /// selector row, the predecessor's codebook row, the candidate's), capped after the sum, then drawn by the target's rule.
-    fn draw(d: *Drafter, row: usize, previous: u32, sampling: ?lanes.sampling.Sampling, position: u32) !u32 {
+    fn draw(d: *Drafter, row: usize, previous: u32, sampling: ?lanes.sampling.Sampling, position: u32) !DrawOut {
         var ids: [topk]u32 = undefined;
         var vals: [topk]f32 = undefined;
         d.merge(row, &ids, &vals);
@@ -811,7 +904,7 @@ pub const Drafter = struct {
             for (1..topk) |j| {
                 if (scores[j] > scores[best] or (scores[j] == scores[best] and ids[j] < ids[best])) best = j;
             }
-            return ids[best];
+            return .{ .token = ids[best], .own_logp = ownLogp(scores, best) };
         };
         const inv_t = gpu_rule.rule(sm).inv_t;
         var cands: [topk]gpu_rule.Cand = undefined;
@@ -823,7 +916,13 @@ pub const Drafter = struct {
         std.mem.sort(gpu_rule.Cand, &cands, {}, gpu_rule.better);
         var z: f32 = 0;
         for (cands) |c| z += @exp(c.v - m);
-        return gpu_rule.pick(&cands, m, z, sm, position, &ids);
+        const tok = gpu_rule.pick(&cands, m, z, sm, position, &ids);
+        var picked_idx: usize = 0;
+        for (ids, 0..) |id, j| if (id == tok) {
+            picked_idx = j;
+            break;
+        };
+        return .{ .token = tok, .own_logp = ownLogp(scores, picked_idx) };
     }
 
     /// Diagnostic: the same rows through the bf16 base head, then how many of row 0's top-list ids match the q8 head's.
@@ -879,13 +978,16 @@ pub const Drafter = struct {
             const base_position = std.math.cast(u32, item.position) orelse return error.DraftDepth;
             for (0..depth) |step| {
                 const position = std.math.add(u32, base_position, @intCast(step)) catch return error.DraftDepth;
-                previous = try d.draw(step, previous, item.sampling, position);
+                const drawn = try d.draw(step, previous, item.sampling, position);
+                previous = drawn.token;
                 if (previous >= state.vocabulary) return error.DraftNonfinite;
                 lane.held[step] = previous;
+                lane.own_logp[step] = drawn.own_logp;
             }
             if (d.fuzz) |seed| {
                 for (0..depth) |step| lane.held[step] = fuzzId(seed, item.position, step);
             }
+            lane.anchor = anchor;
             lane.held_len = offered;
             if (d.trace != null) {
                 const head = [_]u64{ item.position, item.pending, depth, lane.end, lane.from, offered };
@@ -929,4 +1031,16 @@ test "WP-3A: TF_DFLASH2_ROUND_MS takes eight positive floats" {
 test "the block's noise rows and mask id are the checkpoint's" {
     try std.testing.expectEqual(@as(u32, 200056), mask_token);
     try std.testing.expectEqual(@as(usize, 4096), state.lists);
+}
+
+test "ownLogp: dominant candidate near 0, equal tie at -ln(2), nonfinite safe" {
+    const t = std.testing;
+    var dominant: [topk]f32 = @splat(-20.0);
+    dominant[3] = 20.0;
+    try t.expect(Drafter.ownLogp(dominant, 3) > -1e-6);
+    var tie: [topk]f32 = @splat(-30.0);
+    tie[0] = 10.0;
+    tie[1] = 10.0;
+    try t.expectApproxEqAbs(-@log(@as(f64, 2.0)), Drafter.ownLogp(tie, 0), 1e-4);
+    try t.expect(Drafter.ownLogp(tie, 2) < -20.0);
 }
