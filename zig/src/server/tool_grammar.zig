@@ -48,11 +48,13 @@ pub fn structure(srv: *Server, cx: *Cx, tools: []const Value, parallel: bool, th
     const s = style(rendered) orelse .json; // unrecognized markup uses the canonical call form the parser accepts
     const markup = lfm2.isStyle(rendered, probe, key);
     // measured for one call: parallel calls repeat that call's rule, and the limit counts each tool once
-    const once = if (markup) try lfmBuild(cx, tools, false) else try build(cx.a, s, tools, false);
+    const once = if (markup) try lfmBuild(cx, tools, false) else try buildWithThinking(cx.a, s, tools, false, thinking);
     try fits(cx, once);
-    const text = if (!parallel) once else if (markup) try lfmBuild(cx, tools, true) else try build(cx.a, s, tools, true);
+    const text = if (!parallel) once else if (markup) try lfmBuild(cx, tools, true) else try buildWithThinking(cx.a, s, tools, true, thinking);
     const reason = try std.fmt.allocPrint(cx.a, "tool_choice \"required\" or a named function on backend '{s}'", .{srv.backendName()});
-    var st = try srv.compiledStructure(cx, .structural_tag, text, reason, thinking);
+    // Inkling 2 does not prefill a thinking opener, so `after = <|end_message|>` would miss skipped-thinking calls
+    // (leaving the first call unconstrained or forcing a duplicate). Its grammar handles optional leading thinking directly.
+    var st = try srv.compiledStructure(cx, .structural_tag, text, reason, if (s == .inkling2) false else thinking);
     // The structure names the request's field; the sentence above words the 400.
     st.field = "tool_choice";
     return st;
@@ -67,7 +69,9 @@ pub fn optionalStructure(srv: *Server, cx: *Cx, tools: []const Value, all: bool,
     try fits(cx, once);
     const text = if (parallel) try optional(cx.a, s, tools, all, true) else once;
     const reason = try std.fmt.allocPrint(cx.a, "strict tools under tool_choice \"auto\" on backend '{s}'", .{srv.backendName()});
-    var st = try srv.compiledStructure(cx, .structural_tag, text, reason, thinking);
+    // Inkling 2's triggered_tags triggers strictly on `<|content_invoke_tool_json|>`, keeping thinking and prose
+    // unconstrained (all-ones fast path) while constraining a skipped-thinking first call immediately.
+    var st = try srv.compiledStructure(cx, .structural_tag, text, reason, if (s == .inkling2) false else thinking);
     // The structure names the request's field; the sentence above words the 400.
     st.field = "tool_choice";
     return st;
@@ -118,6 +122,11 @@ fn strict(tool: Value) bool {
 
 /// The structural tag's JSON text (xgrammar's form).
 pub fn build(a: Allocator, s: Style, tools: []const Value, parallel: bool) Allocator.Error![]const u8 {
+    return buildWithThinking(a, s, tools, parallel, false);
+}
+
+/// `build`, with Inkling 2 permitting an optional leading `<|message_model|><|content_thinking|>...<|end_message|>` when `thinking`.
+pub fn buildWithThinking(a: Allocator, s: Style, tools: []const Value, parallel: bool, thinking: bool) Allocator.Error![]const u8 {
     const one = if (s == .inkling2 and tools.len > 1) try inklingRequired(a, tools) else try anyCall(a, s, tools, true);
     const ws = try node(a, "regex", &.{.{ "pattern", .{ .string = blanks } }});
     if (s == .minimax) { // one block: its invokes back to back, as the template writes parallel calls
@@ -130,6 +139,15 @@ pub fn build(a: Allocator, s: Style, tools: []const Value, parallel: bool) Alloc
     }
     var parts: std.ArrayList(Value) = .empty;
     try parts.append(a, ws);
+    if (s == .inkling2 and thinking) {
+        const think = try node(a, "tag", &.{
+            .{ "begin", .{ .string = inkling_thinking_open } },
+            .{ "content", try node(a, "any_text", &.{}) },
+            .{ "end", .{ .string = inkling_close } },
+        });
+        const lead = try node(a, "sequence", &.{.{ "elements", try list(a, &.{ think, ws }) }});
+        try parts.append(a, try node(a, "optional", &.{.{ "content", lead }}));
+    }
     if (s == .deepseek) try parts.appendSlice(a, &.{ try constant(a, dsml_open), ws });
     try parts.append(a, one);
     if (parallel) try parts.append(a, try more(a, ws, one));
@@ -165,6 +183,7 @@ pub fn optional(a: Allocator, s: Style, tools: []const Value, all: bool, paralle
 
 const dsml_open = "<｜DSML｜function_calls>";
 const dsml_close = "</｜DSML｜function_calls>";
+const inkling_thinking_open = "<|message_model|><|content_thinking|>";
 const inkling_open = "<|content_invoke_tool_json|>";
 const inkling_close = "<|end_message|>";
 const inkling_excludes = [_][]const u8{ inkling_open, inkling_close };
@@ -244,13 +263,100 @@ fn call(a: Allocator, s: Style, name: []const u8, schema: Value, constrained: bo
             try constant(a, "</tool_call>"),
         }),
         // Inkling 2 writes <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>
-        .inkling2 => try list(a, &.{
-            try constant(a, try std.fmt.allocPrint(a, "<|message_model|>{s}" ++ inkling_open, .{name})),
-            try argumentsExcluding(a, try inklingWhole(a, name, schema), "json", &inkling_excludes),
-            try constant(a, inkling_close),
-        }),
+        .inkling2 => blk: {
+            const root_defs = try json.newObject(a);
+            const clean = try hoistToolSchema(a, schema, 0, root_defs);
+            const whole = try inklingWhole(a, name, clean);
+            if (root_defs.count() > 0) try whole.object.put(a, "$defs", .{ .object = root_defs });
+            break :blk try list(a, &.{
+                try constant(a, try std.fmt.allocPrint(a, "<|message_model|>{s}" ++ inkling_open, .{name})),
+                try argumentsExcluding(a, whole, "json", &inkling_excludes),
+                try constant(a, inkling_close),
+            });
+        },
     };
     return node(a, "sequence", &.{.{ "elements", elements }});
+}
+
+/// Whether `v` contains a `#/$defs/` or `#/definitions/` `$ref` string anywhere beneath it.
+fn hasLocalRef(v: Value) bool {
+    return switch (v) {
+        .object => |obj| for (obj.keys(), obj.values()) |k, val| {
+            if (std.mem.eql(u8, k, "$ref") and val == .string and
+                (std.mem.startsWith(u8, val.string, "#/$defs/") or std.mem.startsWith(u8, val.string, "#/definitions/")))
+                break true;
+            if (hasLocalRef(val)) break true;
+        } else false,
+        .array => |arr| for (arr) |item| {
+            if (hasLocalRef(item)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn rewriteRef(a: Allocator, ref: []const u8, idx: usize) Allocator.Error!Value {
+    const defs = "#/$defs/";
+    if (std.mem.startsWith(u8, ref, defs))
+        return .{ .string = try std.fmt.allocPrint(a, "#/$defs/t{d}_d_{s}", .{ idx, ref[defs.len..] }) };
+    const old_defs = "#/definitions/";
+    if (std.mem.startsWith(u8, ref, old_defs))
+        return .{ .string = try std.fmt.allocPrint(a, "#/$defs/t{d}_def_{s}", .{ idx, ref[old_defs.len..] }) };
+    return .{ .string = ref };
+}
+
+/// Recursively rewrite `#/$defs/` and `#/definitions/` `$ref` pointers for tool `idx` without mutating `v`.
+fn rewriteRefs(a: Allocator, v: Value, idx: usize) Allocator.Error!Value {
+    return switch (v) {
+        .object => |obj| blk: {
+            const out = try json.newObject(a);
+            for (obj.keys(), obj.values()) |k, val| {
+                const next = if (std.mem.eql(u8, k, "$ref") and val == .string)
+                    try rewriteRef(a, val.string, idx)
+                else
+                    try rewriteRefs(a, val, idx);
+                try out.put(a, k, next);
+            }
+            break :blk .{ .object = out };
+        },
+        .array => |arr| blk: {
+            const out = try a.alloc(Value, arr.len);
+            for (arr, out) |item, *dst| dst.* = try rewriteRefs(a, item, idx);
+            break :blk .{ .array = out };
+        },
+        else => v,
+    };
+}
+
+/// Hoist top-level `$defs` and `definitions` from tool `idx`'s `schema` into `root_defs` under collision-free
+/// prefixes (`t{idx}_d_` / `t{idx}_def_`), rewriting `$ref` pointers recursively and stripping them from `schema`.
+fn hoistToolSchema(a: Allocator, schema: Value, idx: usize, root_defs: *json.Object) Allocator.Error!Value {
+    if (schema != .object) return schema;
+    const obj = schema.object;
+    const has_defs = obj.get("$defs") != null or obj.get("definitions") != null;
+    if (!has_defs and !hasLocalRef(schema)) return schema;
+    const out = try json.newObject(a);
+    for (obj.keys(), obj.values()) |k, val| {
+        if (std.mem.eql(u8, k, "$defs") and val == .object) {
+            for (val.object.keys(), val.object.values()) |dk, dv| {
+                const key_name = try std.fmt.allocPrint(a, "t{d}_d_{s}", .{ idx, dk });
+                try root_defs.put(a, key_name, try rewriteRefs(a, dv, idx));
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, k, "definitions") and val == .object) {
+            for (val.object.keys(), val.object.values()) |dk, dv| {
+                const key_name = try std.fmt.allocPrint(a, "t{d}_def_{s}", .{ idx, dk });
+                try root_defs.put(a, key_name, try rewriteRefs(a, dv, idx));
+            }
+            continue;
+        }
+        const next = if (std.mem.eql(u8, k, "$ref") and val == .string)
+            try rewriteRef(a, val.string, idx)
+        else
+            try rewriteRefs(a, val, idx);
+        try out.put(a, k, next);
+    }
+    return .{ .object = out };
 }
 
 /// Inkling 2's call object: `{"name": <const name>, "args": <schema>}` with no extra top-level keys.
@@ -268,24 +374,33 @@ fn inklingWhole(a: Allocator, name: []const u8, schema: Value) Allocator.Error!V
     return .{ .object = whole };
 }
 
-/// One `json_schema` node over all offered Inkling 2 tools (`anyOf` when several) so `excludes` compiles once in O(1).
+/// One `json_schema` node over all offered Inkling 2 tools (`anyOf` when several) so `excludes` compiles once in O(1),
+/// with each tool's `$defs` / `definitions` hoisted to the schema root under collision-free prefixes.
 fn inklingBody(a: Allocator, tools: []const Value, all: bool) Allocator.Error!Value {
     const wholes = try a.alloc(Value, tools.len);
-    for (tools, wholes) |t, *w| {
+    const root_defs = try json.newObject(a);
+    for (tools, wholes, 0..) |t, *w, idx| {
         const constrained = all or strict(t);
         const name = try tool_specs.toolName(a, t);
-        const schema = if (constrained) try parameters(a, t) else try anyObject(a);
-        w.* = try inklingWhole(a, name, schema);
+        const raw = if (constrained) try parameters(a, t) else try anyObject(a);
+        const clean = try hoistToolSchema(a, raw, idx, root_defs);
+        w.* = try inklingWhole(a, name, clean);
     }
-    const schema = if (wholes.len == 1) wholes[0] else blk: {
+    const schema = if (wholes.len == 1) blk: {
+        if (root_defs.count() > 0) try wholes[0].object.put(a, "$defs", .{ .object = root_defs });
+        break :blk wholes[0];
+    } else blk: {
         const o = try json.newObject(a);
         try o.put(a, "anyOf", .{ .array = wholes });
+        if (root_defs.count() > 0) try o.put(a, "$defs", .{ .object = root_defs });
         break :blk Value{ .object = o };
     };
     return argumentsExcluding(a, schema, "json", &inkling_excludes);
 }
 
-/// One required Inkling 2 call across multiple offered tools, sharing one `json_schema` node for `excludes`.
+/// One required Inkling 2 call across multiple offered tools. Shares one `anyOf` `json_schema` node instead of
+/// coupling each header to its own `json_schema` node because `excludes` compiles once per node (~130 ms/node,
+/// hitting the 2 s compile limit at 16+ tools vs ~160 ms total at 30 tools); `reply_text.zig` parses JSON `"name"`.
 fn inklingRequired(a: Allocator, tools: []const Value) Allocator.Error!Value {
     const headers = try a.alloc(Value, tools.len);
     for (tools, headers) |t, *h| {

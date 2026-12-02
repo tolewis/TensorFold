@@ -123,6 +123,10 @@ test "auto tools: Inkling 2 triggers on <|content_invoke_tool_json|> with args s
         try std.testing.expectEqualStrings("<|end_message|>", tag.strField("end").?);
         const content = tag.get("content").?;
         try std.testing.expectEqualStrings("json_schema", content.strField("type").?);
+        const excludes = content.get("excludes").?.array;
+        try std.testing.expectEqual(@as(usize, 2), excludes.len);
+        try std.testing.expectEqualStrings("<|content_invoke_tool_json|>", excludes[0].string);
+        try std.testing.expectEqualStrings("<|end_message|>", excludes[1].string);
         const choices = content.get("json_schema").?.get("anyOf").?.array;
         try std.testing.expectEqual(@as(usize, 2), choices.len);
         try std.testing.expectEqualStrings("lookup", choices[0].get("properties").?.get("name").?.strField("const").?);
@@ -131,11 +135,55 @@ test "auto tools: Inkling 2 triggers on <|content_invoke_tool_json|> with args s
         try std.testing.expect(choices[1].get("properties").?.get("args").?.get("required") == null);
         try std.testing.expect(choices[1].get("properties").?.get("args").?.get("additionalProperties").?.bool);
     }
+    // all = true holds every offered tool (both strict lookup and non-strict now) to its schema
+    const held = try value(a, try grammar.optional(a, .inkling2, tools, true, true));
+    const held_choices = held.get("format").?.get("tags").?.array[0].get("content").?.get("json_schema").?.get("anyOf").?.array;
+    try std.testing.expectEqual(@as(usize, 2), held_choices.len);
+    try std.testing.expectEqualStrings("q", held_choices[0].get("properties").?.get("args").?.get("required").?.array[0].string);
+    try std.testing.expectEqualStrings("tz", held_choices[1].get("properties").?.get("args").?.get("required").?.array[0].string);
+
     const single = try value(a, try grammar.optional(a, .inkling2, tools[0..1], true, false));
     const single_content = single.get("format").?.get("tags").?.array[0].get("content").?;
     try std.testing.expectEqualStrings("json_schema", single_content.strField("type").?);
     try std.testing.expect(single_content.get("json_schema").?.get("anyOf") == null);
     try std.testing.expectEqualStrings("lookup", single_content.get("json_schema").?.get("properties").?.get("name").?.strField("const").?);
+
+    // buildWithThinking adds an optional leading thinking tag only when thinking is true
+    const req_off = try grammar.buildWithThinking(a, .inkling2, tools, false, false);
+    try std.testing.expect(std.mem.indexOf(u8, req_off, "<|content_thinking|>") == null);
+    const req_on = try grammar.buildWithThinking(a, .inkling2, tools, false, true);
+    try std.testing.expect(std.mem.indexOf(u8, req_on, "\"type\":\"optional\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_on, "<|message_model|><|content_thinking|>") != null);
+}
+
+test "auto tools: Inkling 2 hoists colliding $defs and definitions to root $defs without clobbering" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const colliding = (try value(a,
+        \\[{"type":"function","function":{"name":"tool_a","parameters":{"type":"object","$defs":{"Item":{"type":"string"},"Wrap":{"type":"object","properties":{"v":{"$ref":"#/$defs/Item"}},"required":["v"],"additionalProperties":false}},"definitions":{"Tag":{"enum":["v1","v2"]}},"properties":{"wrap":{"$ref":"#/$defs/Wrap"},"tag":{"$ref":"#/definitions/Tag"}},"required":["wrap","tag"],"additionalProperties":false}}},
+        \\ {"type":"function","function":{"name":"tool_b","parameters":{"type":"object","$defs":{"Item":{"type":"integer"}},"properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],"additionalProperties":false}}}]
+    )).array;
+    const root = try value(a, try grammar.optional(a, .inkling2, colliding, true, true));
+    const schema = root.get("format").?.get("tags").?.array[0].get("content").?.get("json_schema").?;
+    const defs = schema.get("$defs").?;
+    try std.testing.expectEqualStrings("string", defs.get("t0_d_Item").?.strField("type").?);
+    try std.testing.expectEqualStrings("#/$defs/t0_d_Item", defs.get("t0_d_Wrap").?.get("properties").?.get("v").?.strField("$ref").?);
+    try std.testing.expectEqualStrings("v1", defs.get("t0_def_Tag").?.get("enum").?.array[0].string);
+    try std.testing.expectEqualStrings("integer", defs.get("t1_d_Item").?.strField("type").?);
+    const branches = schema.get("anyOf").?.array;
+    const args0 = branches[0].get("properties").?.get("args").?;
+    try std.testing.expect(args0.get("$defs") == null and args0.get("definitions") == null);
+    try std.testing.expectEqualStrings("#/$defs/t0_d_Wrap", args0.get("properties").?.get("wrap").?.strField("$ref").?);
+    try std.testing.expectEqualStrings("#/$defs/t0_def_Tag", args0.get("properties").?.get("tag").?.strField("$ref").?);
+    const args1 = branches[1].get("properties").?.get("args").?;
+    try std.testing.expect(args1.get("$defs") == null);
+    try std.testing.expectEqualStrings("#/$defs/t1_d_Item", args1.get("properties").?.get("item").?.strField("$ref").?);
+    // single-tool required call also hoists $defs to the root of whole
+    const single = try value(a, try grammar.build(a, .inkling2, colliding[0..1], false));
+    const single_schema = single.get("format").?.get("elements").?.array[1].get("elements").?.array[1].get("json_schema").?;
+    try std.testing.expectEqualStrings("string", single_schema.get("$defs").?.get("t0_d_Item").?.strField("type").?);
+    try std.testing.expect(single_schema.get("properties").?.get("args").?.get("$defs") == null);
 }
 
 test "auto tools: required grammars are unchanged and a reply with text before DSML calls still parses" {
