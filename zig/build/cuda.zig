@@ -64,6 +64,7 @@ const kernels = [_]Kernel{
     .{ .name = "dsv41_experts_par", .src = "dsv41/experts_par", .flags = &.{ "-O3", "-lineinfo" } }, // ours: the exl3 extension's gate / up with the parity split's rest in its grid (tensorfold_exl3_experts_v19's flags)
     .{ .name = "dsv41_x3gm", .src = "dsv41/x3gm_prefill", .flags = &.{"-O3"} }, // x3gm's prefill MoE at the rank cache's widths (TF_DS_X3GM_PREFILL=1), upstream's flags
     .{ .name = "dsv41_q4_head", .src = "dsv41/q4_head", .flags = &.{"-O3"} }, // ours: the drafter head's Q4 copy and its GEMV (TF_DS_DRAFT_HEAD_Q4=1)
+    .{ .name = "dsv41_loop", .src = "dsv41/loop", .flags = &.{"-O3"} }, // ours: the loop adapter's LoRA sites, entry, LoopCD and glue (TF_DS_LOOP_ADAPTER)
 };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.

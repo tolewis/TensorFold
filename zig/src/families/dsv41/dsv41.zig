@@ -49,6 +49,8 @@ pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
 pub const q4_head = @import("q4_head.zig");
+pub const loop_adapter = @import("loop_adapter.zig");
+pub const loop_kernels = @import("loop_kernels.zig");
 pub const draft = @import("draft.zig");
 pub const sampling = @import("sampling.zig");
 pub const model = @import("model.zig");
@@ -101,6 +103,8 @@ test {
     refAll(draft2d);
     refAll(markov_tokens);
     refAll(q4_head);
+    refAll(loop_adapter);
+    refAll(loop_kernels);
     refAll(draft);
     refAll(sampling);
     refAll(model);

@@ -98,6 +98,15 @@ pub const Layer = struct {
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
 };
 
+/// The shared expert's three projections as plain EXL3 linears of this rank's part (w1 / w3 by output columns, w2 by
+/// input rows: experts()' parts), a second copy of the trellises the fused expert pack holds. TF_DS_LOOP_ADAPTER's
+/// separate shared path (loop_adapter.zig) runs them where a LoRA site sits inside the shared expert.
+pub const SharedLinears = struct { w1: Linear, w3: Linear, w2: Linear };
+
+/// Weights.load's options. want_shared: SharedLinears for layers [shared_lo, shared_hi) too (the loop adapter's core
+/// and coda); false (the default) loads exactly what load() loads.
+pub const LoadOptions = struct { dspark: bool, want_shared: bool = false, shared_lo: usize = 24, shared_hi: usize = 40 };
+
 pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };
 
 /// A device tensor by the Python engine's dotted name.
@@ -115,6 +124,8 @@ pub const Weights = struct {
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
     bytes: u64 = 0,
+    shared: []?SharedLinears = &.{}, // [layers] with LoadOptions.want_shared, else empty
+    shared_bytes: u64 = 0, // the SharedLinears' device bytes (part of `bytes`)
 
     pub fn deinit(w: *Weights) void {
         for (w.buffers.items) |*b| b.free();
@@ -122,6 +133,7 @@ pub const Weights = struct {
         w.buffers.deinit(w.gpa);
         w.named.deinit(w.gpa);
         if (w.dspark) |d| w.gpa.free(d.blocks);
+        w.gpa.free(w.shared);
         w.gpa.free(w.layers);
         w.* = undefined;
     }
@@ -611,6 +623,18 @@ const Loader = struct {
         return r;
     }
 
+    /// The shared expert of layer prefix `p` as three linears, the parts experts() reads for it: w1 / w3 by gate /
+    /// up's columns, w2 by the rank's intermediate rows (and a 2D node's output columns).
+    fn sharedLinears(L: *Loader, c: Config, s: plan.Split, p: []const u8) !SharedLinears {
+        var nb: [256]u8 = undefined;
+        const xp = s.expertParts(c);
+        return .{
+            .w1 = try L.linear(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
+            .w3 = try L.linear(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w3", .{p}), xp.gu, null),
+            .w2 = try L.linear(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
+        };
+    }
+
     fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize) !Layer {
         var nb: [256]u8 = undefined;
         const gl = s.groups(c);
@@ -691,6 +715,13 @@ const Loader = struct {
 
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order).
 pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool) !Weights {
+    return loadWith(gpa, d, src, c, s, .{ .dspark = dspark });
+}
+
+/// load() with options: o.want_shared adds the SharedLinears of layers [o.shared_lo, o.shared_hi) after the target
+/// layers (and before the DSpark blocks); without it the same tensors in the same order as load().
+pub fn loadWith(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, o: LoadOptions) !Weights {
+    const dspark = o.dspark;
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
@@ -718,6 +749,15 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
     w.layers = try gpa.alloc(Layer, c.layers);
     var nb: [64]u8 = undefined;
     for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);
+    if (o.want_shared) {
+        if (o.shared_lo > o.shared_hi or o.shared_hi > c.layers) return error.BadSharedRange;
+        w.shared = try gpa.alloc(?SharedLinears, c.layers);
+        @memset(w.shared, null);
+        const before = w.bytes;
+        for (o.shared_lo..o.shared_hi) |i| w.shared[i] = try L.sharedLinears(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}));
+        w.shared_bytes = w.bytes - before;
+        std.log.info("TF_DS_LOOP_ADAPTER: the shared expert of layers {d}..{d} as linears, {d} bytes", .{ o.shared_lo, o.shared_hi - 1, w.shared_bytes });
+    }
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
         errdefer gpa.free(blocks);
