@@ -365,15 +365,8 @@ pub const Server = struct {
         const inkling_chat = inkling and chat;
         if (has_tools and required) {
             if (!srv.info.capability(.structures)) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice \"required\" or a named function: it has no token grammar support; send \"auto\" or \"none\"", .{srv.backendName()});
-            if (inkling) {
-                const text = try inkling_structure.calls(srv, cx, tools, !one_call, true);
-                if (text.len > grammar.max_text) return cx.fail(.request, "tools: the tools' names and schemas make a {d}-byte grammar, more than the {d} KiB a grammar may be", .{ text.len, grammar.max_text / 1024 });
-                const reason = try std.fmt.allocPrint(cx.a, "tool_choice \"required\" or a named function on backend '{s}'", .{srv.backendName()});
-                var st = try srv.compiledStructure(cx, .structural_tag, text, reason, false);
-                st.field = "tool_choice";
-                request.structure = st;
-            } else request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
-        } else if (!inkling and has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
+            request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
+        } else if (has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
             // auto with a strict tool (any, TENSORFOLD_TOOL_GRAMMAR=1): text or calls; no grammar library, no grammar
             request.structure = try tool_grammar.optionalStructure(srv, cx, tools, all, !one_call, thinking);
         }

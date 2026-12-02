@@ -127,7 +127,7 @@ pub const Mini = struct {
     meta: cuda.DeviceBuffer, // a draw's first position minus one, a window each
     slot_bufs: []cuda.DeviceBuffer, // a slot's last-row logits, then its rule: two a slot
     bits: cuda.DeviceBuffer, // structured output: a round's rows of allowed-token bits, bits_words apart
-    bits_words: usize, // u32 a row's bits hold: the grammar's padded vocabulary (vocab_size), exactly
+    bits_words: usize, // u32 capacity a row's bits hold (padded vocab_size); maskWords accepts [bitsWords(unpadded_vocab), bits_words]
     guard: cuda.DeviceBuffer, // a sampled grammar round's masked argmax a row (0xFFFFFFFF: nothing usable)
     next: u64 = 0,
     held: ?cuda.DeviceBuffer = null, // every slot's own tapped rows, verify_rows a slot (once prepare_features)
@@ -217,8 +217,8 @@ pub const Mini = struct {
     /// contexts, 2 to 4 streams). Each MoE row routes to its own experts, so a wide round costs far more than a plain
     /// one; without these the depth rule drafts every shared stream a full block. Lone streams keep their own rule.
     const shared_costs = [_]lanes.config.Cost{
-        .{ .width = 1, .ms = 30.1 },  .{ .width = 2, .ms = 38.3 },  .{ .width = 3, .ms = 45.8 },  .{ .width = 4, .ms = 50.6 },
-        .{ .width = 8, .ms = 60.5 },  .{ .width = 12, .ms = 72.0 }, .{ .width = 16, .ms = 76.0 }, .{ .width = 20, .ms = 81.0 },
+        .{ .width = 1, .ms = 30.1 },  .{ .width = 2, .ms = 38.3 },   .{ .width = 3, .ms = 45.8 },  .{ .width = 4, .ms = 50.6 },
+        .{ .width = 8, .ms = 60.5 },  .{ .width = 12, .ms = 72.0 },  .{ .width = 16, .ms = 76.0 }, .{ .width = 20, .ms = 81.0 },
         .{ .width = 24, .ms = 88.7 }, .{ .width = 32, .ms = 102.8 },
     };
 
@@ -268,10 +268,17 @@ pub const Mini = struct {
         try cuda.copy_source.enqueue(x.d, dst, bytes, x.s);
     }
 
+    /// A grammar's bits a row for `rows` rows: their stride, refused unless it covers `vocab_` and fits `max_words`.
+    pub fn maskRowWords(vocab_: usize, max_words: usize, masks_len: usize, rows: usize) !usize {
+        if (rows == 0 or masks_len % rows != 0) return error.InvalidGrammarMasks;
+        const words = masks_len / rows;
+        if (words < bitsWords(vocab_) or words > max_words) return error.InvalidGrammarMasks;
+        return words;
+    }
+
     /// A grammar's bits a row for `rows` rows: their stride, refused unless it covers the logits and fits the buffer.
     fn maskWords(x: *const Mini, masks: []const u32, rows: usize) !usize {
-        if (rows == 0 or masks.len != rows * x.bits_words) return error.InvalidGrammarMasks;
-        return x.bits_words;
+        return maskRowWords(x.vocab(), x.bits_words, masks.len, rows);
     }
 
     /// Rows [row0, row0 + rows) of fp32 `logits` drawn into tok[at..], row r at `position0 + r` (argmax when greedy).
@@ -681,4 +688,19 @@ test "a slot holds the window in whole 1,024s; a reply past it does not fit" {
     try std.testing.expect(fits(32768, 30000, 2768));
     try std.testing.expect(!fits(32768, 30000, 2769));
     try std.testing.expect(!fits(32768, 32769, 0));
+}
+
+test "grammar mask stride accepts unpadded_vocab_size (6252) through padded vocab_size (6282) and refuses outside" {
+    const unpadded = 200058;
+    const padded = 201024;
+    const max_words = Mini.bitsWords(padded);
+    try std.testing.expectEqual(@as(usize, 6252), Mini.bitsWords(unpadded));
+    try std.testing.expectEqual(@as(usize, 6282), max_words);
+    try std.testing.expectEqual(@as(usize, 6252), try Mini.maskRowWords(unpadded, max_words, 6252, 1));
+    try std.testing.expectEqual(@as(usize, 6252), try Mini.maskRowWords(unpadded, max_words, 8 * 6252, 8));
+    try std.testing.expectEqual(@as(usize, 6282), try Mini.maskRowWords(unpadded, max_words, 6282, 1));
+    try std.testing.expectError(error.InvalidGrammarMasks, Mini.maskRowWords(unpadded, max_words, 6251, 1));
+    try std.testing.expectError(error.InvalidGrammarMasks, Mini.maskRowWords(unpadded, max_words, 6283, 1));
+    try std.testing.expectError(error.InvalidGrammarMasks, Mini.maskRowWords(unpadded, max_words, 6252, 0));
+    try std.testing.expectError(error.InvalidGrammarMasks, Mini.maskRowWords(unpadded, max_words, 6252 * 2 + 1, 2));
 }

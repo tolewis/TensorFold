@@ -130,6 +130,19 @@ pub const Stream = struct {
             };
             held.* = try std.mem.concat(a, u8, &.{ held.*, tail });
         }
+        if (finished and s.state == .tool) {
+            if (try call(a, payload, s.offered)) |c| {
+                const all_calls = try a.alloc(Call, s.calls.items.len + 1);
+                @memcpy(all_calls[0..s.calls.items.len], s.calls.items);
+                all_calls[s.calls.items.len] = c;
+                const blank = std.mem.trim(u8, content, " \t\r\n").len == 0;
+                return .{
+                    .reasoning = std.mem.trimEnd(u8, reasoning, " \t\r\n"),
+                    .content = if (blank) "" else content,
+                    .calls = all_calls,
+                };
+            }
+        }
         if (s.state == .tool and s.cut == null) s.cut = try name(a, payload);
         var out: Reply = .{
             .reasoning = std.mem.trimEnd(u8, reasoning, " \t\r\n"),
@@ -171,15 +184,21 @@ pub fn thinkingTokens(text: anytype, ids: []const u32) usize {
 }
 
 /// A tool block's `{"name": ..., "args": {...}}` naming an offered tool, under its spelling; null for anything else.
+/// Valid outer JSON stays untouched; invalid outer JSON recovers a valid call object after the last nested opener.
 fn call(a: std.mem.Allocator, payload: []const u8, offered: []const json.Value) !?Call {
-    var doc = std.json.parseFromSlice(std.json.Value, a, payload, .{}) catch return null;
+    var body = payload;
+    var doc = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch blk: {
+        const last = std.mem.lastIndexOf(u8, payload, markers.tool_json) orelse return null;
+        body = payload[last + markers.tool_json.len ..];
+        break :blk std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return null;
+    };
     defer doc.deinit();
     if (doc.value != .object) return null;
     const n = doc.value.object.get("name") orelse return null;
     if (n != .string) return null;
     var known = try tool_parse.knownNames(a, offered);
     const own = try tool_parse.callName(a, n.string, &known) orelse return null;
-    const args = json_cut.find(try json_cut.members(a, std.mem.trimStart(u8, payload, " \t\r\n")), "args");
+    const args = json_cut.find(try json_cut.members(a, std.mem.trimStart(u8, body, " \t\r\n")), "args");
     return .{ .name = own, .arguments = try a.dupe(u8, if (args) |m| m.value else "{}") };
 }
 
@@ -352,4 +371,44 @@ test "inkling2 reply: args are the member keyed args, whatever the values, key e
         try t.expectEqual(@as(usize, 1), r.calls.len);
         try t.expectEqualStrings(c[1], r.calls[0].arguments);
     }
+}
+
+test "inkling2 reply: recovers nested <|content_invoke_tool_json|> failures while leaving valid outer JSON untouched" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = try toolsT(a, "[{\"name\":\"bash\"},{\"name\":\"find_roots\"}]");
+    // (a) Turn 78 nested failure: aborted bash call restarts mid-string with find_roots
+    const turn78 = "<|message_model|><|content_thinking|>Find roots.<|end_message|>" ++
+        "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"find_roots<|content_invoke_tool_json|>{\"name\":\"find_roots\",\"args\":{\"app\":\"bar\"}}<|end_message|><|content_model_end_sampling|>";
+    const r78 = try split(a, turn78, true, tools);
+    try t.expectEqualStrings("Find roots.", r78.reasoning);
+    try t.expectEqual(@as(usize, 1), r78.calls.len);
+    try t.expectEqualStrings("find_roots", r78.calls[0].name);
+    try t.expectEqualStrings("{\"app\":\"bar\"}", r78.calls[0].arguments);
+    // same nested failure when cut before <|end_message|> on a finished reply
+    const turn78_eof = "<|message_model|><|content_thinking|>Find roots.<|end_message|>" ++
+        "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"find_roots<|content_invoke_tool_json|>{\"name\":\"find_roots\",\"args\":{\"app\":\"bar\"}}";
+    const r78_eof = try split(a, turn78_eof, true, tools);
+    try t.expectEqual(@as(usize, 1), r78_eof.calls.len);
+    try t.expectEqualStrings("find_roots", r78_eof.calls[0].name);
+    try t.expectEqualStrings("{\"app\":\"bar\"}", r78_eof.calls[0].arguments);
+    // (b) Nov 26 bash_bg nested failure: aborted bash_bg restarts with valid bash call
+    const nov26 = "<|message_model|><|content_thinking|>Run command.<|end_message|>" ++
+        "<|message_model|>bash_bg<|content_invoke_tool_json|>{\"name\":\"bash_bg\",\"args\":{\"command\":\"sleep 1<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"echo ok\",\"timeout\":3000}}<|end_message|>";
+    const r26 = try split(a, nov26, true, tools);
+    try t.expectEqual(@as(usize, 1), r26.calls.len);
+    try t.expectEqualStrings("bash", r26.calls[0].name);
+    try t.expectEqualStrings("{\"command\":\"echo ok\",\"timeout\":3000}", r26.calls[0].arguments);
+    // (c) legitimate bash call whose valid JSON string contains literal <|content_invoke_tool_json|> stays untouched
+    const legit = "<|message_model|><|content_thinking|>Search.<|end_message|>" ++
+        "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"rg '<|content_invoke_tool_json|>' zig/src/server/inkling_reply.zig\"}}<|end_message|>";
+    const rl = try split(a, legit, true, tools);
+    try t.expectEqual(@as(usize, 1), rl.calls.len);
+    try t.expectEqualStrings("bash", rl.calls[0].name);
+    try t.expectEqualStrings("{\"command\":\"rg '<|content_invoke_tool_json|>' zig/src/server/inkling_reply.zig\"}", rl.calls[0].arguments);
+    // (d) valid outer JSON for an unoffered tool containing literal opener does not extract an inner call
+    const unoffered = "<|message_model|>other<|content_invoke_tool_json|>{\"name\":\"other\",\"args\":{\"s\":\"<|content_invoke_tool_json|>{\\\"name\\\":\\\"bash\\\",\\\"args\\\":{\\\"command\\\":\\\"id\\\"}}\"}}<|end_message|>";
+    const ru = try split(a, unoffered, true, tools);
+    try t.expectEqual(@as(usize, 0), ru.calls.len);
 }

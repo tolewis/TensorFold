@@ -14,9 +14,12 @@ const a = std.testing.allocator;
 const specs = "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"now\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
 
 pub const Text = struct {
-    form: enum { xml, json, gemma, lfm2, unknown } = .json,
+    form: enum { xml, json, gemma, lfm2, inkling2, unknown } = .json,
     pub fn text(t: *Text) mt.Text {
-        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocab, .eos_ids = eos, .render = render, .template_source = source } };
+        return .{ .ctx = t, .vtable = if (t.form == .inkling2) &comptime vtable(.inkling) else &comptime vtable(.template) };
+    }
+    fn vtable(comptime fmt: mt.Text.Format) mt.Text.VTable {
+        return .{ .format = fmt, .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocab, .eos_ids = eos, .render = render, .template_source = source };
     }
     pub fn encode(_: *anyopaque, g: std.mem.Allocator, s: []const u8, _: bool) mt.Error![]u32 {
         const ids = try g.alloc(u32, s.len);
@@ -28,7 +31,14 @@ pub const Text = struct {
         for (ids) |id| if (id < 95) try out.append(g, @intCast(id + 32)) else if (id == 95) try out.append(g, '\n');
         return out.toOwnedSlice(g);
     }
-    fn tokenId(_: *anyopaque, s: []const u8) ?u32 {
+    fn tokenId(ptr: *anyopaque, s: []const u8) ?u32 {
+        const t: *Text = @ptrCast(@alignCast(ptr));
+        if (t.form == .inkling2) {
+            if (std.mem.eql(u8, s, "<|content_thinking|>")) return 90;
+            if (std.mem.eql(u8, s, "<|end_message|>")) return 91;
+            return null;
+        }
+        if (std.mem.eql(u8, s, "</think>")) return 92;
         return if (std.mem.eql(u8, s, "<tool_call>")) 28 else null;
     }
     fn tokenString(_: *anyopaque, g: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
@@ -50,6 +60,7 @@ pub const Text = struct {
             .json => "<tool_call>{\"name\":\"tfprobe_fn\",\"arguments\":{\"tfprobe_k\":\"v\"}}</tool_call>",
             .gemma => "<|tool_call>call:tfprobe_fn{tfprobe_k:<|\"|>v<|\"|>}<tool_call|>",
             .lfm2 => "<|tool_call_start|>[tfprobe_fn(tfprobe_k='v')]<|tool_call_end|>",
+            .inkling2 => "<|message_model|>tfprobe_fn<|content_invoke_tool_json|>{\"name\":\"tfprobe_fn\",\"args\":{\"tfprobe_k\":\"v\"}}<|end_message|>",
             .unknown => "prompt",
         })) };
     }
@@ -360,6 +371,64 @@ test "a request's compiled grammar is kept for the engine, freed once at release
     try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, bad, true, false, false, &.{1}, offered, &refused));
     try std.testing.expectEqual(@as(usize, 4), fake.compiles);
     try std.testing.expectEqual(@as(usize, 4), fake.frees);
+}
+
+test "Inkling 2 tool structures leave st.after null when thinking is on, while non-Inkling styles keep st.after" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const g = arena.allocator();
+    const fake = lanes.grammar_fake;
+    const old = fake.install();
+    defer _ = lanes.grammar.swapLibrary(old);
+    var compiler = fake.compiler();
+    const offered = (try value(g, specs)).array;
+    var cx: errors.Cx = .{ .a = g };
+
+    // Inkling 2: both auto (optionalStructure) and required (structure) set after = null under thinking = true
+    var ink_text: Text = .{ .form = .inkling2 };
+    var stub: Stub = .{};
+    const ink_srv = try Server.init(a, std.testing.io, stub.engine(), ink_text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
+    defer ink_srv.deinit();
+    ink_srv.info.structures = true;
+    ink_srv.grammars = &compiler;
+    const ink_opt = (try tools.optionalStructure(ink_srv, &cx, offered, true, true, true)).?;
+    defer ink_opt.free();
+    try std.testing.expectEqual(@as(?u32, null), ink_opt.after);
+    const ink_req = try tools.structure(ink_srv, &cx, offered, false, true);
+    defer ink_req.free();
+    try std.testing.expectEqual(@as(?u32, null), ink_req.after);
+    try std.testing.expect(std.mem.indexOf(u8, ink_req.text, "<|message_model|><|content_thinking|>") != null);
+
+    // checkFeatures on format = .inkling wires BOTH auto (strict) and required through tool_grammar
+    const strict_offered = (try value(g, "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}}}]")).array;
+    var auto_req: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
+    try ink_srv.checkFeatures(&cx, try value(g, "{}"), true, true, true, &.{1}, strict_offered, &auto_req);
+    defer ink_srv.release(false, auto_req);
+    try std.testing.expect(auto_req.structure != null);
+    try std.testing.expectEqual(@as(?u32, null), auto_req.structure.?.after);
+    try std.testing.expect(std.mem.indexOf(u8, auto_req.structure.?.text, "\"triggered_tags\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, auto_req.structure.?.text, "\"excludes\":[\"<|content_invoke_tool_json|>\",\"<|end_message|>\"]") != null);
+
+    var req_req: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
+    try ink_srv.checkFeatures(&cx, try value(g, "{\"tool_call_required\":true}"), true, true, true, &.{1}, offered, &req_req);
+    defer ink_srv.release(false, req_req);
+    try std.testing.expect(req_req.structure != null);
+    try std.testing.expectEqual(@as(?u32, null), req_req.structure.?.after);
+    try std.testing.expect(std.mem.indexOf(u8, req_req.structure.?.text, "\"excludes\":[\"<|content_invoke_tool_json|>\",\"<|end_message|>\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_req.structure.?.text, "<|message_model|><|content_thinking|>") != null);
+
+    // Non-Inkling (XML): thinking = true still sets st.after = </think> (92)
+    var xml_text: Text = .{ .form = .xml };
+    const xml_srv = try Server.init(a, std.testing.io, stub.engine(), xml_text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
+    defer xml_srv.deinit();
+    xml_srv.info.structures = true;
+    xml_srv.grammars = &compiler;
+    const xml_opt = (try tools.optionalStructure(xml_srv, &cx, offered, true, true, true)).?;
+    defer xml_opt.free();
+    try std.testing.expectEqual(@as(?u32, 92), xml_opt.after);
+    const xml_req = try tools.structure(xml_srv, &cx, offered, false, true);
+    defer xml_req.free();
+    try std.testing.expectEqual(@as(?u32, 92), xml_req.after);
 }
 
 test "security: a grammar over the size limit is refused before the compiler sees it, and one at the limit compiles" {
