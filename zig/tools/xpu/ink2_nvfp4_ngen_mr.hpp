@@ -1,6 +1,6 @@
-// Inkling 2 Mini's NVFP4 grouped decode for 2 to 8 rows in Xe2 assembly (nGEN): tf_ink2_nvfp4_gu_ngen_mr and
+// Inkling 2 Mini's NVFP4 grouped decode for 2 to 32 rows in Xe2 assembly (nGEN): tf_ink2_nvfp4_gu_ngen_mr and
 // tf_ink2_nvfp4_down_ngen_mr, XPU_NVFP4_FAST=3 with XPU_NVFP4_MR=1. Arguments: the 11 of Nvfp4Decode and `routes`
-// (rows * topk, at most 64). Grid: (tiles, routes, 1), 3 sub-groups of 16 lanes (KS = 3) a work-group.
+// (rows * topk, at most 256). Grid: (tiles, routes, 1), 3 sub-groups of 16 lanes (KS = 3) a work-group.
 //
 // A work-group owns one expert of the call. Its route's expert e = ids[route]:
 //  - e >= experts (unsigned, so -1 too): the route's 16 output rows are zero, and the group stops.
@@ -38,7 +38,7 @@ class Nvfp4DecodeMR : public ELFCodeGenerator<hw> {
     static constexpr int rS2 = 26;                         // more scalar values
     static constexpr int rSH0 = 27, rSH1 = 28;             // word shift counts (12, 8) and (4, 0)
     static constexpr int rMEM = 29;                        // ud m: the route of member m
-    static constexpr int rMASK = 30;                       // ud 0-1: the members not yet taken, ud 2-3: routes < route
+    static constexpr int rMASK = 30;                       // ud 0-7: members (256 bits), ud 8: temp b, ud 9: earlier
     static constexpr int rTX = 31;                         // 2 registers: BF16 << 16 as FP32
     static constexpr int rA = 33;                          // 8 registers: X of block u as FP16
     static constexpr int rD = 41;                          // 8 registers: DPAS results
@@ -232,13 +232,13 @@ public:
         const Subregister kh = s.ud(6), nb = s.ud(7), t0 = s.ud(8), t1 = s.ud(9), t2 = s.ud(10), xrow = s.ud(11);
         const Subregister tile = s.ud(12), route = s.ud(13), erow = s.ud(14);
         const Subregister live = s2.ud(0), j = s2.ud(1), em = s2.ud(2), rm1 = s2.ud(3), xsg = s2.ud(4);
-        const Subregister fj = s2.f(5), invk = s2.f(6), xstride = s2.ud(7), topkf = s2.f(8);
-        const Subregister h0 = msk.ud(0), h1 = msk.ud(1), b0 = msk.ud(2), b1 = msk.ud(3);
+        const Subregister fj = s2.f(5), invk = s2.f(6), xstride = s2.ud(7), topkf = s2.f(8), widx = s2.ud(9);
+        const Subregister earlier = msk.ud(9);
         const Subregister WE = q.uq(0), SE = q.uq(1), t64 = q.uq(3);
         const Subregister phi14 = ph.f(7);
         const GRF lane = GRF(rLANE), tmp = GRF(rTMP), row = GRF(rROW);
         const Buf buf0{rW0, rS0, rX0}, buf1{rW1, rS1, rX1};
-        Label lZero, lBatch, lGot, lReduce, lLoop, lSkip0, lSkip1, lStored, lNext, lEpi, lEnd;
+        Label lZero, lScanDone, lBatch, lGot, lReduce, lLoop, lSkip0, lSkip1, lStored, lNext, lEpi, lEnd;
 
         mov(1, tile, r0.ud(1));
         mov(1, route, r0.ud(6));
@@ -254,32 +254,38 @@ public:
         cmp(1 | ge | f0[0], e, EXPERTS);
         jmpi(1 | f0[0], lZero);
 
-        // ids[0 .. routes) in 4 registers, lane l of register i holding route 16 i + l. Each lane reads route
-        // min(16 i + l, routes - 1), and the lanes at or past `routes` then hold -1, which matches no expert.
-        // Bit 16 i + l of the masks: ids == e (msk ud 0-1) and route 16 i + l < route (msk ud 2-3).
+        // ids[0 .. routes) up to 256 routes (8 words of 32 routes in msk ud 0-7). Skips words at or past `routes`.
+        // msk ud 8 holds the current word's (route_idx < route) mask; `earlier` accumulates any match before `route`.
+        mov(16, msk.ud(), 0u);
         add(1, rm1, ROUTES, int32_t(-1));
-        for (int i = 0; i < 4; i++) {
-            const GRF jv = GRF(rBB + 12 + i), jc = GRF(rBB + 16 + i);
-            add(16, jv.ud(), lane.ud(), 16 * i);
-            sel(16 | lt, jc.ud(), jv.ud(), rm1);
-            shl(16, jc.ud(), jc.ud(), 2);
-            laneAddr(GRF(rBB + 2 * i), jc, IDS);
-            load.ugm(16, GRF(rBB + 8 + i), scattered(DataSizeLSC::D32, 1), A64, GRF(rBB + 2 * i));
+        for (int w = 0; w < 8; w++) {
+            if (w > 0) {
+                cmp(1 | le | f0[0], ROUTES, uint32_t(32 * w));
+                jmpi(1 | f0[0], lScanDone);
+            }
+            for (int p = 0; p < 2; p++) {
+                const GRF jv = GRF(rBB + 12 + p), jc = GRF(rBB + 16 + p);
+                add(16, jv.ud(), lane.ud(), uint32_t(32 * w + 16 * p));
+                sel(16 | lt, jc.ud(), jv.ud(), rm1);
+                shl(16, jc.ud(), jc.ud(), 2);
+                laneAddr(GRF(rBB + 2 * p), jc, IDS);
+                load.ugm(16, GRF(rBB + 8 + p), scattered(DataSizeLSC::D32, 1), A64, GRF(rBB + 2 * p));
+            }
+            for (int p = 0; p < 2; p++) {
+                const GRF jv = GRF(rBB + 12 + p), v = GRF(rBB + 8 + p);
+                cmp(16 | lt | f0[1], jv.ud(), ROUTES);
+                sel(16 | f0[1], v.ud(), v.ud(), 0xFFFFFFFFu);
+                cmp(16 | eq | f0[0], v.ud(), e);
+                mov(1, msk.uw(2 * w + p), f0[0]);
+                cmp(16 | lt | f1[1], jv.ud(), route);
+                mov(1, msk.uw(16 + p), f1[1]);
+            }
+            and_(1, t0, msk.ud(w), msk.ud(8));
+            or_(1, earlier, earlier, t0);
         }
-        for (int i = 0; i < 4; i++) {
-            const GRF jv = GRF(rBB + 12 + i), v = GRF(rBB + 8 + i);
-            cmp(16 | lt | f0[1], jv.ud(), ROUTES);
-            sel(16 | f0[1], v.ud(), v.ud(), 0xFFFFFFFFu);
-            cmp(16 | eq | f0[0], v.ud(), e);
-            mov(1, msk.uw(i), f0[0]);
-            cmp(16 | lt | f1[1], jv.ud(), route);
-            mov(1, msk.uw(4 + i), f1[1]);
-        }
-        // An earlier route has e: its group does the work. Otherwise every bit of ud 0-1 is a member at or after route.
-        and_(1, t0, h0, b0);
-        and_(1, t1, h1, b1);
-        or_(1, t0, t0, t1);
-        cmp(1 | ne | f0[0], t0, 0);
+        mark(lScanDone);
+        // An earlier route has e: its group does the work. Otherwise every bit of msk ud 0-7 is a member >= route.
+        cmp(1 | ne | f0[0], earlier, 0u);
         jmpi(1 | f0[0], lEnd);
 
         // amax[e] and den[0] in flight while the addresses form.
@@ -337,26 +343,36 @@ public:
         mad(1, ph.f(5), ph.f(5), ph.f(6), ph.f(4));
         mul(1, phi14, ph.f(5), 16384.0f);
 
-        // A batch: take up to 8 members, lowest route first, off the mask.
+        // A batch: take up to 8 members, lowest route first, off the 256-bit mask (msk ud 0-7).
         mark(lBatch);
         mov(1, live, 0);
         for (int m = 0; m < MAXH; m++) {
             if (m > 0) {
-                or_(1, t0, h0, h1);
-                cmp(1 | eq | f0[0], t0, 0);
+                or_(1, t0, msk.ud(0), msk.ud(1));
+                or_(1, t1, msk.ud(2), msk.ud(3));
+                or_(1, t0, t0, t1);
+                or_(1, t1, msk.ud(4), msk.ud(5));
+                or_(1, t0, t0, t1);
+                or_(1, t1, msk.ud(6), msk.ud(7));
+                or_(1, t0, t0, t1);
+                cmp(1 | eq | f0[0], t0, 0u);
                 jmpi(1 | f0[0], lGot);
             }
-            fbl(1, t0, h0);
-            fbl(1, t1, h1);
-            add(1, t1, t1, 32);
-            cmp(1 | eq | f0[0], h0, 0);
-            sel(1 | f0[0], j, t1, t0);
-            add(1, t0, h0, int32_t(-1));
-            and_(1, t0, t0, h0);
-            sel(1 | f0[0], h0, h0, t0);
-            add(1, t1, h1, int32_t(-1));
-            and_(1, t1, t1, h1);
-            sel(1 | f0[0], h1, t1, h1);
+            mov(1, j, 0u);
+            mov(1, widx, 0u);
+            for (int w = 7; w >= 0; w--) {
+                fbl(1, t0, msk.ud(w));
+                add(1, t0, t0, uint32_t(32 * w));
+                cmp(1 | ne | f0[0], msk.ud(w), 0u);
+                sel(1 | f0[0], j, t0, j);
+                sel(1 | ~f0[0], widx, widx, uint32_t(w));
+            }
+            for (int w = 0; w < 8; w++) {
+                add(1, t0, msk.ud(w), int32_t(-1));
+                and_(1, t0, t0, msk.ud(w));
+                cmp(1 | eq | f0[0], widx, uint32_t(w));
+                sel(1 | f0[0], msk.ud(w), t0, msk.ud(w));
+            }
             mov(1, mem.ud(m), j);
             if (gu) {
                 mov(1, fj, j);
@@ -501,8 +517,14 @@ public:
         // More members (only when more than 8 routes share the expert): all sub-groups wait until sub-group 0 has read
         // the local sums, then take the next batch.
         mark(lNext);
-        or_(1, t0, h0, h1);
-        cmp(1 | eq | f0[0], t0, 0);
+        or_(1, t0, msk.ud(0), msk.ud(1));
+        or_(1, t1, msk.ud(2), msk.ud(3));
+        or_(1, t0, t0, t1);
+        or_(1, t1, msk.ud(4), msk.ud(5));
+        or_(1, t0, t0, t1);
+        or_(1, t1, msk.ud(6), msk.ud(7));
+        or_(1, t0, t0, t1);
+        cmp(1 | eq | f0[0], t0, 0u);
         jmpi(1 | f0[0], lEnd);
         barrier(GRF(rBAR), r0);
         jmpi(1, lBatch);

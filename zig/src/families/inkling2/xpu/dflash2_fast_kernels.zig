@@ -103,7 +103,7 @@ pub fn attend(k: *const Kernels, s: xpu.Stream, q: Ref, block_k: Ref, block_v: R
 
 /// The output conv of `x` with taps `base` and `dyn`, plus `residual`, then the RMS norm with `weight`: one launch.
 pub fn convResidualNorm(k: *const Kernels, s: xpu.Stream, x: Ref, dyn: Ref, base: Ref, residual: Ref, weight: Ref, new_residual: Ref, normalized: Ref, rows: u32) !void {
-    std.debug.assert(rows > 0 and rows <= block_rows);
+    std.debug.assert(rows > 0 and (rows <= block_rows or rows % block_rows == 0));
     try xpu.launch.dispatch(k.conv_residual_norm, s, .{ rows, 1, 1 }, .{ x, dyn, base, residual, weight, new_residual, normalized });
 }
 

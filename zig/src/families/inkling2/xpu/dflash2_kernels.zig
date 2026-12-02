@@ -117,7 +117,7 @@ pub fn chunksFor(committed: u32, from: u32) u32 {
 /// y = bf16(sum over the two taps of (base + dyn) * x), x [rows][2304], dyn at the branch's first column of [rows][576],
 /// base at the branch's [2][2304] taps. The block's first row has no earlier row.
 pub fn conv(k: *const Kernels, s: xpu.Stream, x: Ref, dyn: Ref, base: Ref, y: Ref, rows: u32) !void {
-    std.debug.assert(rows > 0 and rows <= block_rows);
+    std.debug.assert(rows > 0 and (rows <= block_rows or rows % block_rows == 0));
     try xpu.launch.dispatch(k.conv, s, .{ rows, (hidden + 255) / 256, 1 }, .{ x, dyn, base, y });
 }
 

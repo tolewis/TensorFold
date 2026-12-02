@@ -298,6 +298,34 @@ Q8_KERNEL(Q8_WG) void Q8_NAME(dense_q8_seg8)(
   }
 }
 
+// Multi-stream five-segment projection for 9 to 16 rows in one launch: reads all five Q8 matrices once.
+// Uses Q8_DOT(16), the exact lane order of dense_q8_16.
+Q8_KERNEL(Q8_WG) void Q8_NAME(dense_q8_seg16)(
+    global const ushort *x0, global const ushort *x1, global const ushort *x2, global const ushort *x3, global const ushort *x4,
+    global const uchar *w0, global const uchar *w1, global const uchar *w2, global const uchar *w3, global const uchar *w4,
+    global ushort *y0, global ushort *y1, global ushort *y2, global ushort *y3, global ushort *y4,
+    uint n0, uint n1, uint n2, uint n3, uint n4, uint k, uint rows) {
+  const uint seg = get_group_id(1);
+  const uint j = get_group_id(0) * (Q8_WG / 16) + get_sub_group_id();
+  uint n = n0;
+  global const ushort *x = x0;
+  global const uchar *w = w0;
+  global ushort *y = y0;
+  if (seg == 1) { n = n1; x = x1; w = w1; y = y1; }
+  else if (seg == 2) { n = n2; x = x2; w = w2; y = y2; }
+  else if (seg == 3) { n = n3; x = x3; w = w3; y = y3; }
+  else if (seg == 4) { n = n4; x = x4; w = w4; y = y4; }
+  if (seg > 4 || j >= n) return;
+  global const uchar *codes = w;
+  global const half *scales = (global const half *)(w + (ulong)n * k);
+  float acc[16];
+  Q8_DOT(16, x, codes, scales, j, n, k)
+  _Pragma("unroll") for (uint r = 0; r < 16; ++r) {
+    const float s = sub_group_reduce_add(acc[r]);
+    if (get_sub_group_local_id() == 0 && r < rows) y[(ulong)r * n + j] = Q8_STORE(s);
+  }
+}
+
 // The drafter's draft head: the same dot and plane-layout weight as the head, but the logit is stored BF16 without the
 // soft cap, the layout the block's top-k kernel reads (dspark.cl's base). `vocab` rows, stride `vocab`.
 #define Q8_DRAFT_HEAD(ROWS)                                                                                        \

@@ -41,8 +41,9 @@ pub fn mr() bool {
 /// the token, and WP-2A (TP 2)'s two 16-byte winners (this rank's and the peer's, merged on rank 0). `state.Scratch.lazy`
 /// holds it, zeroed at allocation. WP-3A (XPU_HEAD_LAZY_MR=1) needs 32 KiB for eight rows; `mrScratchOf` lays them out in
 /// the same buffer.
-pub const scratch_bytes: usize = 32 << 10;
-/// Rows the multi-row kernels take: a verify window of 2 to 8 rows.
+/// The scratch buffer size: 128 KiB holds up to 32 multi-stream rows (99,456 B) plus `[32]RowRace` at offset 102,400.
+pub const scratch_bytes: usize = 128 << 10;
+/// Rows the single-launch WP-3A multi-row kernels take: a verify window of 2 to 8 rows.
 pub const max_rows: u32 = 8;
 /// The bytes a row's candidate ids, rescored values, race keys and 16-byte winner take in the multi-row layout.
 pub const row_bytes: usize = candidates * 4;
@@ -93,8 +94,8 @@ pub fn rowRace(seed: u64, pos: u32, inv_t: f32) RowRace {
     return .{ .base = raceBase(seed, pos), .inv_t = inv_t, .greedy = 0 };
 }
 
-/// Offset in `scratch_bytes` for up to 32 `RowRace` entries (512 bytes, 256-byte aligned, well after `peer_win16`).
-pub const row_cfg_offset: usize = 25600;
+/// Offset in `scratch_bytes` for up to 32 `RowRace` entries (512 bytes, 256-byte aligned, past both 8-row and 32-row layouts).
+pub const row_cfg_offset: usize = 102400;
 pub const max_cfg_rows: usize = 32;
 
 /// The scratch of a buffer that holds `scratch_bytes`, one-row layout.
@@ -123,6 +124,20 @@ pub fn mrScratchOf(base: Ref) Scratch {
         .out_tok = @ptrFromInt(b + 3 * max_rows * row_bytes),
         .win16 = @ptrFromInt(b + 3 * max_rows * row_bytes + max_rows * 4),
         .peer_win16 = @ptrFromInt(b + 3 * max_rows * row_bytes + max_rows * 4 + max_rows * @sizeOf(Winner)),
+        .row_cfg = @ptrFromInt(b + row_cfg_offset),
+    };
+}
+
+/// Multi-stream batch layout of the 128 KiB buffer for up to `max_cfg_rows` (32) rows in one pass.
+pub fn batchScratchOf(base: Ref) Scratch {
+    const b = @intFromPtr(base.?);
+    return .{
+        .cand_ids = @ptrFromInt(b),
+        .cand_val = @ptrFromInt(b + max_cfg_rows * row_bytes),
+        .cand_key = @ptrFromInt(b + 2 * max_cfg_rows * row_bytes),
+        .out_tok = @ptrFromInt(b + 3 * max_cfg_rows * row_bytes),
+        .win16 = @ptrFromInt(b + 3 * max_cfg_rows * row_bytes + max_cfg_rows * 4),
+        .peer_win16 = @ptrFromInt(b + 3 * max_cfg_rows * row_bytes + max_cfg_rows * 4 + max_cfg_rows * @sizeOf(Winner)),
         .row_cfg = @ptrFromInt(b + row_cfg_offset),
     };
 }
@@ -170,6 +185,8 @@ pub const Kernels = struct {
     cand_race_mr: [7]xpu.Kernel,
     /// Multi-stream generalized per-row race/greedy variants (`row_cfg[r]`), `cand_race_gen_mr[0]` 2 rows to `[6]` 8.
     cand_race_gen_mr: [7]xpu.Kernel,
+    /// Multi-stream batched candidate selection for >8 rows (`grid = (ceil(rows/8), 128, 1)`).
+    cand_race_gen_batch: xpu.Kernel,
     rescore_mr: xpu.Kernel,
     rescore_race_mr: xpu.Kernel,
     rescore_race_gen_mr: xpu.Kernel,
@@ -177,6 +194,8 @@ pub const Kernels = struct {
     race_pick_mr: xpu.Kernel,
     /// WP-3A (TF_DFLASH2_PROXY4=1): the draft head's proxy top-16, `draft_topk[0]` one row to `draft_topk[6]` seven.
     draft_topk: [7]xpu.Kernel,
+    /// Multi-stream batched draft head top-16 for >=8 rows (`grid = (ceil(rows/8), 256, 1)`).
+    draft_topk_batch: xpu.Kernel,
 
     /// The kernels of a loaded image (the `head_lazy` production image, at 256 GRF a thread).
     pub fn loadModule(module: xpu.Module) !Kernels {
@@ -209,6 +228,8 @@ pub const Kernels = struct {
             out.cand_race_gen_mr[r - 2] = try module.kernel(name, .{ groups, 1, 1 });
             errdefer out.cand_race_gen_mr[r - 2].deinit();
         }
+        out.cand_race_gen_batch = try module.kernel("tf_ink2_head_q4_cand_race_gen_batch", .{ groups, 1, 1 });
+        errdefer out.cand_race_gen_batch.deinit();
         out.rescore_mr = try module.kernel("tf_ink2_head_bf16_rescore_mr", .{ groups, 1, 1 });
         errdefer out.rescore_mr.deinit();
         out.rescore_race_mr = try module.kernel("tf_ink2_head_bf16_rescore_race_mr", .{ groups, 1, 1 });
@@ -224,16 +245,20 @@ pub const Kernels = struct {
             out.draft_topk[r - 1] = try module.kernel(name, .{ groups, 1, 1 });
             errdefer out.draft_topk[r - 1].deinit();
         }
+        out.draft_topk_batch = try module.kernel("tf_ink2_draft_head_q4_topk_batch", .{ groups, 1, 1 });
+        errdefer out.draft_topk_batch.deinit();
         return out;
     }
 
     pub fn deinit(p: *Kernels) void {
+        p.draft_topk_batch.deinit();
         for (&p.draft_topk) |*kk| kk.deinit();
         p.race_pick_mr.deinit();
         p.pick_mr.deinit();
         p.rescore_race_gen_mr.deinit();
         p.rescore_race_mr.deinit();
         p.rescore_mr.deinit();
+        p.cand_race_gen_batch.deinit();
         for (&p.cand_race_gen_mr) |*kk| kk.deinit();
         for (&p.cand_race_mr) |*kk| kk.deinit();
         for (&p.cand_mr) |*kk| kk.deinit();
@@ -365,7 +390,7 @@ pub fn pickMr(p: *const Kernels, s: xpu.Stream, cand_val: Ref, cand_ids: Ref, ou
 
 /// The race's token of each row's candidates, the order of sample.cl's final reduce.
 pub fn racePickMr(p: *const Kernels, s: xpu.Stream, cand_val: Ref, cand_key: Ref, cand_ids: Ref, out_tok: Ref, win16: Ref, n_cand: u32, vocab_base: u32, rows: u32) !void {
-    std.debug.assert(n_cand > 0 and n_cand <= candidates and rows >= 2 and rows <= max_rows);
+    std.debug.assert(n_cand > 0 and n_cand <= candidates and rows >= 2 and rows <= max_cfg_rows);
     try xpu.launch.dispatch(p.race_pick_mr, s, .{ 1, rows, 1 }, .{ cand_val, cand_key, cand_ids, out_tok, win16, n_cand, vocab_base });
 }
 
@@ -397,26 +422,32 @@ pub fn pickRaceRowsSlice(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unem
     try racePickMr(p, s, sc.cand_val, sc.cand_key, sc.cand_ids, sc.out_tok, sc.win16, candidates, vocab_base, rows);
 }
 
-/// Multi-stream / mixed-sampling candidate selection for 2 to 8 rows using device `row_cfg[0..rows]`.
+/// Multi-stream / mixed-sampling candidate selection for 2 to 32 rows using device `row_cfg[0..rows]`.
+/// Uses specialized mr2..mr8 for <=8 rows and L2-shared `(ceil(rows/8), 128)` batch kernel for 9..32 rows.
 pub fn candRaceGenMr(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, cand_ids: Ref, vocab: u32, row_cfg: Ref, vocab_base: u32, rows: u32) !void {
-    std.debug.assert(vocab > 0 and rows >= 2 and rows <= max_rows);
-    try xpu.launch.dispatch(p.cand_race_gen_mr[rows - 2], s, .{ groups, 1, 1 }, .{ h, w4, cand_ids, vocab, row_cfg, vocab_base });
+    std.debug.assert(vocab > 0 and rows >= 2 and rows <= max_cfg_rows);
+    if (rows <= max_rows) {
+        try xpu.launch.dispatch(p.cand_race_gen_mr[rows - 2], s, .{ groups, 1, 1 }, .{ h, w4, cand_ids, vocab, row_cfg, vocab_base });
+    } else {
+        const tiles = (rows + 7) / 8;
+        try xpu.launch.dispatch(p.cand_race_gen_batch, s, .{ tiles, groups, 1 }, .{ h, w4, cand_ids, vocab, row_cfg, vocab_base, rows });
+    }
 }
 
-/// Multi-stream / mixed-sampling BF16 rescore for 2 to 8 rows using device `row_cfg[0..rows]`.
+/// Multi-stream / mixed-sampling BF16 rescore for 2 to 32 rows using device `row_cfg[0..rows]`.
 pub fn rescoreRaceGenMr(p: *const Kernels, s: xpu.Stream, h: Ref, unembed: Ref, cand_ids: Ref, cand_val: Ref, cand_key: Ref, n_cand: u32, vocab: u32, row_cfg: Ref, vocab_base: u32, rows: u32) !void {
-    std.debug.assert(n_cand > 0 and n_cand <= candidates and rows >= 2 and rows <= max_rows);
+    std.debug.assert(n_cand > 0 and n_cand <= candidates and rows >= 2 and rows <= max_cfg_rows);
     try xpu.launch.dispatch(p.rescore_race_gen_mr, s, .{ rescore_groups, rows, 1 }, .{ h, unembed, cand_ids, cand_val, cand_key, n_cand, vocab, row_cfg, vocab_base });
 }
 
-/// Multi-stream / mixed-sampling lazy head for 2 to 8 rows on one card (`vocab_base = 0`).
+/// Multi-stream / mixed-sampling lazy head for 2 to 32 rows on one card (`vocab_base = 0`).
 pub fn pickGenRows(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, sc: Scratch, row_cfg: Ref, rows: u32) !void {
     try candRaceGenMr(p, s, h, w4, sc.cand_ids, vocab, row_cfg, 0, rows);
     try rescoreRaceGenMr(p, s, h, unembed, sc.cand_ids, sc.cand_val, sc.cand_key, candidates, vocab, row_cfg, 0, rows);
     try racePickMr(p, s, sc.cand_val, sc.cand_key, sc.cand_ids, sc.out_tok, sc.win16, candidates, 0, rows);
 }
 
-/// Multi-stream / mixed-sampling lazy head for 2 to 8 rows on one rank's slice (`vocab_base`).
+/// Multi-stream / mixed-sampling lazy head for 2 to 32 rows on one rank's slice (`vocab_base`).
 pub fn pickGenRowsSlice(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unembed: Ref, vocab: u32, vocab_base: u32, sc: Scratch, row_cfg: Ref, rows: u32) !void {
     try candRaceGenMr(p, s, h, w4, sc.cand_ids, vocab, row_cfg, vocab_base, rows);
     try rescoreRaceGenMr(p, s, h, unembed, sc.cand_ids, sc.cand_val, sc.cand_key, candidates, vocab, row_cfg, vocab_base, rows);
@@ -429,6 +460,14 @@ pub fn pickGenRowsSlice(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, unemb
 pub fn draftHeadQ4Topk(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, top_v: Ref, top_i: Ref, vocab: u32, rows: u32) !void {
     std.debug.assert(vocab > 0 and rows >= 1 and rows <= 7);
     try xpu.launch.dispatch(p.draft_topk[rows - 1], s, .{ draft_groups, 1, 1 }, .{ h, w4, top_v, top_i, vocab });
+}
+
+/// Multi-stream batched draft head top-16 for arbitrary row count in one launch (reads 259 MB proxy once via L2-shared tiles).
+pub fn draftHeadQ4TopkBatch(p: *const Kernels, s: xpu.Stream, h: Ref, w4: Ref, top_v: Ref, top_i: Ref, vocab: u32, rows: u32) !void {
+    std.debug.assert(vocab > 0 and rows >= 1);
+    if (rows <= 7) return draftHeadQ4Topk(p, s, h, w4, top_v, top_i, vocab, rows);
+    const tiles = (rows + 7) / 8;
+    try xpu.launch.dispatch(p.draft_topk_batch, s, .{ tiles, draft_groups, 1 }, .{ h, w4, top_v, top_i, vocab, rows });
 }
 
 /// The proxy's bytes for `n` rows of `k` values (codes then scales).
@@ -575,13 +614,16 @@ test "WP-3A: the multi-row merge pairs a row's own winner with that row's peer w
     try t.expectEqual(@as(u32, 1001 + 2 * 5), pickWinner(.{ .global_id = none }, w[max_rows + 5], false));
 }
 
-test "multi-stream lazy head: row_cfg fits inside scratch_bytes past peer_win16 and raceBase matches hl_mix" {
+test "multi-stream lazy head: batchScratchOf and row_cfg fit inside scratch_bytes and raceBase matches hl_mix" {
     const t = std.testing;
     const b: usize = 0x2000_0000;
     const sc = mrScratchOf(@ptrFromInt(b));
     const peer_end = @intFromPtr(sc.peer_win16.?) + max_rows * @sizeOf(Winner);
     const cfg_start = @intFromPtr(sc.row_cfg.?);
     try t.expect(cfg_start >= peer_end);
+    const bsc = batchScratchOf(@ptrFromInt(b));
+    const b_peer_end = @intFromPtr(bsc.peer_win16.?) + max_cfg_rows * @sizeOf(Winner);
+    try t.expect(cfg_start >= b_peer_end);
     try t.expect(cfg_start + max_cfg_rows * @sizeOf(RowRace) <= b + scratch_bytes);
     try t.expectEqual(@as(usize, 16), @sizeOf(RowRace));
     try t.expectEqual(@as(u32, 1), rowGreedy().greedy);

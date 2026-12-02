@@ -198,7 +198,7 @@ KERNEL(256) void tf_ink2_dflash2_conv_residual_norm(global const ushort *x, glob
     const uint d = n * 256 + t, g = d / DF_GROUP;
     float sum = 0.0f;
     for (uint off = 0; off < 2; ++off) {
-      if (row < off) continue;
+      if ((row & 7u) < off) continue;
       const float k = bf2f(base[off * DF_H + d]) + bf2f(dyn[row * DF_DYN + off * DF_GROUPS + g]);
       sum += k * bf2f(x[(row - off) * DF_H + d]);
     }

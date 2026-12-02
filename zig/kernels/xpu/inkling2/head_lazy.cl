@@ -596,6 +596,73 @@ HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr6, 6)
 HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr7, 7)
 HL_CAND_RACE_GEN_MR(tf_ink2_head_q4_cand_race_gen_mr8, 8)
 
+// Batched multi-stream candidate selection for >8 rows (up to 32 rows) in one launch:
+// grid = (ceil(rows / 8), HL_WG=128, 1) so all row tiles for the same 1 MB vocab slice run together in L2 cache.
+HL_KERNEL(HL_WG) void tf_ink2_head_q4_cand_race_gen_batch(global const ushort *h, global const uchar *w4,
+                                                          global uint *cand_ids, uint vocab,
+                                                          global const hl_row_race *row_cfg, uint vocab_base,
+                                                          uint rows) {
+  local ushort hs[8][HL_HIDDEN];
+  local hl_row_race cfg[8];
+  local float top_v[8 * 2 * HL_SG];
+  local uint top_i[8 * 2 * HL_SG];
+  local uint top_k[8 * 2 * HL_SG];
+  const uint tile = get_group_id(0), slice = get_group_id(1);
+  const uint r0 = tile * 8u;
+  const uint t = get_local_id(0), lane = get_sub_group_local_id();
+  for (uint i = t; i < 8u * HL_HIDDEN; i += HL_WG) {
+    const uint lr = i / HL_HIDDEN, c = i % HL_HIDDEN;
+    const uint gr = min(r0 + lr, rows - 1u);
+    hs[lr][c] = h[(size_t)gr * HL_HIDDEN + c];
+  }
+  if (t < 8u) cfg[t] = row_cfg[min(r0 + t, rows - 1u)];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint chunk = (vocab + HL_WG - 1u) / HL_WG;
+  const uint j0 = slice * chunk, j1 = min(j0 + chunk, vocab);
+  const uint sg = get_sub_group_id();
+  global const ushort *scales = (global const ushort *)(w4 + (ulong)vocab * HL_ROWBYTES);
+  float b0[8], b1[8];
+  uint k0[8], k1[8], i0[8], i1[8];
+  _Pragma("unroll") for (uint r = 0; r < 8; ++r) {
+    b0[r] = -INFINITY; b1[r] = -INFINITY; k0[r] = 0; k1[r] = 0; i0[r] = HL_NONE; i1[r] = HL_NONE;
+  }
+  for (uint j = j0 + sg; j < j1; j += HL_SG) {
+    global const uchar *codes = w4 + (ulong)j * HL_ROWBYTES;
+    global const ushort *sc = scales + (ulong)j * HL_NB;
+    float acc[8];
+    _Pragma("unroll") for (uint r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (uint p = 0; p < HL_PLANES; ++p) HL_PLANE_MR(acc, codes, sc, p, lane, &hs[0][0], 8)
+    _Pragma("unroll") for (uint r = 0; r < 8; ++r) {
+      const float dot = sub_group_reduce_add(acc[r]);
+      if (lane == 0) {
+        if (cfg[r].greedy) {
+          hl_take2_race(dot, 0u, j, &b0[r], &k0[r], &i0[r], &b1[r], &k1[r], &i1[r]);
+        } else {
+          const float v = hl_cap(dot, 30.0f) * cfg[r].inv_t;
+          const ulong x = hl_mix(cfg[r].base ^ (ulong)(vocab_base + j));
+          const float u = fmin(((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_float(0x3F7FFFFFu));
+          const float score = v - log(-log(u));
+          hl_take2_race(score, hl_key(v), j, &b0[r], &k0[r], &i0[r], &b1[r], &k1[r], &i1[r]);
+        }
+      }
+    }
+  }
+  if (lane == 0) _Pragma("unroll") for (uint r = 0; r < 8; ++r) {
+    top_v[r * 2 * HL_SG + 2 * sg] = b0[r]; top_i[r * 2 * HL_SG + 2 * sg] = i0[r]; top_k[r * 2 * HL_SG + 2 * sg] = k0[r];
+    top_v[r * 2 * HL_SG + 2 * sg + 1] = b1[r]; top_i[r * 2 * HL_SG + 2 * sg + 1] = i1[r]; top_k[r * 2 * HL_SG + 2 * sg + 1] = k1[r];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (t == 0) _Pragma("unroll") for (uint r = 0; r < 8; ++r) {
+    if (r0 + r >= rows) continue;
+    float w0 = -INFINITY, w1 = -INFINITY;
+    uint wi0 = HL_NONE, wi1 = HL_NONE, wk0 = 0, wk1 = 0;
+    hl_merge2(top_v + r * 2 * HL_SG, top_i + r * 2 * HL_SG, top_k + r * 2 * HL_SG, 2 * HL_SG, 1,
+              &w0, &wi0, &w1, &wi1, &wk0, &wk1);
+    cand_ids[(size_t)(r0 + r) * HL_CAND + slice * 2] = wi0;
+    cand_ids[(size_t)(r0 + r) * HL_CAND + slice * 2 + 1] = wi1;
+  }
+}
+
 // Kernel 2A/2B for a verify window: grid (32, rows), one row a work-group row. Row `r`'s candidates are rescored
 // against the resident bf16 head at `h + r * HL_HIDDEN`, the same dot and epilogue as the one-row kernels.
 HL_KERNEL(HL_WG) void tf_ink2_head_bf16_rescore_mr(global const ushort *h, global const ushort *unembed,
@@ -846,3 +913,81 @@ HL_TOPK_MR(tf_ink2_draft_head_q4_topk4, 4)
 HL_TOPK_MR(tf_ink2_draft_head_q4_topk5, 5)
 HL_TOPK_MR(tf_ink2_draft_head_q4_topk6, 6)
 HL_TOPK_MR(tf_ink2_draft_head_q4_topk7, 7)
+
+// Multi-stream batched draft head top-16 for arbitrary row count in one launch:
+// grid = (ceil(rows / 8), HL_TOPK_WG=256, 1) so all row tiles for the same 1 MB vocab slice run together in L2 cache.
+HL_KERNEL(HL_WG) void tf_ink2_draft_head_q4_topk_batch(global const ushort *h, global const uchar *w4,
+                                                       global float *top_v, global int *top_i,
+                                                       uint vocab, uint rows) {
+  local ushort hs[8][HL_HIDDEN];
+  local float tv[8 * HL_SG * 4];
+  local uint ti[8 * HL_SG * 4];
+  const uint tile = get_group_id(0), slice = get_group_id(1);
+  const uint r0 = tile * 8u;
+  const uint t = get_local_id(0), lane = get_sub_group_local_id();
+  for (uint i = t; i < 8u * HL_HIDDEN; i += HL_WG) {
+    const uint lr = i / HL_HIDDEN, c = i % HL_HIDDEN;
+    const uint gr = min(r0 + lr, rows - 1u);
+    hs[lr][c] = h[(size_t)gr * HL_HIDDEN + c];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint chunk = (vocab + HL_TOPK_WG - 1u) / HL_TOPK_WG;
+  const uint j0 = slice * chunk, j1 = min(j0 + chunk, vocab);
+  const uint sg = get_sub_group_id();
+  global const ushort *scales = (global const ushort *)(w4 + (ulong)vocab * HL_ROWBYTES);
+  float b0[8], b1[8], b2[8], b3[8];
+  uint i0[8], i1[8], i2[8], i3[8];
+  _Pragma("unroll") for (uint r = 0; r < 8; ++r) {
+    b0[r] = -INFINITY; b1[r] = -INFINITY; b2[r] = -INFINITY; b3[r] = -INFINITY;
+    i0[r] = HL_NONE; i1[r] = HL_NONE; i2[r] = HL_NONE; i3[r] = HL_NONE;
+  }
+  for (uint j = j0 + sg; j < j1; j += HL_SG) {
+    global const uchar *codes = w4 + (ulong)j * HL_ROWBYTES;
+    global const ushort *sc = scales + (ulong)j * HL_NB;
+    float acc[8];
+    _Pragma("unroll") for (uint r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (uint p = 0; p < HL_PLANES; ++p) HL_PLANE_MR(acc, codes, sc, p, lane, &hs[0][0], 8)
+    _Pragma("unroll") for (uint r = 0; r < 8; ++r) {
+      const float dot = sub_group_reduce_add(acc[r]);
+      if (lane == 0) {
+        float bb[4];
+        const float v = hl_bf2f(hl_f2bf(dot));
+        uint bi[4];
+        bb[0] = b0[r]; bb[1] = b1[r]; bb[2] = b2[r]; bb[3] = b3[r];
+        bi[0] = i0[r]; bi[1] = i1[r]; bi[2] = i2[r]; bi[3] = i3[r];
+        hl_take4(v, j, bb, bi);
+        b0[r] = bb[0]; b1[r] = bb[1]; b2[r] = bb[2]; b3[r] = bb[3];
+        i0[r] = bi[0]; i1[r] = bi[1]; i2[r] = bi[2]; i3[r] = bi[3];
+      }
+    }
+  }
+  if (lane == 0) _Pragma("unroll") for (uint r = 0; r < 8; ++r) {
+    const uint o = r * 4 * HL_SG + sg * 4;
+    tv[o] = b0[r]; ti[o] = i0[r];
+    tv[o + 1] = b1[r]; ti[o + 1] = i1[r];
+    tv[o + 2] = b2[r]; ti[o + 2] = i2[r];
+    tv[o + 3] = b3[r]; ti[o + 3] = i3[r];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (t == 0) _Pragma("unroll") for (uint r = 0; r < 8; ++r) {
+    if (r0 + r >= rows) continue;
+    const uint o = r * 4 * HL_SG;
+    const ulong base = ((ulong)(r0 + r) * HL_TOPK_WG + slice) * HL_TOPK;
+    for (uint i = 0; i < HL_TOPK; ++i) {
+      uint best = HL_SG * 4, bx = 0;
+      float bv = -INFINITY;
+      for (uint e = 0; e < HL_SG * 4; ++e) {
+        if (ti[o + e] == HL_NONE) continue;
+        if (tv[o + e] > bv || (tv[o + e] == bv && ti[o + e] < bx)) { bv = tv[o + e]; bx = ti[o + e]; best = e; }
+      }
+      if (best == HL_SG * 4) {
+        top_v[base + i] = -INFINITY;
+        top_i[base + i] = 0x7FFFFFFF;
+      } else {
+        top_v[base + i] = bv;
+        top_i[base + i] = (int)bx;
+        ti[o + best] = HL_NONE;
+      }
+    }
+  }
+}
