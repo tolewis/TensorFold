@@ -393,7 +393,7 @@ pub const Model = struct {
                 // the drafter's head as a Q4 copy of this rank's EXL3 head (the target keeps the EXL3 head)
                 const hw = m.w.head;
                 if (!q4_head.supported(hw)) return error.UnsupportedQ4Head;
-                m.q4_mod = try cuda.Module.load(d, cuda.kernels.dsv41_q4_head);
+                m.q4_mod = try cuda.Module.load(d, if (cuda.kernels.available) cuda.kernels.dsv41_q4_head else return error.NoQ4HeadKernels);
                 const qk = try q4_head.Kernels.load(m.q4_mod.?);
                 // one piece (an arena block of its own, its exact size): the words, then the scales
                 const words = try m.arena.take(q4_head.wordBytes(hw.n, hw.k) + q4_head.scaleBytes(hw.n, hw.k));

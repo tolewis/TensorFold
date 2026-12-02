@@ -16,7 +16,8 @@
 //   nvcc -O3 -arch=sm_121 -std=c++20 --expt-relaxed-constexpr -D__CUDA_NO_HALF_OPERATORS__ \
 //     -D__CUDA_NO_HALF_CONVERSIONS__ -D__CUDA_NO_BFLOAT16_CONVERSIONS__ -D__CUDA_NO_HALF2_OPERATORS__ \
 //     -Izig/kernels/cuda/dsv41 -o /tmp/test_p2b tools/dsv41-zig/test_p2b_q4head.cu && /tmp/test_p2b
-// Arguments: [N_check [K]] (default 4096 5120); "time" as the last argument skips the checks.
+// Arguments: [N_check [K]] (default 4224 5120: 264 tiles, so the GEMV's last block is half dead, as block 252 at the
+// serving N 64640); "time" as the last argument skips the checks.
 // Exit 0: every check under its bound.
 
 #include "q4_head.cu"
@@ -120,7 +121,7 @@ void host_quantize(const std::vector<float>& w, int K, int N, std::vector<uint32
             for (int r = 0; r < 16; ++r) {
                 float m = 0.f;
                 for (int k = 0; k < 128; ++k) m = std::max(m, std::fabs(w[static_cast<size_t>(t * 16 + r) * K + g * 128 + k]));
-                const half s = __float2half_rn(m / 7.f);
+                const half s = __float2half_rn(std::fmin(m / 7.f, 65504.f));
                 sh[r] = bits_of(s);
                 sf[r] = h2f(s);
             }
@@ -447,7 +448,7 @@ void timing() {
 int main(int argc, char** argv) {
     const bool time_only = argc > 1 && std::strcmp(argv[argc - 1], "time") == 0;
     const int nargs = time_only ? argc - 1 : argc;
-    const int N = nargs > 1 ? std::atoi(argv[1]) : 4096;
+    const int N = nargs > 1 ? std::atoi(argv[1]) : 4224;   // 264 tiles: the GEMV's last block has warps 4-7 dead
     const int K = nargs > 2 ? std::atoi(argv[2]) : 5120;
     if (N % 128 != 0 || K % 256 != 0) {
         std::fprintf(stderr, "N a multiple of 128, K of 256\n");

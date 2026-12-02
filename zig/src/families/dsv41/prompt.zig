@@ -152,7 +152,8 @@ const Regions = struct {
 /// xu while they write z (grouped_mma), then write xd (gateup_epilogue) once xg is dead, so xd shares xg's region 2.
 /// x3gm's gate / up (TF_DS_X3GM_PREFILL=1, x3gm loaded) reads xg and xu while it writes xd, and its down reads xd
 /// while it writes z: the four in four regions, xd in 4 (ws.xh lives inside a dense GEMM, iq4 inside the indexer,
-/// neither in the experts; the drafter's experts have scratch of their own). Region 4 grows to xd's bytes there.
+/// neither in the experts; the drafter's experts have scratch of their own). Region 4 grows to xd's bytes there, and
+/// only when x3gm admitted a layer (X3gm.n_layers > 0; admit runs at load, before Chunk.init).
 pub fn expertRegions(x3gm: bool) [4]u8 {
     return if (x3gm) .{ 2, 3, 4, 0 } else .{ 2, 3, 2, 0 };
 }
@@ -473,7 +474,7 @@ pub const Chunk = struct {
         const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width + if (ex.rest) |r| r.width else 0, ex.count); // parity: the pack
         ch.xs.rows = cap;
         ch.xs.slots = sl;
-        const er = expertRegions(e.ex.x3 != null);
+        const er = expertRegions(if (e.ex.x3) |x| x.n_layers > 0 else false); // x3gm admitted no layer: the served layout
         const shared = [_]?u8{ er[0], er[1], er[2], er[3], null, null, null, null, null, null, null }; // xg, xu, xd, z
         inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d" }, 0..) |f, j| {
             if (shared[j]) |g| try rg.take(a, g, &@field(ch.xs, f), sz[j]) else @field(ch.xs, f) = try a.take(sz[j]);

@@ -474,6 +474,8 @@ pub const X3gm = struct {
 
     /// A set's launch (its width set's passes, the part's K2 10 range skipped), then the w10 launch over that range.
     fn gm(x: *const X3gm, s: cuda.Stream, part: Part, down: bool, args: GmArgs) !void {
+        // the two launches share one GmArgs: a ticket would carry the set launch's final count into the w10 launch
+        std.debug.assert(args.ticket == 0);
         const sets = [2]Set{ x.sets[part.set], x.w10 };
         const n: usize = if (part.wide_lo < part.wide_hi) 2 else 1;
         for (sets[0..n]) |st| {

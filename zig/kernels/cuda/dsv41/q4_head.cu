@@ -141,7 +141,7 @@ __device__ __forceinline__ void quantize_rows(const float* __restrict__ w, int K
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
         if (lane == 0) {
-            const half s = __float2half_rn(m / 7.f);
+            const half s = __float2half_rn(fminf(m / 7.f, 65504.f));   // fp16's largest finite: no Inf scale
             sh[r] = __half_as_ushort(s);
             sf[r] = __half2float(s);
         }

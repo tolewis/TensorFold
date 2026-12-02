@@ -27,10 +27,12 @@ units=(
   "dsv41_rdma|zig/kernels/cuda/dsv41/rdma_gather.cu|-O3"
 )
 
-# the entries exl3_experts.zig X3gm and rdma.zig load by name
+# the entries exl3_experts.zig X3gm and rdma.zig load by name (plan and rot: X3gm.plan_sym, X3gm.rot_sym)
 need=(dsv41_x3gm_gu_w4 dsv41_x3gm_dn_w4 dsv41_x3gm_gu_w6 dsv41_x3gm_dn_w6 dsv41_x3gm_gu_w58 dsv41_x3gm_dn_w58
       dsv41_x3gm_gu_w4568 dsv41_x3gm_dn_w4568 dsv41_x3gm_gu_w10 dsv41_x3gm_dn_w10 dsv41_x3gm_combine
-      dsv41_rdma_fused dsv41_rdma_stage dsv41_rdma_collect)
+      _ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_
+      _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii
+      dsv41_rdma_fused dsv41_rdma_stage dsv41_rdma_collect dsv41_rdma_collect_into)
 
 table=$out/resources.txt
 : > "$table"

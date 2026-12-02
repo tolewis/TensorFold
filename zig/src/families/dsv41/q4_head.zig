@@ -95,6 +95,7 @@ pub const Head = struct {
         const unpack = try k.unpackOf(l.k2);
         var ws = try cuda.DeviceBuffer.alloc(d, workspaceBytes(l.k));
         defer ws.free();
+        errdefer stream.synchronize() catch {}; // a failed launch: queued work done before the free (runs first)
         const nb: usize = l.n / 128;
         var nb0: usize = 0;
         while (nb0 < nb) : (nb0 += chunk_blocks) {

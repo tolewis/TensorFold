@@ -4,7 +4,9 @@
 //     expert's width drawn from the entry's set, gate = up; the shared expert, last, the set's widest or K2 10) against
 //     an fp32 CPU reference of the same arithmetic: the weights from the kernels' own decode (dequant_kernel<K2>), the
 //     input rotation, the clamped SiLU epilogue, xd rounded to fp16, down's Hadamard and svh_d, the slot sum. A K2 10
-//     shared expert takes the w10 entries after the set's (exl3_experts.zig X3gm.gm). Mean µs of the launches.
+//     id range (the shared expert, or routed ids [E/2, E/2+3)) takes the w10 entries after the set's, gate / up's and
+//     down's ranges apart (exl3_experts.zig X3gm.partOf, X3gm.gm). Mean µs of the launches. With the default shape,
+//     one more run at R=2048, E=129 puts more than 256 passes through the set launch's count loop.
 //  2. TF_DS_RDMA_FUSE (rdma_gather.cu): dsv41_rdma_fused against dsv41_rdma_stage + dsv41_rdma_collect, world 2, the
 //     peer simulated (its flags already at the sequence, its ring slot filled). Bit-equal output, the same doorbell,
 //     sequence, size and staging counter; mean µs a gather each way.
@@ -119,8 +121,21 @@ struct Entry {
     GmEntry gu, dn;
     std::vector<int> widths;
     const char* name;
-    int shared = 0;   // the shared expert's width (0: the set's widest); 10: through the w10 entries
+    int shared = 0;   // gate / up's shared expert width (0: the set's widest); 10: through the w10 entries
+    int dn_shared = -1;   // down's shared expert width (-1: as gate / up's)
+    bool mid = false;     // routed ids [E/2, E/2+3) K2 10 in gate / up and down (passes on both sides of the range)
 };
+
+// The K2 10 experts' id range [lo, hi) (exl3_experts.zig X3gm.partOf; empty: 0, 0); exits if not one range.
+void wideRange(const std::vector<int>& k2, int& lo, int& hi) {
+    lo = (int)k2.size();
+    hi = 0;
+    for (int e = 0; e < (int)k2.size(); ++e)
+        if (k2[e] == 10) lo = std::min(lo, e), hi = e + 1;
+    if (hi == 0) lo = 0;
+    for (int e = lo; e < hi; ++e)
+        if (k2[e] != 10) std::fprintf(stderr, "K2 10 ids not one range\n"), std::exit(2);
+}
 
 int occupancy(const void* f, int smem) {
     int n = 0;
@@ -138,16 +153,19 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     constexpr int slots = 7, top = 6;
     const int P = R * slots;
     const float limit = 10.f;
-    std::mt19937 rng(1234 + en.widths.size() + en.shared);
+    std::mt19937 rng(1234 + en.widths.size() + en.shared + (en.dn_shared + 1) * 3 + en.mid * 17);
     std::vector<void*> owned;
 
     // widths: every routed expert one of the entry's (gate = up), the shared expert (last) the widest or en.shared
+    // (down: en.dn_shared), routed ids [E/2, E/2+3) K2 10 with en.mid
     const int sw = en.shared ? en.shared : en.widths.back();
-    const bool wide = sw == 10;
+    const int sd = en.dn_shared < 0 ? sw : en.dn_shared ? en.dn_shared : en.widths.back();
     std::vector<int> k2g(E), k2d(E);
     for (int e = 0; e < E; ++e) {
+        const bool mid = en.mid && e >= E / 2 && e < E / 2 + 3;
         k2g[e] = e == E - 1 ? sw : en.widths[rng() % en.widths.size()];
-        k2d[e] = e == E - 1 ? sw : en.widths[rng() % en.widths.size()];
+        k2d[e] = e == E - 1 ? sd : en.widths[rng() % en.widths.size()];
+        if (mid) k2g[e] = k2d[e] = 10;
     }
     Mat g = trellises(rng, k2g, D, I, owned), u = trellises(rng, k2g, D, I, owned), dn = trellises(rng, k2d, I, D, owned);
 
@@ -208,7 +226,9 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     CK(cudaFuncSetAttribute((const void*)dsv41_x3gm_dn_w10, cudaFuncAttributeMaxDynamicSharedMemorySize, ds10));
     const int ggrid10 = sms * occupancy((const void*)dsv41_x3gm_gu_w10, gs10);
     const int dgrid10 = sms * occupancy((const void*)dsv41_x3gm_dn_w10, ds10);
-    const int lo = wide ? E - 1 : 0, hi = wide ? E : 0;   // the K2 10 experts' ids (exl3_experts.zig X3gm.partOf)
+    int glo, ghi, dlo, dhi;   // the K2 10 experts' ids, gate / up and down (exl3_experts.zig X3gm.partOf)
+    wideRange(k2g, glo, ghi);
+    wideRange(k2d, dlo, dhi);
 
     dsv41_x3gm::Args ga{}, da{};
     ga.x0 = xg; ga.x1 = xu; ga.tp0 = gp_; ga.tp1 = up_; ga.k2e = kg_;
@@ -221,10 +241,10 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     auto run = [&] {
         dsv41_x3gm_plan::plan_kernel<<<1, 512>>>(pick_, P, E, 64, order, pe, poff, pcnt, npass);
         dsv41_x3gm::rot_kernel<__nv_bfloat16, 2><<<(items + 7) / 8, 256>>>(xd_, D, pick_, sg_, su_, xg, xu, D, slots, items);
-        en.gu<<<ggrid, 256, gs>>>(ga, lo, hi);
-        if (wide) dsv41_x3gm_gu_w10<<<ggrid10, 256, gs10>>>(ga, lo, hi);
-        en.dn<<<dgrid, 256, ds>>>(da, lo, hi);
-        if (wide) dsv41_x3gm_dn_w10<<<dgrid10, 256, ds10>>>(da, lo, hi);
+        en.gu<<<ggrid, 256, gs>>>(ga, glo, ghi);
+        if (glo < ghi) dsv41_x3gm_gu_w10<<<ggrid10, 256, gs10>>>(ga, glo, ghi);
+        en.dn<<<dgrid, 256, ds>>>(da, dlo, dhi);
+        if (dlo < dhi) dsv41_x3gm_dn_w10<<<dgrid10, 256, ds10>>>(da, dlo, dhi);
         dsv41_x3gm_combine<<<dim3(R, (D + 255) / 256), 256>>>(y, wts_, out, D, slots);
     };
     run();
@@ -232,6 +252,7 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     CK(cudaDeviceSynchronize());
     auto got = host(out, (size_t)R * D);
     auto got_xd = host(xdd, (size_t)P * I);
+    const int np = host(npass, 1)[0];   // passes through the set launch's count loop (256 a trip)
 
     // reference (fp32, the kernels' rounding points: xg / xu and xd fp16)
     std::vector<float> ref((size_t)R * D, 0.f);
@@ -308,9 +329,10 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     CK(cudaEventElapsedTime(&ms, t0, t1));
 
     const bool ok = !check || err <= 2e-3 * mx + 1e-6 && xd_err <= 2e-2 * xd_max + 1e-6 && std::isfinite(err);
-    std::printf("x3gm %-9s R=%d E=%d D=%d I=%d grids gu %d dn %d smem %d/%d: xd max|err| %.3g (max %.3g), out max|err| %.3g "
-                "(max %.3g), %.1f us / layer  %s\n",
-                en.name, R, E, D, I, ggrid, dgrid, gs, ds, xd_err, xd_max, err, mx, 1000.f * ms / iters, ok ? "PASS" : "FAIL");
+    std::printf("x3gm %-12s R=%d E=%d D=%d I=%d passes %d K2 10 gu [%d,%d) dn [%d,%d) grids gu %d dn %d smem %d/%d: xd "
+                "max|err| %.3g (max %.3g), out max|err| %.3g (max %.3g), %.1f us / layer  %s\n",
+                en.name, R, E, D, I, np, glo, ghi, dlo, dhi, ggrid, dgrid, gs, ds, xd_err, xd_max, err, mx,
+                1000.f * ms / iters, ok ? "PASS" : "FAIL");
     for (void* p : owned) CK(cudaFree(p));
     return ok;
 }
@@ -426,8 +448,15 @@ int main(int argc, char** argv) {
                              {dsv41_x3gm_gu_w4, dsv41_x3gm_dn_w4, {4}, "{4}+10", 10},
                              {dsv41_x3gm_gu_w6, dsv41_x3gm_dn_w6, {6}, "{6}+10", 10},
                              {dsv41_x3gm_gu_w4568, dsv41_x3gm_dn_w4568, {6, 8}, "{6,8}+10", 10},
-                             {dsv41_x3gm_gu_w58, dsv41_x3gm_dn_w58, {5, 8}, "{5,8}+10", 10}};
+                             {dsv41_x3gm_gu_w58, dsv41_x3gm_dn_w58, {5, 8}, "{5,8}+10", 10},
+                             // a routed K2 10 range mid-ids: the set launch's passes on both sides (tt + skip)
+                             {dsv41_x3gm_gu_w6, dsv41_x3gm_dn_w6, {6}, "{6}+mid10", 0, -1, true},
+                             {dsv41_x3gm_gu_w58, dsv41_x3gm_dn_w58, {5, 8}, "{5,8}+mid10", 0, -1, true},
+                             // gate / up's shared expert K2 10, down's K2 6: the w10 launch on gate / up only
+                             {dsv41_x3gm_gu_w6, dsv41_x3gm_dn_w6, {6}, "{6}+10gu", 10, 6}};
     for (const auto& en : entries) ok &= x3gmCheck(en, R, E, D, I, sms, check);
+    // more than 256 passes (about 290 at 2,048 rows, 129 experts): the count loop's later trips
+    if (argc < 5) ok &= x3gmCheck({dsv41_x3gm_gu_w6, dsv41_x3gm_dn_w6, {6}, "{6}+10 trips", 10}, 2048, 129, D, I, sms, check);
     for (int n4 : {1280, 7680, 30720}) ok &= rdmaCheck(n4);   // 20 KB, 120 KB (a 6-row window), 480 KB
     std::printf("%s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
