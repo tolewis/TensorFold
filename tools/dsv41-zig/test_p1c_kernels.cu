@@ -1,9 +1,10 @@
 // P1C kernel checks: max abs error against a reference and launch timing, on one GPU, no model.
 //
-//  1. TF_DS_X3GM_PREFILL (x3gm_prefill.cu): plan, rot, gate / up, down and combine on random trellises (every expert's
-//     width drawn from the entry's set, gate = up) against an fp32 CPU reference of the same arithmetic: the weights
-//     from the kernels' own decode (dequant_kernel<K2>), the input rotation, the clamped SiLU epilogue, xd rounded to
-//     fp16, down's Hadamard and svh_d, the slot sum. Mean µs of the five launches.
+//  1. TF_DS_X3GM_PREFILL (x3gm_prefill.cu): plan, rot, gate / up, down and combine on random trellises (every routed
+//     expert's width drawn from the entry's set, gate = up; the shared expert, last, the set's widest or K2 10) against
+//     an fp32 CPU reference of the same arithmetic: the weights from the kernels' own decode (dequant_kernel<K2>), the
+//     input rotation, the clamped SiLU epilogue, xd rounded to fp16, down's Hadamard and svh_d, the slot sum. A K2 10
+//     shared expert takes the w10 entries after the set's (exl3_experts.zig X3gm.gm). Mean µs of the launches.
 //  2. TF_DS_RDMA_FUSE (rdma_gather.cu): dsv41_rdma_fused against dsv41_rdma_stage + dsv41_rdma_collect, world 2, the
 //     peer simulated (its flags already at the sequence, its ring slot filled). Bit-equal output, the same doorbell,
 //     sequence, size and staging counter; mean µs a gather each way.
@@ -75,6 +76,7 @@ void dequant(int k2, const uint32_t* t, half* w, int K, int N) {
         case 5: dsv41_x3gm::dequant_kernel<5><<<g, 32>>>(t, w, N); break;
         case 6: dsv41_x3gm::dequant_kernel<6><<<g, 32>>>(t, w, N); break;
         case 8: dsv41_x3gm::dequant_kernel<8><<<g, 32>>>(t, w, N); break;
+        case 10: dsv41_x3gm::dequant_kernel<10><<<g, 32>>>(t, w, N); break;
         default: std::fprintf(stderr, "no dequant for K2 %d\n", k2); std::exit(2);
     }
     CK(cudaGetLastError());
@@ -112,11 +114,12 @@ std::vector<half> scales(std::mt19937& rng, size_t n, float lo, float hi) {
     return v;
 }
 
+using GmEntry = void (*)(const dsv41_x3gm::Args, int, int);
 struct Entry {
-    void (*gu)(const dsv41_x3gm::Args);
-    void (*dn)(const dsv41_x3gm::Args);
+    GmEntry gu, dn;
     std::vector<int> widths;
     const char* name;
+    int shared = 0;   // the shared expert's width (0: the set's widest); 10: through the w10 entries
 };
 
 int occupancy(const void* f, int smem) {
@@ -135,14 +138,16 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     constexpr int slots = 7, top = 6;
     const int P = R * slots;
     const float limit = 10.f;
-    std::mt19937 rng(1234 + en.widths.size());
+    std::mt19937 rng(1234 + en.widths.size() + en.shared);
     std::vector<void*> owned;
 
-    // widths: every expert one of the entry's (gate = up), the shared expert (last) the widest
+    // widths: every routed expert one of the entry's (gate = up), the shared expert (last) the widest or en.shared
+    const int sw = en.shared ? en.shared : en.widths.back();
+    const bool wide = sw == 10;
     std::vector<int> k2g(E), k2d(E);
     for (int e = 0; e < E; ++e) {
-        k2g[e] = e == E - 1 ? en.widths.back() : en.widths[rng() % en.widths.size()];
-        k2d[e] = e == E - 1 ? en.widths.back() : en.widths[rng() % en.widths.size()];
+        k2g[e] = e == E - 1 ? sw : en.widths[rng() % en.widths.size()];
+        k2d[e] = e == E - 1 ? sw : en.widths[rng() % en.widths.size()];
     }
     Mat g = trellises(rng, k2g, D, I, owned), u = trellises(rng, k2g, D, I, owned), dn = trellises(rng, k2d, I, D, owned);
 
@@ -198,6 +203,12 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     CK(cudaFuncSetAttribute((const void*)en.gu, cudaFuncAttributeMaxDynamicSharedMemorySize, gs));
     CK(cudaFuncSetAttribute((const void*)en.dn, cudaFuncAttributeMaxDynamicSharedMemorySize, ds));
     const int ggrid = sms * occupancy((const void*)en.gu, gs), dgrid = sms * occupancy((const void*)en.dn, ds);
+    const int gs10 = smemOf(2, 2, 10, GM_GU0), ds10 = smemOf(1, 1, 10, GM_DN1);
+    CK(cudaFuncSetAttribute((const void*)dsv41_x3gm_gu_w10, cudaFuncAttributeMaxDynamicSharedMemorySize, gs10));
+    CK(cudaFuncSetAttribute((const void*)dsv41_x3gm_dn_w10, cudaFuncAttributeMaxDynamicSharedMemorySize, ds10));
+    const int ggrid10 = sms * occupancy((const void*)dsv41_x3gm_gu_w10, gs10);
+    const int dgrid10 = sms * occupancy((const void*)dsv41_x3gm_dn_w10, ds10);
+    const int lo = wide ? E - 1 : 0, hi = wide ? E : 0;   // the K2 10 experts' ids (exl3_experts.zig X3gm.partOf)
 
     dsv41_x3gm::Args ga{}, da{};
     ga.x0 = xg; ga.x1 = xu; ga.tp0 = gp_; ga.tp1 = up_; ga.k2e = kg_;
@@ -210,8 +221,10 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     auto run = [&] {
         dsv41_x3gm_plan::plan_kernel<<<1, 512>>>(pick_, P, E, 64, order, pe, poff, pcnt, npass);
         dsv41_x3gm::rot_kernel<__nv_bfloat16, 2><<<(items + 7) / 8, 256>>>(xd_, D, pick_, sg_, su_, xg, xu, D, slots, items);
-        en.gu<<<ggrid, 256, gs>>>(ga);
-        en.dn<<<dgrid, 256, ds>>>(da);
+        en.gu<<<ggrid, 256, gs>>>(ga, lo, hi);
+        if (wide) dsv41_x3gm_gu_w10<<<ggrid10, 256, gs10>>>(ga, lo, hi);
+        en.dn<<<dgrid, 256, ds>>>(da, lo, hi);
+        if (wide) dsv41_x3gm_dn_w10<<<dgrid10, 256, ds10>>>(da, lo, hi);
         dsv41_x3gm_combine<<<dim3(R, (D + 255) / 256), 256>>>(y, wts_, out, D, slots);
     };
     run();
@@ -295,7 +308,7 @@ bool x3gmCheck(const Entry& en, int R, int E, int D, int I, int sms, bool check)
     CK(cudaEventElapsedTime(&ms, t0, t1));
 
     const bool ok = !check || err <= 2e-3 * mx + 1e-6 && xd_err <= 2e-2 * xd_max + 1e-6 && std::isfinite(err);
-    std::printf("x3gm %-6s R=%d E=%d D=%d I=%d grids gu %d dn %d smem %d/%d: xd max|err| %.3g (max %.3g), out max|err| %.3g "
+    std::printf("x3gm %-9s R=%d E=%d D=%d I=%d grids gu %d dn %d smem %d/%d: xd max|err| %.3g (max %.3g), out max|err| %.3g "
                 "(max %.3g), %.1f us / layer  %s\n",
                 en.name, R, E, D, I, ggrid, dgrid, gs, ds, xd_err, xd_max, err, mx, 1000.f * ms / iters, ok ? "PASS" : "FAIL");
     for (void* p : owned) CK(cudaFree(p));
@@ -407,7 +420,13 @@ int main(int argc, char** argv) {
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
     bool ok = true;
     const Entry entries[] = {{dsv41_x3gm_gu_w58, dsv41_x3gm_dn_w58, {5, 8}, "{5,8}"},
-                             {dsv41_x3gm_gu_w4568, dsv41_x3gm_dn_w4568, {4, 5, 6, 8}, "{4-8}"}};
+                             {dsv41_x3gm_gu_w4568, dsv41_x3gm_dn_w4568, {4, 5, 6, 8}, "{4-8}"},
+                             {dsv41_x3gm_gu_w4, dsv41_x3gm_dn_w4, {4}, "{4}"},
+                             {dsv41_x3gm_gu_w6, dsv41_x3gm_dn_w6, {6}, "{6}"},
+                             {dsv41_x3gm_gu_w4, dsv41_x3gm_dn_w4, {4}, "{4}+10", 10},
+                             {dsv41_x3gm_gu_w6, dsv41_x3gm_dn_w6, {6}, "{6}+10", 10},
+                             {dsv41_x3gm_gu_w4568, dsv41_x3gm_dn_w4568, {6, 8}, "{6,8}+10", 10},
+                             {dsv41_x3gm_gu_w58, dsv41_x3gm_dn_w58, {5, 8}, "{5,8}+10", 10}};
     for (const auto& en : entries) ok &= x3gmCheck(en, R, E, D, I, sms, check);
     for (int n4 : {1280, 7680, 30720}) ok &= rdmaCheck(n4);   // 20 KB, 120 KB (a 6-row window), 480 KB
     std::printf("%s\n", ok ? "ALL PASS" : "FAILED");

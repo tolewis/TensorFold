@@ -211,7 +211,7 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     const maxm = memberStride(r);
     const n_gu = listLen(p, maxu, mma_rows_gu);
     const n_d = listLen(p, maxu, rows_rows_d);
-    if (k.x3) |*x3| if (x3.setOf(ex)) |set| return x3.prompt(set, s, ex, sc, x, x_stride, pick, wts, out, r, limit);
+    if (k.x3) |*x3| if (x3.planFor(ex)) |plan| return x3.prompt(plan, s, ex, sc, x, x_stride, pick, wts, out, r, limit);
     const mma = k.mma[range(ex.k2_gu[0], ex.k2_gu[1])] orelse return error.MissingKernel;
     const down = k.rows[range(ex.k2_d[0], ex.k2_d[1])] orelse return error.MissingKernel;
 
@@ -302,17 +302,19 @@ comptime {
 }
 
 /// TF_DS_X3GM_PREFILL=1 (x3gm_prefill.cu): prompt()'s routed experts as five launches, plan, rot, gate / up, down and
-/// combine, in place of the served build's grouped_mma, gateup_epilogue, grouped_rows and down_combine (the grouping
-/// and rot_in too). Same inputs, outputs and scratch (xg, xu, xd; z holds down's y); not the served bits: each output
-/// is one mma chain over ascending k (grouped_rows sums its warps' K ranges in order). A layer takes it only if every
-/// expert's gate, up and down width is in one of the entries' width sets and gate and up agree expert by expert
-/// (admit, at load); any other layer, a 2D node's or a parity split's experts take the served kernels.
+/// combine (seven with a K2 10 expert: gate / up and down again for it), in place of the served build's grouped_mma,
+/// gateup_epilogue, grouped_rows and down_combine (the grouping and rot_in too). Same inputs, outputs and scratch (xg,
+/// xu, xd; z holds down's y); not the served bits: each output is one mma chain over ascending k (grouped_rows sums its
+/// warps' K ranges in order). A layer takes it only if gate and up agree expert by expert, every width but 10 is in
+/// one of the entries' width sets and the experts of width 10 are one contiguous id range (admit, at load); any other
+/// layer, a 2D node's or a parity split's experts take the served kernels.
 pub const X3gm = struct {
     module: cuda.Module,
     plan: cuda.Function,
     rot: cuda.Function,
     combine: cuda.Function,
     sets: [set_widths.len]Set,
+    w10: Set, // the K2 10 experts' own launches (dsv41_x3gm_gu_w10, dsv41_x3gm_dn_w10)
     tables: cuda.DeviceBuffer, // order [max_pairs], pe / poff / pcnt [passes(max_pairs, max_experts)], npass [1]
     max_pairs: usize,
     max_experts: usize,
@@ -324,9 +326,11 @@ pub const X3gm = struct {
     /// plan_kernel's limit: E < 512.
     pub const plan_max_experts = 512;
     const max_layers = 128;
-    /// The entries' width sets, narrowest first (x3gm_prefill.cu X3GM_ENTRY).
-    pub const set_widths = [_][]const u32{ &.{ 5, 8 }, &.{ 4, 5, 6, 8 } };
-    const set_names = [_][2][:0]const u8{ .{ "dsv41_x3gm_gu_w58", "dsv41_x3gm_dn_w58" }, .{ "dsv41_x3gm_gu_w4568", "dsv41_x3gm_dn_w4568" } };
+    /// The entries' width sets, narrowest first (x3gm_prefill.cu X3GM_ENTRY); K2 10 has its own entries.
+    pub const set_widths = [_][]const u32{ &.{4}, &.{6}, &.{ 5, 8 }, &.{ 4, 5, 6, 8 } };
+    const set_names = [_][2][:0]const u8{ .{ "dsv41_x3gm_gu_w4", "dsv41_x3gm_dn_w4" }, .{ "dsv41_x3gm_gu_w6", "dsv41_x3gm_dn_w6" }, .{ "dsv41_x3gm_gu_w58", "dsv41_x3gm_dn_w58" }, .{ "dsv41_x3gm_gu_w4568", "dsv41_x3gm_dn_w4568" } };
+    pub const wide = 10; // the width of the w10 entries
+    const w10_names = [2][:0]const u8{ "dsv41_x3gm_gu_w10", "dsv41_x3gm_dn_w10" };
     /// x3gm.cu's tile tables (MTL, NG, KS, NSA, NGR): GM_GU0 for gate / up (two inputs), GM_DN1 for down.
     pub const gu_tile = [5]u32{ 2, 8, 4, 3, 4 };
     pub const dn_tile = [5]u32{ 1, 8, 4, 4, 8 };
@@ -335,7 +339,13 @@ pub const X3gm = struct {
     const rot_sym = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii";
 
     pub const Set = struct { gu: cuda.Function, dn: cuda.Function, gu_smem: u32, dn_smem: u32, gu_grid: u32, dn_grid: u32 };
-    const Admitted = struct { gate_k2: u64, set: usize };
+
+    /// One matrix kind's launches in a layer (gate / up, or down): the width set of every expert but the K2 10 ones,
+    /// and those experts' id range [wide_lo, wide_hi) (empty: none) for the w10 entry.
+    pub const Part = struct { set: usize, wide_lo: u32 = 0, wide_hi: u32 = 0 };
+    /// A layer's x3gm launches: gate / up's widths (gate's table; up's is equal) and down's.
+    pub const Plan = struct { gu: Part, dn: Part };
+    const Admitted = struct { gate_k2: u64, plan: Plan };
 
     /// x3gm.cu Cfg<MATS, XM, K2, MTL, NG, KS, NSA, NGR>::SMEM: the ring of NSA stages (member rows, trellis words)
     /// or the epilogue's fp32 tile, the larger.
@@ -361,6 +371,22 @@ pub const X3gm = struct {
         return pairs / bm + experts + 1;
     }
 
+    fn loadSet(m: cuda.Module, ws: []const u32, nm: [2][:0]const u8, sms: usize) !Set {
+        var st: Set = undefined;
+        st.gu = try m.function(nm[0]);
+        st.dn = try m.function(nm[1]);
+        st.gu_smem = @intCast(setSmem(ws, 2, 2, gu_tile));
+        st.dn_smem = @intCast(setSmem(ws, 1, 1, dn_tile));
+        try st.gu.allowDynamicShared(st.gu_smem);
+        try st.dn.allowDynamicShared(st.dn_smem);
+        const per_gu = try st.gu.occupancy(threads, st.gu_smem);
+        const per_dn = try st.dn.occupancy(threads, st.dn_smem);
+        if (per_gu == 0 or per_dn == 0) return error.UnsupportedShape; // a CTA does not fit an SM
+        st.gu_grid = @intCast(sms * per_gu);
+        st.dn_grid = @intCast(sms * per_dn);
+        return st;
+    }
+
     /// The x3gm image (cuda.kernels.dsv41_x3gm or a TF_DS_KERNEL_DIR file), persistent grids of `sms` SMs, tables
     /// for chunks of up to `max_pairs` (rows x slots) over up to `max_experts` experts.
     pub fn load(d: *const cuda.Driver, image: []const u8, sms: usize, max_pairs: usize, max_experts: usize) !X3gm {
@@ -368,23 +394,12 @@ pub const X3gm = struct {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
         var sets: [set_widths.len]Set = undefined;
-        for (&sets, set_widths, set_names) |*st, ws, nm| {
-            st.gu = try m.function(nm[0]);
-            st.dn = try m.function(nm[1]);
-            st.gu_smem = @intCast(setSmem(ws, 2, 2, gu_tile));
-            st.dn_smem = @intCast(setSmem(ws, 1, 1, dn_tile));
-            try st.gu.allowDynamicShared(st.gu_smem);
-            try st.dn.allowDynamicShared(st.dn_smem);
-            const per_gu = try st.gu.occupancy(threads, st.gu_smem);
-            const per_dn = try st.dn.occupancy(threads, st.dn_smem);
-            if (per_gu == 0 or per_dn == 0) return error.UnsupportedShape; // a CTA does not fit an SM
-            st.gu_grid = @intCast(sms * per_gu);
-            st.dn_grid = @intCast(sms * per_dn);
-        }
+        for (&sets, set_widths, set_names) |*st, ws, nm| st.* = try loadSet(m, ws, nm, sms);
+        const w10 = try loadSet(m, &.{wide}, w10_names, sms);
         const tl = passes(max_pairs, max_experts);
         var tables = try cuda.DeviceBuffer.alloc(d, 4 * (max_pairs + 3 * tl + 1));
         errdefer tables.free();
-        return .{ .module = m, .plan = try m.function(plan_sym), .rot = try m.function(rot_sym), .combine = try m.function("dsv41_x3gm_combine"), .sets = sets, .tables = tables, .max_pairs = max_pairs, .max_experts = max_experts };
+        return .{ .module = m, .plan = try m.function(plan_sym), .rot = try m.function(rot_sym), .combine = try m.function("dsv41_x3gm_combine"), .sets = sets, .w10 = w10, .tables = tables, .max_pairs = max_pairs, .max_experts = max_experts };
     }
 
     pub fn unload(x: *X3gm) void {
@@ -393,7 +408,7 @@ pub const X3gm = struct {
         x.* = undefined;
     }
 
-    /// The narrowest width set holding every width in `widths` (gate, up and down of every expert), or null.
+    /// The narrowest width set holding every width in `widths`, or null.
     pub fn pickSet(widths: []const i32) ?usize {
         set: for (set_widths, 0..) |ws, i| {
             for (widths) |w| {
@@ -404,9 +419,36 @@ pub const X3gm = struct {
         return null;
     }
 
-    /// Admits a layer's experts at load: their K2 tables read back, the narrowest set holding every width, gate and
-    /// up equal expert by expert (gate / up's launch reads one table). A layer it cannot take keeps the served kernels
-    /// (logged once here, never an error).
+    /// One matrix kind's launches from its experts' widths: the K2 10 experts one contiguous id range, the narrowest
+    /// set holding every other width (no other: set 0, whose launch then has no pass); else null.
+    pub fn partOf(k2: []const i32) ?Part {
+        var lo: usize = k2.len;
+        var hi: usize = 0;
+        for (k2, 0..) |w, j| if (w == wide) {
+            lo = @min(lo, j);
+            hi = j + 1;
+        };
+        if (hi == 0) lo = 0;
+        for (k2[lo..hi]) |w| if (w != wide) return null; // not one range
+        const set = next: for (set_widths, 0..) |ws, i| {
+            for (k2) |w| {
+                if (w == wide) continue;
+                if (w < 0 or std.mem.indexOfScalar(u32, ws, @intCast(w)) == null) continue :next;
+            }
+            break :next i;
+        } else return null;
+        return .{ .set = set, .wide_lo = @intCast(lo), .wide_hi = @intCast(hi) };
+    }
+
+    /// A layer's launches from its experts' gate, up and down widths: gate = up expert by expert (gate / up's launch
+    /// reads one table), and a part each for gate / up and down; else null (the served kernels).
+    pub fn planOf(gate: []const i32, up: []const i32, down: []const i32) ?Plan {
+        if (!std.mem.eql(i32, gate, up)) return null;
+        return .{ .gu = partOf(gate) orelse return null, .dn = partOf(down) orelse return null };
+    }
+
+    /// Admits a layer's experts at load: their K2 tables read back, planOf. A layer it cannot take keeps the served
+    /// kernels (logged once here, never an error).
     pub fn admit(x: *X3gm, d: *const cuda.Driver, gpa: std.mem.Allocator, ex: weights.Experts) !void {
         if (ex.rest != null or ex.down_k != ex.width or ex.down_n != ex.dims or ex.count > x.max_experts) return;
         if (x.n_layers == max_layers) return;
@@ -416,27 +458,38 @@ pub const X3gm = struct {
         for ([_]u64{ ex.gate_k2, ex.up_k2, ex.down_k2 }, 0..) |t, j| {
             try d.check(d.api.cuMemcpyDtoH_v2(@ptrCast(k2[j * e ..].ptr), t, 4 * e), "cuMemcpyDtoH");
         }
-        if (!std.mem.eql(i32, k2[0..e], k2[e .. 2 * e])) {
-            std.log.warn("TF_DS_X3GM_PREFILL: a layer's gate and up widths differ, served kernels there", .{});
-            return;
-        }
-        const set = pickSet(k2) orelse {
-            std.log.warn("TF_DS_X3GM_PREFILL: a layer's widths are outside the x3gm sets (gate/up {d}-{d}, down {d}-{d}), served kernels there", .{ ex.k2_gu[0], ex.k2_gu[1], ex.k2_d[0], ex.k2_d[1] });
+        const plan = planOf(k2[0..e], k2[e .. 2 * e], k2[2 * e ..]) orelse {
+            std.log.warn("TF_DS_X3GM_PREFILL: a layer's widths are outside the x3gm sets or gate and up differ (gate/up {d}-{d}, down {d}-{d}), served kernels there", .{ ex.k2_gu[0], ex.k2_gu[1], ex.k2_d[0], ex.k2_d[1] });
             return;
         };
-        x.layers[x.n_layers] = .{ .gate_k2 = ex.gate_k2, .set = set };
+        x.layers[x.n_layers] = .{ .gate_k2 = ex.gate_k2, .plan = plan };
         x.n_layers += 1;
     }
 
-    /// The admitted set of a layer's experts (by its gate K2 table), or null: the served kernels.
-    pub fn setOf(x: *const X3gm, ex: weights.Experts) ?usize {
-        for (x.layers[0..x.n_layers]) |l| if (l.gate_k2 == ex.gate_k2) return l.set;
+    /// The admitted launches of a layer's experts (by its gate K2 table), or null: the served kernels.
+    pub fn planFor(x: *const X3gm, ex: weights.Experts) ?Plan {
+        for (x.layers[0..x.n_layers]) |l| if (l.gate_k2 == ex.gate_k2) return l.plan;
         return null;
     }
 
+    /// A set's launch (its width set's passes, the part's K2 10 range skipped), then the w10 launch over that range.
+    fn gm(x: *const X3gm, s: cuda.Stream, part: Part, down: bool, args: GmArgs) !void {
+        const sets = [2]Set{ x.sets[part.set], x.w10 };
+        const n: usize = if (part.wide_lo < part.wide_hi) 2 else 1;
+        for (sets[0..n]) |st| {
+            var a: cuda.Args = .{};
+            a.add(args);
+            a.add(@as(c_int, @intCast(part.wide_lo)));
+            a.add(@as(c_int, @intCast(part.wide_hi)));
+            const f, const grid, const sh = if (down) .{ st.dn, st.dn_grid, st.dn_smem } else .{ st.gu, st.gu_grid, st.gu_smem };
+            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = threads }, .shared = sh }, s, &a);
+        }
+    }
+
     /// prompt() through x3gm: plan, rot, gate / up, down, combine on `s`. Scratch as prompt()'s: xg, xu fp16 [P, D],
-    /// xd fp16 [P, I], z fp32 (down's y [P, D]; promptZ(D, I) >= D floats a pair).
-    pub fn prompt(x: *const X3gm, set: usize, s: cuda.Stream, ex: weights.Experts, sc: Scratch, xin: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    /// xd fp16 [P, I], z fp32 (down's y [P, D]; promptZ(D, I) >= D floats a pair). Gate / up reads xg and xu while it
+    /// writes xd, and down reads xd while it writes z: the four never share memory (prompt.zig expertRegions).
+    pub fn prompt(x: *const X3gm, plan_: Plan, s: cuda.Stream, ex: weights.Experts, sc: Scratch, xin: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
         const d: usize = ex.dims;
         const i: usize = ex.width;
         const e: usize = ex.count;
@@ -444,7 +497,6 @@ pub const X3gm = struct {
         const p = r * slots;
         if (p == 0 or p > x.max_pairs or e > x.max_experts) return error.UnsupportedShape;
         if (d % 128 != 0 or i % 128 != 0 or (d / 16) % gu_tile[2] != 0 or (i / 16) % dn_tile[2] != 0) return error.UnsupportedShape;
-        const st = x.sets[set];
         const tl = passes(x.max_pairs, x.max_experts);
         const order = x.tables.ptr;
         const pe = order + 4 * x.max_pairs;
@@ -480,9 +532,7 @@ pub const X3gm = struct {
         gu.K = @intCast(d);
         gu.N = @intCast(i);
         gu.limit = limit;
-        a = .{};
-        a.add(gu);
-        try cuda.launch.launch(st.gu, .{ .grid = .{ .x = st.gu_grid }, .block = .{ .x = threads }, .shared = st.gu_smem }, s, &a);
+        try x.gm(s, plan_.gu, false, gu);
 
         var dn = plan;
         dn.x0 = sc.xd;
@@ -494,9 +544,7 @@ pub const X3gm = struct {
         dn.y = sc.z;
         dn.K = @intCast(i);
         dn.N = @intCast(d);
-        a = .{};
-        a.add(dn);
-        try cuda.launch.launch(st.dn, .{ .grid = .{ .x = st.dn_grid }, .block = .{ .x = threads }, .shared = st.dn_smem }, s, &a);
+        try x.gm(s, plan_.dn, true, dn);
 
         a = .{};
         for ([_]u64{ sc.z, wts, out }) |v| a.add(v);
@@ -704,20 +752,78 @@ test "TF_DS_X3GM_PREFILL: x3gm's args, shared memory, tables and width sets" {
     // x3gm.cuh Args: 18 pointers, K, N, limit, padded to 8
     try std.testing.expectEqual(@as(usize, 160), @sizeOf(GmArgs));
     try std.testing.expectEqual(@as(usize, 136), @offsetOf(GmArgs, "y"));
-    // x3gm_prefill.cu's static_asserts: GU0 at K2 8 and DN1 at K2 8; every set's smem under sm_121's 101,376 B opt-in
+    // x3gm_prefill.cu's static_asserts: GU0 and DN1 at K2 8 and 10; every set's smem under sm_121's 101,376 B opt-in
     try std.testing.expectEqual(@as(usize, 73728), X3gm.smem(2, 2, 8, X3gm.gu_tile));
     try std.testing.expectEqual(@as(usize, 49152), X3gm.smem(1, 1, 8, X3gm.dn_tile));
-    for (X3gm.set_widths) |ws| {
+    try std.testing.expectEqual(@as(usize, 79872), X3gm.smem(2, 2, X3gm.wide, X3gm.gu_tile));
+    try std.testing.expectEqual(@as(usize, 53248), X3gm.smem(1, 1, X3gm.wide, X3gm.dn_tile));
+    for (X3gm.set_widths ++ [_][]const u32{&.{X3gm.wide}}) |ws| {
         try std.testing.expect(X3gm.setSmem(ws, 2, 2, X3gm.gu_tile) <= 101376);
         try std.testing.expect(X3gm.setSmem(ws, 1, 1, X3gm.dn_tile) <= 101376);
     }
-    try std.testing.expect(2 * (X3gm.setSmem(X3gm.set_widths[0], 1, 1, X3gm.dn_tile) + 1536) <= 102400); // dn_w58's MINB 2 (x3gm.cuh Cfg)
+    // dn_w4, dn_w6 and dn_w58: MINB 2 (x3gm.cuh Cfg: two rings and 1,536 B each in 100 KB)
+    for (X3gm.set_widths[0..3]) |ws| try std.testing.expect(2 * (X3gm.setSmem(ws, 1, 1, X3gm.dn_tile) + 1536) <= 102400);
     // a 4096-row chunk of 7 slots over 385 experts: P / 64 + E + 1 passes
     try std.testing.expectEqual(@as(usize, 4096 * 7 / 64 + 385 + 1), X3gm.passes(4096 * 7, 385));
-    // the 2.5 bpw cache (routed 5, shared 8) takes {5, 8}; the 2.9 bpw pack {4, 5, 6, 8}; K2 3, 7 or 10: served kernels
-    try std.testing.expectEqual(@as(?usize, 0), X3gm.pickSet(&.{ 5, 5, 8, 5, 8 }));
-    try std.testing.expectEqual(@as(?usize, 1), X3gm.pickSet(&.{ 4, 5, 6, 8 }));
+    // narrowest set first: {4}, {6}, {5, 8}, {4, 5, 6, 8}; K2 3, 7 or 10: none
+    try std.testing.expectEqual(@as(?usize, 0), X3gm.pickSet(&.{ 4, 4 }));
+    try std.testing.expectEqual(@as(?usize, 1), X3gm.pickSet(&.{ 6, 6 }));
+    try std.testing.expectEqual(@as(?usize, 2), X3gm.pickSet(&.{ 5, 5, 8, 5, 8 }));
+    try std.testing.expectEqual(@as(?usize, 3), X3gm.pickSet(&.{ 4, 5, 6, 8 }));
+    try std.testing.expectEqual(@as(?usize, 3), X3gm.pickSet(&.{ 6, 8 }));
     try std.testing.expectEqual(@as(?usize, null), X3gm.pickSet(&.{ 5, 7 }));
     try std.testing.expectEqual(@as(?usize, null), X3gm.pickSet(&.{ 3, 5 }));
     try std.testing.expectEqual(@as(?usize, null), X3gm.pickSet(&.{ 5, -1 }));
+    try std.testing.expectEqual(@as(?usize, null), X3gm.pickSet(&.{ 6, 10 }));
+}
+
+test "TF_DS_X3GM_PREFILL: every 2.9 bpw layer kind admitted, the shared expert's K2 10 in a launch of its own" {
+    const gpa = std.testing.allocator;
+    const e = 385; // 384 routed, the shared expert last
+    const Case = struct { routed: []const i32, shared: i32, set: usize };
+    const cases = [_]Case{
+        .{ .routed = &.{4}, .shared = 4, .set = 0 },
+        .{ .routed = &.{4}, .shared = 10, .set = 0 },
+        .{ .routed = &.{6}, .shared = 6, .set = 1 },
+        .{ .routed = &.{6}, .shared = 10, .set = 1 },
+        .{ .routed = &.{6}, .shared = 8, .set = 3 },
+        .{ .routed = &.{ 6, 8 }, .shared = 8, .set = 3 },
+        .{ .routed = &.{ 6, 8 }, .shared = 10, .set = 3 },
+        .{ .routed = &.{5}, .shared = 8, .set = 2 },
+        .{ .routed = &.{ 5, 8 }, .shared = 10, .set = 2 },
+        .{ .routed = &.{ 4, 5, 6, 8 }, .shared = 10, .set = 3 },
+    };
+    const k2 = try gpa.alloc(i32, e);
+    defer gpa.free(k2);
+    for (cases) |c| {
+        for (k2[0 .. e - 1], 0..) |*w, j| w.* = c.routed[j % c.routed.len];
+        k2[e - 1] = c.shared;
+        const plan = X3gm.planOf(k2, k2, k2) orelse return error.NotAdmitted;
+        try std.testing.expectEqual(c.set, plan.gu.set);
+        try std.testing.expectEqual(c.set, plan.dn.set);
+        const lo: u32, const hi: u32 = if (c.shared == X3gm.wide) .{ e - 1, e } else .{ 0, 0 };
+        try std.testing.expectEqual(lo, plan.gu.wide_lo);
+        try std.testing.expectEqual(hi, plan.gu.wide_hi);
+        try std.testing.expectEqual(lo, plan.dn.wide_lo);
+        try std.testing.expectEqual(hi, plan.dn.wide_hi);
+    }
+    // gate / up and down each their own part: gate {6, 10}, down {6, 8}
+    const dn = try gpa.dupe(i32, k2);
+    defer gpa.free(dn);
+    for (k2[0 .. e - 1], dn[0 .. e - 1], 0..) |*g, *d, j| {
+        g.* = 6;
+        d.* = if (j % 3 == 0) 8 else 6;
+    }
+    k2[e - 1] = 10;
+    dn[e - 1] = 8;
+    const p = X3gm.planOf(k2, k2, dn).?;
+    try std.testing.expectEqual(X3gm.Plan{ .gu = .{ .set = 1, .wide_lo = e - 1, .wide_hi = e }, .dn = .{ .set = 3 } }, p);
+    // a K2 10 range inside the ids, and every expert K2 10 (set 0's launch has no pass)
+    try std.testing.expectEqual(X3gm.Part{ .set = 1, .wide_lo = 2, .wide_hi = 4 }, X3gm.partOf(&.{ 6, 6, 10, 10, 6 }).?);
+    try std.testing.expectEqual(X3gm.Part{ .set = 0, .wide_lo = 0, .wide_hi = 3 }, X3gm.partOf(&.{ 10, 10, 10 }).?);
+    // refused: two K2 10 ranges, a width outside every set, gate and up differ
+    try std.testing.expectEqual(@as(?X3gm.Part, null), X3gm.partOf(&.{ 10, 6, 10 }));
+    try std.testing.expectEqual(@as(?X3gm.Part, null), X3gm.partOf(&.{ 6, 7, 10 }));
+    try std.testing.expectEqual(@as(?X3gm.Part, null), X3gm.partOf(&.{ 6, 3 }));
+    try std.testing.expectEqual(@as(?X3gm.Plan, null), X3gm.planOf(&.{ 6, 10 }, &.{ 6, 8 }, &.{ 6, 10 }));
 }

@@ -148,6 +148,15 @@ const Regions = struct {
     }
 };
 
+/// TF_DS_PROMPT_ALIAS's regions of the prompt experts' xg, xu, xd and z (Chunk.init). The served kernels read xg and
+/// xu while they write z (grouped_mma), then write xd (gateup_epilogue) once xg is dead, so xd shares xg's region 2.
+/// x3gm's gate / up (TF_DS_X3GM_PREFILL=1, x3gm loaded) reads xg and xu while it writes xd, and its down reads xd
+/// while it writes z: the four in four regions, xd in 4 (ws.xh lives inside a dense GEMM, iq4 inside the indexer,
+/// neither in the experts; the drafter's experts have scratch of their own). Region 4 grows to xd's bytes there.
+pub fn expertRegions(x3gm: bool) [4]u8 {
+    return if (x3gm) .{ 2, 3, 4, 0 } else .{ 2, 3, 2, 0 };
+}
+
 /// A RoPE kind's tables on the device: cos, sin fp32 [rows, rope_dim / 2] (ops.RopeTables' rows).
 pub const Rope = struct { cos: u64, sin: u64 };
 
@@ -333,10 +342,11 @@ pub const Chunk = struct {
         //      from the candidate source on), xf (the index weights' and the gate's fp32 rows)
         //   1: ek (the Engram layers), keys (a keyed indexer: before the candidate source), pool (the candidate source
         //      to the last indexer), taps (the first tap layer to the chunk's end)
-        //   2: xs.xg, xs.xd (the experts), kv (the Engram sum), o, pa (the attention's out and partial), pm (the
-        //      experts' partial to its gather), pidx (the candidate source's blocks), iq (the index queries before fp4)
+        //   2: xs.xg, xs.xd (the experts; xd in 4 with x3gm, expertRegions), kv (the Engram sum), o, pa (the
+        //      attention's out and partial), pm (the experts' partial to its gather), pidx (the candidate source's
+        //      blocks), iq (the index queries before fp4)
         //   3: xs.xu (the experts), q (the queries to the sparse attention), u (wo_a to wo_b)
-        //   4: ws.xh (inside a GEMM), iq4 (the fp4 index queries, between GEMMs)
+        //   4: ws.xh (inside a GEMM), iq4 (the fp4 index queries, between GEMMs), xs.xd with x3gm (the experts)
         // Never shared: h, h_alt and x, cidx (from an indexer to the next), the experts' grouping (ids, count, counts,
         // members), xsd (its epoch), cuBLAS's workspace, gxh, gz and the counters (rounds and the drafter), neg, every
         // and ws.h (filled once). Region 1 needs its layers in that order; the four-node split has buffers of its own.
@@ -463,7 +473,8 @@ pub const Chunk = struct {
         const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width + if (ex.rest) |r| r.width else 0, ex.count); // parity: the pack
         ch.xs.rows = cap;
         ch.xs.slots = sl;
-        const shared = [_]?u8{ 2, 3, 2, 0, null, null, null, null, null, null, null }; // xg, xu, xd, z: the regions'
+        const er = expertRegions(e.ex.x3 != null);
+        const shared = [_]?u8{ er[0], er[1], er[2], er[3], null, null, null, null, null, null, null }; // xg, xu, xd, z
         inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d" }, 0..) |f, j| {
             if (shared[j]) |g| try rg.take(a, g, &@field(ch.xs, f), sz[j]) else @field(ch.xs, f) = try a.take(sz[j]);
         }
@@ -1532,6 +1543,27 @@ pub fn head(e: *const Engine, ch: *Chunk) !void {
 pub fn endLayer(ch: *Chunk) void {
     ch.pending = true;
     std.mem.swap(u64, &ch.pre, &ch.pre_f);
+}
+
+test "TF_DS_PROMPT_ALIAS: the experts' xg, xu, xd and z regions" {
+    // x3gm: gate / up reads xg, xu and writes xd in one launch, down reads xd and writes z: four distinct regions
+    const x = expertRegions(true);
+    for (x, 0..) |a, i| for (x[i + 1 ..]) |b| try std.testing.expect(a != b);
+    // the served kernels: z apart from xg, xu and xd (grouped_mma, grouped_rows); xd after xg (gateup_epilogue)
+    const sv = expertRegions(false);
+    for (sv[0..3]) |g| try std.testing.expect(g != sv[3]);
+    try std.testing.expect(sv[0] != sv[1] and sv[1] != sv[2]);
+    try std.testing.expectEqual([4]u8{ 2, 3, 2, 0 }, sv); // TF_DS_X3GM_PREFILL off: the served layout, unchanged
+    // through Regions: each member at its region's start, so a distinct region is distinct memory
+    var rg: Regions = .{ .on = true };
+    var p: [4]u64 = undefined;
+    for (x, &p) |g, *q| try rg.take(undefined, g, q, 1);
+    for (rg.of[0..4], x) |g, want| try std.testing.expectEqual(want, g);
+    // region 4 at 4,096 rows (TP2, 7 slots): ws.xh 5,120 columns (the widest dense K), iq4 32 x 128; xd 1,152 columns
+    const cap = 4096;
+    const xd = exl3_experts.Scratch.sizes(cap, 7, 5120, 1152, 385)[2];
+    try std.testing.expectEqual(@as(usize, 66060288), xd);
+    try std.testing.expectEqual(@as(usize, 24117248), xd - @max(cap * 5120 * 2, cap * 32 * 128 * 2)); // +23 MiB
 }
 
 test "hd ** -0.5 as the served build passes it" {

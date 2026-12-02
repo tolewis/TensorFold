@@ -7,7 +7,7 @@
 #
 # Environment: NVCC (default /usr/local/cuda/bin/nvcc), ARCH (default sm_121; sm_90 checks syntax and ptxas on a
 # CUDA 12.0 host), CUOBJDUMP and NVDISASM (default: next to NVCC).
-# Exit 0: every kernel STACK:0 and LOCAL:0, no LDL / STL in its SASS.
+# Exit 0: every entry the host loads present, every kernel STACK:0 and LOCAL:0, no LDL / STL in its SASS.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -26,6 +26,11 @@ units=(
   "dsv41_x3gm|zig/kernels/cuda/dsv41/x3gm_prefill.cu|-O3"
   "dsv41_rdma|zig/kernels/cuda/dsv41/rdma_gather.cu|-O3"
 )
+
+# the entries exl3_experts.zig X3gm and rdma.zig load by name
+need=(dsv41_x3gm_gu_w4 dsv41_x3gm_dn_w4 dsv41_x3gm_gu_w6 dsv41_x3gm_dn_w6 dsv41_x3gm_gu_w58 dsv41_x3gm_dn_w58
+      dsv41_x3gm_gu_w4568 dsv41_x3gm_dn_w4568 dsv41_x3gm_gu_w10 dsv41_x3gm_dn_w10 dsv41_x3gm_combine
+      dsv41_rdma_fused dsv41_rdma_stage dsv41_rdma_collect)
 
 table=$out/resources.txt
 : > "$table"
@@ -53,8 +58,11 @@ for u in "${units[@]}"; do
   done < <(sed -n 's/^[[:space:]]*Function \([^:]*\):.*/\1/p' "$out/$name.res.txt")
 done
 cat "$table"
+for fn in "${need[@]}"; do
+  if ! awk '{print $2}' "$table" | grep -qx "$fn"; then echo "P1C gate: entry $fn missing" >&2; fail=1; fi
+done
 if [[ $fail != 0 ]]; then
-  echo "P1C gate FAIL ($ARCH): a kernel has a stack frame or local memory" >&2
+  echo "P1C gate FAIL ($ARCH): an entry is missing, or a kernel has a stack frame or local memory" >&2
   exit 1
 fi
 echo "P1C gate PASS ($ARCH): every kernel STACK:0 LOCAL:0, no LDL/STL; table $table"
