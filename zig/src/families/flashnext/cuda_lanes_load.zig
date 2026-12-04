@@ -93,6 +93,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4).
     // A --drafter run keeps only the scorer kernels: the MTP weights are the drafter's own.
     const external_drafter = o.drafter != null and o.drafts;
+    own.external_drafter = external_drafter;
     if (o.drafts and !external_drafter and (o.tp == 1 or o.rank == 0)) {
         own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
         const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);
