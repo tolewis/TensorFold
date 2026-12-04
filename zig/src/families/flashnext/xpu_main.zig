@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
     const fast_q4: bool = try env.read(bool, "XPU_FAST_Q4", false);
     const fast_ctrl: bool = try env.read(bool, "XPU_FAST_CTRL", false);
     const drafter: ?[]const u8 = try env.path("XPU_DRAFTER", @import("sys").getenv("XPU_DRAFTER"));
-    const tap_mixed = (try env.read(u32, "XPU_DFLASH2_TAP_MODE", 0)) == 1;
+    const tap_mixed = (try env.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
     var bench_lens: std.ArrayList(usize) = .empty;
     defer bench_lens.deinit(gpa);
     var file_ids: std.ArrayList(u32) = .empty;

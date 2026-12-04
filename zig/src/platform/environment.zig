@@ -144,7 +144,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_FAST_CTRL", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the fn_ctrl_fast.cl control kernels)" },
     .{ .name = "XPU_GPU_SAMPLE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 draws Flash Next sampled rows with top_k 0, top_p 1 and min_p 0 on the GPU; default 0)" },
     .{ .name = "XPU_DRAFTER", .scope = .xpu, .kind = .path, .forms = "a DFlash2 drafter folder without control characters (Flash Next drafts with it instead of MTP)" },
-    .{ .name = "XPU_DFLASH2_TAP_MODE", .scope = .xpu, .kind = .word, .words = &.{ "mean", "mixed" }, .forms = "mean or mixed (the DFlash2 target taps: the mean of the four streams, or the next layer's attention input; default mean)" },
+    .{ .name = "XPU_DFLASH2_TAP_MODE", .scope = .xpu, .kind = .word, .words = &.{ "mean", "mixed" }, .forms = "mean or mixed (the DFlash2 target taps: the mean of the four streams, or the next layer's attention input; default mixed)" },
     .{ .name = "XPU_CHUNK", .scope = .xpu, .kind = .u32, .min = 1, .max = 2048, .forms = "a whole busy prompt row count from 1 to 2048 (default 64)" },
     .{ .name = "XPU_CHUNK_SOLO", .scope = .xpu, .kind = .u32, .min = 1, .max = 2048, .forms = "a whole solo prompt row count from busy to 2048 (default 2048)" },
     .{ .name = "XPU_VERIFY_TEST", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs stand-in verify checks)" },
