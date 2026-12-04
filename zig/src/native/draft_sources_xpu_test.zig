@@ -22,7 +22,6 @@ test "draft sources: XPU Qwen27 copies and actual DFlash2 attachment" {
 }
 
 test "draft sources: XPU Qwen27 declares logprobs for the lanes, the lone driver and the wrapped drafter" {
-    const std = @import("std");
     const native = @import("xpu.zig");
     const info = native.laneInfo(2, 4096, null);
     try std.testing.expect(info.logprobs and info.structures);
@@ -56,7 +55,6 @@ test "slide admission: XPU refuses every family before device access" {
 }
 
 test "capability audit: XPU unknown-model refusal names every listed family" {
-    const std = @import("std");
     const native = @import("xpu.zig");
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -74,9 +72,6 @@ test "capability audit: XPU unknown-model refusal names every listed family" {
 }
 
 test "draft sources: XPU verify gives each window row the logprob row of its own place in the block" {
-    const std = @import("std");
-    const lanes = @import("lanes");
-    const gpa = std.testing.allocator;
     const Src = struct {
         buf: [8][10]f32 = undefined,
         pub fn rowLogits(src: *@This(), row: u32) ![]const f32 {
@@ -113,4 +108,281 @@ test "draft sources: XPU verify gives each window row the logprob row of its own
     try std.testing.expectEqual(@as(u8, 1), ra[0].count);
     try std.testing.expectEqual(@as(u8, 2), rc[1].count);
     try std.testing.expectEqual(@as(u32, 6), rc[1].token);
+}
+
+// ------------------------------------------------------------------ WP-K7b: DFlash2 c=2
+const std = @import("std");
+const lanes = @import("lanes");
+const be = lanes.backend;
+const gpa = std.testing.allocator;
+
+/// A stub engine namespace for the facts() tests: the flashnext Engine's decls, inert.
+const StubEngine = struct {
+    df: bool = false,
+    mtp_drafts: u32 = 6,
+    head: ?u8 = 1,
+    pub const Sequence = void;
+
+    pub fn freeSeq(e: *@This(), s: *Sequence) void {
+        _ = e;
+        _ = s;
+    }
+
+    pub fn maxDrafts(e: *const @This()) u32 {
+        if (e.df) return 7;
+        return e.mtp_drafts;
+    }
+    pub fn fixedDraftBlock(e: *const @This()) bool {
+        return e.df;
+    }
+    pub fn draftFirstProbs(e: *@This(), first: u32, depth: u32, out: []u32, probs: []f64) !usize {
+        _ = e;
+        _ = first;
+        _ = depth;
+        @memset(out, 0);
+        @memset(probs, 0.5);
+        return out.len;
+    }
+    pub fn draftKeptProbs(e: *@This(), follow: []const u32, start: u32, depth: u32, out: []u32, probs: []f64) !usize {
+        _ = e;
+        _ = follow;
+        _ = start;
+        _ = depth;
+        @memset(out, 0);
+        @memset(probs, 0.5);
+        return out.len;
+    }
+    pub fn verifyRows(e: *@This(), ids: []const u32) !void {
+        _ = e;
+        _ = ids;
+    }
+    pub fn vocab(_: *const @This()) usize {
+        return 97;
+    }
+};
+
+test "draft sources: WP-K7b facts() with fixedDraftBlock false/true" {
+    var e: StubEngine = .{ .df = false };
+    var b = try @import("xpu_lane.zig").Xpu(struct {
+        pub const Engine = StubEngine;
+    }).init(gpa, &e);
+    defer b.deinit();
+    b.streams = 2;
+    b.costs = @splat(.{ .width = 1, .ms = 1.0 });
+    b.mtp_ms = 2.0;
+    const off = b.facts();
+    try std.testing.expect(!off.fixed_draft_block);
+    try std.testing.expect(!off.allocate_shared_drafts);
+    try std.testing.expect(!off.granted_depth);
+    try std.testing.expectEqual(@as(u32, 0), off.draft_slack);
+
+    e.df = true;
+    const on = b.facts();
+    try std.testing.expect(on.fixed_draft_block);
+    try std.testing.expect(on.allocate_shared_drafts);
+    try std.testing.expect(on.granted_depth);
+    try std.testing.expectEqual(@as(u32, 7), on.draft_slack);
+    try std.testing.expectEqual(@as(u32, 7), on.drafts);
+}
+
+/// A clock that returns 150 ms once (the noisy round) and 5 ms otherwise.
+const SpikeClock = struct {
+    calls: u64 = 0,
+    spike_at: u64 = 0,
+
+    fn clock(c: *SpikeClock) be.Clock {
+        return .{ .ptr = c, .vtable = &.{ .start = start, .elapsed_ms = elapsed } };
+    }
+    fn start(_: *anyopaque) void {}
+    fn elapsed(ptr: *anyopaque, _: be.Mark) f64 {
+        const c: *SpikeClock = @ptrCast(@alignCast(ptr));
+        c.calls += 1;
+        return if (c.calls == c.spike_at) 150.0 else 5.0;
+    }
+};
+
+/// The realistic DFlash2 landing probabilities: 0.85, 0.78, 0.72, 0.65, 0.60, 0.55, 0.50.
+const RealisticProbs = struct {
+    const probs = [_]f64{ 0.85, 0.78, 0.72, 0.65, 0.60, 0.55, 0.50 };
+
+    fn probabilities(_: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
+        _ = s;
+        if (out.len > probs.len) return false;
+        var chance: f64 = 1.0;
+        for (out, 0..) |*o, i| {
+            chance *= probs[i];
+            o.* = chance;
+        }
+        return true;
+    }
+};
+
+/// The lanes fake with the realistic DFlash2 probabilities in front of it.
+fn simBackend(fake: *lanes.fake.Fake, vtable: *be.Backend.VTable) be.Backend {
+    const base = fake.backend();
+    vtable.* = base.vtable.*;
+    vtable.probabilities = RealisticProbs.probabilities;
+    return .{ .ptr = fake, .vtable = vtable, .chunk_invariant = true };
+}
+
+const Sim = struct {
+    fake: lanes.fake.Fake,
+    clock: SpikeClock,
+    cfg: lanes.config.Config,
+    engine: lanes.Engine = undefined,
+    vtable: be.Backend.VTable = undefined,
+
+    fn init(a: std.mem.Allocator, streams: u32, spike_at: u64) !*Sim {
+        return initInner(a, streams, spike_at, true);
+    }
+
+    fn plainInit(a: std.mem.Allocator, streams: u32, spike_at: u64) !*Sim {
+        return initInner(a, streams, spike_at, false);
+    }
+
+    fn initInner(a: std.mem.Allocator, streams: u32, spike_at: u64, drafting: bool) !*Sim {
+        var costs: [7]lanes.config.Cost = .{
+            .{ .width = 1, .ms = 6.76 },
+            .{ .width = 2, .ms = 7.82 },
+            .{ .width = 3, .ms = 8.42 },
+            .{ .width = 4, .ms = 8.94 },
+            .{ .width = 8, .ms = 11.01 },
+            .{ .width = 12, .ms = 14.47 },
+            .{ .width = 16, .ms = 16.51 },
+        };
+        const s = try a.create(Sim);
+        s.* = .{
+            .fake = .{ .gpa = a },
+            .clock = .{ .spike_at = spike_at },
+            .cfg = try lanes.config.Config.init(a, .{
+                .exact_width = 16,
+                .gpu_tokens = false,
+                .mtp = drafting,
+                .speculate = drafting,
+                .speculate_early = false,
+                .plain_guard = drafting,
+                .drafts = if (drafting) 7 else 0,
+                .draft_probabilities = drafting,
+                .plain_streams = if (drafting) 16 else 0,
+                .window_costs = if (drafting) &costs else &.{},
+                .mtp_step_ms = 2.0,
+                .hidden_rows = streams > 1,
+                .batch_rows = 16,
+                .max_streams = streams,
+                .fixed_draft_block = drafting,
+                .allocate_shared_drafts = drafting,
+                .granted_depth = drafting,
+                .draft_slack = if (drafting) 7 else 0,
+            }, 16, 7),
+        };
+        s.engine = lanes.Engine.init(a, &s.cfg, simBackend(&s.fake, &s.vtable), s.clock.clock());
+        return s;
+    }
+
+    fn deinit(s: *Sim) void {
+        s.engine.deinit();
+        s.cfg.deinit(gpa);
+        s.fake.deinit();
+        gpa.destroy(s);
+    }
+
+    fn addStream(s: *Sim, id: []const u8, prompt: []const u32, max_new: u32) !*lanes.Stream {
+        const st = try gpa.create(lanes.Stream);
+        st.* = try lanes.Stream.init(gpa, .{ .id = id, .prompt = prompt, .max_new = max_new, .drafts = true });
+        try s.engine.addStream(st);
+        return st;
+    }
+
+    fn plainBackend(s: *Sim) be.Backend {
+        return s.fake.backend();
+    }
+};
+
+const promptA = [_]u32{ 11, 23, 37, 41, 53, 67, 71, 83 };
+const promptB = [_]u32{ 97, 5, 17, 29, 43, 59, 73, 89 };
+
+test "draft sources: WP-K7b 2-stream c=2 recovers after a 150 ms spike and matches plain decode" {
+    var sim = try Sim.init(gpa, 2, 6);
+    defer sim.deinit();
+    const a = try sim.addStream("a", &promptA, 40);
+    defer {
+        a.deinit(gpa);
+        gpa.destroy(a);
+    }
+    const b = try sim.addStream("b", &promptB, 40);
+    defer {
+        b.deinit(gpa);
+        gpa.destroy(b);
+    }
+
+    var spike_seen = false;
+    var drafted_at: [2]u64 = .{ 0, 0 };
+    var rounds_at: [2]u64 = .{ 0, 0 };
+    while (sim.engine.activeCount() > 0) {
+        try sim.engine.step();
+        if (!spike_seen and sim.clock.calls >= sim.clock.spike_at) {
+            spike_seen = true;
+            drafted_at = .{ a.drafted, b.drafted };
+            rounds_at = .{ a.rounds, b.rounds };
+        }
+    }
+    try std.testing.expect(spike_seen);
+    try std.testing.expect(sim.engine.drafted > 0);
+
+    const steady_a = @as(f64, @floatFromInt(a.drafted - drafted_at[0])) / @as(f64, @floatFromInt(a.rounds - rounds_at[0]));
+    const steady_b = @as(f64, @floatFromInt(b.drafted - drafted_at[1])) / @as(f64, @floatFromInt(b.rounds - rounds_at[1]));
+    try std.testing.expect(steady_a >= 3.0);
+    try std.testing.expect(steady_b >= 3.0);
+
+    // token-for-token equality against plain decode (the same streams, drafts off)
+    var plain = try Sim.plainInit(gpa, 2, 0);
+    defer plain.deinit();
+    const pa = try plain.addStream("a", &promptA, 40);
+    defer {
+        pa.deinit(gpa);
+        gpa.destroy(pa);
+    }
+    const pb = try plain.addStream("b", &promptB, 40);
+    defer {
+        pb.deinit(gpa);
+        gpa.destroy(pb);
+    }
+    while (plain.engine.activeCount() > 0) try plain.engine.step();
+    try std.testing.expectEqualSlices(u32, pa.emitted(), a.emitted());
+    try std.testing.expectEqualSlices(u32, pb.emitted(), b.emitted());
+}
+
+test "draft sources: WP-K7b lone stream keeps drafting deeply after a 150 ms spike and matches plain decode" {
+    var sim = try Sim.init(gpa, 1, 6);
+    defer sim.deinit();
+    const a = try sim.addStream("solo", &promptA, 40);
+    defer {
+        a.deinit(gpa);
+        gpa.destroy(a);
+    }
+
+    var spike_seen = false;
+    var drafted_at: u64 = 0;
+    var rounds_at: u64 = 0;
+    while (sim.engine.activeCount() > 0) {
+        try sim.engine.step();
+        if (!spike_seen and sim.clock.calls >= sim.clock.spike_at) {
+            spike_seen = true;
+            drafted_at = a.drafted;
+            rounds_at = a.rounds;
+        }
+    }
+    try std.testing.expect(spike_seen);
+    const steady = @as(f64, @floatFromInt(a.drafted - drafted_at)) / @as(f64, @floatFromInt(a.rounds - rounds_at));
+    try std.testing.expect(steady >= 3.0);
+
+    var plain = try Sim.plainInit(gpa, 1, 0);
+    defer plain.deinit();
+    const pa = try plain.addStream("solo", &promptA, 40);
+    defer {
+        pa.deinit(gpa);
+        gpa.destroy(pa);
+    }
+    while (plain.engine.activeCount() > 0) try plain.engine.step();
+    try std.testing.expectEqualSlices(u32, pa.emitted(), a.emitted());
 }
