@@ -278,6 +278,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_DFLASH2_HEAD_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1 on the 35B shape: FP8 shadow lm_head for DFlash2 proposals only)" },
     .{ .name = "TF_QMMF_SMALL_SK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0 on 125B; 35B batch load sets 1 unless this is 0: looser split-K for small-N qmmf)" },
     .{ .name = "TF_FLASHNEXT_LANE_PARTS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_HOST_CACHE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0 on the 125B shape, 1 on the 35B shape)" },
     .{ .name = "TF_FLASHNEXT_KEEP_INPASS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_FIRST_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_GPU_TOPK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },

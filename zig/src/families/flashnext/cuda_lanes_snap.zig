@@ -35,7 +35,7 @@ pub fn Snaps(comptime Cuda: type) type {
         pub fn cut(self: *Cuda, s: *lanes.Stream, l: anytype, ids: []const u32, at: usize, stop0: usize, marks: *[parts.max_marks]parts.Mark) struct { stop: usize, kept: usize } {
             var n: usize = 0;
             const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
-            const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
+            const inpass = forms.in_pass and self.ranks == null and !self.host_snaps and l.seq.media == null and forms.gdn_fused;
             for (s.reuse.marks) |m| if (m > at and m < stop0) {
                 if (inpass and n < parts.max_marks) {
                     const need = snap.bytesMode(m, headDraft(self, l) != null, l.seq.heads, l.seq.kv8);
@@ -94,6 +94,7 @@ pub fn Snaps(comptime Cuda: type) type {
             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
             if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
             if (self.ranks) |r| return try r.save(&l.seq, headDraft(self, l));
+            if (self.host_snaps) return try snap.saveHost(self.gpa, self.engine.driver, self.stream, &l.seq, headDraft(self, l));
             return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, headDraft(self, l));
         }
 

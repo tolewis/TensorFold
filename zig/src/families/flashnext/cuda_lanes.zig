@@ -99,6 +99,8 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
             follow: ?*const fn (*anyopaque) anyerror!void = null,
             /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
             layout: ?@import("core").kv_pool.Layout = null,
+            /// TF_FLASHNEXT_HOST_CACHE: kept prompt states live in pinned host RAM (0 GPU VRAM spent on prompt cache).
+            host_snaps: bool = false,
         };
         /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
         pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
@@ -198,6 +200,8 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
             tap_rows_dummy: usize = 0,
             /// A scorer-only head: argmax/topk kernels for the verify draws, no MTP weights.
             scorer: ?*mtp.Head = null,
+            /// TF_FLASHNEXT_HOST_CACHE: prompt snapshots kept in pinned host memory (single-rank).
+            host_snaps: bool = false,
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };

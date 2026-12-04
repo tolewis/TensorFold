@@ -271,3 +271,53 @@ test "a max_new == 0 warm pass through Drafted.prefill skips opening the drafter
     try std.testing.expectEqual(@as(u32, 0), head.opens);
     try std.testing.expectEqual(@as(u32, 0), head.absorbs);
 }
+
+test "shared_costs from drafter facts prevents width-8 extrapolation cliff at c=2" {
+    const win_costs = [_]@import("config.zig").Cost{
+        .{ .width = 1, .ms = 7.4 },
+        .{ .width = 8, .ms = 8.9 },
+    };
+    const shared_costs = [_]@import("config.zig").Cost{
+        .{ .width = 1, .ms = 7.4 },
+        .{ .width = 8, .ms = 8.9 },
+        .{ .width = 16, .ms = 10.5 },
+        .{ .width = 32, .ms = 13.5 },
+    };
+    const prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55 };
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var head: FakeDrafter = .{ .facts_ = .{
+        .fixed_block = true,
+        .depth = 7,
+        .step_ms = 2.4 / 7.0,
+        .prior = &prior,
+        .plain_guard = false,
+        .window_costs = &win_costs,
+        .lane_costs = &shared_costs,
+        .shared_costs = &shared_costs,
+    } };
+    defer head.deinit();
+    var wrapped = try Drafted.init(gpa, target.backend(), head.drafter());
+    defer wrapped.deinit();
+    var m = wrapped.facts(.{ .exact_width = 8, .hidden_rows = true, .batch_rows = 64 });
+    m.allocate_shared_drafts = true;
+    var cfg = try Config.init(gpa, m, 8, 7);
+    defer cfg.deinit(gpa);
+    // Without shared_costs, extendCosts extrapolates width=16 to 17.8 ms (+1.11 ms/row), capping c=2 at 3 drafts.
+    try std.testing.expectEqual(@as(?f64, 10.5), cfg.shared_costs.get(16));
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, wrapped.backend(), clock.clock());
+    defer engine.deinit();
+    var s1 = try sm.Stream.init(gpa, .{ .id = "s1", .prompt = &.{ 1, 2, 3, 4 }, .max_new = 64 });
+    defer s1.deinit(gpa);
+    var s2 = try sm.Stream.init(gpa, .{ .id = "s2", .prompt = &.{ 1, 2, 3, 4 }, .max_new = 64 });
+    defer s2.deinit(gpa);
+    const plans = [_]@import("windows.zig").Plan{
+        .{ .stream = &s1, .position = 4, .kind = .none },
+        .{ .stream = &s2, .position = 4, .kind = .none },
+    };
+    var out: [2]i64 = undefined;
+    try @import("shared_drafts.zig").budgets(&engine, &plans, &.{ 0, 1 }, &out);
+    try std.testing.expectEqual(@as(i64, 7), out[0]);
+    try std.testing.expectEqual(@as(i64, 7), out[1]);
+}

@@ -95,7 +95,7 @@ pub fn View(comptime F: type) type {
 
         /// A state from a stream that did not draft lacks the head's rows this server's parts name: it stays off disk.
         pub fn whole(c: *const Target, st: *const State) bool {
-            return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full);
+            return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full) and st.host == null;
         }
 
         /// What else the states depend on: whether the MTP head's rows are part of them.

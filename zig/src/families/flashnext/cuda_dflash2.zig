@@ -31,6 +31,8 @@ const default_lane_costs = [_]Cost{
     .{ .width = 16, .ms = 10.5 },
     .{ .width = 24, .ms = 12.0 },
     .{ .width = 32, .ms = 13.5 },
+    .{ .width = 48, .ms = 16.5 },
+    .{ .width = 64, .ms = 19.5 },
 };
 const default_step_ms: f64 = 2.4 / @as(f64, @floatFromInt(cfg.block_size - 1));
 
@@ -377,6 +379,7 @@ pub const Drafter = struct {
             .stream_bytes = @intCast(streamBytes()),
             .window_costs = &default_window_costs,
             .lane_costs = &default_lane_costs,
+            .shared_costs = &default_lane_costs,
         };
     }
 

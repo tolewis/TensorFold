@@ -43,9 +43,11 @@ pub fn bytesMode(at: usize, head: bool, h: Heads, kv8: bool) usize {
 }
 
 /// One kept state; `head`: it holds the MTP head's cache over the same rows, which a drafting stream needs.
+/// When `host` is non-null, the snapshot lives in pinned host memory instead of `buf`.
 pub const Snap = struct {
     rank_id: u64 = 0,
     buf: cuda.DeviceBuffer,
+    host: ?cuda.HostBuffer = null,
     at: usize,
     history: [2]i64,
     head: bool,
@@ -161,13 +163,13 @@ fn notRows(pi: u8) bool {
 }
 
 /// The parts to (`save`, `rows`) or from the buffer at `base` on `stream`; `.rows`: the ones it takes, at kept offsets.
-fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize, way: Way) !void {
+fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize, way: Way, host: bool) !void {
     var store: [max_parts]W.Part = undefined;
     var of: [max_parts]u8 = undefined;
     const ps = try parts(seq, d, at, &store, &of);
     std.debug.assert(W.total(ps) == bytesMode(at, d != null, seq.heads, seq.kv8));
     const ids: []const u32 = if (seq.paged) |*pg| pg.ids else &.{};
-    const c: Copy = .{ .s = stream, .out = way != .restore };
+    const c: Copy = .{ .s = stream, .out = way != .restore, .host = host };
     if (way != .rows) return W.each(ps, ids, .{ .base = base }, c, Copy.run);
     var off: u64 = 0;
     for (ps, of[0..ps.len]) |p, pi| {
@@ -176,11 +178,16 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
     }
 }
 
-/// The walk's hook: `out` copies live to kept (save, rows), else kept to live (restore).
+/// The walk's hook: `out` copies live to kept (save, rows), else kept to live (restore); `host` uses DtoH/HtoD DMA.
 const Copy = struct {
     s: cuda.Stream,
     out: bool,
+    host: bool = false,
     fn run(c: Copy, live: u64, kept: u64, n: usize) anyerror!void {
+        if (c.host) {
+            if (c.out) return c.s.d.check(c.s.d.api.cuMemcpyDtoHAsync_v2(@ptrFromInt(kept), live, n, c.s.handle), "cuMemcpyDtoHAsync");
+            return c.s.d.check(c.s.d.api.cuMemcpyHtoDAsync_v2(live, @ptrFromInt(kept), n, c.s.handle), "cuMemcpyHtoDAsync");
+        }
         const dst, const src = if (c.out) .{ kept, live } else .{ live, kept };
         try c.s.d.check(c.s.d.api.cuMemcpyDtoDAsync_v2(dst, src, n, c.s.handle), "cuMemcpyDtoDAsync");
     }
@@ -195,7 +202,22 @@ pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Str
     snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesMode(at, d != null, seq.heads, seq.kv8)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv8 = seq.kv8 };
     errdefer snap.buf.free();
     errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
-    try move(stream, seq, d, snap.buf.ptr, at, .save);
+    try move(stream, seq, d, snap.buf.ptr, at, .save, false);
+    try stream.synchronize();
+    return snap;
+}
+
+/// A pinned host-RAM copy of `seq` (and of the head's cache, with `d`) as it stands after `seq.fed` tokens.
+pub fn saveHost(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft) !*Snap {
+    const at = seq.fed;
+    if (d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
+    const snap = try gpa.create(Snap);
+    errdefer gpa.destroy(snap);
+    const hbuf = try cuda.HostBuffer.alloc(driver, bytesMode(at, d != null, seq.heads, seq.kv8));
+    snap.* = .{ .buf = .{ .d = driver, .ptr = 0, .len = 0, .borrowed = true }, .host = hbuf, .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv8 = seq.kv8 };
+    errdefer snap.host.?.free();
+    errdefer cuda.completion.drain(driver, stream, "a failed host snapshot save did not drain");
+    try move(stream, seq, d, @intFromPtr(snap.host.?.bytes.ptr), at, .save, true);
     try stream.synchronize();
     return snap;
 }
@@ -212,7 +234,7 @@ pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, hi
 pub fn finish(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *Snap) !void {
     if (seq.fed < snap.at) return error.NotAtMark;
     if (d) |h| if (!snap.head or h.len < snap.at) return error.NotAtMark;
-    try move(stream, seq, d, snap.buf.ptr, snap.at, .rows);
+    try move(stream, seq, d, snap.buf.ptr, snap.at, .rows, false);
 }
 
 /// `seq` (and the head's cache, with `d`) becomes `snap`'s state; refused before any copy when it cannot hold it.
@@ -222,7 +244,11 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
     if (snap.kv8 != seq.kv8) return error.SnapShape;
     if (d) |h| if (!snap.head or snap.at > h.cap) return error.NoHeadState;
     // a state with the head's rows serves a stream without drafts too: those rows stay in the buffer
-    try move(stream, seq, d, snap.buf.ptr, snap.at, .restore);
+    if (snap.host) |h| {
+        try move(stream, seq, d, @intFromPtr(h.bytes.ptr), snap.at, .restore, true);
+    } else {
+        try move(stream, seq, d, snap.buf.ptr, snap.at, .restore, false);
+    }
     try stream.synchronize();
     seq.history = snap.history;
     seq.fed = snap.at;
@@ -234,7 +260,7 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
 
 pub fn drop(gpa: std.mem.Allocator, stream: cuda.Stream, snap: *Snap) void {
     cuda.completion.drain(stream.d, stream, "a snapshot drop did not drain");
-    snap.buf.free();
+    if (snap.host) |*h| h.free() else snap.buf.free();
     gpa.destroy(snap);
 }
 
@@ -291,6 +317,104 @@ test "fp8 state: the buffer holds the 528-byte rows, and orderMode sums to bytes
     // half heads: 272-byte rows
     const oh = orderMode(8, false, Heads.half, true);
     try std.testing.expectEqual(@as(usize, 272), oh.p[2].row);
+}
+
+test "host snapshot: saveHost, restore and drop use pinned host DMA with zero device allocation" {
+    const Fake = struct {
+        var host_allocs: usize = 0;
+        var host_frees: usize = 0;
+        var dtoh_bytes: usize = 0;
+        var htod_bytes: usize = 0;
+        var syncs: usize = 0;
+        var dev_allocs: usize = 0;
+        var backing: [128]u8 align(16) = @splat(0);
+        fn cuMemAlloc_v2(_: *cuda.abi.DevicePtr, _: usize) callconv(.c) cuda.abi.Result {
+            dev_allocs += 1;
+            return 1;
+        }
+        fn cuMemHostAlloc(ptr: *?*anyopaque, len: usize, _: c_uint) callconv(.c) cuda.abi.Result {
+            host_allocs += 1;
+            _ = len;
+            ptr.* = &backing;
+            return cuda.abi.success;
+        }
+        fn cuMemFreeHost(ptr: ?*anyopaque) callconv(.c) cuda.abi.Result {
+            host_frees += 1;
+            _ = ptr;
+            return cuda.abi.success;
+        }
+        fn cuMemcpyDtoHAsync_v2(_: ?*anyopaque, _: cuda.abi.DevicePtr, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            dtoh_bytes += n;
+            return cuda.abi.success;
+        }
+        fn cuMemcpyHtoDAsync_v2(_: cuda.abi.DevicePtr, _: ?*const anyopaque, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            htod_bytes += n;
+            return cuda.abi.success;
+        }
+        fn cuStreamSynchronize(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            syncs += 1;
+            return cuda.abi.success;
+        }
+    };
+    Fake.host_allocs = 0;
+    Fake.host_frees = 0;
+    Fake.dtoh_bytes = 0;
+    Fake.htod_bytes = 0;
+    Fake.syncs = 0;
+    Fake.dev_allocs = 0;
+    _ = &Fake.backing;
+
+    var d: cuda.Driver = undefined;
+    d.api.cuMemAlloc_v2 = Fake.cuMemAlloc_v2;
+    d.api.cuMemHostAlloc = Fake.cuMemHostAlloc;
+    d.api.cuMemFreeHost = Fake.cuMemFreeHost;
+    d.api.cuMemcpyDtoHAsync_v2 = Fake.cuMemcpyDtoHAsync_v2;
+    d.api.cuMemcpyHtoDAsync_v2 = Fake.cuMemcpyHtoDAsync_v2;
+    d.api.cuStreamSynchronize = Fake.cuStreamSynchronize;
+
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    const zero: cuda.DeviceBuffer = .{ .d = &d, .ptr = 0x1000, .len = 1, .borrowed = true };
+    var conv: [wt.linear_n]cuda.DeviceBuffer = @splat(zero);
+    var state: [wt.linear_n]cuda.DeviceBuffer = @splat(zero);
+    var kc: [wt.attn_n]cuda.DeviceBuffer = @splat(zero);
+    var vc: [wt.attn_n]cuda.DeviceBuffer = @splat(zero);
+    var ikc: [wt.attn_n]cuda.DeviceBuffer = @splat(zero);
+    var pooled: [wt.attn_n]cuda.DeviceBuffer = @splat(zero);
+    var seq: prompt.Seq = .{
+        .heads = .full,
+        .kv8 = true,
+        .conv = &conv,
+        .state = &state,
+        .kc = &kc,
+        .vc = &vc,
+        .ikc = &ikc,
+        .pooled = &pooled,
+        .tail = zero,
+        .history = .{ 11, 22 },
+        .fed = 4,
+        .logits = &.{},
+        .cap = 16,
+    };
+
+    const kept = try saveHost(std.testing.allocator, &d, stream, &seq, null);
+
+    const expected = bytesMode(4, false, .full, true);
+    try std.testing.expectEqual(@as(usize, 0), Fake.dev_allocs);
+    try std.testing.expectEqual(@as(usize, 1), Fake.host_allocs);
+    try std.testing.expectEqual(expected, Fake.dtoh_bytes);
+    try std.testing.expect(kept.host != null);
+    try std.testing.expect(kept.buf.borrowed);
+
+    seq.fed = 0;
+    seq.history = .{ 0, 0 };
+    try restore(stream, &seq, null, kept);
+    try std.testing.expectEqual(expected, Fake.htod_bytes);
+    try std.testing.expectEqual(@as(usize, 4), seq.fed);
+    try std.testing.expectEqual([2]i64{ 11, 22 }, seq.history);
+
+    drop(std.testing.allocator, stream, kept);
+    try std.testing.expectEqual(@as(usize, 1), Fake.host_frees);
+    try std.testing.expectEqual(@as(usize, 0), Fake.dev_allocs);
 }
 
 const attn_n_snap = wt.attn_n;

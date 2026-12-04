@@ -49,6 +49,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.* = .{ .gpa = gpa, .context = o.context, .engine = undefined, .glue = undefined, .stream = undefined, .logits = undefined, .device = ctx.device, .io = io };
     // fixed-size lane buffers reused across streams (cuda_lane_parts.zig; TF_FLASHNEXT_LANE_PARTS=0: allocate each)
     own.parts.on = try @import("sys").environment.read(bool, "TF_FLASHNEXT_LANE_PARTS", true);
+    // pinned host-RAM prompt cache (default on for 35B single-rank to keep GPU VRAM free for KV pools)
+    own.host_snaps = (try @import("sys").environment.read(bool, "TF_FLASHNEXT_HOST_CACHE", @import("cuda_shape.zig").is_35b)) and o.tp == 1;
     own.stream = try cuda.Stream.init(driver, true);
     errdefer own.stream.deinit();
     own.glue = try Glue.load(driver);
@@ -150,6 +152,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytesMode(window, .full, o.kv8), .dtype = if (o.kv8) .fp8 else .bf16, .scope = .stream_limit };
     return .{
         .layout = own.kv.layout,
+        .host_snaps = own.host_snaps,
         .vision = own.vision,
         .backend = own.backend(),
         .facts = facts,
