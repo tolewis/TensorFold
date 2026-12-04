@@ -143,8 +143,7 @@ pub const Kernels = struct {
         if (shape.is_35b) {
             const small = @import("sys").environment.read(bool, "TF_QMMF_SMALL_SK", true) catch true;
             cuda.qmmf.setSmallSkDefault(small);
-            const half_bn = @import("sys").environment.read(bool, "TF_QMMF_HALF_BN", true) catch true;
-            if (half_bn) try cuda.qmmf_half.apply(&k.native_lane, d);
+            try cuda.qmmf_half.applyWithDefault(&k.native_lane, d, true);
         }
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times

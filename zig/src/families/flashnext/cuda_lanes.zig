@@ -444,8 +444,9 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
             if (self.engine.batch_s == null) _ = try self.engine.reserve(mtp.window());
             const df2_head_mod = @import("cuda_dflash2_head.zig");
             if (df2_head_mod.enabled()) {
+                const load_io = self.io orelse return error.NoIo;
                 if (self.df2_head) |*old| old.deinit();
-                self.df2_head = try df2_head_mod.load(gpa, self.engine.driver, &self.engine.store, weights.vocab, weights.dims);
+                self.df2_head = try df2_head_mod.load(gpa, load_io, self.engine.driver, self.engine.model_dir, weights.vocab, weights.dims);
             }
             const target: @import("cuda_dflash2.zig").TargetView = .{
                 .driver = self.engine.driver,

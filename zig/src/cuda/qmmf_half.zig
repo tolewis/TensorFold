@@ -17,7 +17,11 @@ pub fn index(mode: q.Mode) ?usize {
 
 /// The switch; default off, which leaves every lane's tiles and threshold as before.
 pub fn on() !bool {
-    return @import("sys").environment.read(bool, "TF_QMMF_HALF_BN", false);
+    return onDefault(false);
+}
+
+fn onDefault(default_on: bool) !bool {
+    return @import("sys").environment.read(bool, "TF_QMMF_HALF_BN", default_on) catch default_on;
 }
 
 /// The block count below which a 16-row call halves its tiles: TF_QMMF_HALF_BELOW when set, else two blocks an SM.
@@ -38,7 +42,12 @@ pub fn load(l: *const q.Lane) !Set {
 
 /// With the switch on: the added instances, and the threshold from the current device's SM count.
 pub fn apply(l: *q.Lane, d: *const Driver) !void {
-    if (!try on()) return;
+    return applyWithDefault(l, d, false);
+}
+
+/// Like `apply`, but `TF_QMMF_HALF_BN` defaults to `default_on` when unset (35B Flash Next batch load passes `true`).
+pub fn applyWithDefault(l: *q.Lane, d: *const Driver, default_on: bool) !void {
+    if (!try onDefault(default_on)) return;
     const set = try load(l);
     var dev: abi.Device = 0;
     try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");

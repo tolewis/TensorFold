@@ -1,7 +1,7 @@
 //! FP8 shadow `lm_head` for DFlash2 draft proposals only; target verify keeps exact BF16 `head_q`.
 const std = @import("std");
 const cuda = @import("cuda");
-const quant = @import("core").quant.fp8;
+const Store = @import("cuda_prompt_wt.zig").Store;
 
 pub const Shadow = struct {
     buf: cuda.DeviceBuffer,
@@ -50,8 +50,10 @@ fn bf16Bits(u: u16) f32 {
 }
 
 /// Pack checkpoint BF16 `lm_head` as a per-tensor-scaled FP8 lane weight for draft logits only.
-pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, store: anytype, n: usize, k: usize) !Shadow {
-    const t = try store.tensor("language_model.lm_head.weight");
+pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, model_dir: []const u8, n: usize, k: usize) !Shadow {
+    var st = try Store.open(gpa, io, model_dir);
+    defer st.deinit();
+    const t = try st.tensor("language_model.lm_head.weight");
     if (t.dtype != .bf16 or !t.is(.bf16, &.{ n, k })) return error.UnexpectedTensor;
     const row_bytes = k * 2;
     const chunk_rows: usize = 512;
@@ -73,6 +75,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, store: anytype, n: us
     const scale: f32 = if (amax > 0) @floatCast(amax / 448.0) else 1.0;
     const inv: f32 = if (scale > 0) 1.0 / scale else 1.0;
     const npad = cuda.modelopt.padded(n);
+    std.debug.assert(npad == cuda.nvfp4.padded(n)); // same row pad as cuda_projection dense / modelopt packers
     const codes_row = try gpa.alloc(u8, k);
     defer gpa.free(codes_row);
     const row_major = try gpa.alloc(u8, npad * k);
@@ -85,8 +88,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, store: anytype, n: us
             const base = r * row_bytes;
             for (0..k) |c| {
                 const v = bf16Bits(std.mem.readInt(u16, sub[base + c * 2 ..][0..2], .little));
-                const q = quant.toE4m3(@as(f64, v) * @as(f64, inv));
-                codes_row[c] = e4m3Rne(@floatCast(q));
+                codes_row[c] = e4m3Rne(v * inv);
             }
             const out_row = (row0 + r) * k;
             @memcpy(row_major[out_row..][0..k], codes_row);
@@ -112,4 +114,24 @@ test "shadow head: disabled off the 35B shape unless TF_DFLASH2_HEAD_FP8=1" {
     defer _ = env.unsetenv(name);
     const shape = @import("cuda_shape.zig");
     try std.testing.expectEqual(shape.is_35b, enabled());
+}
+
+test "shadow head FP8 layout matches modelopt lane view (codes tile + per-tensor scale)" {
+    const t = std.testing;
+    const n: usize = 128;
+    const k: usize = 2048;
+    const npad = cuda.modelopt.padded(n);
+    try t.expectEqual(cuda.nvfp4.padded(n), npad);
+    const codes = try t.alloc(u8, n * k);
+    defer t.free(codes);
+    for (codes, 0..) |*b, i| b.* = @truncate(i * 3 + 1);
+    const tiled = try t.alloc(u8, npad * k);
+    defer t.free(tiled);
+    cuda.fp8.packCodes(tiled, codes, n, k);
+    const w = cuda.modelopt.fp8Weight(1, 0.25, n, k);
+    try t.expect(w.mode == .fp8);
+    try t.expectEqual(@as(u32, @intCast(npad)), w.npad);
+    try t.expectEqual(@as(u32, @intCast(n)), w.n);
+    try t.expectEqual(@as(u32, @intCast(k)), w.k);
+    try t.expectEqual(@as(f32, 0.25), w.scale);
 }
