@@ -132,12 +132,14 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize) !void {
         var serial: std.ArrayList(u32) = .empty;
         defer serial.deinit(gpa);
         try serial.append(gpa, first_tok);
+        e.r.devs[0].profReset();
         const td0 = eng.nowSec();
         for (1..steps) |_| {
             try e.stepRow(serial.items[serial.items.len - 1]);
             try serial.append(gpa, try e.argmax());
         }
         const td1 = eng.nowSec();
+        e.r.devs[0].profReport("plain", (td1 - td0) * 1e3, steps);
         std.debug.print("decode (plain): {d} tokens in {d:.3} s ({d:.1} tok/s)\n", .{ steps - 1, td1 - td0, @as(f64, @floatFromInt(steps - 1)) / (td1 - td0) });
         std.debug.print("tokens:", .{});
         for (serial.items) |tok| std.debug.print(" {d}", .{tok});
@@ -189,11 +191,14 @@ fn runOnePrompt(e: *Engine, prompt_ids: []const u32, steps: usize, verify_test: 
     var serial: std.ArrayList(u32) = .empty;
     defer serial.deinit(gpa);
     try serial.append(gpa, try e.argmax());
+    e.r.devs[0].profReset();
+    const t1b = eng.nowSec();
     for (1..steps) |_| {
         try e.stepRow(serial.items[serial.items.len - 1]);
         try serial.append(gpa, try e.argmax());
     }
     const t2 = eng.nowSec();
+    e.r.devs[0].profReport("plain", (t2 - t1b) * 1e3, steps);
 
     std.debug.print("prompt: {d} tokens in {d:.3} s ({d:.1} tok/s)\n", .{ prompt_ids.len, t1 - t0, @as(f64, @floatFromInt(prompt_ids.len)) / (t1 - t0) });
     std.debug.print("decode (plain): {d} tokens in {d:.3} s ({d:.1} tok/s)\n", .{ steps - 1, t2 - t1, @as(f64, @floatFromInt(steps - 1)) / (t2 - t1) });
@@ -271,6 +276,7 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
     var prev_kept: [16]u32 = undefined;
     var prev_kept_n: usize = 0;
 
+    e.r.devs[0].profReset();
     const t0 = eng.nowSec();
     while (got.items.len < serial.len) {
         const d0 = eng.nowSec();
@@ -314,6 +320,7 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
         rounds += 1;
     }
     const dt = eng.nowSec() - t0;
+    e.r.devs[0].profReport("mtp", dt * 1e3, serial.len);
     const gen_n = got.items.len - 1;
     const same = std.mem.eql(u32, got.items[0..serial.len], serial);
     std.debug.print(
