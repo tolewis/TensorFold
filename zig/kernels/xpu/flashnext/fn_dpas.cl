@@ -335,8 +335,8 @@ KERNEL(128) void fn_hc_upmix_dpas(global const ushort *ACT, global const ushort 
   const int m0 = (int)get_group_id(1) * 32;
   const int nb0 = (int)get_group_id(0) * 4 + sg_n;
   const int col = nb0 * 16 + lane;
-  for (int e = lid; e < 32 * FN_LOW_GROUPS; e += 128) {
-    const int rr = e / FN_LOW_GROUPS, cc = (e % FN_LOW_GROUPS) * 4;
+  for (int e = lid; e < 32 * (FN_LOW / 4); e += 128) {
+    const int rr = e / (FN_LOW / 4), cc = (e % (FN_LOW / 4)) * 4;
     const ushort4 v = (m0 + rr < R) ? vload4(0, ACT + (long)(m0 + rr) * FN_LOW + cc) : (ushort4)(0);
     al[rr][cc + 0] = v.s0; al[rr][cc + 1] = v.s1; al[rr][cc + 2] = v.s2; al[rr][cc + 3] = v.s3;
   }

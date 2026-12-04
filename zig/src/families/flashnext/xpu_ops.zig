@@ -79,14 +79,14 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
         try d.launch(d.k.hc_down_1, .{ .x = @intCast((hc.n_down + 15) / 16), .y = @intCast(rows) }, .{
             a.norm, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, ndn_i, hc.has_inj,
         });
-        try d.launch(d.k.hc_upmix_1, .{ .x = @intCast(hc.up.n / 64), .y = @intCast(rows) }, .{
+        try d.launch(d.k.hc_upmix_1, .{ .x = @intCast(hc.up.n / 256), .y = @intCast(rows) }, .{
             a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed,
         });
     } else {
         try d.launch(d.k.hc_down_wide, .{ .x = @intCast((hc.n_down + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{
             a.norm, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj,
         });
-        try d.launch(d.k.hc_upmix_dpas, .{ .x = @intCast(hc.up.n / 64), .y = @intCast((rows + 31) / 32) }, .{
+        try d.launch(d.k.hc_upmix_dpas, .{ .x = @intCast(hc.up.n / 256), .y = @intCast((rows + 31) / 32) }, .{
             a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed, r_i,
         });
     }
