@@ -3,7 +3,7 @@ const std = @import("std");
 const ze = @import("ze");
 const ld = @import("xpu_load.zig");
 const fwd = @import("xpu_forward.zig");
-
+const dflash2 = @import("xpu_dflash2.zig");
 const Runner = fwd.Runner;
 const linear_n = ld.linear_n;
 const attn_n = ld.attn_n;
@@ -209,6 +209,8 @@ pub const Seq = struct {
     win_rows: u32 = 0,
     win_history: [2]i64 = .{ 0, 0 },
     win_ids: [max_verify_rows]u32 = @splat(0),
+    // --drafter: the DFlash2 context ring, the open window's taps and the ring's cursors
+    df: dflash2.SeqState = .{},
 };
 
 /// Prompt-cache snapshot at prompt position `at`.
@@ -233,6 +235,8 @@ pub const Snap = struct {
     mtp_vc_s: [max_tp]?*anyopaque = @splat(null), // int8 only
     mtp_pooled_s: [max_tp]?*anyopaque = @splat(null), // int8 only
     last_streams: [max_tp]*anyopaque = undefined,
+    df_ring: ?*anyopaque = null, // --drafter: the stream's DFlash2 ring (rank 0)
+    df_cur: dflash2.Cursor = .{},
 
     fn layerKv(sn: *const Snap, rk: usize, ai: usize) KvRefs {
         return .{ .kc = sn.kc[rk][ai], .vc = sn.vc[rk][ai], .ikc = sn.ikc[rk][ai], .pooled = sn.pooled[rk][ai], .kc_s = sn.kc_s[rk][ai], .vc_s = sn.vc_s[rk][ai], .pooled_s = sn.pooled_s[rk][ai] };
@@ -448,7 +452,7 @@ pub fn seqBytes(shp: TpShape, has_mtp: bool, kv_int8: bool, cap: usize) usize {
 }
 
 pub fn seqBytesPerRank(r: *const Runner, cap: usize) usize {
-    return seqBytes(r.shp, r.has_mtp, r.kv_int8, cap);
+    return seqBytes(r.shp, r.has_mtp, r.kv_int8, cap) + if (r.df) |df| df.seqBytes() else 0;
 }
 
 pub fn initSeqValue(r: *Runner, cap: usize) !Seq {
@@ -479,6 +483,10 @@ pub fn initSeqValue(r: *Runner, cap: usize) !Seq {
         rs.mtp_out = try d.allocZero(r.shp.ms.wide * 2);
         s.ranks[rk] = rs;
         r.gpus[rk] = d.g;
+    }
+    if (r.df) |df| {
+        try df.initSeq(&r.devs[0], &s.df);
+        r.gpus[0] = r.devs[0].g;
     }
     return s;
 }
@@ -516,6 +524,10 @@ pub fn freeSeq(r: *Runner, s: *Seq) void {
         d.freeBuf(rs.mtp_out, r.shp.ms.wide * 2);
         r.gpus[rk] = d.g;
     }
+    if (r.df) |df| {
+        df.freeSeq(&r.devs[0], &s.df);
+        r.gpus[0] = r.devs[0].g;
+    }
     r.gpa.destroy(s);
 }
 
@@ -536,6 +548,7 @@ pub fn resetSeq(r: *Runner, s: *Seq) !void {
         }
         try d.zeroBuf(rs.ple_tail, ple_tail_n * r.shp.ms.wide * 2);
     }
+    if (r.df) |df| try df.resetSeq(&r.devs[0], &s.df);
     s.pos = 0;
     s.history = .{ r.eos, r.eos };
     s.win_open = false;
@@ -554,7 +567,7 @@ pub fn snapBytesFor(shp: TpShape, tp: usize, has_mtp: bool, kv_int8: bool, at: u
 }
 
 pub fn snapBytes(r: *const Runner, at: u32) u64 {
-    return snapBytesFor(r.shp, r.tp, r.has_mtp, r.kv_int8, at);
+    return snapBytesFor(r.shp, r.tp, r.has_mtp, r.kv_int8, at) + if (r.df) |df| @as(u64, df.ringBytes()) else 0;
 }
 
 pub fn snapSave(r: *Runner, at: u32) !*Snap {
@@ -590,6 +603,13 @@ pub fn snapSave(r: *Runner, at: u32) !*Snap {
         }
         r.gpus[rk] = d.g;
     }
+    if (r.df) |df| {
+        const d0 = &r.devs[0];
+        sn.df_ring = try d0.allocBuf(df.ringBytes());
+        try d0.copy(sn.df_ring.?, s.df.ring.?, df.ringBytes());
+        sn.df_cur = s.df.cur;
+        r.gpus[0] = d0.g;
+    }
     try r.syncAll();
     return sn;
 }
@@ -612,6 +632,13 @@ pub fn snapRestore(r: *Runner, sn: *const Snap) !void {
         try d.copy(rs.ple_tail, sn.ple_tail[rk], ple_tail_n * r.shp.ms.wide * 2);
         try d.copy(rs.last_streams, sn.last_streams[rk], r.shp.ms.wide * 2);
         if (r.has_mtp) try copyKv(d, rs.mtpKv(), sn.mtpKv(rk), ab, ik_at, false);
+    }
+    if (r.df) |df| {
+        // the ring as saved: no key of the stream's earlier context survives the restore
+        if (sn.df_ring) |ring| {
+            try r.devs[0].copy(s.df.ring.?, ring, df.ringBytes());
+            s.df.cur = sn.df_cur;
+        } else try df.resetSeq(&r.devs[0], &s.df);
     }
     try r.syncAll();
     s.pos = sn.at;
@@ -636,6 +663,10 @@ pub fn snapDrop(r: *Runner, sn: *Snap) void {
         d.freeBuf(sn.last_streams[rk], r.shp.ms.wide * 2);
         if (sn.mtp_kc[rk] != null) freeKv(d, sn.mtpKv(rk), ab);
         r.gpus[rk] = d.g;
+    }
+    if (sn.df_ring) |ring| {
+        if (r.df) |df| r.devs[0].freeBuf(ring, df.ringBytes());
+        r.gpus[0] = r.devs[0].g;
     }
     r.gpa.destroy(sn);
 }
