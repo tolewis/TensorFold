@@ -271,10 +271,30 @@ pub const Kernels = struct {
     bf16_to_f32: ze.H,
 };
 
+/// XPU_FAST_CTRL=1 control kernels from `fn_ctrl_fast.cl` (image flashnext_ctrlfast / flashnext35_ctrlfast).
+pub const FastKernels = struct {
+    hc_writeback_norm: ze.H,
+    route_topk: ze.H,
+    moe_compact: ze.H,
+    moe_combine: ze.H,
+    gdn_step_1: ze.H,
+    /// Value heads per key head that `gdn_step_1` was compiled for (FN_GDN_RATIO): 3 for 125B, 2 for 35B.
+    gdn_ratio: usize,
+    qsa_hist: ze.H,
+    qsa_collect: ze.H,
+    qsa_refine: ze.H,
+    qsa_emit: ze.H,
+};
+
+/// QSA fast-select partitions of a score row (QSA_P in fn_ctrl_fast.cl) and its coarse histogram bins (QSA_NB).
+pub const qsa_parts: usize = 16;
+pub const qsa_bins: usize = 2048;
+
 pub const Dev = struct {
     g: ze.Gpu,
     list: ze.H,
     k: Kernels,
+    kf: ?FastKernels = null,
     staging: []u8 = &.{},
     staging_used: usize = 0,
     allocated: usize = 0,
@@ -431,6 +451,24 @@ pub const Dev = struct {
     pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
         inline for (args, 0..) |v, i| try d.g.arg(k, @intCast(i), v);
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
+    }
+
+    /// Load the XPU_FAST_CTRL=1 kernel image for `variant` into `d.kf`.
+    pub fn loadFast(d: *Dev, variant: Variant) !void {
+        const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35_ctrlfast else &kbin.flashnext_ctrlfast);
+        const ratio: usize = if (variant == .qwen4_35b) 2 else 3;
+        d.kf = .{
+            .hc_writeback_norm = try d.loadK(m, "fn_hc_writeback_norm_fast", 256),
+            .route_topk = try d.loadK(m, "fn_route_topk_fast", 16),
+            .moe_compact = try d.loadK(m, "fn_moe_compact_fast", 256),
+            .moe_combine = try d.loadK(m, "fn_moe_combine_fast", 64),
+            .gdn_step_1 = try d.loadK(m, "fn_gdn_step_fused_1", @intCast(256 * ratio)),
+            .gdn_ratio = ratio,
+            .qsa_hist = try d.loadK(m, "fn_qsa_fast_hist", 256),
+            .qsa_collect = try d.loadK(m, "fn_qsa_fast_collect", 256),
+            .qsa_refine = try d.loadK(m, "fn_qsa_fast_refine", 256),
+            .qsa_emit = try d.loadK(m, "fn_qsa_fast_emit", 256),
+        };
     }
 };
 

@@ -47,6 +47,8 @@ pub const Runner = struct {
     ngram: ple.Ngram,
     draft_ids: []u32 = &.{},
     has_mtp: bool = false,
+    /// XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf) replace the stock ones where they apply.
+    fast_ctrl: bool = false,
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
@@ -59,7 +61,7 @@ pub const Runner = struct {
     cur: *Seq = undefined,
     last_rows: u32 = 0,
 
-    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize) !*Runner {
+    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, fast_ctrl: bool) !*Runner {
         const chunk_cap = @min(@max(chunk_cap_in, ld.chunk_rows), ld.max_chunk_rows);
         const ms = try ld.ModelShape.detect(gpa, io, dir);
         const shp = try TpShape.forTpShape(tp, ms);
@@ -75,6 +77,7 @@ pub const Runner = struct {
             .eos = 0,
             .comm = undefined,
             .ngram = undefined,
+            .fast_ctrl = fast_ctrl,
         };
 
         const dev_id = try ld.detectDeviceId();
@@ -83,6 +86,7 @@ pub const Runner = struct {
 
         for (0..tp) |rk| {
             r.devs[rk] = try Dev.initFromGpu(r.gpus[rk], shp.ms.variant());
+            if (fast_ctrl) try r.devs[rk].loadFast(shp.ms.variant());
             r.gpus[rk] = r.devs[rk].g; // keep module/kernel/list handles tracked in gpus[rk].owned
             r.lists[rk] = r.devs[rk].list;
         }
@@ -115,6 +119,7 @@ pub const Runner = struct {
         const nb_max = @max((max_len + index_ratio - 1) / index_ratio, 64);
         for (0..tp) |rk| {
             r.acts[rk] = try st.allocRankActs(&r.devs[rk], shp, rk, chunk_cap, nb_max, r.draft_ids.len, r.has_mtp);
+            if (fast_ctrl) try st.allocFastCtrl(&r.devs[rk], &r.acts[rk], nb_max);
         }
         // Make shard_logits and shard_dlogits P2P-resident on Rank 0 for cross-GPU DMA gather!
         if (tp > 1) {
