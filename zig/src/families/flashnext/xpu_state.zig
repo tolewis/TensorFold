@@ -27,6 +27,7 @@ const max_verify_rows = ld.max_verify_rows;
 const attn_tile_rows = ld.attn_tile_rows;
 const Dev = ld.Dev;
 const TpShape = ld.TpShape;
+const off = ld.off;
 
 pub const RankSeq = struct {
     conv: [linear_n]*anyopaque = undefined, // [3, gdn_conv] bf16
@@ -37,6 +38,10 @@ pub const RankSeq = struct {
     vc: [attn_n]*anyopaque = undefined, // [cap, nkv, 256] bf16
     ikc: [attn_n]*anyopaque = undefined, // [cap, 128] bf16
     pooled: [attn_n]*anyopaque = undefined, // [(cap + 3) / 4, 128] bf16
+    // XPU_KV_INT8=1: kc, vc hold [cap, nkv, 256] int8, ikc the [ikc_ring, 128] bf16 ring, pooled [(cap + 3) / 4, 128] int8
+    kc_s: [attn_n]?*anyopaque = @splat(null), // [cap, nkv] f32 (int8 only)
+    vc_s: [attn_n]?*anyopaque = @splat(null), // [cap, nkv] f32 (int8 only)
+    pooled_s: [attn_n]?*anyopaque = @splat(null), // [(cap + 3) / 4] f32 (int8 only)
     ple_tail: *anyopaque = undefined, // [9, 10240] bf16
     saved_ple_nrow: *anyopaque = undefined, // [max_verify_rows, 10240] bf16 (per-stream rollback)
     // MTP caches & saved hidden stream buffers
@@ -44,10 +49,153 @@ pub const RankSeq = struct {
     mtp_vc: ?*anyopaque = null,
     mtp_ikc: ?*anyopaque = null,
     mtp_pooled: ?*anyopaque = null,
+    mtp_kc_s: ?*anyopaque = null, // int8 only
+    mtp_vc_s: ?*anyopaque = null, // int8 only
+    mtp_pooled_s: ?*anyopaque = null, // int8 only
     last_streams: *anyopaque = undefined, // [10240] bf16 (prompt's final row)
     verify_streams: *anyopaque = undefined, // [max_verify_rows, 10240] bf16 (kept rows for MTP)
     mtp_out: *anyopaque = undefined, // [10240] bf16 (MTP chain step output)
+
+    /// The caches of attention layer `ai`.
+    pub fn layerKv(rs: *const RankSeq, ai: usize) KvRefs {
+        return .{ .kc = rs.kc[ai], .vc = rs.vc[ai], .ikc = rs.ikc[ai], .pooled = rs.pooled[ai], .kc_s = rs.kc_s[ai], .vc_s = rs.vc_s[ai], .pooled_s = rs.pooled_s[ai] };
+    }
+
+    /// The caches of the MTP attention layer (only with an MTP head).
+    pub fn mtpKv(rs: *const RankSeq) KvRefs {
+        return .{ .kc = rs.mtp_kc.?, .vc = rs.mtp_vc.?, .ikc = rs.mtp_ikc.?, .pooled = rs.mtp_pooled.?, .kc_s = rs.mtp_kc_s, .vc_s = rs.mtp_vc_s, .pooled_s = rs.mtp_pooled_s };
+    }
+
+    fn setLayer(rs: *RankSeq, ai: usize, kv: KvRefs) void {
+        rs.kc[ai] = kv.kc;
+        rs.vc[ai] = kv.vc;
+        rs.ikc[ai] = kv.ikc;
+        rs.pooled[ai] = kv.pooled;
+        rs.kc_s[ai] = kv.kc_s;
+        rs.vc_s[ai] = kv.vc_s;
+        rs.pooled_s[ai] = kv.pooled_s;
+    }
+
+    fn setMtp(rs: *RankSeq, kv: KvRefs) void {
+        rs.mtp_kc = kv.kc;
+        rs.mtp_vc = kv.vc;
+        rs.mtp_ikc = kv.ikc;
+        rs.mtp_pooled = kv.pooled;
+        rs.mtp_kc_s = kv.kc_s;
+        rs.mtp_vc_s = kv.vc_s;
+        rs.mtp_pooled_s = kv.pooled_s;
+    }
 };
+
+/// One attention layer's caches as the kernels take them; the scale buffers are null for bf16.
+pub const KvRefs = struct {
+    kc: *anyopaque,
+    vc: *anyopaque,
+    ikc: *anyopaque,
+    pooled: *anyopaque,
+    kc_s: ?*anyopaque = null,
+    vc_s: ?*anyopaque = null,
+    pooled_s: ?*anyopaque = null,
+};
+
+/// Rows of the int8 cache's indexer-key ring (row `pos & (ikc_ring - 1)`). One chunk writes at most `max_chunk_rows`
+/// (2048) rows and the pool reads back at most 3 more (the open block), so a live row is never overwritten.
+pub const ikc_ring: usize = 4096;
+
+comptime {
+    std.debug.assert(ld.max_chunk_rows + index_ratio - 1 < ikc_ring);
+    std.debug.assert(ikc_ring % index_ratio == 0 and std.math.isPowerOfTwo(ikc_ring));
+}
+
+/// The ring row of the first row of the block open at position `at`: an int8 snapshot keeps rows [row, row + 4).
+pub fn ringBlockRow(at: usize) usize {
+    return (at & ~@as(usize, index_ratio - 1)) & (ikc_ring - 1);
+}
+
+/// Byte sizes of one attention layer's caches for one stream on one rank.
+pub const AttnBytes = struct {
+    kv: usize, // K or V: [n, nkv, 256] bf16, or int8 (256-byte rows)
+    kv_s: usize, // K or V scales: [n, nkv] f32 (int8 only)
+    ik: usize, // indexer keys: [n, 128] bf16, or the int8 cache's [ikc_ring, 128] bf16 ring
+    pl: usize, // pooled indexer keys: [(n + 3) / 4, 128] bf16, or int8 (128-byte blocks)
+    pl_s: usize, // pooled scales: [(n + 3) / 4] f32 (int8 only)
+
+    /// A stream's caches at capacity `cap`.
+    pub fn seq(nkv: usize, cap: usize, int8: bool) AttnBytes {
+        const nb = (cap + index_ratio - 1) / index_ratio;
+        const el: usize = if (int8) 1 else 2;
+        return .{
+            .kv = cap * nkv * head_dim * el,
+            .kv_s = if (int8) cap * nkv * 4 else 0,
+            .ik = (if (int8) ikc_ring else cap) * index_dim * 2,
+            .pl = nb * index_dim * el,
+            .pl_s = if (int8) nb * 4 else 0,
+        };
+    }
+
+    /// What a snapshot at position `at` copies: `at` K/V rows, `(at + 3) / 4` pooled blocks, and the indexer keys of
+    /// the open block (all `at` rows for bf16, the 4 ring rows from `ringBlockRow(at)` for int8).
+    pub fn snap(nkv: usize, at: usize, int8: bool) AttnBytes {
+        const nb = (at + index_ratio - 1) / index_ratio;
+        const el: usize = if (int8) 1 else 2;
+        return .{
+            .kv = at * nkv * head_dim * el,
+            .kv_s = if (int8) at * nkv * 4 else 0,
+            .ik = (if (int8) index_ratio else at) * index_dim * 2,
+            .pl = nb * index_dim * el,
+            .pl_s = if (int8) nb * 4 else 0,
+        };
+    }
+
+    pub fn total(b: AttnBytes) usize {
+        return 2 * b.kv + 2 * b.kv_s + b.ik + b.pl + b.pl_s;
+    }
+};
+
+fn allocOne(d: *Dev, bytes: usize, zero: bool) !*anyopaque {
+    return if (zero) d.allocZero(bytes) else d.allocBuf(bytes);
+}
+
+fn allocKv(d: *Dev, b: AttnBytes, zero: bool) !KvRefs {
+    return .{
+        .kc = try allocOne(d, b.kv, zero),
+        .vc = try allocOne(d, b.kv, zero),
+        .ikc = try allocOne(d, b.ik, zero),
+        .pooled = try allocOne(d, b.pl, zero),
+        .kc_s = if (b.kv_s > 0) try allocOne(d, b.kv_s, zero) else null,
+        .vc_s = if (b.kv_s > 0) try allocOne(d, b.kv_s, zero) else null,
+        .pooled_s = if (b.pl_s > 0) try allocOne(d, b.pl_s, zero) else null,
+    };
+}
+
+fn freeKv(d: *Dev, kv: KvRefs, b: AttnBytes) void {
+    d.freeBuf(kv.kc, b.kv);
+    d.freeBuf(kv.vc, b.kv);
+    d.freeBuf(kv.ikc, b.ik);
+    d.freeBuf(kv.pooled, b.pl);
+    if (kv.kc_s) |p| d.freeBuf(p, b.kv_s);
+    if (kv.vc_s) |p| d.freeBuf(p, b.kv_s);
+    if (kv.pooled_s) |p| d.freeBuf(p, b.pl_s);
+}
+
+fn copyPart(d: *Dev, live: *anyopaque, kept: *anyopaque, bytes: usize, save: bool) !void {
+    if (bytes == 0) return;
+    if (save) try d.copy(kept, live, bytes) else try d.copy(live, kept, bytes);
+}
+
+/// Copy one layer's snapshot window between a stream's caches (`live`) and a snapshot's (`kept`), `b` from
+/// `AttnBytes.snap`: `save` copies live into kept, else kept into live. `ik_at` is the live byte offset of the window.
+fn copyKv(d: *Dev, live: KvRefs, kept: KvRefs, b: AttnBytes, ik_at: usize, save: bool) !void {
+    try copyPart(d, live.kc, kept.kc, b.kv, save);
+    try copyPart(d, live.vc, kept.vc, b.kv, save);
+    try copyPart(d, off(live.ikc, ik_at), kept.ikc, b.ik, save);
+    try copyPart(d, live.pooled, kept.pooled, b.pl, save);
+    if (b.kv_s > 0) {
+        try copyPart(d, live.kc_s.?, kept.kc_s.?, b.kv_s, save);
+        try copyPart(d, live.vc_s.?, kept.vc_s.?, b.kv_s, save);
+    }
+    if (b.pl_s > 0) try copyPart(d, live.pooled_s.?, kept.pooled_s.?, b.pl_s, save);
+}
 
 pub const Seq = struct {
     slot: u32 = 0,
@@ -78,7 +226,41 @@ pub const Snap = struct {
     mtp_vc: [max_tp]?*anyopaque = @splat(null),
     mtp_ikc: [max_tp]?*anyopaque = @splat(null),
     mtp_pooled: [max_tp]?*anyopaque = @splat(null),
+    kc_s: [max_tp][attn_n]?*anyopaque = @splat(@splat(null)), // int8 only
+    vc_s: [max_tp][attn_n]?*anyopaque = @splat(@splat(null)), // int8 only
+    pooled_s: [max_tp][attn_n]?*anyopaque = @splat(@splat(null)), // int8 only
+    mtp_kc_s: [max_tp]?*anyopaque = @splat(null), // int8 only
+    mtp_vc_s: [max_tp]?*anyopaque = @splat(null), // int8 only
+    mtp_pooled_s: [max_tp]?*anyopaque = @splat(null), // int8 only
     last_streams: [max_tp]*anyopaque = undefined,
+
+    fn layerKv(sn: *const Snap, rk: usize, ai: usize) KvRefs {
+        return .{ .kc = sn.kc[rk][ai], .vc = sn.vc[rk][ai], .ikc = sn.ikc[rk][ai], .pooled = sn.pooled[rk][ai], .kc_s = sn.kc_s[rk][ai], .vc_s = sn.vc_s[rk][ai], .pooled_s = sn.pooled_s[rk][ai] };
+    }
+
+    fn mtpKv(sn: *const Snap, rk: usize) KvRefs {
+        return .{ .kc = sn.mtp_kc[rk].?, .vc = sn.mtp_vc[rk].?, .ikc = sn.mtp_ikc[rk].?, .pooled = sn.mtp_pooled[rk].?, .kc_s = sn.mtp_kc_s[rk], .vc_s = sn.mtp_vc_s[rk], .pooled_s = sn.mtp_pooled_s[rk] };
+    }
+
+    fn setLayer(sn: *Snap, rk: usize, ai: usize, kv: KvRefs) void {
+        sn.kc[rk][ai] = kv.kc;
+        sn.vc[rk][ai] = kv.vc;
+        sn.ikc[rk][ai] = kv.ikc;
+        sn.pooled[rk][ai] = kv.pooled;
+        sn.kc_s[rk][ai] = kv.kc_s;
+        sn.vc_s[rk][ai] = kv.vc_s;
+        sn.pooled_s[rk][ai] = kv.pooled_s;
+    }
+
+    fn setMtp(sn: *Snap, rk: usize, kv: KvRefs) void {
+        sn.mtp_kc[rk] = kv.kc;
+        sn.mtp_vc[rk] = kv.vc;
+        sn.mtp_ikc[rk] = kv.ikc;
+        sn.mtp_pooled[rk] = kv.pooled;
+        sn.mtp_kc_s[rk] = kv.kc_s;
+        sn.mtp_vc_s[rk] = kv.vc_s;
+        sn.mtp_pooled_s[rk] = kv.pooled_s;
+    }
 };
 
 /// Per-rank activation scratch sized for up to `chunk_rows` (64) rows.
@@ -229,15 +411,18 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
     return a;
 }
 
+/// One stream's per-rank bytes at capacity `cap`: GDN state, rollback copies, the attention caches (MTP included) and
+/// the PLE window and saved streams.
+pub fn seqBytes(shp: TpShape, has_mtp: bool, kv_int8: bool, cap: usize) usize {
+    const conv_b = (gdn_taps - 1) * shp.gdn_conv * 2;
+    const st_b = shp.nv * 128 * 128 * 4;
+    const sproj_b = max_verify_rows * shp.gdn_pw * 2;
+    const attn_total = shp.ms.attn_n + @as(usize, @intFromBool(has_mtp));
+    return shp.ms.linear_n * (conv_b + 2 * st_b + sproj_b) + attn_total * AttnBytes.seq(shp.nkv, cap, kv_int8).total() + (ple_tail_n + 2 * max_verify_rows + 2) * shp.ms.wide * 2;
+}
+
 pub fn seqBytesPerRank(r: *const Runner, cap: usize) usize {
-    const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
-    const st_b = r.shp.nv * 128 * 128 * 4;
-    const sproj_b = max_verify_rows * r.shp.gdn_pw * 2;
-    const kv_b = cap * r.shp.nkv * head_dim * 2;
-    const ik_b = cap * index_dim * 2;
-    const pl_b = ((cap + index_ratio - 1) / index_ratio) * index_dim * 2;
-    const attn_total = r.shp.ms.attn_n + @as(usize, @intFromBool(r.has_mtp));
-    return r.shp.ms.linear_n * (conv_b + 2 * st_b + sproj_b) + attn_total * (2 * kv_b + ik_b + pl_b) + (ple_tail_n + 2 * max_verify_rows + 2) * r.shp.ms.wide * 2;
+    return seqBytes(r.shp, r.has_mtp, r.kv_int8, cap);
 }
 
 pub fn initSeqValue(r: *Runner, cap: usize) !Seq {
@@ -249,9 +434,7 @@ pub fn initSeqValue(r: *Runner, cap: usize) !Seq {
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
     const sproj_b = max_verify_rows * r.shp.gdn_pw * 2;
-    const kv_b = cap * r.shp.nkv * head_dim * 2;
-    const ik_b = cap * index_dim * 2;
-    const pl_b = @max(((cap + index_ratio - 1) / index_ratio) * index_dim * 2, 64);
+    const ab = AttnBytes.seq(r.shp.nkv, cap, r.kv_int8);
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
         var rs: RankSeq = .{};
@@ -261,20 +444,10 @@ pub fn initSeqValue(r: *Runner, cap: usize) !Seq {
             rs.saved_proj[li] = try d.allocZero(sproj_b);
             rs.tmp_state[li] = try d.allocZero(st_b);
         }
-        for (0..r.shp.ms.attn_n) |ai| {
-            rs.kc[ai] = try d.allocZero(kv_b);
-            rs.vc[ai] = try d.allocZero(kv_b);
-            rs.ikc[ai] = try d.allocZero(ik_b);
-            rs.pooled[ai] = try d.allocZero(pl_b);
-        }
+        for (0..r.shp.ms.attn_n) |ai| rs.setLayer(ai, try allocKv(d, ab, true));
         rs.ple_tail = try d.allocZero(ple_tail_n * r.shp.ms.wide * 2);
         rs.saved_ple_nrow = try d.allocZero(max_verify_rows * r.shp.ms.wide * 2);
-        if (r.has_mtp) {
-            rs.mtp_kc = try d.allocZero(kv_b);
-            rs.mtp_vc = try d.allocZero(kv_b);
-            rs.mtp_ikc = try d.allocZero(ik_b);
-            rs.mtp_pooled = try d.allocZero(pl_b);
-        }
+        if (r.has_mtp) rs.setMtp(try allocKv(d, ab, true));
         rs.last_streams = try d.allocZero(r.shp.ms.wide * 2);
         rs.verify_streams = try d.allocZero(max_verify_rows * r.shp.ms.wide * 2);
         rs.mtp_out = try d.allocZero(r.shp.ms.wide * 2);
@@ -298,9 +471,7 @@ pub fn freeSeq(r: *Runner, s: *Seq) void {
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
     const sproj_b = max_verify_rows * r.shp.gdn_pw * 2;
-    const kv_b = s.cap * r.shp.nkv * head_dim * 2;
-    const ik_b = s.cap * index_dim * 2;
-    const pl_b = @max(((s.cap + index_ratio - 1) / index_ratio) * index_dim * 2, 64);
+    const ab = AttnBytes.seq(r.shp.nkv, s.cap, r.kv_int8);
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
         const rs = &s.ranks[rk];
@@ -310,18 +481,10 @@ pub fn freeSeq(r: *Runner, s: *Seq) void {
             d.freeBuf(rs.saved_proj[li], sproj_b);
             d.freeBuf(rs.tmp_state[li], st_b);
         }
-        for (0..r.shp.ms.attn_n) |ai| {
-            d.freeBuf(rs.kc[ai], kv_b);
-            d.freeBuf(rs.vc[ai], kv_b);
-            d.freeBuf(rs.ikc[ai], ik_b);
-            d.freeBuf(rs.pooled[ai], pl_b);
-        }
+        for (0..r.shp.ms.attn_n) |ai| freeKv(d, rs.layerKv(ai), ab);
         d.freeBuf(rs.ple_tail, ple_tail_n * r.shp.ms.wide * 2);
         d.freeBuf(rs.saved_ple_nrow, max_verify_rows * r.shp.ms.wide * 2);
-        if (rs.mtp_kc) |p| d.freeBuf(p, kv_b);
-        if (rs.mtp_vc) |p| d.freeBuf(p, kv_b);
-        if (rs.mtp_ikc) |p| d.freeBuf(p, ik_b);
-        if (rs.mtp_pooled) |p| d.freeBuf(p, pl_b);
+        if (rs.mtp_kc != null) freeKv(d, rs.mtpKv(), ab);
         d.freeBuf(rs.last_streams, r.shp.ms.wide * 2);
         d.freeBuf(rs.verify_streams, max_verify_rows * r.shp.ms.wide * 2);
         d.freeBuf(rs.mtp_out, r.shp.ms.wide * 2);
@@ -355,15 +518,17 @@ pub fn resetSeq(r: *Runner, s: *Seq) !void {
 
 // Prompt Cache Snapshots
 
+pub fn snapBytesFor(shp: TpShape, tp: usize, has_mtp: bool, kv_int8: bool, at: u32) u64 {
+    const conv_b: u64 = (gdn_taps - 1) * shp.gdn_conv * 2;
+    const st_b: u64 = shp.nv * 128 * 128 * 4;
+    const attn_total: u64 = @as(u64, shp.ms.attn_n) + @as(u64, @intFromBool(has_mtp));
+    const attn_b: u64 = AttnBytes.snap(shp.nkv, at, kv_int8).total();
+    const per_rank = @as(u64, shp.ms.linear_n) * (conv_b + st_b) + attn_total * attn_b + (ple_tail_n + 1) * @as(u64, shp.ms.wide) * 2;
+    return per_rank * @as(u64, tp);
+}
+
 pub fn snapBytes(r: *const Runner, at: u32) u64 {
-    const conv_b: u64 = (gdn_taps - 1) * r.shp.gdn_conv * 2;
-    const st_b: u64 = r.shp.nv * 128 * 128 * 4;
-    const kv_b: u64 = @as(u64, at) * r.shp.nkv * head_dim * 2;
-    const ik_b: u64 = @as(u64, at) * index_dim * 2;
-    const pl_b: u64 = @as(u64, (at + 3) / 4) * index_dim * 2;
-    const attn_total: u64 = @as(u64, r.shp.ms.attn_n) + @as(u64, @intFromBool(r.has_mtp));
-    const per_rank = @as(u64, r.shp.ms.linear_n) * (conv_b + st_b) + attn_total * (2 * kv_b + ik_b + pl_b) + (ple_tail_n + 1) * @as(u64, r.shp.ms.wide) * 2;
-    return per_rank * @as(u64, r.tp);
+    return snapBytesFor(r.shp, r.tp, r.has_mtp, r.kv_int8, at);
 }
 
 pub fn snapSave(r: *Runner, at: u32) !*Snap {
@@ -374,9 +539,8 @@ pub fn snapSave(r: *Runner, at: u32) !*Snap {
     sn.* = .{ .at = at, .history = s.history };
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
-    const kv_b = @as(usize, at) * r.shp.nkv * head_dim * 2;
-    const ik_b = @as(usize, at) * index_dim * 2;
-    const pl_b = @as(usize, (at + 3) / 4) * index_dim * 2;
+    const ab = AttnBytes.snap(r.shp.nkv, at, r.kv_int8);
+    const ik_at: usize = if (r.kv_int8) ringBlockRow(at) * index_dim * 2 else 0;
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
         const rs = &s.ranks[rk];
@@ -387,28 +551,16 @@ pub fn snapSave(r: *Runner, at: u32) !*Snap {
             try d.copy(sn.state[rk][li], rs.state[li], st_b);
         }
         for (0..r.shp.ms.attn_n) |ai| {
-            sn.kc[rk][ai] = try d.allocBuf(@max(kv_b, 64));
-            sn.vc[rk][ai] = try d.allocBuf(@max(kv_b, 64));
-            sn.ikc[rk][ai] = try d.allocBuf(@max(ik_b, 64));
-            sn.pooled[rk][ai] = try d.allocBuf(@max(pl_b, 64));
-            if (kv_b > 0) try d.copy(sn.kc[rk][ai], rs.kc[ai], kv_b);
-            if (kv_b > 0) try d.copy(sn.vc[rk][ai], rs.vc[ai], kv_b);
-            if (ik_b > 0) try d.copy(sn.ikc[rk][ai], rs.ikc[ai], ik_b);
-            if (pl_b > 0) try d.copy(sn.pooled[rk][ai], rs.pooled[ai], pl_b);
+            sn.setLayer(rk, ai, try allocKv(d, ab, false));
+            try copyKv(d, rs.layerKv(ai), sn.layerKv(rk, ai), ab, ik_at, true);
         }
         sn.ple_tail[rk] = try d.allocBuf(ple_tail_n * r.shp.ms.wide * 2);
         try d.copy(sn.ple_tail[rk], rs.ple_tail, ple_tail_n * r.shp.ms.wide * 2);
         sn.last_streams[rk] = try d.allocBuf(r.shp.ms.wide * 2);
         try d.copy(sn.last_streams[rk], rs.last_streams, r.shp.ms.wide * 2);
         if (r.has_mtp) {
-            sn.mtp_kc[rk] = try d.allocBuf(@max(kv_b, 64));
-            sn.mtp_vc[rk] = try d.allocBuf(@max(kv_b, 64));
-            sn.mtp_ikc[rk] = try d.allocBuf(@max(ik_b, 64));
-            sn.mtp_pooled[rk] = try d.allocBuf(@max(pl_b, 64));
-            if (kv_b > 0) try d.copy(sn.mtp_kc[rk].?, rs.mtp_kc.?, kv_b);
-            if (kv_b > 0) try d.copy(sn.mtp_vc[rk].?, rs.mtp_vc.?, kv_b);
-            if (ik_b > 0) try d.copy(sn.mtp_ikc[rk].?, rs.mtp_ikc.?, ik_b);
-            if (pl_b > 0) try d.copy(sn.mtp_pooled[rk].?, rs.mtp_pooled.?, pl_b);
+            sn.setMtp(rk, try allocKv(d, ab, false));
+            try copyKv(d, rs.mtpKv(), sn.mtpKv(rk), ab, ik_at, true);
         }
         r.gpus[rk] = d.g;
     }
@@ -421,9 +573,8 @@ pub fn snapRestore(r: *Runner, sn: *const Snap) !void {
     try r.syncAll();
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
-    const kv_b = @as(usize, sn.at) * r.shp.nkv * head_dim * 2;
-    const ik_b = @as(usize, sn.at) * index_dim * 2;
-    const pl_b = @as(usize, (sn.at + 3) / 4) * index_dim * 2;
+    const ab = AttnBytes.snap(r.shp.nkv, sn.at, r.kv_int8);
+    const ik_at: usize = if (r.kv_int8) ringBlockRow(sn.at) * index_dim * 2 else 0;
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
         const rs = &s.ranks[rk];
@@ -431,20 +582,10 @@ pub fn snapRestore(r: *Runner, sn: *const Snap) !void {
             try d.copy(rs.conv[li], sn.conv[rk][li], conv_b);
             try d.copy(rs.state[rk * 0 + li], sn.state[rk][li], st_b);
         }
-        for (0..r.shp.ms.attn_n) |ai| {
-            if (kv_b > 0) try d.copy(rs.kc[ai], sn.kc[rk][ai], kv_b);
-            if (kv_b > 0) try d.copy(rs.vc[ai], sn.vc[rk][ai], kv_b);
-            if (ik_b > 0) try d.copy(rs.ikc[ai], sn.ikc[rk][ai], ik_b);
-            if (pl_b > 0) try d.copy(rs.pooled[ai], sn.pooled[rk][ai], pl_b);
-        }
+        for (0..r.shp.ms.attn_n) |ai| try copyKv(d, rs.layerKv(ai), sn.layerKv(rk, ai), ab, ik_at, false);
         try d.copy(rs.ple_tail, sn.ple_tail[rk], ple_tail_n * r.shp.ms.wide * 2);
         try d.copy(rs.last_streams, sn.last_streams[rk], r.shp.ms.wide * 2);
-        if (r.has_mtp) {
-            if (kv_b > 0) try d.copy(rs.mtp_kc.?, sn.mtp_kc[rk].?, kv_b);
-            if (kv_b > 0) try d.copy(rs.mtp_vc.?, sn.mtp_vc[rk].?, kv_b);
-            if (ik_b > 0) try d.copy(rs.mtp_ikc.?, sn.mtp_ikc[rk].?, ik_b);
-            if (pl_b > 0) try d.copy(rs.mtp_pooled.?, sn.mtp_pooled[rk].?, pl_b);
-        }
+        if (r.has_mtp) try copyKv(d, rs.mtpKv(), sn.mtpKv(rk), ab, ik_at, false);
     }
     try r.syncAll();
     s.pos = sn.at;
@@ -457,27 +598,17 @@ pub fn snapDrop(r: *Runner, sn: *Snap) void {
     r.syncAll() catch {};
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
-    const kv_b = @max(@as(usize, sn.at) * r.shp.nkv * head_dim * 2, 64);
-    const ik_b = @max(@as(usize, sn.at) * index_dim * 2, 64);
-    const pl_b = @max(@as(usize, (sn.at + 3) / 4) * index_dim * 2, 64);
+    const ab = AttnBytes.snap(r.shp.nkv, sn.at, r.kv_int8);
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
         for (0..r.shp.ms.linear_n) |li| {
             d.freeBuf(sn.conv[rk][li], conv_b);
             d.freeBuf(sn.state[rk][li], st_b);
         }
-        for (0..r.shp.ms.attn_n) |ai| {
-            d.freeBuf(sn.kc[rk][ai], kv_b);
-            d.freeBuf(sn.vc[rk][ai], kv_b);
-            d.freeBuf(sn.ikc[rk][ai], ik_b);
-            d.freeBuf(sn.pooled[rk][ai], pl_b);
-        }
+        for (0..r.shp.ms.attn_n) |ai| freeKv(d, sn.layerKv(rk, ai), ab);
         d.freeBuf(sn.ple_tail[rk], ple_tail_n * r.shp.ms.wide * 2);
         d.freeBuf(sn.last_streams[rk], r.shp.ms.wide * 2);
-        if (sn.mtp_kc[rk]) |p| d.freeBuf(p, kv_b);
-        if (sn.mtp_vc[rk]) |p| d.freeBuf(p, kv_b);
-        if (sn.mtp_ikc[rk]) |p| d.freeBuf(p, ik_b);
-        if (sn.mtp_pooled[rk]) |p| d.freeBuf(p, pl_b);
+        if (sn.mtp_kc[rk] != null) freeKv(d, sn.mtpKv(rk), ab);
         r.gpus[rk] = d.g;
     }
     r.gpa.destroy(sn);

@@ -47,6 +47,7 @@ pub const Runner = struct {
     ngram: ple.Ngram,
     draft_ids: []u32 = &.{},
     has_mtp: bool = false,
+    kv_int8: bool = false, // XPU_KV_INT8=1: int8 K/V and pooled keys with f32 scales, a 4096-row indexer-key ring
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
@@ -59,7 +60,7 @@ pub const Runner = struct {
     cur: *Seq = undefined,
     last_rows: u32 = 0,
 
-    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize) !*Runner {
+    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, kv_int8: bool) !*Runner {
         const chunk_cap = @min(@max(chunk_cap_in, ld.chunk_rows), ld.max_chunk_rows);
         const ms = try ld.ModelShape.detect(gpa, io, dir);
         const shp = try TpShape.forTpShape(tp, ms);
@@ -75,6 +76,7 @@ pub const Runner = struct {
             .eos = 0,
             .comm = undefined,
             .ngram = undefined,
+            .kv_int8 = kv_int8,
         };
 
         const dev_id = try ld.detectDeviceId();
@@ -82,7 +84,7 @@ pub const Runner = struct {
         errdefer ze.Gpu.closePeers(r.gpus[0..tp]);
 
         for (0..tp) |rk| {
-            r.devs[rk] = try Dev.initFromGpu(r.gpus[rk], shp.ms.variant());
+            r.devs[rk] = try Dev.initFromGpu(r.gpus[rk], shp.ms.variant(), kv_int8);
             r.gpus[rk] = r.devs[rk].g; // keep module/kernel/list handles tracked in gpus[rk].owned
             r.lists[rk] = r.devs[rk].list;
         }
@@ -252,9 +254,7 @@ pub const Runner = struct {
                 if (lw.linear) {
                     try r.gdnRank(rk, lw, ld.linearIndex(l), &s.ranks[rk], rows, inplace, out_dst);
                 } else {
-                    const ai = ld.attnIndex(l);
-                    const rs = &s.ranks[rk];
-                    try r.attnRank(rk, lw, rs.kc[ai], rs.vc[ai], rs.ikc[ai], rs.pooled[ai], pos0, rows, out_dst);
+                    try r.attnRank(rk, lw, s.ranks[rk].layerKv(ld.attnIndex(l)), pos0, rows, out_dst);
                 }
             }
             try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
@@ -439,7 +439,7 @@ pub const Runner = struct {
             try ops.hcReadout(d, a, mw.layer.attn_hc, a.h, a.dummy, a.dummy, 0, m);
             const rs = &r.cur.ranks[rk];
             const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
-            try r.attnRank(rk, &mw.layer, rs.mtp_kc.?, rs.mtp_vc.?, rs.mtp_ikc.?, rs.mtp_pooled.?, mtp_pos0, m, out_dst);
+            try r.attnRank(rk, &mw.layer, rs.mtpKv(), mtp_pos0, m, out_dst);
         }
         try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], m * r.shp.ms.dims);
 

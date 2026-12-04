@@ -8,6 +8,7 @@ const Runner = fwd.Runner;
 const RankSeq = st.RankSeq;
 const Seq = st.Seq;
 const RankActs = st.RankActs;
+const KvRefs = st.KvRefs;
 const layers_n = ld.layers_n;
 const dims = ld.dims;
 const streams = ld.streams;
@@ -121,64 +122,142 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
     try linearF32(d, lw.out, a.gout, out_f32, rows);
 }
 
-pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kc: *anyopaque, vc: *anyopaque, ikc: *anyopaque, pooled: *anyopaque, pos0: usize, rows: usize, out_f32: *anyopaque) !void {
+/// The int8 sparse attention shares one work-group per KV head when its query heads fit in 8 sub-groups.
+pub fn useGqa8(nq: usize, nkv: usize) bool {
+    return nkv > 0 and nq % nkv == 0 and nq / nkv <= 8;
+}
+
+/// Write `m` rows at `pos0` into a layer's caches: Q, K/V and the indexer keys from the projection `p`, then pool the
+/// blocks of 4 indexer keys that these rows complete.
+fn qsaPrep(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, p: *anyopaque, q: *anyopaque, iq: *anyopaque, pos0: usize, m: usize) !void {
     const d = &r.devs[rk];
-    const a = &r.acts[rk];
     const shp = r.shp;
     const nq_i: i32 = @intCast(shp.nq);
     const nkv_i: i32 = @intCast(shp.nkv);
     const pw_i: i32 = @intCast(shp.attn_pw);
     const pos0_i: i32 = @intCast(pos0);
-    const r_i: i32 = @intCast(rows);
-
-    try linearBf16(d, lw.proj, a.mixed, a.proj, rows);
-    try d.launch(d.k.attn_prep, .{ .x = @intCast(rows), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
-        a.proj, pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, r.weights[rk].inv_freq,
-        a.q,    kc,     vc,           a.iq,         ikc,          eps,
-        pw_i,   nq_i,   nkv_i,
-    });
-
-    const pool_groups = (pos0 + rows) / index_ratio - pos0 / index_ratio;
-    if (pool_groups > 0) {
-        try d.launch(d.k.qsa_pool, .{ .x = @intCast(pool_groups) }, .{
-            ikc, pooled, pos0_i, lw.ik_scale.?, r.weights[rk].inv_freq, eps, r_i,
+    const m_i: i32 = @intCast(m);
+    const inv = r.weights[rk].inv_freq;
+    const pool_groups = (pos0 + m) / index_ratio - pos0 / index_ratio;
+    if (r.kv_int8) {
+        try d.launch(d.kf.attn_prep_int8, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
+            p,      pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, inv,
+            q,      kv.kc,  kv.kc_s.?,    kv.vc,        kv.vc_s.?,    iq,
+            kv.ikc, eps,    pw_i,         nq_i,         nkv_i,
         });
-    }
-
-    const nb_max: i32 = @intCast(@max((r.max_len + index_ratio - 1) / index_ratio, 64));
-    var r0: usize = 0;
-    while (r0 < rows) : (r0 += attn_tile_rows) {
-        const sub = @min(attn_tile_rows, rows - r0);
-        const sub_pos0 = pos0 + r0;
-        const sub_pos0_i: i32 = @intCast(sub_pos0);
-        const iq_s = off(a.iq, r0 * index_heads * index_dim * 2);
-        const q_s = off(a.q, r0 * shp.nq * head_dim * 2);
-        const ao_s = off(a.ao, r0 * shp.nq * head_dim * 2);
-        const proj_s = off(a.proj, r0 * shp.attn_pw * 2);
-        const ag_s = off(a.agated, r0 * shp.attn_odim * 2);
-
-        const complete_max = (sub_pos0 + sub) / index_ratio;
-        if (complete_max > ld.index_top) {
-            try d.launch(d.k.qsa_scores, .{ .x = @intCast((sub + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
-                iq_s, pooled, sub_pos0_i, a.qsa_sc, nb_max, @as(i32, @intCast(sub)),
+        if (pool_groups > 0) {
+            try d.launch(d.kf.qsa_pool_int8, .{ .x = @intCast(pool_groups) }, .{
+                kv.ikc, kv.pooled, kv.pooled_s.?, pos0_i, lw.ik_scale.?, inv, eps, m_i,
             });
         }
-        try d.launch(d.k.qsa_select, .{ .x = @intCast(sub) }, .{
-            a.qsa_sc, sub_pos0_i, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max,
+        return;
+    }
+    try d.launch(d.k.attn_prep, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
+        p,    pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, inv,
+        q,    kv.kc,  kv.vc,        iq,           kv.ikc,       eps,
+        pw_i, nq_i,   nkv_i,
+    });
+    if (pool_groups > 0) {
+        try d.launch(d.k.qsa_pool, .{ .x = @intCast(pool_groups) }, .{
+            kv.ikc, kv.pooled, pos0_i, lw.ik_scale.?, inv, eps, m_i,
         });
+    }
+}
 
-        const max_nkeys = @min(sub_pos0 + sub, 2051);
-        const ns = @max((max_nkeys + 31) / 32, 1);
-        const ns_i: i32 = @intCast(ns);
+/// One tile of rows after `qsaPrep`: their scratch slices and position.
+const QsaTile = struct {
+    pos0: usize,
+    rows: usize,
+    p: *anyopaque, // [rows, attn_pw] bf16 projection (gate inputs)
+    q: *anyopaque, // [rows, nq, 256] bf16
+    iq: *anyopaque, // [rows, 4, 128] bf16
+    sc: *anyopaque, // [rows, nb_max] f32
+    ids: *anyopaque, // [rows, 2052] i32
+    nkr: *anyopaque, // [rows] i32
+    spr: *anyopaque, // [rows] i32
+    pm: *anyopaque, // [rows, nq, 65] f32
+    pl: *anyopaque, // [rows, nq, 65] f32
+    po: *anyopaque, // [rows, nq, 65, 256] f32
+    ao: *anyopaque, // [rows, nq, 256] bf16 (bf16 cache only)
+    ag: *anyopaque, // [rows, nq * 256] bf16 gated output
+};
 
-        try d.launch(d.k.attn_sparse, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = @intCast(sub) }, .{
-            q_s, kc, vc, a.qsa_ids, a.qsa_nkr, a.qsa_spr, a.pm, a.pl, a.po, ns_i, nq_i, nkv_i,
+/// Score and select each row's blocks, attend over the selected keys in slices of 32, merge the slices and apply the
+/// sigmoid gate into `t.ag`.
+fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
+    const d = &r.devs[rk];
+    const shp = r.shp;
+    const nq_i: i32 = @intCast(shp.nq);
+    const nkv_i: i32 = @intCast(shp.nkv);
+    const pw_i: i32 = @intCast(shp.attn_pw);
+    const pos0_i: i32 = @intCast(t.pos0);
+    const rows_i: i32 = @intCast(t.rows);
+    const nb_max: i32 = @intCast(@max((r.max_len + index_ratio - 1) / index_ratio, 64));
+    const complete_max = (t.pos0 + t.rows) / index_ratio;
+    const max_nkeys = @min(t.pos0 + t.rows, 2051);
+    const ns = @max((max_nkeys + 31) / 32, 1);
+    const ns_i: i32 = @intCast(ns);
+
+    if (r.kv_int8) {
+        if (complete_max > ld.index_top) {
+            try d.launch(d.kf.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
+                t.iq, kv.pooled, kv.pooled_s.?, pos0_i, t.sc, nb_max, rows_i,
+            });
+        }
+        try d.launch(d.k.qsa_select, .{ .x = @intCast(t.rows) }, .{ t.sc, pos0_i, t.ids, t.nkr, t.spr, nb_max });
+        const args = .{ t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, t.ids, t.nkr, t.spr, t.pm, t.pl, t.po, ns_i, nq_i, nkv_i };
+        if (useGqa8(shp.nq, shp.nkv)) {
+            try d.launch(d.kf.attn_sparse_gqa8_int8, .{ .x = @intCast(ns), .y = @intCast(shp.nkv), .z = @intCast(t.rows) }, args);
+        } else {
+            try d.launch(d.kf.attn_sparse_int8, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = @intCast(t.rows) }, args);
+        }
+        try d.launch(d.kf.attn_merge_gate, .{ .x = @intCast(shp.nq), .y = @intCast(t.rows) }, .{
+            t.pm, t.pl, t.po, t.nkr, t.p, t.ag, ns_i, nq_i, pw_i,
         });
-        try d.launch(d.k.attn_merge, .{ .x = @intCast(shp.nq), .y = @intCast(sub) }, .{
-            a.pm, a.pl, a.po, a.qsa_nkr, ao_s, ns_i, nq_i,
+        return;
+    }
+    if (complete_max > ld.index_top) {
+        try d.launch(d.k.qsa_scores, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
+            t.iq, kv.pooled, pos0_i, t.sc, nb_max, rows_i,
         });
-        try d.launch(d.k.attn_gate, .{ .x = @intCast(sub), .y = @intCast(shp.nq) }, .{
-            ao_s, proj_s, ag_s, pw_i, nq_i,
+    }
+    try d.launch(d.k.qsa_select, .{ .x = @intCast(t.rows) }, .{ t.sc, pos0_i, t.ids, t.nkr, t.spr, nb_max });
+    try d.launch(d.k.attn_sparse, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = @intCast(t.rows) }, .{
+        t.q, kv.kc, kv.vc, t.ids, t.nkr, t.spr, t.pm, t.pl, t.po, ns_i, nq_i, nkv_i,
+    });
+    try d.launch(d.k.attn_merge, .{ .x = @intCast(shp.nq), .y = @intCast(t.rows) }, .{
+        t.pm, t.pl, t.po, t.nkr, t.ao, ns_i, nq_i,
+    });
+    try d.launch(d.k.attn_gate, .{ .x = @intCast(t.rows), .y = @intCast(shp.nq) }, .{
+        t.ao, t.p, t.ag, pw_i, nq_i,
+    });
+}
+
+pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usize, rows: usize, out_f32: *anyopaque) !void {
+    const d = &r.devs[rk];
+    const a = &r.acts[rk];
+    const shp = r.shp;
+
+    try linearBf16(d, lw.proj, a.mixed, a.proj, rows);
+    try qsaPrep(r, rk, lw, kv, a.proj, a.q, a.iq, pos0, rows);
+
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += attn_tile_rows) {
+        try qsaAttend(r, rk, kv, .{
+            .pos0 = pos0 + r0,
+            .rows = @min(attn_tile_rows, rows - r0),
+            .p = off(a.proj, r0 * shp.attn_pw * 2),
+            .q = off(a.q, r0 * shp.nq * head_dim * 2),
+            .iq = off(a.iq, r0 * index_heads * index_dim * 2),
+            .sc = a.qsa_sc,
+            .ids = a.qsa_ids,
+            .nkr = a.qsa_nkr,
+            .spr = a.qsa_spr,
+            .pm = a.pm,
+            .pl = a.pl,
+            .po = a.po,
+            .ao = off(a.ao, r0 * shp.nq * head_dim * 2),
+            .ag = off(a.agated, r0 * shp.attn_odim * 2),
         });
     }
     try linearF32(d, lw.out, a.agated, out_f32, rows);
@@ -301,64 +380,34 @@ pub fn attnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, ai: usize, seqs: 
     const d = &r.devs[rk];
     const a = &r.acts[rk];
     const shp = r.shp;
-    const nq_i: i32 = @intCast(shp.nq);
-    const nkv_i: i32 = @intCast(shp.nkv);
-    const pw_i: i32 = @intCast(shp.attn_pw);
-    const nb_max: i32 = @intCast(@max((r.max_len + index_ratio - 1) / index_ratio, 64));
+    const nb_max = @max((r.max_len + index_ratio - 1) / index_ratio, 64);
 
     try linearBf16(d, lw.proj, a.mixed, a.proj, total);
 
     var row0: usize = 0;
     for (seqs, wins) |sq, w| {
         const m = w.len;
-        const m_i: i32 = @intCast(m);
         const pos0: usize = sq.pos;
-        const pos0_i: i32 = @intCast(pos0);
-        const rs = &sq.ranks[rk];
+        const kv = sq.ranks[rk].layerKv(ai);
         const p_s = off(a.proj, row0 * shp.attn_pw * 2);
         const q_s = off(a.q, row0 * shp.nq * head_dim * 2);
         const iq_s = off(a.iq, row0 * index_heads * index_dim * 2);
-        const sc_s = off(a.qsa_sc, row0 * @as(usize, @intCast(nb_max)) * 4);
-        const ids_s = off(a.qsa_ids, row0 * index_idw * 4);
-        const nkr_s = off(a.qsa_nkr, row0 * 4);
-        const spr_s = off(a.qsa_spr, row0 * 4);
-        const ao_s = off(a.ao, row0 * shp.nq * head_dim * 2);
-        const ag_s = off(a.agated, row0 * shp.attn_odim * 2);
-
-        try d.launch(d.k.attn_prep, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
-            p_s,  pos0_i,    lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, r.weights[rk].inv_freq,
-            q_s,  rs.kc[ai], rs.vc[ai],    iq_s,         rs.ikc[ai],   eps,
-            pw_i, nq_i,      nkv_i,
-        });
-        const pool_groups = (pos0 + m) / index_ratio - pos0 / index_ratio;
-        if (pool_groups > 0) {
-            try d.launch(d.k.qsa_pool, .{ .x = @intCast(pool_groups) }, .{
-                rs.ikc[ai], rs.pooled[ai], pos0_i, lw.ik_scale.?, r.weights[rk].inv_freq, eps, m_i,
-            });
-        }
-        const complete_max = (pos0 + m) / index_ratio;
-        if (complete_max > ld.index_top) {
-            try d.launch(d.k.qsa_scores, .{ .x = @intCast((m + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
-                iq_s, rs.pooled[ai], pos0_i, sc_s, nb_max, m_i,
-            });
-        }
-        try d.launch(d.k.qsa_select, .{ .x = @intCast(m) }, .{ sc_s, pos0_i, ids_s, nkr_s, spr_s, nb_max });
-
-        const max_nkeys = @min(pos0 + m, 2051);
-        const ns = @max((max_nkeys + 31) / 32, 1);
-        const ns_i: i32 = @intCast(ns);
-        const pm_s = off(a.pm, row0 * shp.nq * max_attn_slices * 4);
-        const pl_s = off(a.pl, row0 * shp.nq * max_attn_slices * 4);
-        const po_s = off(a.po, row0 * shp.nq * max_attn_slices * head_dim * 4);
-
-        try d.launch(d.k.attn_sparse, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = @intCast(m) }, .{
-            q_s, rs.kc[ai], rs.vc[ai], ids_s, nkr_s, spr_s, pm_s, pl_s, po_s, ns_i, nq_i, nkv_i,
-        });
-        try d.launch(d.k.attn_merge, .{ .x = @intCast(shp.nq), .y = @intCast(m) }, .{
-            pm_s, pl_s, po_s, nkr_s, ao_s, ns_i, nq_i,
-        });
-        try d.launch(d.k.attn_gate, .{ .x = @intCast(m), .y = @intCast(shp.nq) }, .{
-            ao_s, p_s, ag_s, pw_i, nq_i,
+        try qsaPrep(r, rk, lw, kv, p_s, q_s, iq_s, pos0, m);
+        try qsaAttend(r, rk, kv, .{
+            .pos0 = pos0,
+            .rows = m,
+            .p = p_s,
+            .q = q_s,
+            .iq = iq_s,
+            .sc = off(a.qsa_sc, row0 * nb_max * 4),
+            .ids = off(a.qsa_ids, row0 * index_idw * 4),
+            .nkr = off(a.qsa_nkr, row0 * 4),
+            .spr = off(a.qsa_spr, row0 * 4),
+            .pm = off(a.pm, row0 * shp.nq * max_attn_slices * 4),
+            .pl = off(a.pl, row0 * shp.nq * max_attn_slices * 4),
+            .po = off(a.po, row0 * shp.nq * max_attn_slices * head_dim * 4),
+            .ao = off(a.ao, row0 * shp.nq * head_dim * 2),
+            .ag = off(a.agated, row0 * shp.attn_odim * 2),
         });
         row0 += m;
     }
