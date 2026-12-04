@@ -32,6 +32,8 @@ pub const Options = struct {
     fast_q4: bool = false,
     /// XPU_FAST_CTRL=1: run the fn_ctrl_fast.cl control kernels (QSA select, MoE compact/combine/top-k, HC norm, GDN step).
     fast_ctrl: bool = false,
+    /// XPU_FUSE_STEP=1: run the fused GDN step (fn_gdn_exact.cl) and the fused MoE step (fn_fuse_fast.cl) on 1..16 rows.
+    fuse_step: bool = false,
     /// XPU_GPU_SAMPLE=1: draw sampled rows (top_k 0, top_p 1, min_p 0) with the GPU race (fn_sample.cl), not on the host.
     gpu_sample: bool = false,
     /// --drafter / XPU_DRAFTER: a DFlash2 drafter folder; it drafts instead of the MTP head (tp 1 only).
@@ -64,6 +66,10 @@ pub const Engine = struct {
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
         const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.kv_int8, o.fast_ctrl);
         if (o.fast_q4) runner.loadFastQ4() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.fuse_step) runner.loadFuse() catch |err| {
             runner.deinit();
             return err;
         };
@@ -103,6 +109,11 @@ pub const Engine = struct {
     /// The control kernel set for the startup banner: "fast" (XPU_FAST_CTRL=1) or "ref" (stock).
     pub fn ctrlName(e: *const Engine) []const u8 {
         return if (e.r.devs[0].kf_ctrl != null) "fast" else "ref";
+    }
+
+    /// The step fusion for the startup banner: "on" (XPU_FUSE_STEP=1) or "off" (stock launches).
+    pub fn fuseName(e: *const Engine) []const u8 {
+        return if (e.r.fuse_step) "on" else "off";
     }
 
     /// The sampler for the startup banner: "gpu" (XPU_GPU_SAMPLE=1) or "host" (stock).
@@ -426,6 +437,7 @@ test {
     _ = @import("xpu_kv_test.zig");
     _ = @import("xpu_q4fast_test.zig");
     _ = @import("xpu_ctrlfast_test.zig");
+    _ = @import("xpu_fuse_test.zig");
     _ = @import("xpu_sample_test.zig");
 }
 

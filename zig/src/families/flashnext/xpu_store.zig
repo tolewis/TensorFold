@@ -326,6 +326,36 @@ pub const CtrlFastKernels = struct {
     qsa_emit: ze.H,
 };
 
+/// XPU_FUSE_STEP=1 fused MoE step kernels from `fn_fuse_fast.cl` (image flashnext_fusefast / flashnext35_fusefast):
+/// router top-k + compaction, routed + shared up, and routed down + shared down + combine, 1 row and 2..16 rows.
+pub const FuseKernels = struct {
+    topk_compact_1: ze.H,
+    topk_compact_mr: ze.H,
+    up_all_1: ze.H,
+    up_all_mr: ze.H,
+    down_combine_1: ze.H,
+    down_combine_mr: ze.H,
+};
+
+/// Work-group sizes of the fused MoE kernels (their reqd_work_group_size): the 1-row down + combine runs
+/// 4 sub-groups for each of the `k` routed pairs and 4 for the shared down; the 2..16-row one runs 8 sets of 4.
+pub const fuse_wg_topk_compact_1: u32 = 16;
+pub const fuse_wg_topk_compact_mr: u32 = 256;
+pub const fuse_wg_up_all: u32 = 256;
+pub const fuse_wg_down_combine_mr: u32 = 512;
+pub fn fuseWgDownCombine1(k: usize) u32 {
+    return @intCast(16 * 4 * (k + 1));
+}
+
+/// XPU_FUSE_STEP=1 fused Gated DeltaNet step from `fn_gdn_exact.cl` (image flashnext_gdnexact / flashnext35_gdnexact):
+/// front + recurrence + norm (+ the conv window shift) in one launch, bit-exact with the stock kernels.
+pub const GdnExactKernels = struct {
+    step_1: ze.H,
+    step_mr: ze.H,
+    /// Value heads per key head the image was compiled for (FN_GDN_RATIO): 3 for 125B, 2 for 35B.
+    ratio: usize,
+};
+
 /// XPU_GPU_SAMPLE=1 keyed Gumbel race sampler from `fn_sample.cl` (image flashnext_sample, shape-free), rank 0 only.
 pub const SampleKernels = struct {
     race_part: ze.H,
@@ -370,6 +400,8 @@ pub const Dev = struct {
     kf_ctrl: ?CtrlFastKernels = null, // set by loadCtrl: the ops then run ctrl kernels from fn_ctrl_fast.cl
     kf_sample: ?SampleKernels = null, // set by loadSample (rank 0): sampled draws race on the device
     kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
+    kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
+    kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -479,6 +511,28 @@ pub const Dev = struct {
             .qsa_collect = try d.loadK(m, "fn_qsa_fast_collect", 256),
             .qsa_refine = try d.loadK(m, "fn_qsa_fast_refine", 256),
             .qsa_emit = try d.loadK(m, "fn_qsa_fast_emit", 256),
+        };
+    }
+
+    /// Load the XPU_FUSE_STEP=1 images for `variant` into `d.kf_fuse` and `d.kf_gdnx`.
+    pub fn loadFuse(d: *Dev, variant: Variant) !void {
+        const is35 = variant == .qwen4_35b;
+        const ms = if (is35) ModelShape.qwen4_35b else ModelShape.fn125b;
+        const mf = try d.g.module(if (is35) &kbin.flashnext35_fusefast else &kbin.flashnext_fusefast);
+        d.kf_fuse = .{
+            .topk_compact_1 = try d.loadK(mf, "fn_route_topk_compact_1_fast", fuse_wg_topk_compact_1),
+            .topk_compact_mr = try d.loadK(mf, "fn_route_topk_compact_mr_fast", fuse_wg_topk_compact_mr),
+            .up_all_1 = try d.loadK(mf, "fn_moe_up_all_1_fast", fuse_wg_up_all),
+            .up_all_mr = try d.loadK(mf, "fn_moe_up_all_mr_fast", fuse_wg_up_all),
+            .down_combine_1 = try d.loadK(mf, "fn_moe_down_combine_1_fast", fuseWgDownCombine1(ms.topk)),
+            .down_combine_mr = try d.loadK(mf, "fn_moe_down_combine_mr_fast", fuse_wg_down_combine_mr),
+        };
+        const mg = try d.g.module(if (is35) &kbin.flashnext35_gdnexact else &kbin.flashnext_gdnexact);
+        const ratio = ms.gdn_nv / ms.gdn_nk;
+        d.kf_gdnx = .{
+            .step_1 = try d.loadK(mg, "fn_gdn_step_1_exact", @intCast(256 * ratio)),
+            .step_mr = try d.loadK(mg, "fn_gdn_step_mr_exact", @intCast(256 * ratio)),
+            .ratio = ratio,
         };
     }
 
