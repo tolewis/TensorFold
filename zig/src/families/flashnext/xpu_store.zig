@@ -356,6 +356,26 @@ pub const GdnExactKernels = struct {
     ratio: usize,
 };
 
+/// XPU_GDN_CHUNK=1 chunked-WY Gated DeltaNet prefill from `fn_gdn_chunk.cl` (image flashnext_gdnchunk /
+/// flashnext35_gdnchunk): `prep` builds W, U, QKc and the decays of every (chunk, value head), `scan` walks the chunks.
+pub const GdnChunkKernels = struct {
+    prep: ze.H,
+    scan: ze.H,
+};
+
+/// Rows of one chunk of the chunked-WY prefill (CK in fn_gdn_chunk.cl); fewer rows stay on fn_gdn_rows.
+pub const gdn_chunk_rows: usize = 64;
+/// Work-group sizes of fn_gdn_chunk_prep (4 sub-groups) and fn_gdn_chunk_scan (8 sub-groups).
+pub const gdn_chunk_wg_prep: u32 = 64;
+pub const gdn_chunk_wg_scan: u32 = 128;
+/// fn_gdn_chunk_scan work-groups per value head: 16 V columns each.
+pub const gdn_chunk_vtiles: u32 = 8;
+
+/// The chunk count of a `rows`-row prefill (the grid x of fn_gdn_chunk_prep).
+pub fn gdnChunkCount(rows: usize) usize {
+    return (rows + gdn_chunk_rows - 1) / gdn_chunk_rows;
+}
+
 /// XPU_GPU_SAMPLE=1 keyed Gumbel race sampler from `fn_sample.cl` (image flashnext_sample, shape-free), rank 0 only.
 pub const SampleKernels = struct {
     race_part: ze.H,
@@ -405,6 +425,7 @@ pub const Dev = struct {
     kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
     kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
+    kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -536,6 +557,15 @@ pub const Dev = struct {
             .step_1 = try d.loadK(mg, "fn_gdn_step_1_exact", @intCast(256 * ratio)),
             .step_mr = try d.loadK(mg, "fn_gdn_step_mr_exact", @intCast(256 * ratio)),
             .ratio = ratio,
+        };
+    }
+
+    /// Load the XPU_GDN_CHUNK=1 image for `variant` (`fn_gdn_chunk.cl`) into `d.kf_gdnchunk`.
+    pub fn loadGdnChunk(d: *Dev, variant: Variant) !void {
+        const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35_gdnchunk else &kbin.flashnext_gdnchunk);
+        d.kf_gdnchunk = .{
+            .prep = try d.loadK(m, "fn_gdn_chunk_prep", gdn_chunk_wg_prep),
+            .scan = try d.loadK(m, "fn_gdn_chunk_scan", gdn_chunk_wg_scan),
         };
     }
 
