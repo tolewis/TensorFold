@@ -48,6 +48,7 @@ pub const Runner = struct {
     draft_ids: []u32 = &.{},
     has_mtp: bool = false,
     kv_int8: bool = false, // XPU_KV_INT8=1: int8 K/V and pooled keys with f32 scales, a 4096-row indexer-key ring
+    fast_ctrl: bool = false, // XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf_ctrl) replace the stock ones where they apply
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
