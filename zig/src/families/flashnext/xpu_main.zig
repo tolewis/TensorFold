@@ -23,6 +23,7 @@ pub fn main(init: std.process.Init) !void {
     const mtp_depth: u32 = try env.read(u32, "XPU_MTP_DEPTH", 6);
     const mtp_conf: f64 = try env.read(f64, "XPU_MTP_CONF", -0.4);
     const kv_int8: bool = try env.read(bool, "XPU_KV_INT8", false);
+    const host_cache: bool = try env.read(bool, "XPU_HOST_CACHE", false);
     const fast_q4: bool = try env.read(bool, "XPU_FAST_Q4", false);
     const fast_ctrl: bool = try env.read(bool, "XPU_FAST_CTRL", false);
     const drafter: ?[]const u8 = try env.path("XPU_DRAFTER", @import("sys").getenv("XPU_DRAFTER"));
@@ -49,6 +50,7 @@ pub fn main(init: std.process.Init) !void {
         .mtp_drafts = mtp_depth,
         .mtp_conf = mtp_conf,
         .kv_int8 = kv_int8,
+        .host_cache = host_cache,
         .fast_q4 = fast_q4,
         .fast_ctrl = fast_ctrl,
         .drafter = drafter,
@@ -58,8 +60,8 @@ pub fn main(init: std.process.Init) !void {
     e.r.ngram.waitWarm();
 
     std.debug.print(
-        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, ctrl={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
-        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.ctrlName(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
+        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, ctrl={s}, cache={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
+        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.ctrlName(), e.cacheName(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
     );
 
     if (bench_lens.items.len > 0) {
