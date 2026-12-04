@@ -82,12 +82,14 @@ const Way = enum { save, restore, rows };
 pub const Piece = struct { layers: usize, n: usize, row: usize = 0, per: usize = 1 };
 
 /// `move`'s pieces in order at `at` and the model's heads `h` (the disk image's at full): DeltaNet, attention, tail.
-pub fn order(at: usize, head: bool, h: Heads) struct { p: [11]Piece, len: usize } {
+pub const Order = struct { p: [11]Piece, len: usize };
+
+pub fn order(at: usize, head: bool, h: Heads) Order {
     return orderMode(at, head, h, false);
 }
 
 /// `move`'s pieces in order at `at` and the model's heads `h`, `kv8` the FP8 layout.
-pub fn orderMode(at: usize, head: bool, h: Heads, kv8: bool) struct { p: [11]Piece, len: usize } {
+pub fn orderMode(at: usize, head: bool, h: Heads, kv8: bool) Order {
     var o: [11]Piece = undefined;
     o[0] = .{ .layers = wt.linear_n, .n = sizes.convBytes(h) };
     o[1] = .{ .layers = wt.linear_n, .n = sizes.stateBytes(h) };
