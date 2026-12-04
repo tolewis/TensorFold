@@ -6,14 +6,14 @@ KERNEL(128) void fn_route_topk(global const float *L, global int *PICK, global f
   local int si[8];
   const int r = get_group_id(0), t = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
   global const float *row = L + (long)r * (FN_EXPERTS + 1);
-  float v[4];
-  for (int j = 0; j < 4; j++) v[j] = row[t + j * 128];
+  float v[FN_EXPERTS / 128];
+  for (int j = 0; j < FN_EXPERTS / 128; j++) v[j] = row[t + j * 128];
   float top = 0.0f, total = 0.0f, mine = 0.0f;
   int my_pick = 0;
   for (int k = 0; k < FN_TOPK; k++) {
     float bv = -INFINITY;
     int bi = 0x7fffffff;
-    for (int j = 0; j < 4; j++) {
+    for (int j = 0; j < FN_EXPERTS / 128; j++) {
       const int idx = t + j * 128;
       if (v[j] > bv || (v[j] == bv && idx < bi)) {
         bv = v[j];
@@ -37,7 +37,7 @@ KERNEL(128) void fn_route_topk(global const float *L, global int *PICK, global f
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (k == 0) top = win_v;
-    for (int j = 0; j < 4; j++) {
+    for (int j = 0; j < FN_EXPERTS / 128; j++) {
       if (t + j * 128 == win_i) v[j] = -INFINITY;
     }
     const float ex = exp(win_v - top);
@@ -239,7 +239,7 @@ KERNEL(256) void fn_moe_up_dpas(global const ushort *X, global const int *ACTIVE
   }
 }
 
-// Per-pair Routed Down for R = 1..16 (K=FN_MOE_W -> FN_MOE_GROUPS groups, N=FN_D = FN_MOE_TILES tiles). Grid: (FN_MOE_TILES, R * min(FN_TOPK, local_e)).
+// Per-pair Routed Down for R = 1..16 (K=FN_MOE_W -> FN_MOE_GROUPS groups, N=FN_D = FN_D_TILES tiles). Grid: (FN_D_TILES, R * min(FN_TOPK, local_e)).
 KERNEL(64) void fn_moe_down_1(global const ushort *MOE_ACT, global const int *ACTIVE, global const int *N_ACT,
                               global const uint *DW, global const ushort *DS, global const ushort *DB,
                               global float *MOE_DOWN) {
@@ -249,7 +249,7 @@ KERNEL(64) void fn_moe_down_1(global const ushort *MOE_ACT, global const int *AC
   const int le = ACTIVE[pair_idx] & 0x3FF;
   const int nb_col = (int)get_group_id(0);
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
-  const long nb = (long)le * FN_MOE_TILES + nb_col;
+  const long nb = (long)le * FN_D_TILES + nb_col;
   global const ushort *xa = MOE_ACT + (long)pair_idx * FN_MOE_W;
   float qacc = 0.0f;
   for (int g = sg * FN_MOE_SUB; g < (sg + 1) * FN_MOE_SUB; g++) {
@@ -282,7 +282,7 @@ KERNEL(128) void fn_moe_down_dpas(global const ushort *MOE_ACT, global const int
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0);
   const int sg_m = sg >> 2, sg_n = sg & 3;
   const int nb_col = (int)get_group_id(0) * 4 + sg_n;
-  const long nb = (long)le * FN_MOE_TILES + nb_col;
+  const long nb = (long)le * FN_D_TILES + nb_col;
   const int m_pad = min(32, (m + 7) & ~7);
   float8 acc0 = 0.0f, acc1 = 0.0f;
 
