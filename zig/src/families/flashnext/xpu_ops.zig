@@ -602,6 +602,10 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const a = &r.acts[rk];
             const lw = &r.weights[rk].layers[l];
             try hcReadout(d, a, lw.attn_hc, a.h, a.branch, a.inj, pending_br, total);
+            // --drafter: rank 0's taps of every window row (copied to each stream's buffer at the end)
+            if (rk == 0) if (r.df) |df| if (df.tapSlotForNextLayer(l)) |tap_idx| {
+                try r.captureDFlashTap(0, a.h, a.mixed, df.taps, total, tap_idx, 0);
+            };
             const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
             if (lw.linear) {
                 try r.gdnMultiRank(rk, lw, ld.linearIndex(l), seqs, wins, total, out_dst);
@@ -632,6 +636,10 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const m = w.len;
             try d.copy(sq.ranks[rk].verify_streams, off(a.h, r_at * r.shp.ms.wide * 2), m * r.shp.ms.wide * 2);
             try d.copy(sq.ranks[rk].last_streams, off(a.h, (r_at + m - 1) * r.shp.ms.wide * 2), r.shp.ms.wide * 2);
+            if (rk == 0) if (r.df) |df| {
+                const tw = df.cfg.ntaps * df.cfg.hidden * 2;
+                try d.copy(sq.df.vtaps.?, off(df.taps, r_at * tw), m * tw);
+            };
             r_at += m;
         }
         try hcReadout(d, a, r.weights[rk].mixer, a.h, a.dummy, a.dummy, 0, total);

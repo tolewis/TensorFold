@@ -7,7 +7,7 @@ const ple = @import("xpu_ple.zig");
 const ld = @import("xpu_load.zig");
 pub const st = @import("xpu_state.zig");
 pub const ops = @import("xpu_ops.zig");
-
+pub const dflash2 = @import("xpu_dflash2.zig");
 pub const RankSeq = st.RankSeq;
 pub const Seq = st.Seq;
 pub const Snap = st.Snap;
@@ -49,6 +49,7 @@ pub const Runner = struct {
     has_mtp: bool = false,
     kv_int8: bool = false, // XPU_KV_INT8=1: int8 K/V and pooled keys with f32 scales, a 4096-row indexer-key ring
     fast_ctrl: bool = false, // XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf_ctrl) replace the stock ones where they apply
+    df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (tp 1, no MTP head)
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
@@ -147,6 +148,7 @@ pub const Runner = struct {
         r.syncAll() catch {};
         r.ngram.deinit();
         if (r.draft_ids.len > 0) r.gpa.free(r.draft_ids);
+        if (r.df) |df| r.gpa.destroy(df);
         for (0..r.tp) |rk| r.gpus[rk] = r.devs[rk].g;
         ze.Gpu.closePeers(r.gpus[0..r.tp]);
         r.gpa.destroy(r);
@@ -158,6 +160,39 @@ pub const Runner = struct {
             try r.devs[rk].loadQ4Fast(r.shp.ms.variant());
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
+    }
+
+    /// --drafter: loads the DFlash2 drafter in `dir` onto rank 0 and gives every stream (`own` too) its ring.
+    pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool) !void {
+        if (r.tp != 1) return error.DrafterNeedsTp1;
+        if (r.has_mtp) return error.DrafterWithMtp;
+        const d0 = &r.devs[0];
+        const df = try dflash2.Drafter.load(r.gpa, r.io, r.ngram.pool, d0, dir, r.shp.ms.dims, r.shp.ms.layers_n, vocab, r.chunk_cap, tap_mixed);
+        errdefer r.gpa.destroy(df);
+        r.gpus[0] = d0.g;
+        df.host_id = try st.allocHostSlice(i32, d0, r.gpus[0..r.tp], dflash2.max_block);
+        df.host_p = try st.allocHostSlice(f32, d0, r.gpus[0..r.tp], dflash2.max_block);
+        try df.initSeq(d0, &r.own.df);
+        r.gpus[0] = d0.g;
+        r.df = df;
+    }
+
+    /// The DFlash2 tap slot read right after layer `l`'s attention readout (the output of layer l - 1), if any.
+    pub fn dflashTapSlotForNextLayer(r: *const Runner, l: usize) ?usize {
+        const df = r.df orelse return null;
+        return df.tapSlotForNextLayer(l);
+    }
+
+    /// Slot `tap_idx` of `taps` for pass rows [row0, rows) on rank `rk`, from the streams `h` (or `mixed`).
+    pub fn captureDFlashTap(r: *Runner, rk: usize, h: *anyopaque, mixed: *anyopaque, taps: *anyopaque, rows: usize, tap_idx: usize, row0: usize) !void {
+        try r.df.?.captureTap(&r.devs[rk], h, mixed, taps, rows, tap_idx, row0);
+    }
+
+    /// Up to `want` DFlash2 drafts after `anchor` at the bound stream's position `committed`.
+    pub fn dflashPropose(r: *Runner, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
+        const df = r.df orelse return 0;
+        try ops.checkIds(&.{anchor});
+        return df.propose(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, want, out, probs);
     }
 
     pub fn syncAll(r: *Runner) !void {
@@ -192,6 +227,9 @@ pub const Runner = struct {
         if (!inplace and rows > max_verify_rows) return error.WindowTooWide;
 
         const pos0: usize = s.pos;
+        // --drafter: an in-place pass's taps land in the drafter's scratch, a window's in the stream's own buffer
+        const df_taps: ?*anyopaque = if (r.df) |df| (if (inplace) df.taps else s.df.vtaps) else null;
+        const df_row0: usize = if (r.df) |df| (if (inplace) dflash2.Cursor.firstRow(pos0, rows, df.skip_below, df.ring) else 0) else 0;
         if (!inplace) {
             s.win_pos0 = s.pos;
             s.win_rows = @intCast(rows);
@@ -258,6 +296,12 @@ pub const Runner = struct {
                 const a = &r.acts[rk];
                 const lw = &r.weights[rk].layers[l];
                 try ops.hcReadout(d, a, lw.attn_hc, a.h, a.branch, a.inj, pending_br, rows);
+            }
+            // a.h now holds layer l - 1's output (written back by the readout), a.mixed layer l's attention input
+            if (df_taps) |taps| {
+                if (r.dflashTapSlotForNextLayer(l)) |tap_idx| {
+                    try r.captureDFlashTap(0, r.acts[0].h, r.acts[0].mixed, taps, rows, tap_idx, df_row0);
+                }
             }
             for (0..r.tp) |rk| {
                 const a = &r.acts[rk];
@@ -340,6 +384,8 @@ pub const Runner = struct {
             try r.syncAll();
             r.last_rows = 0;
         }
+        // --drafter: absorb the pass's context rows now (queued after the readback; the next submission orders it)
+        if (inplace) if (r.df) |df| try df.absorb(&r.devs[0], &s.df, df.taps, pos0, rows, df.skip_below);
         if (inplace) {
             s.pos += @intCast(rows);
             s.win_open = false;
@@ -401,6 +447,9 @@ pub const Runner = struct {
             // Keep last accepted row's streams in `last_streams` as well
             try d.copy(rs.last_streams, off(rs.verify_streams, (k - 1) * r.shp.ms.wide * 2), r.shp.ms.wide * 2);
         }
+
+        // --drafter: the kept rows' taps become context
+        if (r.df) |df| try df.absorb(&r.devs[0], &s.df, s.df.vtaps.?, s.win_pos0, k, 0);
 
         if (kept < s.win_rows) {
             var hist = s.win_history;
