@@ -22,13 +22,24 @@ pub const shape = .{ .linear = wt.linear_n, .attn = wt.attn_n, .conv = sizes.con
 
 /// One attention cache's first `at` key, value and indexer-key rows at heads `h`, and the pooled blocks they complete.
 fn attnBytes(at: usize, h: Heads) usize {
-    return at * (2 * h.kvRow() + index_row) + at / wt.index_ratio * index_row;
+    return attnBytesMode(at, h, false);
+}
+
+/// One attention cache's first `at` rows at heads `h`, `kv8` the FP8 layout.
+pub fn attnBytesMode(at: usize, h: Heads, kv8: bool) usize {
+    const kv = if (kv8) h.kv * 256 + 16 else h.kvRow();
+    return at * (2 * kv + index_row) + at / wt.index_ratio * index_row;
 }
 
 /// Device bytes a state at the model's heads `h` after `at` tokens takes: fixed DeltaNet pieces, attention by token.
 pub fn bytes(at: usize, head: bool, h: Heads) usize {
-    const own = wt.linear_n * (sizes.convBytes(h) + sizes.stateBytes(h)) + wt.attn_n * attnBytes(at, h) + tail_bytes;
-    return own + if (head) attnBytes(at, head_heads) else 0;
+    return bytesMode(at, head, h, false);
+}
+
+/// Device bytes a state at the model's heads `h` after `at` tokens takes, `kv8` the FP8 layout.
+pub fn bytesMode(at: usize, head: bool, h: Heads, kv8: bool) usize {
+    const own = wt.linear_n * (sizes.convBytes(h) + sizes.stateBytes(h)) + wt.attn_n * attnBytesMode(at, h, kv8) + tail_bytes;
+    return own + if (head) attnBytesMode(at, head_heads, kv8) else 0;
 }
 
 /// One kept state; `head`: it holds the MTP head's cache over the same rows, which a drafting stream needs.
@@ -40,6 +51,8 @@ pub const Snap = struct {
     head: bool,
     /// The model's heads its pieces hold (the saved sequence's): a sequence of other heads cannot take it.
     heads: Heads = .full,
+    /// The FP8 layout its pieces hold (the saved sequence's).
+    kv8: bool = false,
 };
 
 /// Where a kept state's pieces sit in its buffer (move's order) for a pass's marks (Hooks.marks): whole heads only.
@@ -70,20 +83,31 @@ pub const Piece = struct { layers: usize, n: usize, row: usize = 0, per: usize =
 
 /// `move`'s pieces in order at `at` and the model's heads `h` (the disk image's at full): DeltaNet, attention, tail.
 pub fn order(at: usize, head: bool, h: Heads) struct { p: [11]Piece, len: usize } {
+    return orderMode(at, head, h, false);
+}
+
+/// `move`'s pieces in order at `at` and the model's heads `h`, `kv8` the FP8 layout.
+pub fn orderMode(at: usize, head: bool, h: Heads, kv8: bool) struct { p: [11]Piece, len: usize } {
     var o: [11]Piece = undefined;
     o[0] = .{ .layers = wt.linear_n, .n = sizes.convBytes(h) };
     o[1] = .{ .layers = wt.linear_n, .n = sizes.stateBytes(h) };
-    o[2..6].* = attnOrder(wt.attn_n, at, h);
+    o[2..6].* = attnOrderMode(wt.attn_n, at, h, kv8);
     o[6] = .{ .layers = 1, .n = tail_bytes };
-    if (head) o[7..11].* = attnOrder(1, at, head_heads);
+    if (head) o[7..11].* = attnOrderMode(1, at, head_heads, kv8);
     return .{ .p = o, .len = if (head) 11 else 7 };
 }
 
 /// An attention cache's pieces for `at` rows: complete pooled blocks only (the rest pool again as later rows land).
 fn attnOrder(layers: usize, at: usize, h: Heads) [4]Piece {
+    return attnOrderMode(layers, at, h, false);
+}
+
+/// An attention cache's pieces for `at` rows, `kv8` the FP8 layout.
+fn attnOrderMode(layers: usize, at: usize, h: Heads, kv8: bool) [4]Piece {
+    const kv = if (kv8) h.kv * 256 + 16 else h.kvRow();
     return .{
-        .{ .layers = layers, .n = at * h.kvRow(), .row = h.kvRow() },
-        .{ .layers = layers, .n = at * h.kvRow(), .row = h.kvRow() },
+        .{ .layers = layers, .n = at * kv, .row = kv },
+        .{ .layers = layers, .n = at * kv, .row = kv },
         .{ .layers = layers, .n = at * index_row, .row = index_row },
         .{ .layers = layers, .n = at / wt.index_ratio * index_row, .row = index_row, .per = wt.index_ratio },
     };
@@ -96,7 +120,7 @@ const max_parts = 2 * wt.linear_n + 4 * wt.attn_n + 1 + 4;
 
 /// The sequence's pieces (the head's too, with `d`) as walk parts in `order`'s order, `of[k]` part k's piece.
 fn parts(seq: *prompt.Seq, d: ?*Draft, at: usize, out: *[max_parts]W.Part, of: *[max_parts]u8) ![]const W.Part {
-    const o = order(at, d != null, seq.heads);
+    const o = orderMode(at, d != null, seq.heads, seq.kv8);
     var bufs: [11][]cuda.DeviceBuffer = undefined;
     bufs[0..7].* = .{ seq.conv, seq.state, seq.kc, seq.vc, seq.ikc, seq.pooled, (&seq.tail)[0..1] };
     if (d) |h| bufs[7..11].* = .{ (&h.kc)[0..1], (&h.vc)[0..1], (&h.ikc)[0..1], (&h.pooled)[0..1] };
@@ -110,11 +134,11 @@ fn parts(seq: *prompt.Seq, d: ?*Draft, at: usize, out: *[max_parts]W.Part, of: *
             const head = pi >= 7 and d != null and d.?.pg.pt != 0;
             if ((pi >= 2 and pi < 6) or head) if (seq.paged) |*pg| {
                 const part: pages.Part = @fromBackingInt(@intCast(if (head) pi - 7 else pi - 2));
-                const row = pages.rowBytes(part);
+                const row = pages.rowBytesMode(part, seq.kv8);
                 if (row != p.row) return error.SnapShape;
                 const span = pages.rows(part, pg.tokens) * row;
                 const live = pg.at(if (head) wt.attn_n else layer, part);
-                out[n] = .{ .live = live, .len = p.n, .span = span, .page = pages.pageBytesOf(pg.tokens, pg.layers) };
+                out[n] = .{ .live = live, .len = p.n, .span = span, .page = pages.pageBytesOfMode(pg.tokens, pg.layers, seq.kv8) };
                 n += 1;
                 continue;
             };
@@ -135,7 +159,7 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
     var store: [max_parts]W.Part = undefined;
     var of: [max_parts]u8 = undefined;
     const ps = try parts(seq, d, at, &store, &of);
-    std.debug.assert(W.total(ps) == bytes(at, d != null, seq.heads));
+    std.debug.assert(W.total(ps) == bytesMode(at, d != null, seq.heads, seq.kv8));
     const ids: []const u32 = if (seq.paged) |*pg| pg.ids else &.{};
     const c: Copy = .{ .s = stream, .out = way != .restore };
     if (way != .rows) return W.each(ps, ids, .{ .base = base }, c, Copy.run);
@@ -162,7 +186,7 @@ pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Str
     if (d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
     const snap = try gpa.create(Snap);
     errdefer gpa.destroy(snap);
-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytes(at, d != null, seq.heads)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads };
+    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesMode(at, d != null, seq.heads, seq.kv8)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv8 = seq.kv8 };
     errdefer snap.buf.free();
     errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
     try move(stream, seq, d, snap.buf.ptr, at, .save);
@@ -171,10 +195,10 @@ pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Str
 }
 
 /// A kept state for position `at` that a pass running past it fills (Hooks.marks); `finish` adds the attention rows.
-pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, head: bool, heads: Heads) !*Snap {
+pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, head: bool, heads: Heads, kv8: bool) !*Snap {
     const snap = try gpa.create(Snap);
     errdefer gpa.destroy(snap);
-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytes(at, head, heads)), .at = at, .history = history, .head = head, .heads = heads };
+    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesMode(at, head, heads, kv8)), .at = at, .history = history, .head = head, .heads = heads, .kv8 = kv8 };
     return snap;
 }
 
@@ -189,6 +213,7 @@ pub fn finish(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *Snap) !v
 pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const Snap) !void {
     if (snap.at > seq.cap) return error.SequenceTooShort;
     if (!snap.heads.eql(seq.heads)) return error.SnapShape;
+    if (snap.kv8 != seq.kv8) return error.SnapShape;
     if (d) |h| if (!snap.head or snap.at > h.cap) return error.NoHeadState;
     // a state with the head's rows serves a stream without drafts too: those rows stay in the buffer
     try move(stream, seq, d, snap.buf.ptr, snap.at, .restore);
@@ -247,3 +272,19 @@ test "a state of the whole layer restores into no sequence of half the heads, an
 test {
     _ = @import("cuda_paging_snap_test.zig");
 }
+
+test "fp8 state: the buffer holds the 528-byte rows, and orderMode sums to bytesMode" {
+    const h = Heads.full;
+    try std.testing.expectEqual(@as(usize, attn_n_snap * (2 * 528 + 128 * 2)), bytesMode(1, false, h, true) - bytesMode(0, false, h, true));
+    const o = orderMode(8, true, h, true);
+    try std.testing.expectEqual(@as(usize, 528), o.p[2].row);
+    try std.testing.expectEqual(@as(usize, 528), o.p[7].row);
+    var sum: usize = 0;
+    for (o.p[0..o.len]) |p| sum += p.layers * p.n;
+    try std.testing.expectEqual(bytesMode(8, true, h, true), sum);
+    // half heads: 272-byte rows
+    const oh = orderMode(8, false, Heads.half, true);
+    try std.testing.expectEqual(@as(usize, 272), oh.p[2].row);
+}
+
+const attn_n_snap = wt.attn_n;

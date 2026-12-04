@@ -60,6 +60,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
         .io = e.io,
         .stream = e.stream.*,
         .tri = tri,
+        .fp8 = if (e.fp8) |*f| f else null,
         .k = &e.batch_k,
         .s = s,
         .m = if (reads == .none) e.shipped() else e.model(),

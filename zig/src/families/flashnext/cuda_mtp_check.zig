@@ -117,7 +117,7 @@ pub fn check(comptime Tri: type, gpa: std.mem.Allocator, io: std.Io, driver: *cu
         const cap = ids.len + count + mtp.bufferRows();
         var seq = try e.newSeq(cap);
         defer seq.deinit(gpa);
-        var d = try Draft.init(gpa, driver, stream.*, cap, h.ids.len, e.chunk, e.heads);
+        var d = try Draft.init(gpa, driver, stream.*, cap, h.ids.len, e.chunk, e.heads, e.kv8);
         defer d.deinit();
         for (0..repeat) |rep| {
             // serial: the plain prompt pass, then one row a forward
@@ -220,7 +220,7 @@ pub fn probeServed(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Dri
     const cap = ids.len + 2 * mtp.bufferRows();
     var seq = try e.newSeq(cap);
     defer seq.deinit(gpa);
-    var d = try Draft.init(gpa, driver, stream.*, cap, h.ids.len, e.chunk, e.heads);
+    var d = try Draft.init(gpa, driver, stream.*, cap, h.ids.len, e.chunk, e.heads, e.kv8);
     defer d.deinit();
     const o: Ops(Tri) = .{ .e = e, .tri = tri, .h = h };
     var widths: [max_rows]usize = undefined;
