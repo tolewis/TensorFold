@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sampling = @import("sampling.zig").Sampling;
 const rule = @import("gpu_rule.zig");
+const select = @import("gpu_select.zig");
 
 /// Tokens this far (in logits / T) below the row's max never win the race: its noise spans under 19.5.
 pub const never: f32 = 24.0;
@@ -62,21 +63,22 @@ fn markOf(c: rule.Cand) Mark {
 pub fn plan(gpa: Allocator, logits: []const f32, s: Sampling) !Plan {
     const r = rule.rule(s);
     const inv_t = r.inv_t;
-    const top_p = r.top_p;
-    const needs_order = (s.top_k != 0 and s.top_k < logits.len) or (top_p > 0.0 and top_p < 1.0);
     var m = -std.math.inf(f32);
-    if (!needs_order) {
-        for (logits) |l| m = @max(m, l * inv_t);
-        return planSorted(logits, &.{}, m, s);
+    for (logits) |l| m = @max(m, l * inv_t);
+    var p = Plan{ .inv_t = inv_t, .m = m, .lo = @max(m + r.min_log, m - never) };
+    const top_p = r.top_p;
+    var kept: [rule.candidates]rule.Cand = undefined;
+    const head = if (top_p > 0.0 and top_p < 1.0) select.top(logits, inv_t, @min(logits.len, rule.candidates), &kept) else kept[0..0];
+    if (s.top_k != 0 and s.top_k < logits.len) {
+        if (s.top_k <= head.len) p.top = markOf(head[s.top_k - 1]) else {
+            const order = try gpa.alloc(rule.Cand, logits.len);
+            defer gpa.free(order);
+            for (order, logits, 0..) |*c, l, i| c.* = .{ .v = l * inv_t, .i = @intCast(i) };
+            p.top = markOf(select.nth(order, s.top_k - 1));
+        }
     }
-    const order = try gpa.alloc(rule.Cand, logits.len);
-    defer gpa.free(order);
-    for (order, logits, 0..) |*c, l, i| {
-        c.* = .{ .v = l * inv_t, .i = @intCast(i) };
-        m = @max(m, c.v);
-    }
-    std.mem.sort(rule.Cand, order, {}, rule.better);
-    return planSorted(logits, order, m, s);
+    if (top_p > 0.0 and top_p < 1.0) p.cut = nucleus(logits, p, head, top_p);
+    return p;
 }
 
 /// The plan from the row's best candidates in kernel order (at least 1,024, or top_k of them) and its largest scaled logit.
