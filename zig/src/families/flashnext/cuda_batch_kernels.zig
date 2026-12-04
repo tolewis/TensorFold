@@ -8,6 +8,12 @@ const qmm_smem = state.qmm_smem;
 const chain_tpr_smem = state.chain_tpr_smem;
 const gdn_fused_smem = state.gdn_fused_smem;
 const Heads = @import("cuda_heads.zig").Heads;
+const shape = @import("cuda_shape.zig");
+
+/// The full heads' GDN kernel suffix: "" on the 125B shape, "_35b" on the Qwen4-35B shape.
+pub const gdn_suffix: [:0]const u8 = if (shape.is_35b) "_35b" else "";
+/// The half heads' twin suffix: "_h8" on the 125B shape, "_h8_35b" on the Qwen4-35B shape.
+pub const gdn_twin_suffix: [:0]const u8 = if (shape.is_35b) "_h8_35b" else "_h8";
 
 /// The DeltaNet kernels of one head geometry: the full heads', or their `_h8` twins' (8 key and 24 value heads).
 pub const Gdn = struct {
@@ -150,14 +156,14 @@ pub const Kernels = struct {
         k.shift = try k.batch.function("fn_shift_window");
         k.select = try k.batch.function("fn_qsa_select");
         k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
-        k.gdn = try Gdn.load(k.batch, "");
-        k.gdn_h8 = try Gdn.load(k.batch, "_h8");
-        k.front_log = try k.batch.function("fn_gdn_front_log");
-        k.chain_late = try k.batch.function("fn_gdn_rows_late");
-        k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep");
-        k.lanes_front = try k.batch.function("fn_gdn_lanes_front");
-        k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain");
-        k.lanes_shift = try k.batch.function("fn_gdn_lanes_shift");
+        k.gdn = try Gdn.load(k.batch, gdn_suffix);
+        k.gdn_h8 = try Gdn.load(k.batch, gdn_twin_suffix);
+        k.front_log = try k.batch.function("fn_gdn_front_log" ++ gdn_suffix);
+        k.chain_late = try k.batch.function("fn_gdn_rows_late" ++ gdn_suffix);
+        k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep" ++ gdn_suffix);
+        k.lanes_front = try k.batch.function("fn_gdn_lanes_front" ++ gdn_suffix);
+        k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain" ++ gdn_suffix);
+        k.lanes_shift = try k.batch.function("fn_gdn_lanes_shift" ++ gdn_suffix);
         k.late_roll = try k.batch.function("fn_late_roll");
         return k;
     }
@@ -181,16 +187,17 @@ pub const Kernels = struct {
     }
 
     pub fn loadTfq3(k: *Kernels, d: *const cuda.Driver) !void {
+        const wt = @import("cuda_prompt_wt.zig");
         if (k.tfq3 == null) {
             var tk_mod = try cuda.tfq3.Kernels.load(d);
             errdefer tk_mod.unload();
-            try tk_mod.reserve(512 * 2560, 0, 64 * 10 * 640);
+            try tk_mod.reserve(wt.experts_n * wt.dims, 0, 64 * (wt.slots - 1) * wt.moe_w);
             k.tfq3 = tk_mod;
         }
         if (k.tfq5 == null) {
             var tk5 = try cuda.tfq5.Kernels.load(d);
             errdefer tk5.unload();
-            try tk5.reserveMoe(64 * 10 * 640);
+            try tk5.reserveMoe(64 * (wt.slots - 1) * wt.moe_w);
             k.tfq5 = tk5;
         }
     }
@@ -210,11 +217,11 @@ pub const Kernels = struct {
     }
 };
 
-test "a split layer's DeltaNet launches, the rollback replay's front and chain too, take the _h8 twins; a whole one today's" {
-    const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8" };
+test "a split layer's DeltaNet launches, the rollback replay's front and chain too, take the twins; a whole one today's" {
+    const want = if (shape.is_35b) [_][:0]const u8{ "fn_gdn_front_h8_35b", "fn_gdn_rows_h8_35b", "fn_gdn_rows_to_h8_35b", "fn_gdn_chain_tpr_h8_35b", "fn_gdn_fused_h8_35b", "fn_gdn_norm_h8_35b" } else [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8" };
     const names = @typeInfo(Gdn).@"struct".field_names;
     inline for (names, want) |field, name| {
-        try std.testing.expectEqualStrings(name, Gdn.symbol(field, "_h8"));
+        try std.testing.expectEqualStrings(name, Gdn.symbol(field, gdn_twin_suffix));
         try std.testing.expectEqualStrings(name[0 .. name.len - 3], Gdn.symbol(field, ""));
     }
     var driver: cuda.Driver = undefined;

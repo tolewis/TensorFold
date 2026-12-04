@@ -6,11 +6,13 @@ const embed = @import("cuda_embed.zig");
 const hc = @import("cuda_hc.zig");
 const qmm = @import("cuda_qmm.zig");
 
-pub const nk: usize = 16;
-pub const nv: usize = 48;
-pub const dk: usize = 128;
-pub const dv: usize = 128;
-pub const taps: usize = 4;
+const shape = @import("cuda_shape.zig");
+
+pub const nk: usize = shape.gdn_nk;
+pub const nv: usize = shape.gdn_nv;
+pub const dk: usize = shape.gdn_dk;
+pub const dv: usize = shape.gdn_dv;
+pub const taps: usize = shape.gdn_taps;
 pub const conv_dim: usize = 2 * nk * dk + nv * dv;
 pub const proj_width: usize = conv_dim + nv * dv + 2 * nv;
 pub const value_dim: usize = nv * dv;
@@ -228,7 +230,7 @@ pub fn memory(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream
     const out_b = try mapped.lookup(gpa, try std.fmt.bufPrint(&name, "{s}out_proj.biases", .{prefix}), .bf16);
     if (conv.dim(0) != conv_dim or conv.dim(1) != taps or norm.dim(0) != dv) return error.UnexpectedTensor;
     if (a_bits.dim(0) != nv or dt_bits.dim(0) != nv) return error.UnexpectedTensor;
-    if (out_w.dim(0) != 2560 or out_w.dim(1) != value_dim / 8) return error.UnexpectedTensor;
+    if (out_w.dim(0) != @import("cuda_prompt_wt.zig").dims or out_w.dim(1) != value_dim / 8) return error.UnexpectedTensor;
     if (proj_bytes.len != proj_width * 2) return error.UnexpectedTensor;
 
     const proj = try gpa.alloc(u16, proj_width);
