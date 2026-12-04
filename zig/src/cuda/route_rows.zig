@@ -19,21 +19,25 @@ pub const many_shared: u32 = 2 * 48 * (128 + 8) * 2;
 pub const few_shared: u32 = 3 * 48 * (256 + 8) * 2;
 /// tf_route_logits_wide's: 128 inputs and 64 experts, two stages of 64.
 pub const wide_shared: u32 = 2 * 192 * (64 + 8) * 2;
+/// tf_route_logits_narrow's: 16 inputs and 8 experts, six stages of 256.
+pub const narrow_shared: u32 = 6 * 24 * (256 + 8) * 2;
 
 pub const RouteRows = struct {
     mod: Module,
     logits_fn: Function,
     few_fn: Function,
     wide_fn: Function,
+    narrow_fn: Function,
     topk_fn: Function,
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.route_rows);
         errdefer mod.unload();
-        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .topk_fn = try mod.function("tf_route_topk") };
+        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .narrow_fn = try mod.function("tf_route_logits_narrow"), .topk_fn = try mod.function("tf_route_topk") };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
+        try r.narrow_fn.allowDynamicShared(narrow_shared);
         return r;
     }
 
@@ -59,6 +63,21 @@ pub const RouteRows = struct {
             return;
         }
         try launch_.launch(if (few) g.few_fn else g.logits_fn, .{ .grid = .{ .x = @intCast((rows + 15) / 16), .y = @intCast((e + 31) / 32), .z = 1 }, .block = .{ .x = 128 }, .shared = if (few) few_shared else many_shared }, s, &a);
+    }
+
+    /// logits' sums (its bits at every row count) on one-warp blocks of 8 experts up to 16 rows: four times
+    /// tf_route_logits_few's blocks, for a few rows over many experts. More rows take logits.
+    pub fn logitsNarrow(g: *const RouteRows, s: Stream, x: u64, x_ld: usize, w: u64, out: u64, rows: usize, d: usize, e: usize) !void {
+        if (rows > 16) return g.logits(s, x, x_ld, w, out, rows, d, e);
+        if (d % 16 != 0 or x_ld % 8 != 0 or x % 16 != 0 or w % 16 != 0) return error.RowShape;
+        if (rows == 0 or e == 0) return;
+        var a: launch_.Args = .{};
+        a.add(x);
+        a.add(@as(i32, @intCast(x_ld)));
+        a.add(w);
+        a.add(out);
+        for ([_]usize{ rows, d, e }) |v| a.add(@as(i32, @intCast(v)));
+        try launch_.launch(g.narrow_fn, .{ .grid = .{ .x = @intCast((e + 7) / 8), .y = 1, .z = 1 }, .block = .{ .x = 32 }, .shared = narrow_shared }, s, &a);
     }
 
     /// Each row's top_k of its first `experts` logits into picks and weights [rows, slots]; `shared`: slot top_k too.

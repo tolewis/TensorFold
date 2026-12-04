@@ -634,7 +634,10 @@ extern "C" __global__ void __launch_bounds__(128)
                                        pg);
 }
 
+#include "flashnext_attn_fp8.cuh"
+
 // The attention kernels on FP8 E4M3 caches (kv8_row_bytes(HK) rows): the same tiles, sums and outputs once unpacked.
+// The ahead forms (and fn_attn_chunks_fp8_lanes) keep their codes in flight: attn_chunks_fp8_ahead, the same partials.
 extern "C" __global__ void __launch_bounds__(128)
     fn_attn_chunks_fp8(const __nv_bfloat16* __restrict__ Q, const uint8_t* __restrict__ KC, const uint8_t* __restrict__ VC,
                        const int* __restrict__ POS0, float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
@@ -667,7 +670,7 @@ extern "C" __global__ void __launch_bounds__(128)
                              float* __restrict__ PM, float* __restrict__ PL, const int* __restrict__ IDS,
                              const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
                              float SCALE, int IDW, int QSA) {
-    attn_chunks<2, false, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+    attn_chunks_fp8_ahead<false>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
@@ -695,8 +698,7 @@ extern "C" __global__ void __launch_bounds__(128)
                                    float* __restrict__ PM, float* __restrict__ PL, const int* __restrict__ IDS,
                                    const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH,
                                    int NCH, float SCALE, int IDW, int QSA, Pg pg) {
-    attn_chunks<2, false, false, true, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW,
-                                             QSA, pg);
+    attn_chunks_fp8_ahead<true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, pg);
 }
 
 // attention._merge, program (row, head) of HD threads: the head's chunk partials merged in chunk order, o / l.
