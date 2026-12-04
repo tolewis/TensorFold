@@ -79,14 +79,14 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
         try d.launch(d.k.hc_down_1, .{ .x = @intCast((hc.n_down + 15) / 16), .y = @intCast(rows) }, .{
             a.norm, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, ndn_i, hc.has_inj,
         });
-        try d.launch(d.k.hc_upmix_1, .{ .x = dims / 64, .y = @intCast(rows) }, .{
+        try d.launch(d.k.hc_upmix_1, .{ .x = @intCast(hc.up.n / 64), .y = @intCast(rows) }, .{
             a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed,
         });
     } else {
         try d.launch(d.k.hc_down_wide, .{ .x = @intCast((hc.n_down + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{
             a.norm, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj,
         });
-        try d.launch(d.k.hc_upmix_dpas, .{ .x = dims / 64, .y = @intCast((rows + 31) / 32) }, .{
+        try d.launch(d.k.hc_upmix_dpas, .{ .x = @intCast(hc.up.n / 64), .y = @intCast((rows + 31) / 32) }, .{
             a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed, r_i,
         });
     }
@@ -194,27 +194,27 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const sh_w_i: i32 = @intCast(shp.sh_w);
 
     if (rows <= 16) {
-        try d.launch(d.k.router_1, .{ .x = 33, .y = @intCast(rows) }, .{ a.mixed, lw.router, a.router_l });
+        try d.launch(d.k.router_1, .{ .x = @intCast((shp.ms.experts_n + 1 + 15) / 16), .y = @intCast(rows) }, .{ a.mixed, lw.router, a.router_l });
     } else {
-        try d.launch(d.k.router_mm, .{ .x = 9, .y = @intCast((rows + 31) / 32) }, .{ a.mixed, lw.router, a.router_l, r_i });
+        try d.launch(d.k.router_mm, .{ .x = @intCast((shp.ms.experts_n + 1 + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ a.mixed, lw.router, a.router_l, r_i });
     }
     try d.launch(d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
     try d.launch(d.k.moe_compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
 
     if (rows <= 16) {
-        const max_p: u32 = @intCast(rows * @min(@as(usize, 10), shp.local_e));
-        try d.launch(d.k.moe_up_1, .{ .x = moe_w / 16, .y = max_p }, .{
+        const max_p: u32 = @intCast(rows * @min(@as(usize, shp.ms.topk), shp.local_e));
+        try d.launch(d.k.moe_up_1, .{ .x = @intCast(shp.ms.moe_w / 16), .y = max_p }, .{
             a.mixed, a.active, a.n_act, lw.routed_gate.w.?, lw.routed_gate.s.?, lw.routed_gate.b.?, lw.routed_up.w.?, lw.routed_up.s.?, lw.routed_up.b.?, a.moe_act,
         });
-        try d.launch(d.k.moe_down_1, .{ .x = dims / 16, .y = max_p }, .{
+        try d.launch(d.k.moe_down_1, .{ .x = @intCast(shp.ms.dims / 16), .y = max_p }, .{
             a.moe_act, a.active, a.n_act, lw.routed_down.w.?, lw.routed_down.s.?, lw.routed_down.b.?, a.moe_down,
         });
     } else {
-        const max_grp: u32 = @intCast(@min(rows * 10, shp.local_e + (rows * 10) / 32));
-        try d.launch(d.k.moe_up_dpas, .{ .x = moe_w / 64, .y = max_grp }, .{
+        const max_grp: u32 = @intCast(@min(rows * shp.ms.topk, shp.local_e + (rows * shp.ms.topk) / 32));
+        try d.launch(d.k.moe_up_dpas, .{ .x = @intCast(shp.ms.moe_w / 64), .y = max_grp }, .{
             a.mixed, a.active, a.exp_grp, a.n_act, lw.routed_gate.w.?, lw.routed_gate.s.?, lw.routed_gate.b.?, lw.routed_up.w.?, lw.routed_up.s.?, lw.routed_up.b.?, a.moe_act,
         });
-        try d.launch(d.k.moe_down_dpas, .{ .x = dims / 64, .y = max_grp }, .{
+        try d.launch(d.k.moe_down_dpas, .{ .x = @intCast(shp.ms.dims / 64), .y = max_grp }, .{
             a.moe_act, a.exp_grp, a.n_act, lw.routed_down.w.?, lw.routed_down.s.?, lw.routed_down.b.?, a.moe_down,
         });
     }
@@ -232,7 +232,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
     }
 
-    try d.launch(d.k.moe_combine, .{ .x = dims / 256, .y = @intCast(rows) }, .{
+    try d.launch(d.k.moe_combine, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
         a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(shp.sh_w > 0)), r_i,
     });
 }
@@ -240,6 +240,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
 pub fn pleRank(r: *Runner, rk: usize, lw: *const LayerW, rs: *RankSeq, rows: usize, inplace: bool) !void {
     const d = &r.devs[rk];
     const a = &r.acts[rk];
+    const shp = r.shp;
     const r_i: i32 = @intCast(rows);
     try linearBf16(d, lw.ple_key, a.ple_emb, a.ple_keys, rows);
     try linearBf16(d, lw.ple_val, a.ple_emb, a.ple_vals, rows);
@@ -247,12 +248,12 @@ pub fn pleRank(r: *Runner, rk: usize, lw: *const LayerW, rs: *RankSeq, rows: usi
         a.ple_keys, a.ple_vals, a.h, lw.ple_nk.?, lw.ple_nq.?, a.ple_gated, a.ple_pss, eps,
     });
     const nrow_dst = if (inplace) a.ple_nrow else rs.saved_ple_nrow;
-    try d.launch(d.k.ple_conv, .{ .x = @intCast(rows), .y = 20 }, .{
+    try d.launch(d.k.ple_conv, .{ .x = @intCast(rows), .y = @intCast(shp.ms.wide / 512) }, .{
         a.ple_gated, a.ple_pss, lw.ple_nc.?, rs.ple_tail, lw.ple_cw.?, a.h, nrow_dst, eps,
     });
     if (inplace) {
-        try d.launch(d.k.shift_window, .{ .x = (wide + 255) / 256 }, .{
-            rs.ple_tail, nrow_dst, @as(i64, @intCast(wide)), r_i, @as(i32, @intCast(ple_tail_n)), @as(i32, @intCast(wide)),
+        try d.launch(d.k.shift_window, .{ .x = @intCast((r.shp.ms.wide + 255) / 256) }, .{
+            rs.ple_tail, nrow_dst, @as(i64, @intCast(r.shp.ms.wide)), r_i, @as(i32, @intCast(ple_tail_n)), @as(i32, @intCast(r.shp.ms.wide)),
         });
     }
 }
@@ -387,9 +388,9 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
         try d.copy(a.ids, r.host_ids.ptr, total * 4);
         const ew = r.weights[rk].embed;
         if (ew.dense) {
-            try d.launch(d.k.embed_bf16, .{ .x = @intCast(total) }, .{ a.ids, ew.w, a.h, @as(i32, dims), @as(i32, streams) });
+            try d.launch(d.k.embed_bf16, .{ .x = @intCast(total) }, .{ a.ids, ew.w, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
         } else {
-            try d.launch(d.k.embed_q4, .{ .x = @intCast(total) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.h, @as(i32, dims), @as(i32, streams) });
+            try d.launch(d.k.embed_q4, .{ .x = @intCast(total) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
         }
     }
 
@@ -403,7 +404,7 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
             try r.gdnMultiRank(rk, lw, 0, seqs, wins, total, out_dst);
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * dims);
+        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.ms.dims);
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
@@ -412,11 +413,11 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
             try r.moeRank(rk, lw, total, moe_dst);
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * dims);
+        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.ms.dims);
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
-            try d.launch(d.k.hc_writeback_only, .{ .x = @intCast(total), .y = 10 }, .{ a.h, a.branch, a.inj, @as(i32, 1) });
+            try d.launch(d.k.hc_writeback_only, .{ .x = @intCast(total), .y = @intCast(r.shp.ms.dims / 256) }, .{ a.h, a.branch, a.inj, @as(i32, 1) });
         }
     }
 
@@ -424,14 +425,14 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
     {
         var row0: usize = 0;
         for (seqs, wins) |sq, w| {
-            try r.ngram.rows(&sq.history, w, r.host_ple[row0 * dims ..][0 .. w.len * dims]);
+            try r.ngram.rows(&sq.history, w, r.host_ple[row0 * r.shp.ms.dims ..][0 .. w.len * r.shp.ms.dims]);
             row0 += w.len;
         }
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
             const lw1 = &r.weights[rk].layers[1];
-            try d.copy(a.ple_emb, r.host_ple.ptr, total * dims * 2);
+            try d.copy(a.ple_emb, r.host_ple.ptr, total * r.shp.ms.dims * 2);
             try linearBf16(d, lw1.ple_key, a.ple_emb, a.ple_keys, total);
             try linearBf16(d, lw1.ple_val, a.ple_emb, a.ple_vals, total);
             try d.launch(d.k.ple_gate, .{ .x = @intCast(total) }, .{
@@ -441,13 +442,13 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             for (seqs, wins) |sq, w| {
                 const m = w.len;
                 const rs = &sq.ranks[rk];
-                try d.launch(d.k.ple_conv, .{ .x = @intCast(m), .y = 20 }, .{
-                    off(a.ple_gated, r_at * wide * 2),
+                try d.launch(d.k.ple_conv, .{ .x = @intCast(m), .y = @intCast(r.shp.ms.wide / 512) }, .{
+                    off(a.ple_gated, r_at * r.shp.ms.wide * 2),
                     off(a.ple_pss, r_at * streams * 4),
                     lw1.ple_nc.?,
                     rs.ple_tail,
                     lw1.ple_cw.?,
-                    off(a.h, r_at * wide * 2),
+                    off(a.h, r_at * r.shp.ms.wide * 2),
                     rs.saved_ple_nrow,
                     eps,
                 });
@@ -458,7 +459,7 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
 
     // Layers 1..47 across all streams in ONE weight pass!
     var pending_br: i32 = 0;
-    for (1..layers_n) |l| {
+    for (1..r.shp.ms.layers_n) |l| {
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
@@ -471,7 +472,7 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
                 try r.attnMultiRank(rk, lw, ld.attnIndex(l), seqs, wins, total, out_dst);
             }
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * dims);
+        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.ms.dims);
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
@@ -480,7 +481,7 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
             try r.moeRank(rk, lw, total, moe_dst);
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * dims);
+        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.ms.dims);
         pending_br = 1;
     }
 
@@ -488,12 +489,12 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
         const a = &r.acts[rk];
-        try d.launch(d.k.hc_writeback_only, .{ .x = @intCast(total), .y = 10 }, .{ a.h, a.branch, a.inj, @as(i32, 1) });
+        try d.launch(d.k.hc_writeback_only, .{ .x = @intCast(total), .y = @intCast(r.shp.ms.dims / 256) }, .{ a.h, a.branch, a.inj, @as(i32, 1) });
         var r_at: usize = 0;
         for (seqs, wins) |sq, w| {
             const m = w.len;
-            try d.copy(sq.ranks[rk].verify_streams, off(a.h, r_at * wide * 2), m * wide * 2);
-            try d.copy(sq.ranks[rk].last_streams, off(a.h, (r_at + m - 1) * wide * 2), wide * 2);
+            try d.copy(sq.ranks[rk].verify_streams, off(a.h, r_at * r.shp.ms.wide * 2), m * r.shp.ms.wide * 2);
+            try d.copy(sq.ranks[rk].last_streams, off(a.h, (r_at + m - 1) * r.shp.ms.wide * 2), r.shp.ms.wide * 2);
             r_at += m;
         }
         try hcReadout(d, a, r.weights[rk].mixer, a.h, a.dummy, a.dummy, 0, total);

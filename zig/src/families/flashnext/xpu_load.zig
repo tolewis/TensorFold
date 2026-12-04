@@ -43,6 +43,8 @@ pub const linearIndex = st.linearIndex;
 pub const attnIndex = st.attnIndex;
 pub const promote = st.promote;
 pub const TpShape = st.TpShape;
+pub const ModelShape = st.ModelShape;
+pub const Variant = st.Variant;
 pub const Kernels = st.Kernels;
 pub const Dev = st.Dev;
 pub const off = st.off;
@@ -278,46 +280,47 @@ fn uploadStitchedQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, sto
     return packAndUploadQ4(gpa, pool, d, w_host, s_host, b_host, total_n, k);
 }
 
-fn uploadRoutedSliceQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize, first_e: usize, local_e: usize) !Q4 {
+fn uploadRoutedSliceQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize, first_e: usize, local_e: usize, shp: TpShape) !Q4 {
     var buf: [256]u8 = undefined;
     const t = try holdTriple(store, &buf, prefix);
-    if (!t.w.is(.u32, &.{ experts_n, n, k / 8 }) or !t.s.is(.bf16, &.{ experts_n, n, k / 32 }) or !t.b.is(.bf16, &.{ experts_n, n, k / 32 })) return error.UnexpectedTensor;
+    if (!t.w.is(.u32, &.{ shp.ms.experts_n, n, k / 8 }) or !t.s.is(.bf16, &.{ shp.ms.experts_n, n, k / 32 }) or !t.b.is(.bf16, &.{ shp.ms.experts_n, n, k / 32 })) return error.UnexpectedTensor;
     const e_wb = n * (k / 8) * 4;
     const e_gb = n * (k / 32) * 2;
     return packAndUploadQ4(gpa, pool, d, t.w.bytes[first_e * e_wb ..][0 .. local_e * e_wb], t.s.bytes[first_e * e_gb ..][0 .. local_e * e_gb], t.b.bytes[first_e * e_gb ..][0 .. local_e * e_gb], local_e * n, k);
 }
 
-fn loadHcW(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, prefix: []const u8, inject: bool) !HcW {
+fn loadHcW(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, prefix: []const u8, inject: bool, shp: TpShape) !HcW {
     var buf: [256]u8 = undefined;
     const gamma = try store.hold(try std.fmt.bufPrint(&buf, "{s}.hc_norm.weight", .{prefix}));
     const scale_host = try store.normScale(gpa, gamma);
     defer gpa.free(scale_host);
-    if (scale_host.len != wide) return error.UnexpectedTensor;
+    if (scale_host.len != shp.ms.wide) return error.UnexpectedTensor;
     const scale_dev = try d.upload(std.mem.sliceAsBytes(scale_host));
 
     const down_q = if (inject)
-        try uploadStitchedQ4(gpa, pool, d, store, prefix, wide, &.{
-            .{ .suffix = ".input_mix_weight_down", .full_n = low, .spans = &.{.{ .from = 0, .len = low }} },
+        try uploadStitchedQ4(gpa, pool, d, store, prefix, shp.ms.wide, &.{
+            .{ .suffix = ".input_mix_weight_down", .full_n = shp.ms.low, .spans = &.{.{ .from = 0, .len = shp.ms.low }} },
             .{ .suffix = ".block_inject_weight", .full_n = streams, .spans = &.{.{ .from = 0, .len = streams }} },
         })
     else
-        try uploadFullQ4(gpa, pool, d, store, try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_down", .{prefix}), low, wide);
+        try uploadFullQ4(gpa, pool, d, store, try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_down", .{prefix}), shp.ms.low, shp.ms.wide);
 
-    const up_q = try uploadFullQ4(gpa, pool, d, store, try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_up", .{prefix}), wide, low);
-    return .{ .scale = scale_dev, .down = down_q, .up = up_q, .n_down = if (inject) low + streams else low, .has_inj = @intFromBool(inject) };
+    const up_q = try uploadFullQ4(gpa, pool, d, store, try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_up", .{prefix}), shp.ms.wide, shp.ms.low);
+    return .{ .scale = scale_dev, .down = down_q, .up = up_q, .n_down = if (inject) shp.ms.low + streams else shp.ms.low, .has_inj = @intFromBool(inject) };
 }
 
-fn packRouterTiles(gpa: std.mem.Allocator, d: *Dev, router_host: []const u16) !*anyopaque {
-    const packed_r = try gpa.alloc(u32, 33 * 160 * 8 * 16);
+fn packRouterTiles(gpa: std.mem.Allocator, d: *Dev, router_host: []const u16, shp: TpShape) !*anyopaque {
+    const router_nb = (shp.ms.experts_n + 1 + 15) / 16;
+    const packed_r = try gpa.alloc(u32, router_nb * (shp.ms.dims / 16) * 8 * 16);
     defer gpa.free(packed_r);
-    for (0..33) |nb| {
-        for (0..160) |kb| {
-            const base = (nb * 160 + kb) * 128;
+    for (0..router_nb) |nb| {
+        for (0..shp.ms.dims / 16) |kb| {
+            const base = (nb * (shp.ms.dims / 16) + kb) * 128;
             for (0..8) |p| {
                 for (0..16) |lane| {
                     const col = nb * 16 + lane;
-                    if (col < experts_n + 1) {
-                        const r_off = col * dims + kb * 16 + p * 2;
+                    if (col < shp.ms.experts_n + 1) {
+                        const r_off = col * shp.ms.dims + kb * 16 + p * 2;
                         const lo: u32 = router_host[r_off];
                         const hi: u32 = router_host[r_off + 1];
                         packed_r[base + p * 16 + lane] = lo | (hi << 16);
@@ -335,29 +338,29 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
     var buf: [256]u8 = undefined;
     var pbuf: [256]u8 = undefined;
 
-    const attn_hc = try loadHcW(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.attn_hyper_connection", .{root}), true);
-    const mlp_hc = try loadHcW(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.mlp_hyper_connection", .{root}), true);
+    const attn_hc = try loadHcW(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.attn_hyper_connection", .{root}), true, shp);
+    const mlp_hc = try loadHcW(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.mlp_hyper_connection", .{root}), true, shp);
 
     var mlp_buf: [160]u8 = undefined;
     const mlp_root = try std.fmt.bufPrint(&mlp_buf, "{s}.mlp", .{root});
 
-    const router_host = try gpa.alloc(u16, (experts_n + 1) * dims);
+    const router_host = try gpa.alloc(u16, (shp.ms.experts_n + 1) * shp.ms.dims);
     defer gpa.free(router_host);
     const gate_t = try store.hold(try std.fmt.bufPrint(&buf, "{s}.gate.weight", .{mlp_root}));
-    if (!gate_t.is(.bf16, &.{ experts_n, dims })) return error.UnexpectedTensor;
-    @memcpy(std.mem.sliceAsBytes(router_host[0 .. experts_n * dims]), gate_t.bytes);
+    if (!gate_t.is(.bf16, &.{ shp.ms.experts_n, shp.ms.dims })) return error.UnexpectedTensor;
+    @memcpy(std.mem.sliceAsBytes(router_host[0 .. shp.ms.experts_n * shp.ms.dims]), gate_t.bytes);
 
     const sg_w_name = try std.fmt.bufPrint(&buf, "{s}.shared_expert_gate.weight", .{mlp_root});
     const sg_w_t = try store.hold(sg_w_name);
     if (sg_w_t.dtype == .bf16) {
-        if (!sg_w_t.is(.bf16, &.{ 1, dims })) return error.UnexpectedTensor;
-        @memcpy(std.mem.sliceAsBytes(router_host[experts_n * dims ..]), sg_w_t.bytes);
+        if (!sg_w_t.is(.bf16, &.{ 1, shp.ms.dims })) return error.UnexpectedTensor;
+        @memcpy(std.mem.sliceAsBytes(router_host[shp.ms.experts_n * shp.ms.dims ..]), sg_w_t.bytes);
     } else {
         const sg_prefix = try std.fmt.bufPrint(&pbuf, "{s}.shared_expert_gate", .{mlp_root});
         const sg = try holdTriple(store, &buf, sg_prefix);
-        try ple.dequantRow(sg.w.bytes, sg.s.bytes, sg.b.bytes, dims, 0, 1.0, router_host[experts_n * dims ..][0..dims]);
+        try ple.dequantRow(sg.w.bytes, sg.s.bytes, sg.b.bytes, shp.ms.dims, 0, 1.0, router_host[shp.ms.experts_n * shp.ms.dims ..][0..shp.ms.dims]);
     }
-    const router_dev = try packRouterTiles(gpa, d, router_host);
+    const router_dev = try packRouterTiles(gpa, d, router_host, shp);
 
     var lw: LayerW = .{
         .linear = linear,
@@ -380,7 +383,7 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         const lp = try std.fmt.bufPrint(&lp_buf, "{s}.linear_attn", .{root});
         const qk = shp.nk * 128;
         const v = shp.nv * 128;
-        const full_qk = 16 * 128;
+        const full_qk = shp.ms.gdn_nk * 128;
         const qkv_spans = [_]Span{
             .{ .from = rk * qk, .len = qk },
             .{ .from = full_qk + rk * qk, .len = qk },
@@ -388,16 +391,16 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         };
         const z_spans = [_]Span{.{ .from = rk * v, .len = v }};
         const ba_spans = [_]Span{.{ .from = rk * shp.nv, .len = shp.nv }};
-        lw.proj = try uploadStitchedQ4(gpa, pool, d, store, lp, dims, &.{
-            .{ .suffix = ".in_proj_qkv", .full_n = 10240, .spans = &qkv_spans },
-            .{ .suffix = ".in_proj_z", .full_n = 6144, .spans = &z_spans },
-            .{ .suffix = ".in_proj_b", .full_n = 48, .spans = &ba_spans },
-            .{ .suffix = ".in_proj_a", .full_n = 48, .spans = &ba_spans },
+        lw.proj = try uploadStitchedQ4(gpa, pool, d, store, lp, shp.ms.dims, &.{
+            .{ .suffix = ".in_proj_qkv", .full_n = shp.ms.gdn_full_qkv, .spans = &qkv_spans },
+            .{ .suffix = ".in_proj_z", .full_n = shp.ms.gdn_full_z, .spans = &z_spans },
+            .{ .suffix = ".in_proj_b", .full_n = shp.ms.gdn_full_ba, .spans = &ba_spans },
+            .{ .suffix = ".in_proj_a", .full_n = shp.ms.gdn_full_ba, .spans = &ba_spans },
         });
-        lw.out = try uploadColSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.out_proj", .{lp}), dims, 6144, rk * shp.gdn_vdim, shp.gdn_vdim);
+        lw.out = try uploadColSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.out_proj", .{lp}), shp.ms.dims, shp.ms.gdn_full_z, rk * shp.gdn_vdim, shp.gdn_vdim);
 
         const conv_t = try store.hold(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{lp}));
-        if (conv_t.dtype != .bf16 or conv_t.dim(0) != 10240 or conv_t.bytes.len != 10240 * gdn_taps * 2) return error.UnexpectedTensor;
+        if (conv_t.dtype != .bf16 or conv_t.dim(0) != shp.ms.gdn_full_qkv or conv_t.bytes.len != shp.ms.gdn_full_qkv * gdn_taps * 2) return error.UnexpectedTensor;
         const row_b = gdn_taps * 2;
         const cw_host = try gpa.alloc(u8, shp.gdn_conv * row_b);
         defer gpa.free(cw_host);
@@ -412,7 +415,7 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         defer gpa.free(a_all);
         const dt_all = try asF32(gpa, try store.hold(try std.fmt.bufPrint(&buf, "{s}.dt_bias", .{lp})));
         defer gpa.free(dt_all);
-        if (a_all.len != 48 or dt_all.len != 48) return error.UnexpectedTensor;
+        if (a_all.len != shp.ms.gdn_full_ba or dt_all.len != shp.ms.gdn_full_ba) return error.UnexpectedTensor;
         lw.a_log = try d.upload(std.mem.sliceAsBytes(a_all[rk * shp.nv ..][0..shp.nv]));
         lw.dt = try d.upload(std.mem.sliceAsBytes(dt_all[rk * shp.nv ..][0..shp.nv]));
 
@@ -428,13 +431,13 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         const q_spans = [_]Span{.{ .from = rk * q_rows, .len = q_rows }};
         const kv_spans = [_]Span{.{ .from = kv_idx * 256, .len = kv_rows }};
         const idx_spans = [_]Span{.{ .from = 0, .len = 640 }};
-        lw.proj = try uploadStitchedQ4(gpa, pool, d, store, ap, dims, &.{
-            .{ .suffix = ".q_proj", .full_n = 12288, .spans = &q_spans },
-            .{ .suffix = ".k_proj", .full_n = 512, .spans = &kv_spans },
-            .{ .suffix = ".v_proj", .full_n = 512, .spans = &kv_spans },
+        lw.proj = try uploadStitchedQ4(gpa, pool, d, store, ap, shp.ms.dims, &.{
+            .{ .suffix = ".q_proj", .full_n = shp.ms.attn_full_q, .spans = &q_spans },
+            .{ .suffix = ".k_proj", .full_n = shp.ms.kv_heads * 256, .spans = &kv_spans },
+            .{ .suffix = ".v_proj", .full_n = shp.ms.kv_heads * 256, .spans = &kv_spans },
             .{ .suffix = ".indexer.index_qk_proj", .full_n = 640, .spans = &idx_spans },
         });
-        lw.out = try uploadColSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.o_proj", .{ap}), dims, 6144, rk * shp.attn_odim, shp.attn_odim);
+        lw.out = try uploadColSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.o_proj", .{ap}), shp.ms.dims, shp.ms.attn_full_o, rk * shp.attn_odim, shp.attn_odim);
 
         const qn = try store.normScale(gpa, try store.hold(try std.fmt.bufPrint(&buf, "{s}.q_norm.weight", .{ap})));
         defer gpa.free(qn);
@@ -454,31 +457,31 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
     if (with_ple) {
         var pp_buf: [160]u8 = undefined;
         const pp = try std.fmt.bufPrint(&pp_buf, "{s}.ple", .{root});
-        lw.ple_key = try uploadFullQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.key_proj", .{pp}), wide, dims);
-        lw.ple_val = try uploadFullQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.value_proj", .{pp}), dims, dims);
+        lw.ple_key = try uploadFullQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.key_proj", .{pp}), shp.ms.wide, shp.ms.dims);
+        lw.ple_val = try uploadFullQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.value_proj", .{pp}), shp.ms.dims, shp.ms.dims);
         const nk = try store.normScale(gpa, try store.hold(try std.fmt.bufPrint(&buf, "{s}.norm_key.weight", .{pp})));
         defer gpa.free(nk);
         const nq = try store.normScale(gpa, try store.hold(try std.fmt.bufPrint(&buf, "{s}.norm_query.weight", .{pp})));
         defer gpa.free(nq);
         const nc = try store.normScale(gpa, try store.hold(try std.fmt.bufPrint(&buf, "{s}.norm_conv.weight", .{pp})));
         defer gpa.free(nc);
-        if (nk.len != wide or nq.len != wide or nc.len != wide) return error.UnexpectedTensor;
+        if (nk.len != shp.ms.wide or nq.len != shp.ms.wide or nc.len != shp.ms.wide) return error.UnexpectedTensor;
         lw.ple_nk = try d.upload(std.mem.sliceAsBytes(nk));
         lw.ple_nq = try d.upload(std.mem.sliceAsBytes(nq));
         lw.ple_nc = try d.upload(std.mem.sliceAsBytes(nc));
         const pconv = try store.hold(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{pp}));
-        if (pconv.dtype != .bf16 or pconv.dim(0) != wide or pconv.bytes.len != wide * 4 * 2) return error.UnexpectedTensor;
+        if (pconv.dtype != .bf16 or pconv.dim(0) != shp.ms.wide or pconv.bytes.len != shp.ms.wide * 4 * 2) return error.UnexpectedTensor;
         lw.ple_cw = try d.upload(pconv.bytes);
     }
 
     const first_e = rk * shp.local_e;
-    lw.routed_gate = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.gate_proj", .{mlp_root}), moe_w, dims, first_e, shp.local_e);
-    lw.routed_up = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.up_proj", .{mlp_root}), moe_w, dims, first_e, shp.local_e);
-    lw.routed_down = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.down_proj", .{mlp_root}), dims, moe_w, first_e, shp.local_e);
+    lw.routed_gate = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.gate_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, first_e, shp.local_e, shp);
+    lw.routed_up = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.up_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, first_e, shp.local_e, shp);
+    lw.routed_down = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.down_proj", .{mlp_root}), shp.ms.dims, shp.ms.moe_w, first_e, shp.local_e, shp);
 
-    lw.shared_gate = try uploadRowSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.gate_proj", .{mlp_root}), moe_w, dims, rk * shp.sh_w, shp.sh_w);
-    lw.shared_up = try uploadRowSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.up_proj", .{mlp_root}), moe_w, dims, rk * shp.sh_w, shp.sh_w);
-    lw.shared_down = try uploadColSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.down_proj", .{mlp_root}), dims, moe_w, rk * shp.sh_w, shp.sh_w);
+    lw.shared_gate = try uploadRowSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.gate_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, rk * shp.sh_w, shp.sh_w);
+    lw.shared_up = try uploadRowSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.up_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, rk * shp.sh_w, shp.sh_w);
+    lw.shared_down = try uploadColSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.down_proj", .{mlp_root}), shp.ms.dims, shp.ms.moe_w, rk * shp.sh_w, shp.sh_w);
     return lw;
 }
 
@@ -486,12 +489,12 @@ pub fn draftIds(gpa: std.mem.Allocator) ![]u32 {
     return core.proposal_vocab.legacy.ids(gpa, proposal_table.text, .{ .vocab = vocab, .skip_past_vocab = true, .delimiters = " \t\r\n," });
 }
 
-fn uploadDraftSliceQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, ids: []const u32) !Q4 {
+fn uploadDraftSliceQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, ids: []const u32, shp: TpShape) !Q4 {
     var buf: [256]u8 = undefined;
     const t = try holdTriple(store, &buf, "language_model.lm_head");
-    if (!t.w.is(.u32, &.{ vocab, dims / 8 }) or !t.s.is(.bf16, &.{ vocab, dims / 32 }) or !t.b.is(.bf16, &.{ vocab, dims / 32 })) return error.UnexpectedTensor;
-    const wb = (dims / 8) * 4;
-    const gb = (dims / 32) * 2;
+    if (!t.w.is(.u32, &.{ vocab, shp.ms.dims / 8 }) or !t.s.is(.bf16, &.{ vocab, shp.ms.dims / 32 }) or !t.b.is(.bf16, &.{ vocab, shp.ms.dims / 32 })) return error.UnexpectedTensor;
+    const wb = (shp.ms.dims / 8) * 4;
+    const gb = (shp.ms.dims / 32) * 2;
     const w_host = try gpa.alloc(u8, ids.len * wb);
     defer gpa.free(w_host);
     const s_host = try gpa.alloc(u8, ids.len * gb);
@@ -504,14 +507,14 @@ fn uploadDraftSliceQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, s
         @memcpy(s_host[i * gb ..][0..gb], t.s.bytes[row * gb ..][0..gb]);
         @memcpy(b_host[i * gb ..][0..gb], t.b.bytes[row * gb ..][0..gb]);
     }
-    return packAndUploadQ4(gpa, pool, d, w_host, s_host, b_host, ids.len, dims);
+    return packAndUploadQ4(gpa, pool, d, w_host, s_host, b_host, ids.len, shp.ms.dims);
 }
 
 /// Load all weights across `devs[0..tp]` in layer order into coalesced 16-column Xe2 DPAS tile layout.
 pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, dir: []const u8, devs: []Dev, shp: TpShape, want_mtp: bool, draft_ids: []const u32, out: []RankWeights) !void {
     var store = try Store.open(gpa, io, dir);
     defer store.deinit();
-    try store.detectNorms();
+    try store.detectNorms(shp);
 
     var inv: [half]f32 = undefined;
     for (0..half) |i| inv[i] = @floatCast(1.0 / std.math.pow(f64, 10_000_000.0, @as(f64, @floatFromInt(2 * i)) / 64.0));
@@ -520,14 +523,14 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
         var buf: [256]u8 = undefined;
         const ew = try store.hold("language_model.model.embed_tokens.weight");
         if (ew.dtype == .bf16) {
-            if (!ew.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
+            if (!ew.is(.bf16, &.{ vocab, shp.ms.dims })) return error.UnexpectedTensor;
             for (devs, 0..) |*d, rk| {
                 out[rk].embed = .{ .w = try d.upload(ew.bytes), .dense = true };
                 out[rk].inv_freq = try d.upload(std.mem.sliceAsBytes(&inv));
             }
         } else {
             const et = try holdTriple(&store, &buf, "language_model.model.embed_tokens");
-            if (!et.w.is(.u32, &.{ vocab, dims / 8 }) or !et.s.is(.bf16, &.{ vocab, dims / 32 }) or !et.b.is(.bf16, &.{ vocab, dims / 32 })) return error.UnexpectedTensor;
+            if (!et.w.is(.u32, &.{ vocab, shp.ms.dims / 8 }) or !et.s.is(.bf16, &.{ vocab, shp.ms.dims / 32 }) or !et.b.is(.bf16, &.{ vocab, shp.ms.dims / 32 })) return error.UnexpectedTensor;
             for (devs, 0..) |*d, rk| {
                 out[rk].embed = .{ .w = try d.upload(et.w.bytes), .s = try d.upload(et.s.bytes), .b = try d.upload(et.b.bytes), .dense = false };
                 out[rk].inv_freq = try d.upload(std.mem.sliceAsBytes(&inv));
@@ -536,7 +539,7 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
         store.release();
     }
 
-    for (0..layers_n) |l| {
+    for (0..shp.ms.layers_n) |l| {
         var root_buf: [96]u8 = undefined;
         const root = try std.fmt.bufPrint(&root_buf, "language_model.model.layers.{d}", .{l});
         for (devs, 0..) |*d, rk| {
@@ -546,8 +549,8 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
     }
 
     for (devs, 0..) |*d, rk| {
-        out[rk].mixer = try loadHcW(gpa, pool, d, &store, "language_model.model.hyper_connection_mixer", false);
-        out[rk].head = try uploadRowSliceQ4(gpa, pool, d, &store, "language_model.lm_head", vocab, dims, rk * shp.vocab_per, shp.vocab_per);
+        out[rk].mixer = try loadHcW(gpa, pool, d, &store, "language_model.model.hyper_connection_mixer", false, shp);
+        out[rk].head = try uploadRowSliceQ4(gpa, pool, d, &store, "language_model.lm_head", vocab, shp.ms.dims, rk * shp.vocab_per, shp.vocab_per);
         out[rk].mtp = null;
     }
     store.release();
@@ -557,18 +560,18 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
         defer gpa.free(ne);
         const nh = try store.normScale(gpa, try store.hold("language_model.mtp.pre_fc_norm_hidden.weight"));
         defer gpa.free(nh);
-        if (ne.len != dims or nh.len != wide) return error.UnexpectedTensor;
+        if (ne.len != shp.ms.dims or nh.len != shp.ms.wide) return error.UnexpectedTensor;
 
         for (devs, 0..) |*d, rk| {
             const sl = shp.draftSlice(rk, draft_ids.len);
             out[rk].mtp = .{
                 .norm_e = try d.upload(std.mem.sliceAsBytes(ne)),
                 .norm_h = try d.upload(std.mem.sliceAsBytes(nh)),
-                .fc_e = try uploadFullQ4(gpa, pool, d, &store, "language_model.mtp.fc_embedding", dims, dims),
-                .fc_h = try uploadFullQ4(gpa, pool, d, &store, "language_model.mtp.fc_hidden", dims, dims),
+                .fc_e = try uploadFullQ4(gpa, pool, d, &store, "language_model.mtp.fc_embedding", shp.ms.dims, shp.ms.dims),
+                .fc_h = try uploadFullQ4(gpa, pool, d, &store, "language_model.mtp.fc_hidden", shp.ms.dims, shp.ms.dims),
                 .layer = try loadLayerRank(gpa, pool, d, &store, "language_model.mtp.layers.0", false, false, shp, rk),
-                .mixer = try loadHcW(gpa, pool, d, &store, "language_model.mtp.hyper_connection_mixer", false),
-                .draft = try uploadDraftSliceQ4(gpa, pool, d, &store, draft_ids[sl.lo .. sl.lo + sl.len]),
+                .mixer = try loadHcW(gpa, pool, d, &store, "language_model.mtp.hyper_connection_mixer", false, shp),
+                .draft = try uploadDraftSliceQ4(gpa, pool, d, &store, draft_ids[sl.lo .. sl.lo + sl.len], shp),
                 .draft_lo = sl.lo,
                 .draft_len = sl.len,
             };
