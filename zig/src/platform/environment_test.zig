@@ -180,6 +180,8 @@ const valid = [_]Case{
     .{ .name = "XPU_MTP_CONF", .raw = "-0.4", .n = @bitCast(@as(f64, -0.4)) },
     .{ .name = "XPU_KV_INT8", .raw = "0", .n = 0 },
     .{ .name = "XPU_KV_INT8", .raw = "1", .n = 1 },
+    .{ .name = "XPU_PROFILE", .raw = "0", .n = 0 },
+    .{ .name = "XPU_PROFILE", .raw = "1", .n = 1 },
     .{ .name = "XPU_FAST_CTRL", .raw = "0", .n = 0 },
     .{ .name = "XPU_FAST_CTRL", .raw = "1", .n = 1 },
     .{ .name = "XPU_CHUNK", .raw = "64", .n = 64 },

@@ -139,14 +139,6 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
     try linearBf16(d, lw.proj, a.mixed, proj_dst, rows);
     const st_out = if (inplace) rs.state[li] else rs.tmp_state[li];
 
-    // XPU_FAST_CTRL=1, one row: conv, norms, recurrence, output norm and the conv window shift in one launch.
-    if (d.kf_ctrl) |kf| if (rows == 1 and shp.nv == shp.nk * kf.gdn_ratio) {
-        try d.launch(kf.gdn_step_1, .{ .x = @intCast(shp.nk) }, .{
-            proj_dst, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, lw.norm.?, rs.state[li], st_out, a.gout, eps, @as(i32, @intFromBool(inplace)), nk_i, nv_i,
-        });
-        return linearF32(d, lw.out, a.gout, out_f32, rows);
-    };
-
     try d.launch(d.k.gdn_front, .{ .x = @intCast(rows), .y = @intCast(shp.nk + shp.nv) }, .{
         proj_dst, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
     });
@@ -172,22 +164,6 @@ pub fn useGqa8(nq: usize, nkv: usize) bool {
 /// Write `m` rows at `pos0` into a layer's caches: Q, K/V and the indexer keys from the projection `p`, then pool the
 /// blocks of 4 indexer keys that these rows complete.
 fn qsaPrep(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, p: *anyopaque, q: *anyopaque, iq: *anyopaque, pos0: usize, m: usize) !void {
-/// Top-512 block select of `rows` score rows from `pos0` into `ids`/`nkr`/`spr`. XPU_FAST_CTRL=1 runs the 4-launch
-/// 16-partition select (bit-identical output) once a row has more than 512 complete blocks; else fn_qsa_select.
-fn qsaSelect(d: *Dev, a: *RankActs, sc: *anyopaque, pos0: usize, rows: usize, ids: *anyopaque, nkr: *anyopaque, spr: *anyopaque, nb_max: i32) !void {
-    const pos0_i: i32 = @intCast(pos0);
-    const complete_max = (pos0 + rows) / index_ratio;
-    if (d.kf_ctrl) |kf| if (a.qsa_fast) |q| if (complete_max > ld.index_top) {
-        const parts: u32 = @intCast(ld.qsa_parts);
-        const r_u: u32 = @intCast(rows);
-        try d.launch(kf.qsa_hist, .{ .x = parts, .y = r_u }, .{ sc, pos0_i, q.hist, nb_max });
-        try d.launch(kf.qsa_collect, .{ .x = parts, .y = r_u }, .{ sc, pos0_i, q.hist, q.cand, q.cnt, q.win, nb_max });
-        try d.launch(kf.qsa_refine, .{ .x = r_u }, .{ pos0_i, q.hist, q.cand, q.cnt, q.win, q.meta, q.offs, nb_max });
-        try d.launch(kf.qsa_emit, .{ .x = parts, .y = r_u }, .{ sc, pos0_i, q.meta, q.offs, ids, nkr, spr, nb_max });
-        return;
-    };
-    try d.launch(d.k.qsa_select, .{ .x = @intCast(rows) }, .{ sc, pos0_i, ids, nkr, spr, nb_max });
-} (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
     const d = &r.devs[rk];
     const shp = r.shp;
     const nq_i: i32 = @intCast(shp.nq);
@@ -220,7 +196,24 @@ fn qsaSelect(d: *Dev, a: *RankActs, sc: *anyopaque, pos0: usize, rows: usize, id
             kv.ikc, kv.pooled, pos0_i, lw.ik_scale.?, inv, eps, m_i,
         });
     }
-} (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
+}
+
+/// Top-512 block select of `rows` score rows from `pos0` into `ids`/`nkr`/`spr`. XPU_FAST_CTRL=1 runs the 4-launch
+/// 16-partition select (bit-identical output) once a row has more than 512 complete blocks; else fn_qsa_select.
+fn qsaSelect(d: *Dev, a: *RankActs, sc: *anyopaque, pos0: usize, rows: usize, ids: *anyopaque, nkr: *anyopaque, spr: *anyopaque, nb_max: i32) !void {
+    const pos0_i: i32 = @intCast(pos0);
+    const complete_max = (pos0 + rows) / index_ratio;
+    if (d.kf_ctrl) |kf| if (a.qsa_fast) |q| if (complete_max > ld.index_top) {
+        const parts: u32 = @intCast(ld.qsa_parts);
+        const r_u: u32 = @intCast(rows);
+        try d.launch(kf.qsa_hist, .{ .x = parts, .y = r_u }, .{ sc, pos0_i, q.hist, nb_max });
+        try d.launch(kf.qsa_collect, .{ .x = parts, .y = r_u }, .{ sc, pos0_i, q.hist, q.cand, q.cnt, q.win, nb_max });
+        try d.launch(kf.qsa_refine, .{ .x = r_u }, .{ pos0_i, q.hist, q.cand, q.cnt, q.win, q.meta, q.offs, nb_max });
+        try d.launch(kf.qsa_emit, .{ .x = parts, .y = r_u }, .{ sc, pos0_i, q.meta, q.offs, ids, nkr, spr, nb_max });
+        return;
+    };
+    try d.launch(d.k.qsa_select, .{ .x = @intCast(rows) }, .{ sc, pos0_i, ids, nkr, spr, nb_max });
+}
 
 /// One tile of rows after `qsaPrep`: their scratch slices and position.
 const QsaTile = struct {
@@ -342,9 +335,9 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     } else {
         try d.launch(d.k.router_mm, .{ .x = @intCast((shp.ms.experts_n + 1 + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ a.mixed, lw.router, a.router_l, r_i });
     }
-    const kf = d.kf_ctrl;
-    try d.launch(if (kf) |f| f.route_topk else d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
-    const compact = if (kf != null and rows <= 16) kf.?.moe_compact else d.k.moe_compact;
+    const kf_ctrl = d.kf_ctrl;
+    try d.launch(if (kf_ctrl) |f| f.route_topk else d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
+    const compact = if (kf_ctrl != null and rows <= 16) kf_ctrl.?.moe_compact else d.k.moe_compact;
     try d.launch(compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
 
     if (fast) |kf| {
@@ -406,7 +399,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
     }
 
-    try d.launch(if (kf) |f| f.moe_combine else d.k.moe_combine, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
+    try d.launch(if (kf_ctrl) |f| f.moe_combine else d.k.moe_combine, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
         a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(shp.sh_w > 0)), r_i,
     });
 }
@@ -502,7 +495,7 @@ pub fn attnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, ai: usize, seqs: 
             .pl = off(a.pl, row0 * shp.nq * max_attn_slices * 4),
             .po = off(a.po, row0 * shp.nq * max_attn_slices * head_dim * 4),
             .ao = off(a.ao, row0 * shp.nq * head_dim * 2),
-            .ag = off(a.agated, row0 * shp.attn_odim * 2), (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
+            .ag = off(a.agated, row0 * shp.attn_odim * 2),
         });
         row0 += m;
     }
