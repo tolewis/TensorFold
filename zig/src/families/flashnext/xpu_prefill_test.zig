@@ -1,10 +1,12 @@
 //! Host checks of the XPU_FAST_PREFILL=1 kernels (zig/kernels/xpu/flashnext/fn_prefill_fast.cl) for rows > 16.
-//! CPU mirrors of the seven kernels run their loops on packed Q4-G32 weights in the device layout: the launch grid,
-//! 32-row tiles, 2-group SLM chunks, the partition counter and left fold, and the epilogues. Every output must be
-//! written exactly once over the full grids of qwen4_35b and qwen4_125b at TP 1/2/4. Each computed sum must equal the
-//! fn_q4_fast.cl 1..16-row mirror bit for bit (the same row in a verify window), stay within 1e-3 of the stock
-//! arithmetic (BF16 q, a 4-way split) and within 1e-5 of the exact Q4 dot relative to its magnitude. BF16 results
-//! stay within 1 ULP of the stock: plain stores directly, epilogues at their BF16 input.
+//! CPU mirrors of the seven kernels run their loops on packed Q4-G32 weights in the device layout: the launch grid
+//! (with the qmm L2 swizzle), 64-row tiles (32 for the routed MoE), PF_KC-group SLM chunks with a zero tail, the
+//! permuted DPAS operands, the sums in registers over the whole K loop, and the epilogues. Every output must be
+//! written exactly once over the full grids of qwen4_35b and qwen4_125b at TP 1/2/4. Each computed sum must equal one
+//! ascending chain of group updates from 0 bit for bit (so a row gets the same bits in a prompt chunk of any size),
+//! stay within 1e-5 of the exact Q4 dot relative to its magnitude, and stay within 5e-5 (and 1 BF16 step once
+//! |sum| >= 1/4) of the stock arithmetic (BF16 q, a 4-way split) and of the fn_q4_fast.cl 1..16-row sum (its K
+//! partitions). The epilogues must give the BF16 outputs of their input sums.
 const std = @import("std");
 const ld = @import("xpu_load.zig");
 const q4f = @import("xpu_q4fast.zig");
@@ -43,7 +45,7 @@ fn hcdValue(sum: f32, act: bool) f32 {
     return if (act) bsilu(y) else rbf(2.0 * bsig(y));
 }
 
-/// One stream's up-mix term: rbf(bsig(rbf(acc)) * norm).
+/// One stream's up-mix term (hcu_term): rbf(bsig(rbf(acc)) * norm).
 fn hcuTerm(acc: f32, norm: u16) f32 {
     return rbf(bsig(rbf(acc)) * fromBf16(norm));
 }
@@ -54,9 +56,35 @@ fn ulps(a: f32, b: f32) u32 {
     return @abs(x - y);
 }
 
-fn q4Pair(w: u32, p: u5) u32 {
-    const b = w >> (8 * p);
-    return ((b & 0x0F) | ((b & 0xF0) << 12)) | 0x43004300;
+/// PF_KPERM: the K slot (within a 16-K half) that lane l of the DPAS A operand holds.
+fn kperm(l: usize) usize {
+    return ((l >> 3) << 3) | ((l & 1) << 2) | ((l & 7) >> 1);
+}
+
+/// q4_pair: nibbles i and i + 4 of a word as the BF16 pair (128 + q_i, 128 + q_(i+4)).
+fn q4Pair(w: u32, i: u5) u32 {
+    return ((w >> (4 * i)) & 0x000F000F) | 0x43004300;
+}
+
+/// q4_unpack of one lane: the 16 DPAS B pairs of a group (b0 = pairs 0..7 for K 0-15, b1 = 8..15 for K 16-31).
+fn q4Unpack(wv: [4]u32) [16]u32 {
+    var b: [16]u32 = undefined;
+    for (0..4) |i| {
+        b[i] = q4Pair(wv[0], @intCast(i));
+        b[i + 4] = q4Pair(wv[1], @intCast(i));
+        b[8 + i] = q4Pair(wv[2], @intCast(i));
+        b[8 + i + 4] = q4Pair(wv[3], @intCast(i));
+    }
+    return b;
+}
+
+/// The BF16 B value at DPAS K slot kappa (0..31) of an unpacked group, and the K of the A value it meets.
+fn bAt(b: [16]u32, kappa: usize) u16 {
+    return @truncate(b[kappa / 2] >> @intCast(16 * (kappa % 2)));
+}
+
+fn aK(kappa: usize) usize {
+    return (kappa / 16) * 16 + kperm(kappa % 16);
 }
 
 /// One lane's weights at a tile group: 4 words (K 0-7 .. 24-31, nibble i at bits 4i), BF16 scale and bias.
@@ -105,24 +133,38 @@ fn randomRows(r: std.Random, n: usize) ![]u16 {
     return x;
 }
 
-/// The fast group update of fn_q4_fast.cl / fn_prefill_fast.cl: DPAS as exact BF16 products summed in f32 (K 0..31)
-/// against the magic-bias pairs (128 + q) and ONES, then q = fma(xs, fma(-128, sc, bi), fma(d, sc, q)).
+/// The group update of fn_prefill_fast.cl PF_GROUP: DPAS as exact BF16 products summed in f32 over the K slots
+/// (A at K aK(kappa), B the unpacked magic-bias pair 128 + q) and the row sum xs against ONES, then
+/// q = fma(d, sc, fma(xs, fma(-128, sc, bi), q)).
 fn fastStep(q: f32, a: []const u16, wt: Wt) f32 {
+    const b = q4Unpack(wt.wv);
     var xs: f32 = 0;
     var d: f32 = 0;
-    for (0..32) |k| {
-        const pair = q4Pair(wt.wv[k / 8], @intCast((k % 8) / 2));
-        const half: u16 = @truncate(if (k % 2 == 0) pair else pair >> 16);
-        const av = fromBf16(a[k]);
+    for (0..32) |kappa| {
+        const av = fromBf16(a[aK(kappa)]);
         xs += av;
-        d += av * fromBf16(half);
+        d += av * fromBf16(bAt(b, kappa));
     }
     const sc = fromBf16(wt.sc);
-    return @mulAdd(f32, xs, @mulAdd(f32, -128.0, sc, fromBf16(wt.bi)), @mulAdd(f32, d, sc, q));
+    const ba = @mulAdd(f32, -128.0, sc, fromBf16(wt.bi));
+    return @mulAdd(f32, d, sc, @mulAdd(f32, xs, ba, q));
 }
 
 fn nibble(wt: Wt, k: usize) f32 {
     return @floatFromInt((wt.wv[k / 8] >> @intCast(4 * (k % 8))) & 15);
+}
+
+/// The fn_q4_fast.cl group update: K order, q = fma(xs, fma(-128, sc, bi), fma(d, sc, q)).
+fn k2Step(q: f32, a: []const u16, wt: Wt) f32 {
+    var xs: f32 = 0;
+    var d: f32 = 0;
+    for (0..32) |k| {
+        const av = fromBf16(a[k]);
+        xs += av;
+        d += av * (128.0 + nibble(wt, k));
+    }
+    const sc = fromBf16(wt.sc);
+    return @mulAdd(f32, xs, @mulAdd(f32, -128.0, sc, fromBf16(wt.bi)), @mulAdd(f32, d, sc, q));
 }
 
 /// The stock update (fn_dpas.cl, fn_moe_head.cl): B = BF16 q, q = fma(xs, bi, fma(d, sc, q)).
@@ -137,13 +179,20 @@ fn stockStep(q: f32, a: []const u16, wt: Wt) f32 {
     return @mulAdd(f32, xs, fromBf16(wt.bi), @mulAdd(f32, d, fromBf16(wt.sc), q));
 }
 
+/// One ascending chain of fast group updates from 0: the sum of every fast prefill tile, for any tile and chunk.
+fn chainSum(p: *const Packed, tgb: usize, ng: usize, x: []const u16, l: usize) f32 {
+    var q: f32 = 0;
+    for (0..ng) |g| q = fastStep(q, x[g * 32 ..][0..32], p.at(tgb + g, l));
+    return q;
+}
+
 /// fn_q4_fast.cl 1..16-row sum of one output: `parts` K partitions, each from q = 0 in ascending groups, left fold.
 fn k2Sum(p: *const Packed, tgb: usize, ng: usize, parts: usize, x: []const u16, l: usize) f32 {
     const gps = ng / parts;
     var acc: f32 = 0;
     for (0..parts) |pi| {
         var q: f32 = 0;
-        for (pi * gps..(pi + 1) * gps) |g| q = fastStep(q, x[g * 32 ..][0..32], p.at(tgb + g, l));
+        for (pi * gps..(pi + 1) * gps) |g| q = k2Step(q, x[g * 32 ..][0..32], p.at(tgb + g, l));
         acc = if (pi == 0) q else acc + q;
     }
     return acc;
@@ -176,33 +225,39 @@ fn exactSum(p: *const Packed, tgb: usize, ng: usize, x: []const u16, l: usize) s
     return .{ .dot = dot, .norm = norm };
 }
 
-/// A sum against its references: fn_q4_fast.cl bits, stock within 1e-3 (and within 1 BF16 ULP once |stock| >= 1/4,
-/// where a BF16 ULP is above the f32 rounding of these sums), exact within 1e-5 of its magnitude.
+/// A sum against its references: the one-chain bits, exact within 1e-5 of its magnitude, the stock and fn_q4_fast.cl
+/// within 5e-5 and within 1 BF16 step once |reference| >= 1/4 (where a BF16 step is above the f32 rounding of these
+/// sums).
 const Ref = struct {
     n: usize = 0,
     max_stock: f32 = 0,
+    max_k2: f32 = 0,
     max_rel: f64 = 0,
     max_ulp: u32 = 0,
 
-    /// Checks `got` and returns the fn_q4_fast.cl sum (equal to it).
+    /// Checks `got` and returns the one-chain sum (equal to it).
     fn sum(c: *Ref, got: f32, p: *const Packed, tgb: usize, ng: usize, parts: usize, x: []const u16, l: usize) !f32 {
-        const k2 = k2Sum(p, tgb, ng, parts, x, l);
-        try t.expectEqual(@as(u32, @bitCast(k2)), @as(u32, @bitCast(got)));
+        const ch = chainSum(p, tgb, ng, x, l);
+        try t.expectEqual(@as(u32, @bitCast(ch)), @as(u32, @bitCast(got)));
         const st = stockSum(p, tgb, ng, x, l);
         c.max_stock = @max(c.max_stock, @abs(got - st));
         if (@abs(st) >= 0.25) c.max_ulp = @max(c.max_ulp, ulps(got, st));
+        const k2 = k2Sum(p, tgb, ng, parts, x, l);
+        c.max_k2 = @max(c.max_k2, @abs(got - k2));
+        if (@abs(k2) >= 0.25) c.max_ulp = @max(c.max_ulp, ulps(got, k2));
         const ex = exactSum(p, tgb, ng, x, l);
         c.max_rel = @max(c.max_rel, @abs(@as(f64, got) - ex.dot) / @max(ex.norm, 1e-30));
         c.n += 1;
-        return k2;
+        return ch;
     }
 
     fn done(c: Ref, comptime what: []const u8, args: anytype) !void {
-        std.debug.print("xpu prefill " ++ what ++ ": {d} sums equal fn_q4_fast.cl bits; vs stock max_abs_err {e:.2}, max {d} bf16 steps; vs exact max rel {e:.2}\n", args ++ .{ c.n, c.max_stock, c.max_ulp, c.max_rel });
+        std.debug.print("xpu prefill " ++ what ++ ": {d} sums equal one chain; max_abs_err vs stock {e:.2}, vs fn_q4_fast.cl {e:.2}, max {d} bf16 steps; vs exact max rel {e:.2}\n", args ++ .{ c.n, c.max_stock, c.max_k2, c.max_ulp, c.max_rel });
         try t.expect(c.n > 0);
-        try t.expect(c.max_stock <= 1e-3);
+        try t.expect(c.max_stock <= 5e-5);
+        try t.expect(c.max_k2 <= 5e-5);
         try t.expect(c.max_ulp <= 1);
-        try t.expect(c.max_rel < 1e-5);
+        try t.expect(c.max_rel <= 1e-5);
     }
 };
 
@@ -244,7 +299,7 @@ const Out = struct {
 
 const Rows = [pf.tile_rows]?[]const u16;
 
-fn tileRows(x: []const u16, stride: usize, m0: usize, vrows: usize) Rows {
+fn rowsOf(x: []const u16, stride: usize, m0: usize, vrows: usize) Rows {
     var rows: Rows = @splat(null);
     for (0..vrows) |j| rows[j] = x[(m0 + j) * stride ..][0..stride];
     return rows;
@@ -254,39 +309,27 @@ fn has(list: []const usize, v: usize) bool {
     return std.mem.indexOfScalar(usize, list, v) != null;
 }
 
-/// fn_prefill_fast.cl PF_KLOOP of one active sub-group: chunks of PF_KC groups, the 4 row blocks below nblk, the
-/// partial restarting every gps groups and folding left into acc. Rows past the valid ones are zero in the kernel
-/// (their sums stay 0 and are never stored), so the mirror skips them.
-fn kloop(p: *const Packed, tgb: usize, ng: usize, gps: usize, nblk: usize, rows: *const Rows, acc: *[pf.tile_rows][16]f32) void {
-    var q: [pf.tile_rows][16]f32 = @splat(@splat(0));
-    var pg: usize = 0;
-    var first = true;
+/// Row blocks a tile runs: PF_KLOOP_WIDE takes 8, 4 or 2 (whichever covers nblk), PF_KLOOP_MOE exactly nblk.
+fn blocks(kernel: pf.Kernel, nblk: usize) usize {
+    if (kernel == .moe_up or kernel == .moe_down) return nblk;
+    return if (nblk > 4) 8 else if (nblk > 2) 4 else 2;
+}
+
+/// fn_prefill_fast.cl PF_KLOOP of one active sub-group: every chunk runs chunk_groups group steps (a step past ng sees
+/// zero rows and zero row sums with the weights of group ng - 1), each updating the sums of its blocks. Rows past the
+/// valid ones are zero in the kernel (their sums stay 0 and are never stored), so the mirror skips them.
+fn kloop(kernel: pf.Kernel, p: *const Packed, tgb: usize, ng: usize, nblk: usize, rows: *const Rows, q: *[pf.tile_rows][16]f32) !void {
+    const nb = blocks(kernel, nblk);
+    try t.expect(nb >= nblk and nb * 8 <= pf.tileRows(kernel));
+    q.* = @splat(@splat(0));
+    const zero: [32]u16 = @splat(0);
     const nch = (ng + pf.chunk_groups - 1) / pf.chunk_groups;
-    for (0..nch) |c| {
-        const gb = c * pf.chunk_groups;
-        const kc = @min(pf.chunk_groups, ng - gb);
-        for (0..kc) |gl| {
-            const g = gb + gl;
-            for (0..16) |l| {
-                const wt = p.at(tgb + g, l);
-                for (0..4) |blk| {
-                    if (blk >= nblk) continue;
-                    for (0..8) |r| {
-                        const j = blk * 8 + r;
-                        if (rows[j]) |x| q[j][l] = fastStep(q[j][l], x[g * 32 ..][0..32], wt);
-                    }
-                }
-            }
-            pg += 1;
-            if (pg == gps) {
-                for (0..pf.tile_rows) |j| {
-                    for (0..16) |l| {
-                        acc[j][l] = if (first) q[j][l] else acc[j][l] + q[j][l];
-                        q[j][l] = 0;
-                    }
-                }
-                pg = 0;
-                first = false;
+    for (0..nch * pf.chunk_groups) |g| {
+        const wg = @min(g, ng - 1);
+        for (0..16) |l| {
+            const wt = p.at(tgb + wg, l);
+            for (0..nb * 8) |j| {
+                if (rows[j]) |x| q[j][l] = fastStep(q[j][l], if (g < ng) x[g * 32 ..][0..32] else &zero, wt);
             }
         }
     }
@@ -303,21 +346,24 @@ fn rowTile(gy: usize, rows: usize) Tile {
 // ---------------------------------------------------------------------------------------------------------------
 // Kernel mirrors. `p == null` (or a tile outside `want`) runs the geometry only: grid, guards, reads and writes.
 
-/// fn_qmm_bf16_fast / fn_qmm_f32_fast: Y (rows x n) sums.
+/// fn_qmm_bf16_fast / fn_qmm_f32_fast: Y (rows x n) sums, work-groups mapped to tiles by the L2 swizzle.
 fn runQmm(p: ?*const Packed, tg_total: usize, x: []const u16, k: usize, n: usize, rows: usize, want: []const usize, y: *Out) !void {
     const groups = k / 32;
     const nbt = (n + 15) / 16;
-    const gps = groups / q4f.qmvPlan(k, n).ks;
-    for (0..pf.qmmX(n)) |gx| {
-        for (0..pf.rowTiles(rows)) |gy| {
-            const rt = rowTile(gy, rows);
+    const nx: usize = pf.qmmX(n);
+    const ny: usize = pf.rowTiles(rows);
+    for (0..nx) |gx| {
+        for (0..ny) |gy| {
+            const tile = pf.qmmTile(nx, ny, gx, gy);
+            try t.expect(tile.col < nx and tile.row < ny);
+            const rt = rowTile(tile.row, rows);
             for (0..pf.qmm_tiles) |sg| {
-                const nb = gx * pf.qmm_tiles + sg;
+                const nb = tile.col * pf.qmm_tiles + sg;
                 if (nb >= nbt) continue;
                 try t.expect((nb + 1) * groups <= tg_total);
                 const comp = p != null and has(want, nb);
                 var acc: [pf.tile_rows][16]f32 = undefined;
-                if (comp) kloop(p.?, nb * groups, groups, gps, rt.nblk, &tileRows(x, k, rt.m0, rt.vrows), &acc);
+                if (comp) try kloop(.qmm, p.?, nb * groups, groups, rt.nblk, &rowsOf(x, k, rt.m0, rt.vrows), &acc);
                 for (0..16) |l| {
                     const col = nb * 16 + l;
                     if (col >= n) continue;
@@ -332,7 +378,6 @@ fn runQmm(p: ?*const Packed, tg_total: usize, x: []const u16, k: usize, n: usize
 fn runHcDown(ms: ld.ModelShape, p: ?*const Packed, tg_total: usize, x: []const u16, rows: usize, ndn: usize, has_inj: bool, want: []const usize, sums: *Out, act: *Out, inj: *Out) !void {
     const per_wg = pf.hcDownTilesPerWg(ms.low);
     const ng = ms.wide / 32;
-    const gps = ng / q4f.hc_down_ks;
     for (0..pf.hcDownX(ndn, per_wg)) |gx| {
         for (0..pf.rowTiles(rows)) |gy| {
             const rt = rowTile(gy, rows);
@@ -342,7 +387,7 @@ fn runHcDown(ms: ld.ModelShape, p: ?*const Packed, tg_total: usize, x: []const u
                 try t.expect((nb + 1) * ng <= tg_total);
                 const comp = p != null and has(want, nb);
                 var acc: [pf.tile_rows][16]f32 = undefined;
-                if (comp) kloop(p.?, nb * ng, ng, gps, rt.nblk, &tileRows(x, ms.wide, rt.m0, rt.vrows), &acc);
+                if (comp) try kloop(.hc_down, p.?, nb * ng, ng, rt.nblk, &rowsOf(x, ms.wide, rt.m0, rt.vrows), &acc);
                 for (0..16) |l| {
                     const col = nb * 16 + l;
                     if (col >= ndn) continue;
@@ -363,42 +408,53 @@ fn runHcDown(ms: ld.ModelShape, p: ?*const Packed, tg_total: usize, x: []const u
     }
 }
 
-/// fn_hc_upmix_dpas_fast: sums (rows x 4 * dims, stream-major) and MIXED (rows x dims).
+/// fn_hc_upmix_dpas_fast: sums (rows x 4 * dims, stream-major) and MIXED (rows x dims). Streams 1..3 hand their BF16
+/// terms to stream 0 through SLM ([column tile][stream 1..3][block][row][lane]); stream 0 adds 0, t0, t1, t2, t3.
 fn runHcUpmix(ms: ld.ModelShape, p: ?*const Packed, tg_total: usize, x: []const u16, norm: []const u16, rows: usize, want: []const usize, sums: *Out, mixed: *Out) !void {
     const d_tiles = ms.dims / 16;
     const ng = ms.low / 32;
-    const gps = ng / q4f.hc_upmix_ks;
+    const ex_len = pf.hc_upmix_tiles * 3 * pf.tile_rows * 16;
+    try t.expectEqual(pf.exchangeBytes(.hc_upmix), ex_len * 2);
     for (0..pf.hcUpmixX(ld.streams * ms.dims)) |gx| {
         for (0..pf.rowTiles(rows)) |gy| {
             const rt = rowTile(gy, rows);
             const comp = p != null and has(want, gx);
-            var terms: [4 * pf.hc_upmix_tiles][pf.tile_rows][16]f32 = undefined;
+            var accs: [4 * pf.hc_upmix_tiles][pf.tile_rows][16]f32 = undefined;
+            var ex: [ex_len]?u16 = @splat(null);
             for (0..4 * pf.hc_upmix_tiles) |sg| {
                 const s = sg & 3;
-                const nb0 = gx * pf.hc_upmix_tiles + (sg >> 2);
+                const ct = sg >> 2;
+                const nb0 = gx * pf.hc_upmix_tiles + ct;
                 const tgb = (s * d_tiles + nb0) * ng;
                 try t.expect(tgb + ng <= tg_total);
-                var acc: [pf.tile_rows][16]f32 = undefined;
-                if (comp) kloop(p.?, tgb, ng, gps, rt.nblk, &tileRows(x, ms.low, rt.m0, rt.vrows), &acc);
+                if (comp) try kloop(.hc_upmix, p.?, tgb, ng, rt.nblk, &rowsOf(x, ms.low, rt.m0, rt.vrows), &accs[sg]);
                 for (0..16) |l| {
                     const col = nb0 * 16 + l;
-                    for (0..rt.vrows) |j| {
+                    for (0..rt.vrows) |j| sums.put((rt.m0 + j) * ld.streams * ms.dims + s * ms.dims + col, if (comp) accs[sg][j][l] else null);
+                }
+                if (s == 0) continue;
+                for (0..pf.tile_rows) |j| {
+                    for (0..16) |l| {
+                        const i = (((ct * 3 + s - 1) * (pf.tile_rows / 8) + j / 8) * 8 + j % 8) * 16 + l;
+                        try t.expect(ex[i] == null);
                         const r = rt.m0 + j;
-                        sums.put(r * ld.streams * ms.dims + s * ms.dims + col, if (comp) acc[j][l] else null);
-                        if (comp) terms[sg][j][l] = hcuTerm(acc[j][l], norm[r * ms.wide + s * ms.dims + col]);
+                        ex[i] = if (comp and j < rt.vrows) toBf16(hcuTerm(accs[sg][j][l], norm[r * ms.wide + s * ms.dims + nb0 * 16 + l])) else 0;
                     }
                 }
             }
-            for (0..pf.hc_upmix_tiles * pf.tile_rows * 16) |it| {
-                const c = it / (pf.tile_rows * 16);
-                const j = (it >> 4) & (pf.tile_rows - 1);
-                const l = it & 15;
-                if (j >= rt.vrows) continue;
-                var total: f32 = 0;
-                if (comp) {
-                    for (0..4) |s| total += terms[c * 4 + s][j][l];
+            for (0..pf.hc_upmix_tiles) |ct| {
+                for (0..rt.vrows) |j| {
+                    for (0..16) |l| {
+                        const col = (gx * pf.hc_upmix_tiles + ct) * 16 + l;
+                        const r = rt.m0 + j;
+                        var total: f32 = 0;
+                        if (comp) {
+                            total += hcuTerm(accs[ct * 4][j][l], norm[r * ms.wide + col]);
+                            for (1..4) |s| total += fromBf16(ex[(((ct * 3 + s - 1) * (pf.tile_rows / 8) + j / 8) * 8 + j % 8) * 16 + l].?);
+                        }
+                        mixed.put(r * ms.dims + col, if (comp) rbf(total * 0.25) else null);
+                    }
                 }
-                mixed.put((rt.m0 + j) * ms.dims + (gx * pf.hc_upmix_tiles + c) * 16 + l, if (comp) rbf(total * 0.25) else null);
             }
         }
     }
@@ -415,12 +471,11 @@ fn grpDecode(e: i32) Grp {
 fn runMoeUp(ms: ld.ModelShape, gate: ?*const Packed, up: ?*const Packed, tg_total: usize, x: []const u16, active: []const i32, exp_grp: []const i32, n_act: usize, grid_y: usize, want: []const usize, gs: *Out, us: *Out, moe_act: *Out) !void {
     const moe_tiles = ms.moe_w / 16;
     const ng = ms.dims / 32;
-    const gps = ng / q4f.moe_up_ks;
     for (0..pf.moeUpX(ms.moe_w)) |gx| {
         for (0..grid_y) |gy| {
             if (gy >= n_act) continue;
             const e = grpDecode(exp_grp[gy]);
-            try t.expect(e.m >= 1 and e.m <= pf.tile_rows);
+            try t.expect(e.m >= 1 and e.m <= pf.moe_rows);
             var rows: Rows = @splat(null);
             if (gate != null) {
                 for (0..e.m) |j| {
@@ -437,15 +492,15 @@ fn runMoeUp(ms: ld.ModelShape, gate: ?*const Packed, up: ?*const Packed, tg_tota
                 var ga: [pf.tile_rows][16]f32 = undefined;
                 var ua: [pf.tile_rows][16]f32 = undefined;
                 if (comp) {
-                    kloop(gate.?, tgb, ng, gps, nblk, &rows, &ga);
-                    kloop(up.?, tgb, ng, gps, nblk, &rows, &ua);
+                    try kloop(.moe_up, gate.?, tgb, ng, nblk, &rows, &ga);
+                    try kloop(.moe_up, up.?, tgb, ng, nblk, &rows, &ua);
                 }
                 for (0..16) |l| {
                     for (0..e.m) |j| {
                         const i = (e.p0 + j) * ms.moe_w + nb_col * 16 + l;
                         gs.put(i, if (comp) ga[j][l] else null);
                         us.put(i, if (comp) ua[j][l] else null);
-                        moe_act.put(i, if (comp) swiglu(ga[j][l], ua[j][l]) else null);
+                        moe_act.put(i, if (comp) swiglu(ga[j][l], rbf(ua[j][l])) else null);
                     }
                 }
             }
@@ -457,11 +512,11 @@ fn runMoeUp(ms: ld.ModelShape, gate: ?*const Packed, up: ?*const Packed, tg_tota
 fn runMoeDown(ms: ld.ModelShape, p: ?*const Packed, tg_total: usize, moe_act: []const u16, exp_grp: []const i32, n_act: usize, grid_y: usize, want: []const usize, down: *Out) !void {
     const d_tiles = ms.dims / 16;
     const ng = ms.moe_w / 32;
-    const gps = ng / q4f.moe_down_ks;
     for (0..pf.moeDownX(ms.dims)) |gx| {
         for (0..grid_y) |gy| {
             if (gy >= n_act) continue;
             const e = grpDecode(exp_grp[gy]);
+            try t.expect(e.m >= 1 and e.m <= pf.moe_rows);
             const nblk = (e.m + 7) / 8;
             for (0..pf.moe_down_tiles) |sg| {
                 const nb_col = gx * pf.moe_down_tiles + sg;
@@ -469,7 +524,7 @@ fn runMoeDown(ms: ld.ModelShape, p: ?*const Packed, tg_total: usize, moe_act: []
                 try t.expect(tgb + ng <= tg_total);
                 const comp = p != null and has(want, nb_col);
                 var acc: [pf.tile_rows][16]f32 = undefined;
-                if (comp) kloop(p.?, tgb, ng, gps, nblk, &tileRows(moe_act, ms.moe_w, e.p0, e.m), &acc);
+                if (comp) try kloop(.moe_down, p.?, tgb, ng, nblk, &rowsOf(moe_act, ms.moe_w, e.p0, e.m), &acc);
                 for (0..16) |l| {
                     for (0..e.m) |j| down.put((e.p0 + j) * ms.dims + nb_col * 16 + l, if (comp) acc[j][l] else null);
                 }
@@ -481,7 +536,6 @@ fn runMoeDown(ms: ld.ModelShape, p: ?*const Packed, tg_total: usize, moe_act: []
 /// fn_moe_sh_up_dpas_fast: gate and up sums and SH_ACT (rows x sh_w).
 fn runShUp(ms: ld.ModelShape, gate: ?*const Packed, up: ?*const Packed, tg_total: usize, x: []const u16, rows: usize, sh_w: usize, want: []const usize, gs: *Out, us: *Out, sh_act: *Out) !void {
     const ng = ms.dims / 32;
-    const gps = ng / q4f.sh_up_ks;
     for (0..pf.shUpX(sh_w)) |gx| {
         for (0..pf.rowTiles(rows)) |gy| {
             const rt = rowTile(gy, rows);
@@ -493,16 +547,16 @@ fn runShUp(ms: ld.ModelShape, gate: ?*const Packed, up: ?*const Packed, tg_total
                 var ga: [pf.tile_rows][16]f32 = undefined;
                 var ua: [pf.tile_rows][16]f32 = undefined;
                 if (comp) {
-                    const tr = tileRows(x, ms.dims, rt.m0, rt.vrows);
-                    kloop(gate.?, nb * ng, ng, gps, rt.nblk, &tr, &ga);
-                    kloop(up.?, nb * ng, ng, gps, rt.nblk, &tr, &ua);
+                    const tr = rowsOf(x, ms.dims, rt.m0, rt.vrows);
+                    try kloop(.sh_up, gate.?, nb * ng, ng, rt.nblk, &tr, &ga);
+                    try kloop(.sh_up, up.?, nb * ng, ng, rt.nblk, &tr, &ua);
                 }
                 for (0..16) |l| {
                     for (0..rt.vrows) |j| {
                         const i = (rt.m0 + j) * sh_w + nb * 16 + l;
                         gs.put(i, if (comp) ga[j][l] else null);
                         us.put(i, if (comp) ua[j][l] else null);
-                        sh_act.put(i, if (comp) swiglu(ga[j][l], ua[j][l]) else null);
+                        sh_act.put(i, if (comp) swiglu(ga[j][l], rbf(ua[j][l])) else null);
                     }
                 }
             }
@@ -513,25 +567,29 @@ fn runShUp(ms: ld.ModelShape, gate: ?*const Packed, up: ?*const Packed, tg_total
 // ---------------------------------------------------------------------------------------------------------------
 
 const shapes = [_]ld.ModelShape{ ld.ModelShape.qwen4_35b, ld.ModelShape.fn125b };
-const row_counts = [_]usize{ 17, 32, 33, 64, 65, 128 };
+const row_counts = [_]usize{ 17, 32, 33, 64, 65, 128, 129 };
 
 test "flashnext xpu prefill: work-group and SLM sizes match fn_prefill_fast.cl and its ocloc BMG build" {
     // reqd_work_group_size, and slm_size from `ocloc -device bmg` zeinfo of flashnext{,35}_prefillfast.bin
-    const Want = struct { k: pf.Kernel, wg35: u32, wg125: u32, slm35: usize, slm125: usize };
+    const Want = struct { k: pf.Kernel, wg35: u32, wg125: u32, slm: usize };
     for ([_]Want{
-        .{ .k = .qmm, .wg35 = 128, .wg125 = 128, .slm35 = 25088, .slm125 = 25088 },
-        .{ .k = .hc_down, .wg35 = 96, .wg125 = 112, .slm35 = 20992, .slm125 = 23040 },
-        .{ .k = .hc_upmix, .wg35 = 128, .wg125 = 128, .slm35 = 25088, .slm125 = 25088 },
-        .{ .k = .moe_up, .wg35 = 128, .wg125 = 128, .slm35 = 25216, .slm125 = 25216 },
-        .{ .k = .moe_down, .wg35 = 128, .wg125 = 128, .slm35 = 25088, .slm125 = 25088 },
-        .{ .k = .sh_up, .wg35 = 128, .wg125 = 128, .slm35 = 25088, .slm125 = 25088 },
+        .{ .k = .qmm, .wg35 = 128, .wg125 = 128, .slm = 17408 },
+        .{ .k = .hc_down, .wg35 = 96, .wg125 = 112, .slm = 17408 },
+        .{ .k = .hc_upmix, .wg35 = 128, .wg125 = 128, .slm = 17408 },
+        .{ .k = .moe_up, .wg35 = 128, .wg125 = 128, .slm = 9344 },
+        .{ .k = .moe_down, .wg35 = 128, .wg125 = 128, .slm = 9216 },
+        .{ .k = .sh_up, .wg35 = 128, .wg125 = 128, .slm = 17408 },
     }) |w| {
-        for (shapes, [_]u32{ w.wg35, w.wg125 }, [_]usize{ w.slm35, w.slm125 }) |ms, wg, slm| {
+        for (shapes, [_]u32{ w.wg35, w.wg125 }) |ms, wg| {
             try t.expectEqual(@as(usize, wg), 16 * pf.subGroups(w.k, ms.low));
-            try t.expectEqual(slm, pf.slmBytes(w.k, ms.low));
-            try t.expect(slm <= 64 << 10);
         }
+        try t.expectEqual(w.slm, pf.slmBytes(w.k));
+        try t.expect(w.slm <= 20 << 10);
+        try t.expect(pf.exchangeBytes(w.k) <= pf.exchangeRoom(w.k));
     }
+    try t.expectEqual(@as(usize, 64), pf.tileRows(.qmm));
+    try t.expectEqual(@as(usize, 32), pf.tileRows(.moe_up));
+    try t.expectEqual(@as(usize, 32), pf.tileRows(.moe_down));
     try t.expectEqual(@as(u32, 128), pf.wg_qmm);
     try t.expectEqual(@as(u32, 128), pf.wg_hc_upmix);
     try t.expectEqual(@as(u32, 128), pf.wg_moe_up);
@@ -539,33 +597,66 @@ test "flashnext xpu prefill: work-group and SLM sizes match fn_prefill_fast.cl a
     try t.expectEqual(@as(u32, 128), pf.wg_sh_up);
     try t.expectEqual(@as(u32, 96), pf.wgHcDown(ld.ModelShape.qwen4_35b.low));
     try t.expectEqual(@as(u32, 112), pf.wgHcDown(ld.ModelShape.fn125b.low));
+    for (row_counts) |rows| try t.expectEqual(@as(u32, @intCast((rows + 63) / 64)), pf.rowTiles(rows));
 }
 
-test "flashnext xpu prefill: K partitions equal fn_q4_fast.cl's and every chunk slot is staged once" {
-    for (shapes) |ms| {
-        const qb = q4f.batch(ms.dims);
-        try t.expectEqual(2 * qb, pf.partition(.hc_down, ms.wide, ms.low));
-        try t.expectEqual(qb, pf.partition(.hc_upmix, ms.low, ms.dims));
-        try t.expectEqual(qb, pf.partition(.sh_up, ms.dims, ms.moe_w));
-        try t.expectEqual(2 * qb, pf.partition(.moe_up, ms.dims, ms.moe_w));
-        try t.expectEqual(qb, pf.partition(.moe_down, ms.moe_w, ms.dims));
-        // 3 hc_down work-groups cover low + 4 columns; the up-mix, routed and shared grids divide their widths
-        const per_wg = pf.hcDownTilesPerWg(ms.low);
-        try t.expectEqual(@as(u32, 3), pf.hcDownX(ms.low + ld.streams, per_wg));
-        try t.expect(3 * per_wg >= ms.low / 16 + 1);
-        try t.expectEqual(ms.dims / 16, @as(usize, pf.hcUpmixX(ld.streams * ms.dims)) * pf.hc_upmix_tiles);
-        try t.expectEqual(ms.moe_w / 16, @as(usize, pf.moeUpX(ms.moe_w)) * pf.moe_up_tiles);
-        try t.expectEqual(ms.dims / 16, @as(usize, pf.moeDownX(ms.dims)) * pf.moe_down_tiles);
+test "flashnext xpu prefill: DPAS operands, chunk staging, the zero tail and the qmm swizzle" {
+    var prng = std.Random.DefaultPrng.init(0x9f8a_0005);
+    const r = prng.random();
+    // the unpacked B value at every K slot meets the A value of the same K (PF_KPERM), and A lanes are a permutation
+    for (0..256) |_| {
+        var wt: Wt = .{ .wv = undefined, .sc = 0, .bi = 0 };
+        for (&wt.wv) |*w| w.* = r.int(u32);
+        const b = q4Unpack(wt.wv);
+        var seen: [32]bool = @splat(false);
+        for (0..32) |kappa| {
+            const k = aK(kappa);
+            try t.expect(!seen[k]);
+            seen[k] = true;
+            try t.expectEqual(128.0 + nibble(wt, k), fromBf16(bAt(b, kappa)));
+        }
     }
-    // PF_KLOOP staging: sub-group sg stages slots sg, sg + NSG, ... of the chunk's (group, block) slots
+    // PF_KLOOP staging: sub-group sg stages slots sg, sg + NSG, ... of the chunk's PF_KC x NB (group, block) slots
     for ([_]usize{ 6, 7, 8 }) |nsg| {
-        for (1..pf.chunk_groups + 1) |kc| {
-            var seen: [pf.chunk_groups * 4]u8 = @splat(0);
+        for ([_]usize{ 1, 2, 3, 4, 8 }) |nb| {
+            var seen: [pf.chunk_groups * 8]u8 = @splat(0);
             for (0..nsg) |sg| {
                 var s = sg;
-                while (s < kc * 4) : (s += nsg) seen[s] += 1;
+                while (s < pf.chunk_groups * nb) : (s += nsg) seen[s] += 1;
             }
-            for (seen[0 .. kc * 4]) |n| try t.expectEqual(@as(u8, 1), n);
+            for (seen[0 .. pf.chunk_groups * nb]) |n| try t.expectEqual(@as(u8, 1), n);
+        }
+    }
+    // the row blocks of every tile size cover its valid rows and stay in the tile
+    for (1..pf.tile_rows + 1) |vrows| {
+        const nblk = (vrows + 7) / 8;
+        try t.expect(blocks(.qmm, nblk) * 8 >= vrows and blocks(.qmm, nblk) * 8 <= pf.tile_rows);
+        if (vrows <= pf.moe_rows) try t.expectEqual(nblk, blocks(.moe_up, nblk));
+    }
+    // a step on zero rows (the tail of an odd group count) leaves a sum unchanged
+    for (0..256) |_| {
+        var wt: Wt = .{ .wv = undefined, .sc = toBf16(rbf(std.math.ldexp(1.0 + r.float(f32), -7))), .bi = toBf16(-r.float(f32) * 0.1) };
+        for (&wt.wv) |*w| w.* = r.int(u32);
+        const q = r.floatNorm(f32) * 4;
+        const zero: [32]u16 = @splat(0);
+        try t.expectEqual(@as(u32, @bitCast(q)), @as(u32, @bitCast(fastStep(q, &zero, wt))));
+    }
+    // qmm_tile is a bijection of every grid and keeps bands of qmm_swizzle row tiles on one column work-group
+    for (1..20) |nx| {
+        for (1..40) |ny| {
+            const seen = try gpa.alloc(bool, nx * ny);
+            defer gpa.free(seen);
+            @memset(seen, false);
+            for (0..ny) |gy| {
+                for (0..nx) |gx| {
+                    const tile = pf.qmmTile(nx, ny, gx, gy);
+                    try t.expect(tile.col < nx and tile.row < ny);
+                    try t.expect(!seen[tile.row * nx + tile.col]);
+                    seen[tile.row * nx + tile.col] = true;
+                    const id = gy * nx + gx;
+                    try t.expectEqual(id / (pf.qmm_swizzle * nx), tile.row / pf.qmm_swizzle);
+                }
+            }
         }
     }
 }
@@ -659,7 +750,7 @@ test "flashnext xpu prefill: grids write every output once for qwen4_35b and qwe
                 for (counts, 0..) |c, le| {
                     var left = c;
                     while (left > 0) {
-                        const m: usize = @min(left, pf.tile_rows);
+                        const m: usize = @min(left, pf.moe_rows);
                         try t.expect(n_act < grid_y);
                         exp_grp[n_act] = @bitCast(@as(u32, @intCast((le << 22) | (m << 16) | p0)));
                         n_act += 1;
@@ -690,14 +781,14 @@ test "flashnext xpu prefill: grids write every output once for qwen4_35b and qwe
     }
 }
 
-test "flashnext xpu prefill: generic linear matches fn_q4_fast.cl bits and the stock within tolerance" {
+test "flashnext xpu prefill: generic linear is one chain per row, exact to 1e-5 and within 5e-5 of the stock" {
     var prng = std.Random.DefaultPrng.init(0x9f8a_0002);
     const r = prng.random();
     const Case = struct { k: usize, n: usize, rows: []const usize };
     for ([_]Case{
-        .{ .k = 2048, .n = 260, .rows = &.{ 17, 33, 65 } },
+        .{ .k = 2048, .n = 260, .rows = &.{ 17, 33, 65, 129 } },
         .{ .k = 2560, .n = 260, .rows = &.{ 17, 32, 64 } },
-        .{ .k = 160, .n = 260, .rows = &.{ 17, 33, 128 } }, // 5 groups: ks 1, a partition across the chunk tail
+        .{ .k = 160, .n = 260, .rows = &.{ 17, 33, 128 } }, // 5 groups: a zero step at the chunk tail
         .{ .k = 2048, .n = 12352, .rows = &.{17} },
     }) |cs| {
         const nbt = (cs.n + 15) / 16;
@@ -729,7 +820,7 @@ test "flashnext xpu prefill: generic linear matches fn_q4_fast.cl bits and the s
     }
 }
 
-test "flashnext xpu prefill: hyper-connection down and up-mix match fn_q4_fast.cl bits" {
+test "flashnext xpu prefill: hyper-connection down and up-mix are one chain per row with exact epilogues" {
     var prng = std.Random.DefaultPrng.init(0x9f8a_0003);
     const r = prng.random();
     for (shapes) |ms| {
@@ -737,7 +828,7 @@ test "flashnext xpu prefill: hyper-connection down and up-mix match fn_q4_fast.c
         const ng = ms.wide / 32;
         const Case = struct { rows: usize, ndn: usize, inj: bool };
         for ([_]Case{
-            .{ .rows = 33, .ndn = ms.low + ld.streams, .inj = true },
+            .{ .rows = 65, .ndn = ms.low + ld.streams, .inj = true },
             .{ .rows = 17, .ndn = ms.low, .inj = false },
         }) |cs| {
             const p = try Packed.init(r, ms.wide, (cs.ndn + 15) / 16);
@@ -759,11 +850,11 @@ test "flashnext xpu prefill: hyper-connection down and up-mix match fn_q4_fast.c
                         const col = nb * 16 + l;
                         if (col >= cs.ndn) continue;
                         const xr = x[row * ms.wide ..][0..ms.wide];
-                        const k2 = try ref.sum(sums.val[row * cs.ndn + col], &p, nb * ng, ng, q4f.hc_down_ks, xr, l);
+                        const ch = try ref.sum(sums.val[row * cs.ndn + col], &p, nb * ng, ng, q4f.hc_down_ks, xr, l);
                         if (col < ms.low) {
-                            try t.expectEqual(hcdValue(k2, true), act.val[row * ms.low + col]);
+                            try t.expectEqual(hcdValue(ch, true), act.val[row * ms.low + col]);
                         } else {
-                            try t.expectEqual(hcdValue(k2, false), inj.val[row * ld.streams + col - ms.low]);
+                            try t.expectEqual(hcdValue(ch, false), inj.val[row * ld.streams + col - ms.low]);
                         }
                     }
                 }
@@ -771,8 +862,8 @@ test "flashnext xpu prefill: hyper-connection down and up-mix match fn_q4_fast.c
             try ref.done("hc_down D={d} R={d} N={d} has_inj={}", .{ ms.dims, cs.rows, cs.ndn, cs.inj });
         }
 
-        // up-mix: 4 streams x D from K = low, two 32-row tiles
-        const rows: usize = 33;
+        // up-mix: 4 streams x D from K = low, two 64-row tiles
+        const rows: usize = 65;
         const d_tiles = ms.dims / 16;
         const lg = ms.low / 32;
         const p = try Packed.init(r, ms.low, ld.streams * d_tiles);
@@ -788,6 +879,8 @@ test "flashnext xpu prefill: hyper-connection down and up-mix match fn_q4_fast.c
         const last = pf.hcUpmixX(ld.streams * ms.dims) - 1;
         const want = [_]usize{ 0, last };
         try runHcUpmix(ms, &p, p.count(), x, norm, rows, &want, &sums, &mixed);
+        try sums.once();
+        try mixed.once();
         var ref: Ref = .{};
         for (0..rows) |row| {
             const xr = x[row * ms.low ..][0..ms.low];
@@ -799,8 +892,8 @@ test "flashnext xpu prefill: hyper-connection down and up-mix match fn_q4_fast.c
                         var total: f32 = 0;
                         for (0..ld.streams) |s| {
                             const tgb = (s * d_tiles + nb0) * lg;
-                            const k2 = try ref.sum(sums.val[row * ld.streams * ms.dims + s * ms.dims + col], &p, tgb, lg, q4f.hc_upmix_ks, xr, l);
-                            total += hcuTerm(k2, norm[row * ms.wide + s * ms.dims + col]);
+                            const ch = try ref.sum(sums.val[row * ld.streams * ms.dims + s * ms.dims + col], &p, tgb, lg, q4f.hc_upmix_ks, xr, l);
+                            total += hcuTerm(ch, norm[row * ms.wide + s * ms.dims + col]);
                         }
                         try t.expect(mixed.done[row * ms.dims + col]);
                         try t.expectEqual(rbf(total * 0.25), mixed.val[row * ms.dims + col]);
@@ -812,7 +905,7 @@ test "flashnext xpu prefill: hyper-connection down and up-mix match fn_q4_fast.c
     }
 }
 
-test "flashnext xpu prefill: routed and shared experts match fn_q4_fast.cl bits for m = 1, 7, 8, 17, 32" {
+test "flashnext xpu prefill: routed and shared experts are one chain per pair for m = 1, 7, 8, 17, 32" {
     var prng = std.Random.DefaultPrng.init(0x9f8a_0004);
     const r = prng.random();
     for (shapes) |ms| {
@@ -827,7 +920,7 @@ test "flashnext xpu prefill: routed and shared experts match fn_q4_fast.cl bits 
         defer up.deinit();
         const dw = try Packed.init(r, ms.moe_w, local_e * d_tiles);
         defer dw.deinit();
-        const rows: usize = 40;
+        const rows: usize = 80;
         const x = try randomRows(r, rows * ms.dims);
         defer gpa.free(x);
         // EXP_GRP entries as fn_moe_compact writes them: expert le, m pairs from p0, rows from ACTIVE
@@ -895,7 +988,7 @@ test "flashnext xpu prefill: routed and shared experts match fn_q4_fast.cl bits 
         // shared expert at TP 1/2/4 widths (moe_w, moe_w / 2, moe_w / 4)
         for ([_]usize{ 1, 2, 4 }) |tp| {
             const sh_w = ms.moe_w / tp;
-            const sh_rows: usize = if (tp == 4) 33 else 17;
+            const sh_rows: usize = if (tp == 4) 65 else 17;
             const shg = try Packed.init(r, ms.dims, sh_w / 16);
             defer shg.deinit();
             const su = try Packed.init(r, ms.dims, sh_w / 16);
