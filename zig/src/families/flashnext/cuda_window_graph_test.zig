@@ -320,7 +320,7 @@ test "window graph parity: both settle directions replay identical payload bytes
     const name = "TF_FLASHNEXT_WINDOW_GRAPH_PARITY";
     _ = env.unsetenv(name);
     defer _ = env.unsetenv(name);
-    try t.expect(!wg.retainSettleGraphs());
+    try t.expect(wg.retainSettleGraphs() == @import("cuda_shape.zig").is_35b);
     const off = try runSettles();
     try t.expectEqual([4]u64{ 6, 1, 0, 4 }, off.counts);
     try t.expectEqual([5]usize{ 5, 1, 4, 1, 5 }, off.fake);

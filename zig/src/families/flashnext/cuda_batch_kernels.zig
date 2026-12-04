@@ -140,6 +140,12 @@ pub const Kernels = struct {
         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
         k.native_lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10); // the current device: its tiles
         errdefer k.native_lane.unload();
+        if (shape.is_35b) {
+            const small = @import("sys").environment.read(bool, "TF_QMMF_SMALL_SK", true) catch true;
+            cuda.qmmf.setSmallSkDefault(small);
+            const half_bn = @import("sys").environment.read(bool, "TF_QMMF_HALF_BN", true) catch true;
+            if (half_bn) try cuda.qmmf_half.apply(&k.native_lane, d);
+        }
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
         const sms = try currentSmCount(d);

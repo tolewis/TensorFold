@@ -24,7 +24,9 @@ pub fn enabled() bool {
 
 /// TF_FLASHNEXT_WINDOW_GRAPH_PARITY=1: retain both whole-accept state/spare pointer directions.
 pub fn retainSettleGraphs() bool {
-    return @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", false) catch false;
+    const shape = @import("cuda_shape.zig");
+    const default_on = shape.is_35b;
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", default_on) catch default_on;
 }
 
 /// attnRows' host values for rows ending at `ends` in a `cap`-token cache: dense chunks, the score grid (0: none).

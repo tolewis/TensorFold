@@ -181,16 +181,18 @@ pub const Drafted = struct {
         if (!s.drafts) return step(x.target.ptr, s, max_rows);
         errdefer x.dropStream(s);
         const done = try step(x.target.ptr, s, max_rows);
-        if (!x.lanes.contains(s)) { // the target's lane is open now: the drafter that keeps its stream's rows finds it
+        const to: u64 = if (done) s.prompt().len else s.fill_at.load(.monotonic);
+        const progressed = done or to > s.cached;
+        if (!x.lanes.contains(s)) {
+            if (!progressed) return false; // KV pool wait: target lane not open yet
             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
             try x.drafter.open(s);
             x.lanes.putAssumeCapacity(s, .{});
         }
         const lane = x.lanes.getPtr(s).?;
         const from = lane.stepped orelse s.cached; // a resumed pass starts at its kept state
-        const to: u64 = if (done) s.prompt().len else s.fill_at.load(.monotonic);
         lane.stepped = if (done) null else to;
-        if (to > from) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
+        if (to > from and progressed) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
         return done;
     }
 

@@ -32,7 +32,7 @@ const default_lane_costs = [_]Cost{
     .{ .width = 24, .ms = 12.0 },
     .{ .width = 32, .ms = 13.5 },
 };
-const default_step_ms: f64 = 2.8 / @as(f64, @floatFromInt(cfg.block_size - 1));
+const default_step_ms: f64 = 2.4 / @as(f64, @floatFromInt(cfg.block_size - 1));
 
 pub const scratchBytes = cfg.scratchBytes;
 pub const streamBytes = cfg.streamBytes;
@@ -265,8 +265,8 @@ pub const Drafter = struct {
         if (lane.from > anchor_pos) return error.DraftContextGap;
         var ids: [n]u32 = @splat(d.config.mask);
         ids[0] = anchor_token;
-        try s.ids.upload(0, std.mem.sliceAsBytes(&ids));
-        try s.seq.upload(0, std.mem.asBytes(&anchor_token));
+        try s.ids.uploadAsync(0, std.mem.sliceAsBytes(&ids), s_target.stream.handle);
+        try s.seq.uploadAsync(0, std.mem.asBytes(&anchor_token), s_target.stream.handle);
         try ops.embed(&d.kernels, s_target.stream, s.ids.ptr, s_target.embed_table, s.resid.ptr, n, &d.config);
         const lo = @max(lane.from, (anchor_pos + 1) -| cfg.window_size);
         const retained: u32 = @intCast(anchor_pos - lo);
@@ -312,9 +312,9 @@ pub const Drafter = struct {
         try s_target.gemm(s_target.gemm_ctx, d.loaded.hidden_proj, x_draft, s.hid.ptr, draft_rows, cfg.rank, cfg.hidden);
         try ops.topk(&d.kernels, s_target.stream, s.logits.ptr, s.tval.ptr, s.tid.ptr, draft_rows);
         try ops.walk(&d.kernels, s_target.stream, s.tval.ptr, s.tid.ptr, s.hid.ptr, d.loaded.pred_cb, d.loaded.succ_cb, s.seq.ptr, &d.config);
-        try s_target.stream.synchronize();
         var seq: [n]u32 = undefined;
-        try s.seq.download(0, std.mem.sliceAsBytes(&seq));
+        try s.seq.downloadAsync(0, std.mem.sliceAsBytes(&seq), s_target.stream.handle);
+        try s_target.stream.synchronize();
         const count = @min(max_drafts, draft_rows);
         for (0..count) |i| {
             const token = seq[1 + i];

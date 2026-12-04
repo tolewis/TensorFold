@@ -38,6 +38,10 @@ test "the real fixture parses to the documented Qwen4 constants" {
     try std.testing.expectEqual(expected, cfg.scratchBytes());
 }
 
+test {
+    _ = @import("cuda_dflash2_head.zig");
+}
+
 test "malformed configs are rejected with typed errors" {
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();

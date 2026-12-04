@@ -38,12 +38,26 @@ pub fn sharedBytes(mode: Mode, bm: u32) u32 {
     return @max(4 * stage, partials);
 }
 
+/// When `setSmallSkDefault` or `TF_QMMF_SMALL_SK=1`: looser slice floors for small-N decode mats (35B load sets the default).
+var small_sk_default: ?bool = null;
+
+pub fn setSmallSkDefault(on: bool) void {
+    small_sk_default = on;
+}
+
+fn smallSkOn() bool {
+    if (small_sk_default) |v| return v;
+    return @import("sys").environment.read(bool, "TF_QMMF_SMALL_SK", false) catch false;
+}
+
 /// K slices for an (n, k) weight, from the shape alone so a row's bits never depend on the row count (qmm.split_k).
 pub fn splitK(n: usize, k: usize) u32 {
     const tiles = (n + bn - 1) / bn;
     const groups = k / group;
+    const min_groups = if (smallSkOn()) @as(usize, 4) else 8;
+    const tile_cap = if (smallSkOn()) @as(usize, 384) else 192;
     var sk: usize = 1;
-    while (sk < 8 and tiles * sk < 192 and groups % (sk * 2) == 0 and groups / (sk * 2) >= 8) sk *= 2;
+    while (sk < 8 and tiles * sk < tile_cap and groups % (sk * 2) == 0 and groups / (sk * 2) >= min_groups) sk *= 2;
     return @intCast(sk);
 }
 

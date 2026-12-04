@@ -192,6 +192,8 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
             tap_last_bytes: usize = 5 * weights.dims * 2,
             /// The BF16 GEMM helper for the DFlash2 drafter (its weights are BF16).
             df2_gemms: ?*cuda.vit.Gemms = null,
+            /// Draft-only FP8 shadow of `lm_head` (target verify keeps `head_q` BF16).
+            df2_head: ?@import("cuda_dflash2_head.zig").Shadow = null,
             /// The DFlash2 drafter's tap-rows sink (never read; the drafter owns its own rows).
             tap_rows_dummy: usize = 0,
             /// A scorer-only head: argmax/topk kernels for the verify draws, no MTP weights.
@@ -403,7 +405,8 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
         fn df2LmHeadFn(ptr: *anyopaque, x: u64, out: u64, rows: usize) anyerror!void {
             const self: *Cuda = @ptrCast(@alignCast(ptr));
             const s = self.engine.batch_s orelse return error.NoDraftHead;
-            return self.engine.batch_k.nativeMatmul(self.stream, x, self.engine.head_q.k, rows, self.engine.head_q.native.?, out, s.native_part, .bf16);
+            const native = if (self.df2_head) |h| h.native else self.engine.head_q.native orelse return error.HeadNotNative;
+            return self.engine.batch_k.nativeMatmul(self.stream, x, self.engine.head_q.k, rows, native, out, s.native_part, .bf16);
         }
 
         fn prepareFeaturesFn(ptr: *anyopaque, taps: []const u32) anyerror!void {
@@ -439,6 +442,11 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
                 self.df2_gemms = g;
             }
             if (self.engine.batch_s == null) _ = try self.engine.reserve(mtp.window());
+            const df2_head_mod = @import("cuda_dflash2_head.zig");
+            if (df2_head_mod.enabled()) {
+                if (self.df2_head) |*old| old.deinit();
+                self.df2_head = try df2_head_mod.load(gpa, self.engine.driver, &self.engine.store, weights.vocab, weights.dims);
+            }
             const target: @import("cuda_dflash2.zig").TargetView = .{
                 .driver = self.engine.driver,
                 .stream = self.stream,
@@ -483,6 +491,7 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
                 g.deinit();
                 own.gpa.destroy(g);
             }
+            if (own.df2_head) |*h| h.deinit();
             if (own.vision) |v| v.deinit();
             if (own.ranks) |r| r.deinit();
             if (own.kv.pool) |kp| kp.deinit();
