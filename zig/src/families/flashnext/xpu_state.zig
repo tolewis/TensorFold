@@ -328,7 +328,33 @@ pub const RankActs = struct {
     top64_v: ?*anyopaque = null, // [256 * 64] f32
     top64_i: ?*anyopaque = null, // [256 * 64] i32
     row_f32: ?*anyopaque = null, // [vocab] f32
+    // XPU_FAST_CTRL=1 QSA select scratch (rows of one 64-row attention tile; see allocFastCtrl)
+    qsa_fast: ?QsaFast = null,
 };
+
+/// Scratch of the 4-launch QSA fast select (fn_qsa_fast_* in fn_ctrl_fast.cl) for `attn_tile_rows` rows.
+pub const QsaFast = struct {
+    hist: *anyopaque, // [64, 2048] i32 coarse histogram; fn_qsa_fast_refine clears each row it used
+    cand: *anyopaque, // [64, 16, ceil(nb_max / 16)] u32 keys in the boundary bin, one region per partition
+    cnt: *anyopaque, // [64, 16, 2] i32 (keys above the boundary bin, boundary-bin keys) per partition
+    win: *anyopaque, // [64, 2] i32 (boundary bin, keys above it)
+    meta: *anyopaque, // [64, 4] u32 (cut key, high, rem_need, 0)
+    offs: *anyopaque, // [64, 16, 2] i32 output offsets (above the cut, at the cut) per partition
+};
+
+/// Allocate the XPU_FAST_CTRL=1 scratch of one rank: the QSA fast-select buffers sized for `nb_max` blocks a row.
+pub fn allocFastCtrl(d: *Dev, a: *RankActs, nb_max: usize) !void {
+    const parts = ld.qsa_parts;
+    const cs = (nb_max + parts - 1) / parts;
+    a.qsa_fast = .{
+        .hist = try d.allocZero(attn_tile_rows * ld.qsa_bins * 4),
+        .cand = try d.allocZero(attn_tile_rows * parts * cs * 4),
+        .cnt = try d.allocZero(attn_tile_rows * parts * 2 * 4),
+        .win = try d.allocZero(attn_tile_rows * 2 * 4),
+        .meta = try d.allocZero(attn_tile_rows * 4 * 4),
+        .offs = try d.allocZero(attn_tile_rows * parts * 2 * 4),
+    };
+}
 
 pub fn allocHostSlice(comptime T: type, d0: *Dev, gpus: []ze.Gpu, count: usize) ![]T {
     const bytes = @max(count * @sizeOf(T), 64);

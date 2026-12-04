@@ -30,6 +30,8 @@ pub const Options = struct {
     kv_int8: bool = false, // XPU_KV_INT8=1
     /// XPU_FAST_Q4: run 1..16-row Q4 projections on the fast image (fn_q4_fast.cl).
     fast_q4: bool = false,
+    /// XPU_FAST_CTRL=1: run the fn_ctrl_fast.cl control kernels (QSA select, MoE compact/combine/top-k, HC norm, GDN step).
+    fast_ctrl: bool = false,
 };
 
 pub const Engine = struct {
@@ -54,11 +56,11 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
-        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp, cap_in, o.kv_int8);
+        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp, cap_in, o.kv_int8, o.fast_ctrl);
         if (o.fast_q4) runner.loadFastQ4() catch |err| {
             runner.deinit();
             return err;
-        };
+        }; (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
         e.* = .{
             .gpa = gpa,
             .r = runner,
@@ -81,6 +83,11 @@ pub const Engine = struct {
     /// The Q4 kernel set for the startup banner: "fast" (XPU_FAST_Q4=1) or "ref" (stock).
     pub fn q4Name(e: *const Engine) []const u8 {
         return if (e.r.devs[0].kf_q4 != null) "fast" else "ref";
+    }
+
+    /// The control kernel set for the startup banner: "fast" (XPU_FAST_CTRL=1) or "ref" (stock).
+    pub fn ctrlName(e: *const Engine) []const u8 {
+        return if (e.r.devs[0].kf_ctrl != null) "fast" else "ref";
     }
 
     pub fn maxDrafts(e: *const Engine) u32 {
@@ -343,6 +350,8 @@ pub const Engine = struct {
 test {
     _ = @import("xpu_kv_test.zig");
     _ = @import("xpu_q4fast_test.zig");
+    _ = @import("xpu_ctrlfast_test.zig");
+ (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
 }
 
 test "flashnext xpu: TP={1,2,4} sharding geometry and invalid degree refusal" {
