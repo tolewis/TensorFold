@@ -27,6 +27,7 @@ pub const Options = struct {
     solo_rows: u32 = ld.default_solo_rows,
     mtp_drafts: u32 = 6,
     mtp_conf: f64 = -0.4,
+    kv_int8: bool = false, // XPU_KV_INT8=1
 };
 
 pub const Engine = struct {
@@ -51,7 +52,7 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
-        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp, cap_in);
+        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp, cap_in, o.kv_int8);
         e.* = .{
             .gpa = gpa,
             .r = runner,
@@ -327,6 +328,10 @@ pub const Engine = struct {
         return median(&runs);
     }
 };
+
+test {
+    _ = @import("xpu_kv_test.zig");
+}
 
 test "flashnext xpu: TP={1,2,4} sharding geometry and invalid degree refusal" {
     try std.testing.expectError(error.InvalidTpDegree, ld.TpShape.forTp(0));

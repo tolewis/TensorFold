@@ -276,23 +276,35 @@ pub const Prof = struct {
     events: [4096]ze.H = @splat(null),
     kernel: [4096]ze.H = @splat(null),
     used: usize = 0,
-    names: [64]struct { k: ze.H = null, name: []const u8 = "" } = @splat(.{}),
+    names: [128]struct { k: ze.H = null, name: []const u8 = "" } = @splat(.{}),
     name_count: usize = 0,
-    total: [64]f64 = @splat(0),
-    calls: [64]u64 = @splat(0),
+    total: [128]f64 = @splat(0),
+    calls: [128]u64 = @splat(0),
+};
+
+/// The int8 K/V attention of `fn_mixers_fast.cl` (`flashnext_fast.bin`), loaded only when `XPU_KV_INT8=1`.
+pub const KvFastKernels = struct {
+    attn_prep_int8: ze.H,
+    qsa_pool_int8: ze.H,
+    qsa_scores_int8: ze.H,
+    attn_sparse_gqa8_int8: ze.H,
+    attn_sparse_int8: ze.H,
+    attn_merge_gate: ze.H,
 };
 
 pub const Dev = struct {
     g: ze.Gpu,
     list: ze.H,
     k: Kernels,
+    kv_int8: bool = false,
+    kf_kv: ?KvFastKernels = null, // set when `kv_int8`
     staging: []u8 = &.{},
     staging_used: usize = 0,
     allocated: usize = 0,
     prof: Prof = .{},
 
-    pub fn initFromGpu(g: ze.Gpu, variant: Variant) !Dev {
-        var d: Dev = .{ .g = g, .list = null, .k = undefined };
+    pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
+        var d: Dev = .{ .g = g, .list = null, .k = undefined, .kv_int8 = kv_int8 };
         d.list = try d.g.immediate(0, 0);
         if (try @import("sys").environment.read(bool, "XPU_PROFILE", false)) {
             d.prof.events = try d.g.events(4096);
@@ -345,6 +357,17 @@ pub const Dev = struct {
             .topk64_part = try d.loadK(m, "fn_topk64_part", 64),
             .bf16_to_f32 = try d.loadK(m, "fn_bf16_to_f32", 256),
         };
+        if (kv_int8) {
+            const mf = try d.g.module(&kbin.flashnext_fast);
+            d.kf_kv = .{
+                .attn_prep_int8 = try d.loadK(mf, "fn_attn_prep_int8", 256),
+                .qsa_pool_int8 = try d.loadK(mf, "fn_qsa_pool_int8", 128),
+                .qsa_scores_int8 = try d.loadK(mf, "fn_qsa_scores_int8", 256),
+                .attn_sparse_gqa8_int8 = try d.loadK(mf, "fn_attn_sparse_gqa8_int8", 128),
+                .attn_sparse_int8 = try d.loadK(mf, "fn_attn_sparse_int8", 16),
+                .attn_merge_gate = try d.loadK(mf, "fn_attn_merge_gate", 16),
+            };
+        }
         return d;
     }
 
