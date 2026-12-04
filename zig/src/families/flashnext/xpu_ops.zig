@@ -224,6 +224,31 @@ pub fn useGqa8(nq: usize, nkv: usize) bool {
     return nkv > 0 and nq % nkv == 0 and nq / nkv <= 8;
 }
 
+/// XPU_ATTN_PREFILL=1: fn_attn_prefill_gqa8_int8 (fn_attn_prefill.cl) replaces fn_attn_sparse_gqa8_int8 +
+/// fn_attn_merge_gate for more than 16 rows on the int8 cache when the image is loaded and the shard has 8 query heads a
+/// KV head (Qwen4-35B-A3B at TP 1 and 2). Everything else stays on the stock kernels.
+pub fn attnPrefill(d: *const Dev, kv_int8: bool, nq: usize, nkv: usize, rows: usize) ?ld.AttnPrefillKernels {
+    const k = d.kf_attnprefill orelse return null;
+    if (!kv_int8 or !attnPrefillShape(nq, nkv) or !attnPrefillRows(rows)) return null;
+    return k;
+}
+
+/// The prefill kernel's shards: 8 query heads a KV head, the M = 8 of its DPAS.
+pub fn attnPrefillShape(nq: usize, nkv: usize) bool {
+    return useGqa8(nq, nkv) and nq / nkv == 8;
+}
+
+/// The prefill kernel's row counts: prompt chunks of more than 16 rows (verify windows keep the stock kernels).
+pub fn attnPrefillRows(rows: usize) bool {
+    return rows > max_verify_rows;
+}
+
+/// A chunk at `pos0` whose last row has at most 2051 keys: every row is dense (fn_qsa_select would keep all its keys),
+/// so the prefill kernel runs once on the whole chunk without the scores, the select or the 64-row tiles.
+pub fn attnPrefillDense(pos0: usize, rows: usize) bool {
+    return pos0 + rows <= ld.attn_dense_keys;
+}
+
 /// Write `m` rows at `pos0` into a layer's caches: Q, K/V and the indexer keys from the projection `p`, then pool the
 /// blocks of 4 indexer keys that these rows complete.
 fn qsaPrep(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, p: *anyopaque, q: *anyopaque, iq: *anyopaque, pos0: usize, m: usize) !void {
@@ -294,6 +319,7 @@ const QsaTile = struct {
     po: *anyopaque, // [rows, nq, 65, 256] f32
     ao: *anyopaque, // [rows, nq, 256] bf16 (bf16 cache only)
     ag: *anyopaque, // [rows, nq * 256] bf16 gated output
+    prefill: ?ld.AttnPrefillKernels = null, // XPU_ATTN_PREFILL=1 (attnPrefill): replaces the sparse kernel and the merge
 };
 
 /// Score and select each row's blocks, attend over the selected keys in slices of 32, merge the slices and apply the
@@ -319,6 +345,12 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
             });
         }
         try qsaSelect(d, &r.acts[rk], t.sc, t.pos0, t.rows, t.ids, t.nkr, t.spr, nb_max);
+        if (t.prefill) |kp| {
+            try d.launch(kp.gqa8, .{ .x = @intCast(t.rows), .y = @intCast(shp.nkv) }, .{
+                t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, t.ids, t.nkr, t.spr, t.p, t.ag, pos0_i, @as(i32, 0), nq_i, nkv_i, pw_i,
+            });
+            return;
+        }
         const args = .{ t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, t.ids, t.nkr, t.spr, t.pm, t.pl, t.po, ns_i, nq_i, nkv_i };
         if (useGqa8(shp.nq, shp.nkv)) {
             try d.launch(d.kf_kv.?.attn_sparse_gqa8_int8, .{ .x = @intCast(ns), .y = @intCast(shp.nkv), .z = @intCast(t.rows) }, args);
@@ -355,6 +387,20 @@ pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usiz
     try linearBf16(d, lw.proj, a.mixed, a.proj, rows);
     try qsaPrep(r, rk, lw, kv, a.proj, a.q, a.iq, pos0, rows);
 
+    const prefill = attnPrefill(d, r.kv_int8, shp.nq, shp.nkv, rows);
+    if (prefill) |kp| if (attnPrefillDense(pos0, rows)) {
+        // one launch over the whole chunk: every row attends to keys 0 .. pos0 + r (IDS, NKR and SPR are not read)
+        const pos0_i: i32 = @intCast(pos0);
+        const nq_i: i32 = @intCast(shp.nq);
+        const nkv_i: i32 = @intCast(shp.nkv);
+        const pw_i: i32 = @intCast(shp.attn_pw);
+        try d.launch(kp.gqa8, .{ .x = @intCast(rows), .y = @intCast(shp.nkv) }, .{
+            a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, a.qsa_ids, a.qsa_nkr, a.qsa_spr, a.proj, a.agated, pos0_i, @as(i32, 1), nq_i, nkv_i, pw_i,
+        });
+        try linearF32(d, lw.out, a.agated, out_f32, rows);
+        return;
+    };
+
     var r0: usize = 0;
     while (r0 < rows) : (r0 += attn_tile_rows) {
         try qsaAttend(r, rk, kv, .{
@@ -372,6 +418,7 @@ pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usiz
             .po = a.po,
             .ao = off(a.ao, r0 * shp.nq * head_dim * 2),
             .ag = off(a.agated, r0 * shp.attn_odim * 2),
+            .prefill = prefill,
         });
     }
     try linearF32(d, lw.out, a.agated, out_f32, rows);

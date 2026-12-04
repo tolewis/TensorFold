@@ -200,6 +200,16 @@ pub const Runner = struct {
         r.gdn_chunk = true;
     }
 
+    /// XPU_ATTN_PREFILL=1: loads the int8 GQA-8 prefill attention image (fn_attn_prefill.cl) on every rank. No buffers.
+    /// The kernel reads the int8 K/V cache only, so a bf16 cache (XPU_KV_INT8=0) keeps the stock kernels.
+    pub fn loadAttnPrefill(r: *Runner) !void {
+        if (!r.kv_int8) return;
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadAttnPrefill();
+            r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
+        }
+    }
+
     /// XPU_GPU_SAMPLE=1: loads the race sampler image (fn_sample.cl) and its scratch on rank 0, where the logits are.
     pub fn loadSample(r: *Runner) !void {
         try r.devs[0].loadSample();

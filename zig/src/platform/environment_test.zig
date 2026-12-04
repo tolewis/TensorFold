@@ -192,6 +192,8 @@ const valid = [_]Case{
     .{ .name = "XPU_FAST_PREFILL", .raw = "1", .n = 1 },
     .{ .name = "XPU_GDN_CHUNK", .raw = "0", .n = 0 },
     .{ .name = "XPU_GDN_CHUNK", .raw = "1", .n = 1 },
+    .{ .name = "XPU_ATTN_PREFILL", .raw = "0", .n = 0 },
+    .{ .name = "XPU_ATTN_PREFILL", .raw = "1", .n = 1 },
     .{ .name = "XPU_GPU_SAMPLE", .raw = "0", .n = 0 },
     .{ .name = "XPU_GPU_SAMPLE", .raw = "1", .n = 1 },
     .{ .name = "XPU_DRAFTER", .raw = "/models/Qwen4-35B-A3B-Dflash2", .n = 0 },
