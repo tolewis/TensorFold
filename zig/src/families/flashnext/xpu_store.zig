@@ -329,14 +329,13 @@ pub const CtrlFastKernels = struct {
 /// QSA fast-select partitions of a score row (QSA_P in fn_ctrl_fast.cl) and its coarse histogram bins (QSA_NB).
 pub const qsa_parts: usize = 16;
 pub const qsa_bins: usize = 2048;
- (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
 
 pub const Dev = struct {
     g: ze.Gpu,
     list: ze.H,
     k: Kernels,
     kv_int8: bool = false,
-    kf_kv: ?KvFastKernels = null, // set when `kv_int8` (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
+    kf_kv: ?KvFastKernels = null, // set when `kv_int8`
     staging: []u8 = &.{},
     staging_used: usize = 0,
     allocated: usize = 0,
@@ -619,7 +618,6 @@ pub const Dev = struct {
         }
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, ev, 0, null));
     }
-
 };
 
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
@@ -859,8 +857,12 @@ test "Prof name registration, reset and sorting logic" {
     p.names[0] = .{ .k = @as(ze.H, @ptrFromInt(1)), .name = "a" };
     p.names[1] = .{ .k = @as(ze.H, @ptrFromInt(2)), .name = "b" };
     p.names[2] = .{ .k = @as(ze.H, @ptrFromInt(3)), .name = "c" };
-    p.total[0] = 1.0; p.total[1] = 3.0; p.total[2] = 2.0;
-    p.calls[0] = 1; p.calls[1] = 2; p.calls[2] = 3;
+    p.total[0] = 1.0;
+    p.total[1] = 3.0;
+    p.total[2] = 2.0;
+    p.calls[0] = 1;
+    p.calls[1] = 2;
+    p.calls[2] = 3;
     // simulate sorting logic
     var idx: [64]usize = undefined;
     var n_active: usize = 0;

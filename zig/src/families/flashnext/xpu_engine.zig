@@ -60,7 +60,7 @@ pub const Engine = struct {
         if (o.fast_q4) runner.loadFastQ4() catch |err| {
             runner.deinit();
             return err;
-        }; (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
+        };
         e.* = .{
             .gpa = gpa,
             .r = runner,
@@ -351,7 +351,6 @@ test {
     _ = @import("xpu_kv_test.zig");
     _ = @import("xpu_q4fast_test.zig");
     _ = @import("xpu_ctrlfast_test.zig");
- (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
 }
 
 test "flashnext xpu: TP={1,2,4} sharding geometry and invalid degree refusal" {
