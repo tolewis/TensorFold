@@ -140,6 +140,12 @@ pub const Engine = struct {
     taught_rows: u64 = 0,
     /// The routing and shared widths config.json selects (cuda_widths.zig); the scratch is sized and laid out by them.
     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
+    /// The DFlash2 tap capture: the module holding tf_fn_df2_tap_cat and the packed [rows, 5 * dims] buffer.
+    tap_mod: ?cuda.Module = null,
+    tap_cat: ?cuda.Function = null,
+    tap_buf: ?cuda.DeviceBuffer = null,
+    tap_cap: usize = 0,
+    tap_layers: [5]u32 = .{ 20, 24, 28, 32, 36 },
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
     }
@@ -243,12 +249,42 @@ pub const Engine = struct {
         return e;
     }
 
+    /// The tap capture's buffer: `max_rows` rows of `5 * dims` bf16 (the capture layers' s.mixed).
+    pub fn enableTaps(e: *Engine, layers: []const u32, max_rows: usize) !void {
+        if (layers.len != 5) return error.TapsNotFive;
+        @memcpy(&e.tap_layers, layers);
+        if (e.tap_mod == null) {
+            var mod = try cuda.Module.load(e.driver, cuda.kernels.flashnext_dflash2);
+            errdefer mod.unload();
+            e.tap_cat = try mod.function("tf_fn_df2_tap_cat");
+            e.tap_mod = mod;
+        }
+        const need = max_rows * 5 * dims * 2;
+        if (e.tap_buf) |*b| {
+            if (b.len >= need) {
+                e.tap_cap = max_rows;
+                return;
+            }
+            b.free();
+            e.tap_buf = null;
+        }
+        e.tap_buf = try cuda.DeviceBuffer.alloc(e.driver, need);
+        e.tap_cap = max_rows;
+    }
+
+    /// The tap capture a pass launches on this engine.
+    pub fn tapHook(e: *const Engine) batch.Tap {
+        return .{ .buf = if (e.tap_buf) |b| b.ptr else 0, .cap = e.tap_cap, .fn_cat = e.tap_cat, .layers = e.tap_layers };
+    }
+
     pub fn deinit(e: *Engine) void {
         e.round_graph.clear();
         e.graphs.clear(e.gpa);
         e.pockets.deinit();
         if (e.batch_s) |*bs| bs.free(e.gpa);
         if (e.scores) |*b| b.free();
+        if (e.tap_buf) |*b| b.free();
+        if (e.tap_mod) |*m| m.unload();
         e.batch_k.deinit();
         if (e.fp8) |*f| f.deinit();
         e.ngram.deinit();
@@ -427,6 +463,7 @@ pub const Engine = struct {
             .m = if (seq.untaught) e.shipped() else e.model(),
             .seq = seq.view(scores),
             .hooks = hooks,
+            .tap = e.tapHook(),
         };
         if (try @import("cuda_prompt_windows.zig").forwardGraph(e, Tri, &p, seq, ids, hooks)) return;
         if (hooks.tail) |t| try t.first(e.stream.*);
@@ -483,6 +520,7 @@ pub const Engine = struct {
             .seq = rows[0].seq,
             .lanes = rows,
             .hooks = .{ .logits = .all, .logits_out = out },
+            .tap = e.tapHook(),
         };
         const has_media = for (seqs) |q| {
             if (q.media != null) break true;

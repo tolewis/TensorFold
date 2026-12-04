@@ -46,6 +46,8 @@ pub const train = @import("cuda_train.zig");
 /// Decisions' label scores (the lanes backend's `score`)
 pub const score = @import("cuda_score.zig");
 pub const native = @import("cuda_lanes.zig").Namespace(Tri);
+/// The MoE-targeted entry point: same backend, a distinct model_type so the capability registry lists it.
+pub const native_moe = @import("cuda_lanes.zig").NamespaceKind(Tri, "qwen4_moe");
 /// Our own glue kernels, which every launch takes when no captured set is loaded
 pub const Glue = glue_.Glue;
 pub const batch_lanes = @import("cuda_batch_lanes.zig");

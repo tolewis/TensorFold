@@ -90,6 +90,14 @@ pub const Lane = parts.Lane;
 pub const Model = parts.Model;
 const Gather = parts.Gather;
 
+/// Tapped rows for the DFlash2 drafter: `[cap, 5 * dims]` bf16 in `buf`, one row per pass row.
+pub const Tap = struct {
+    buf: u64 = 0, // [cap, 5 * dims] bf16 device buffer
+    cap: usize = 0, // max rows in buf
+    fn_cat: ?cuda.Function = null, // tf_fn_df2_tap_cat
+    layers: [5]u32 = .{ 20, 24, 28, 32, 36 },
+};
+
 pub fn Pass(comptime Tri: type) type {
     return struct {
         const Self = @This();
@@ -122,6 +130,8 @@ pub fn Pass(comptime Tri: type) type {
         lanes_attn: bool = false,
         /// The FP8 glue, when the sequence's caches hold FP8 E4M3 rows (the BF16 glue otherwise).
         fp8: ?*@import("cuda_glue_fp8.zig").Fp8 = null,
+        /// The DFlash2 tap capture: rows of `s.mixed` at the capture layers, packed [row][tap][dims].
+        tap: Tap = .{},
 
         // ---- launches ----------------------------------------------------------------------------------------
 
@@ -216,6 +226,26 @@ pub fn Pass(comptime Tri: type) type {
             } else try self.tri.hcUpmix(act, xs_act, hc_w.up.w.ptr, hc_w.up.s.ptr, hc_w.up.b.ptr, norm, mixed, xsm, n, wide, low, dims, streams);
             try self.copy(keep.normed, norm, n * wide * 2);
             if (hc_w.has_inj == 1) try self.copy(keep.inject, inj, n * streams * 2);
+        }
+
+        /// Copy `s.mixed` [n, dims] bf16 into the tap buffer at tap `ti` for layer `layer`.
+        fn tapCapture(self: *Self, layer: usize, n: usize) !void {
+            const tap = self.tap;
+            if (tap.buf == 0) return;
+            const cat = tap.fn_cat orelse return;
+            for (tap.layers, 0..) |tl, ti| {
+                if (layer != tl) continue;
+                if (n > tap.cap) return error.UnexpectedTensor;
+                var ta: cuda.Args = .{};
+                ta.add(self.s.mixed);
+                ta.add(tap.buf);
+                ta.add(@as(u32, @intCast(n)));
+                ta.add(@as(u32, @intCast(dims)));
+                ta.add(@as(u32, @intCast(ti)));
+                ta.add(@as(u32, 5));
+                try cuda.launch.launch(cat, .{ .grid = .{ .x = @intCast(n), .y = @intCast((dims / 8 + 255) / 256) }, .block = .{ .x = 256 } }, self.stream, &ta);
+                return;
+            }
         }
 
         pub fn pleBlock(self: *Self, lw: *const Layer, ids: []const u32) !void {
@@ -547,6 +577,7 @@ pub fn Pass(comptime Tri: type) type {
                     try self.writeback(0, n);
                     try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
                 }
+                try self.tapCapture(layer, n);
                 self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
                 if (lw.linear) {
                     try self.gdnBlock(lw, layer, wt.linearIndex(layer), keep);

@@ -90,8 +90,10 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     errdefer if (own.vision) |v| v.deinit();
     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
     _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
-    // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
-    if (o.drafts and (o.tp == 1 or o.rank == 0)) {
+    // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4).
+    // A --drafter run keeps only the scorer kernels: the MTP weights are the drafter's own.
+    const external_drafter = o.drafter != null and o.drafts;
+    if (o.drafts and !external_drafter and (o.tp == 1 or o.rank == 0)) {
         own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
         const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);
         own.depth = @max(1, @min(mtp.max_chain, drafts));
@@ -99,10 +101,12 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         own.depth_greedy = @max(1, @min(mtp.max_chain, greedy));
         own.confidence = try @import("sys").environment.read(f64, "TF_FLASHNEXT_CONFIDENCE", mtp.default_confidence);
     }
+    if (external_drafter) own.scorer = try mtp.Head.initScorerOnly(gpa, driver);
+    errdefer if (own.scorer) |sc| sc.deinit();
     errdefer if (own.head) |h| h.deinit();
     // TF_FLASHNEXT_WINDOW_CHECK=1: the boot self-check measures the copied rows against their one-token steps
     const check = try @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_CHECK", false);
-    const runs = check and own.head != null and o.drafts and o.tp == 1;
+    const runs = check and own.head != null and o.drafts and o.tp == 1 and !external_drafter;
     mtp.sizeWindow(runs); // every window buffer from here on, the check's first: the shipped rows unless it runs
     var proved: ?usize = null;
     if (runs) {
@@ -128,6 +132,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     var stream_bytes = own_seq_bytes;
     if (own.head) |h| {
         stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads, o.kv8);
+    } else if (external_drafter) {
+        stream_bytes += mtp.Draft.rollbackOnlyBytes(window, own.engine.heads);
     } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads, o.kv8);
     if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
     if (page_tokens > 0) {
@@ -146,7 +152,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .vision = own.vision,
         .backend = own.backend(),
         .facts = facts,
-        .rows = if (own.head != null) @intCast(mtp.window()) else 2,
+        .rows = if (own.head != null) @intCast(mtp.window()) else if (external_drafter) @intCast(mtp.window()) else 2,
         .prompt_rows = @intCast(own.engine.chunk),
         .stream_bytes = stream_bytes,
         .ctx = own,

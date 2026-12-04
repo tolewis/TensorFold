@@ -100,6 +100,8 @@ pub const Draft = struct {
     unused_history: [2]i64 = .{ 0, 0 },
     fed0: usize = 0,
     rows: usize = 0,
+    /// False for a rollback-only draft (a --drafter run): no MTP head cache, no streams buffer.
+    has_head: bool = true,
     ids: [max_rows]u32 = undefined,
     /// The scores a sampled draw reads on the host (a window's rows, or the draft head's row).
     host: []u16,
@@ -144,6 +146,14 @@ pub const Draft = struct {
         const head = 2 * sizes.kvBytesMode(cap, head_heads, kv8) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
         const log = if (late()) logBytes() else 0;
         return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + linear_n * l.state + log;
+    }
+
+    /// Device bytes a rollback-only draft allocates: logits, best, saved and the spares (no head cache, no streams).
+    pub fn rollbackOnlyBytes(rows: usize, h: Heads) usize {
+        _ = rows;
+        const l = Layout.of(h);
+        const log = if (late()) logBytes() else 0;
+        return l.rows * vocab * 2 + bestBytes(l.rows) + l.saved + linear_n * l.state + log;
     }
 
     /// Drafting streams keep a partly kept window's DeltaNet rows pending (set at load; TF_FLASHNEXT_KEEP_LATE=0: off).
@@ -259,6 +269,29 @@ pub const Draft = struct {
         errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
         for ([_]cuda.DeviceBuffer{ d.kc, d.vc, d.ikc, d.pooled }) |b| try b.fill8(0, stream.handle);
         try stream.d.check(stream.d.api.cuMemsetD8Async(block.ptr, 0, bytes_in, stream.handle), "cuMemsetD8Async");
+        d.point();
+        return d;
+    }
+
+    /// A rollback-only draft: no MTP head cache, no streams buffer; only the window buffers and the spares.
+    pub fn initRollbackOnly(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, h: Heads) !Draft {
+        const l: Layout = .of(h);
+        const zero: cuda.DeviceBuffer = .{ .d = driver, .ptr = 0, .len = 0 };
+        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .rows_cap = 0, .has_head = false, .kc = zero, .vc = zero, .ikc = zero, .pooled = zero, .streams = zero, .out = zero, .dlogits = zero, .logits = undefined, .best = undefined, .saved = undefined, .spare = undefined, .host = undefined, .layout = l };
+        d.logits = try cuda.DeviceBuffer.alloc(driver, l.rows * vocab * 2);
+        errdefer d.logits.free();
+        d.best = try cuda.DeviceBuffer.alloc(driver, bestBytes(l.rows));
+        errdefer d.best.free();
+        d.saved = try cuda.DeviceBuffer.alloc(driver, d.layout.saved);
+        errdefer d.saved.free();
+        if (late()) d.log = try cuda.DeviceBuffer.alloc(driver, logBytes());
+        errdefer if (d.log) |*b| b.free();
+        var made: usize = 0;
+        errdefer for (d.spare[0..made]) |*b| b.free();
+        while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, d.layout.state);
+        d.host = try gpa.alloc(u16, l.rows * vocab);
+        errdefer gpa.free(d.host);
+        errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
         d.point();
         return d;
     }

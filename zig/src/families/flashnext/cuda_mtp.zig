@@ -268,6 +268,8 @@ pub const Head = struct {
     artifact: proposal.Artifact,
     service: lanes.proposal_head.Service,
     module: cuda.Module,
+    /// A scorer-only head (a DFlash2 run's argmax/topk): no MTP weights loaded, `deinit` skips them.
+    scorer_only: bool = false,
     best_fn: cuda.Function,
     /// fn_row_best_max and fn_row_best_sum: fn_row_best's passes over 32 blocks a row (best and split_bytes scratch).
     split_fns: [2]cuda.Function,
@@ -346,6 +348,29 @@ pub const Head = struct {
         return h;
     }
 
+    /// A scorer-only head: the argmax/topk kernels and their split scratch, no MTP weights at all.
+    pub fn initScorerOnly(gpa: std.mem.Allocator, driver: *cuda.Driver) !*Head {
+        if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+        const h = try gpa.create(Head);
+        errdefer gpa.destroy(h);
+        h.gpa = gpa;
+        h.scorer_only = true;
+        h.ids = &.{};
+        h.service = .{ .gpa = gpa };
+        h.module = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
+        errdefer h.module.unload();
+        h.best_fn = try h.module.function("fn_row_best");
+        h.split_fns = .{ try h.module.function("fn_row_best_max"), try h.module.function("fn_row_best_sum") };
+        const zeros = try gpa.alloc(u8, split_bytes);
+        defer gpa.free(zeros);
+        @memset(zeros, 0);
+        h.split = try cuda.DeviceBuffer.fromHost(driver, zeros);
+        errdefer h.split.?.free();
+        h.topk_fn = try h.module.function("fn_row_topk");
+        h.draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, false, 0);
+        return h;
+    }
+
     fn fc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.Store, buf: []u8, name: []const u8) !Q4 {
         _ = buf;
         return @import("cuda_projection_load.zig").load(gpa, driver, store, name, dims, dims);
@@ -355,6 +380,10 @@ pub const Head = struct {
         h.draw_batch.deinit(h.gpa);
         if (h.split) |*b| b.free();
         h.module.unload();
+        if (h.scorer_only) {
+            h.gpa.destroy(h);
+            return;
+        }
         h.draft.free();
         h.artifact.deinit();
         h.layer.free(h.gpa);

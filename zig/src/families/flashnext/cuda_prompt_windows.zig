@@ -67,6 +67,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
         .seq = lanes[0].seq,
         .lanes = lanes,
         .hooks = .{ .logits = .all, .logits_out = out },
+        .tap = e.tapHook(),
     };
     const media = for (wins) |w| {
         if (w.seq.media != null) break true;

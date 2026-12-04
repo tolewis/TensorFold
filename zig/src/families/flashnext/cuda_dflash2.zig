@@ -26,9 +26,13 @@ pub const TargetView = struct {
     gemm: *const fn (ctx: *anyopaque, weight: u64, x: u64, out: u64, rows: usize, j: usize, c: usize) anyerror!void,
     gemm_ctx: *anyopaque,
     embed_table: u64,
-    lm_head_bf16: u64,
+    /// BF16 lm_head over the tiled `head_q`: out[row, j] = x[row] . w[j] over c.
+    lm_head: *const fn (ctx: *anyopaque, x: u64, out: u64, rows: usize) anyerror!void,
+    lm_head_ctx: *anyopaque,
     tap_buf: u64,
     tap_rows: *usize,
+    /// Optional cleanup the caller registered for the target (null: the caller owns everything).
+    target_cleanup: ?*const fn (*anyopaque) void = null,
 };
 
 const Scratch = struct {
@@ -147,7 +151,7 @@ pub const Opened = struct {
 
 pub const Drafter = struct {
     gpa: std.mem.Allocator,
-    target: *const TargetView,
+    target: TargetView,
     config: cfg.Config,
     loaded: weights.Weights,
     kernels: ops.Kernels,
@@ -158,7 +162,7 @@ pub const Drafter = struct {
     reserved: usize = 0,
     step_ms: f64 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, target: *const TargetView, dir: []const u8) !*Drafter {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, target: TargetView, dir: []const u8) !*Drafter {
         const text = try readConfigText(gpa, io, dir);
         defer gpa.free(text);
         const c = try cfg.Config.parse(gpa, text);
@@ -174,6 +178,7 @@ pub const Drafter = struct {
         const d = try gpa.create(Drafter);
         errdefer gpa.destroy(d);
         d.* = .{ .gpa = gpa, .target = target, .config = c, .loaded = loaded, .kernels = kernels, .scratch = scratch };
+        errdefer if (d.target.target_cleanup) |cleanup| cleanup(d.target.lm_head_ctx);
         errdefer d.contexts.deinit(gpa);
         try d.reserve(1);
         errdefer for (&d.lanes) |*lane| if (lane.*) |*l| l.deinit();
@@ -280,7 +285,7 @@ pub const Drafter = struct {
         try ops.norm(&d.kernels, s_target.stream, s.resid.ptr, s.yc.ptr, d.loaded.norm, s.x.ptr, n, true, &d.config);
         const draft_rows = cfg.block_size - 1;
         const x_draft = s.x.ptr + cfg.hidden * 2;
-        try s_target.gemm(s_target.gemm_ctx, s_target.lm_head_bf16, x_draft, s.logits.ptr, draft_rows, cfg.vocab, cfg.hidden);
+        try s_target.lm_head(s_target.lm_head_ctx, x_draft, s.logits.ptr, draft_rows);
         try s_target.gemm(s_target.gemm_ctx, d.loaded.hidden_proj, x_draft, s.hid.ptr, draft_rows, cfg.rank, cfg.hidden);
         try ops.topk(&d.kernels, s_target.stream, s.logits.ptr, s.tval.ptr, s.tid.ptr, draft_rows);
         try ops.walk(&d.kernels, s_target.stream, s.tval.ptr, s.tid.ptr, s.hid.ptr, d.loaded.pred_cb, d.loaded.succ_cb, s.seq.ptr, &d.config);
@@ -433,7 +438,7 @@ fn readConfigText(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
 }
 
 /// Entry point used by cuda_lanes.openDrafter after the real target model and stream exist.
-pub fn open(gpa: std.mem.Allocator, io: std.Io, target: *const TargetView, dir: []const u8) !*Drafter {
+pub fn open(gpa: std.mem.Allocator, io: std.Io, target: TargetView, dir: []const u8) !*Drafter {
     return Drafter.init(gpa, io, target, dir);
 }
 
