@@ -1,18 +1,19 @@
 //! Host checks of the XPU_GDN_CHUNK=1 chunked-WY Gated DeltaNet prefill (zig/kernels/xpu/flashnext/fn_gdn_chunk.cl)
-//! against fn_gdn_rows (fn_mixers.cl), on CPU mirrors of the three kernels:
+//! against fn_gdn_rows (fn_mixers.cl), on CPU mirrors of the kernels:
 //! - fn_gdn_chunk_prep and fn_gdn_chunk_scan run work-group by work-group, sub-group by sub-group and lane by lane,
-//!   with the kernels' index math, DPAS tile layouts, SLM layouts and scratch layouts (GdnChunkScratch.bytesFor
-//!   sizes the scratch). Each phase between two barriers runs whole before the next one. SLM and the scratch start
-//!   as NaN, so a read of a slot that no phase wrote shows up as a NaN in the result.
-//! - DPAS adds the bf16 x bf16 products (exact in f32) in K order to the f32 accumulator.
-//! - H enters W H and (gamma . Q) H as 1-pass bf16(H), as in the kernel. `h_split` runs the 2-pass split H
-//!   (hi = bf16(H), lo = bf16(H - hi)) that the kernel does not use, for the R = 2048 comparison.
+//!   with the kernels' index math, DPAS tile layouts, SLM layouts (the skewed AT(i, j) matrix of prep) and scratch
+//!   layouts (GdnChunkScratch.bytesFor sizes the scratch). Each phase between two barriers runs whole before the next
+//!   one. SLM and the scratch start as NaN, so a read of a slot that no earlier phase wrote shows up as a NaN in the
+//!   result. Rows past m load row m - 1, as in the kernels.
+//! - DPAS adds the bf16 x bf16 products (exact in f32) in K order to the f32 accumulator; fma is @mulAdd.
+//! - H enters W H and (gamma . Q) H as the 2-pass split H (hi = bf16(H), lo = bf16(H - hi), DPAS3), as in the kernel.
 //! - fn_gdn_rows: one sub-group per 8 V-rows, lane-order sub-group sums, FP_CONTRACT OFF (as xpu_fuse_test.zig).
-//! Cases: R = 32, 64, 65, 127, 128, 193, 512, 2048; nk 16 / nv 32 (35B), nk 16 / nv 48 (125B) and the TP2 and TP4
-//! shards of both; realistic rows (L2-normalized q and k with a shared key direction, bf16 v and beta, decays in
+//! Cases: R = 32, 64, 65, 127, 128, 193, 512, 2048, 8192; nk 16 / nv 32 (35B), nk 16 / nv 48 (125B) and the TP2 and
+//! TP4 shards of both; realistic rows (L2-normalized q and k with a shared key direction, bf16 v and beta, decays in
 //! (0.67, 1), a non-zero state) and edge rows (g = 0 mid-chunk, g = 1e-35, whole chunks of g = 1, beta = 0, beta = 1).
-//! Acceptance (WP-K8b): ys max_abs_err <= 2e-3, median and p99 <= 5e-4, cosine >= 0.99999; state max_abs_err <= 2e-3,
-//! rel_l2_err <= 1e-3; no NaN or Inf. The R = 2048 case also reports the 2-pass split H next to the kernel's 1-pass H.
+//! Acceptance: R = 32 .. 512 within WP-K8b (ys max_abs_err <= 2e-3, median and p99 <= 5e-4, cosine >= 0.99999; state
+//! max_abs_err <= 2e-3, rel_l2_err <= 1e-3; no NaN or Inf). R = 2048 and R = 8192 (128 chunks) also meet WP-K9c: ys
+//! p99 = 0, f32 before rbf <= 5e-6, cosine >= 0.9999999.
 const std = @import("std");
 const t = std.testing;
 const ld = @import("xpu_load.zig");
@@ -21,7 +22,6 @@ const ops = @import("xpu_ops.zig");
 
 const ck = ld.gdn_chunk_rows;
 const dk: usize = 128;
-const ms: usize = 65; // SLM row stride of the 64 x 64 matrix (MS)
 const wt_ch = st.GdnChunkScratch.wt_slot;
 const ut_ch = st.GdnChunkScratch.ut_slot;
 const qkt_ch = st.GdnChunkScratch.qkt_slot;
@@ -310,7 +310,44 @@ const Scratch = struct {
     }
 };
 
-/// Mirror of fn_gdn_chunk_prep, work-group (c, hv): threads t = 16 sg + lane.
+/// AT(i, j) of fn_gdn_chunk.cl: element (i, j) of the 64 x 64 SLM matrix of fn_gdn_chunk_prep, rows skewed by i.
+fn matAt(i: usize, j: usize) usize {
+    return i * ck + ((i + j) & (ck - 1));
+}
+
+const Mat = [ck * ck]f32;
+const Blk = [16][16]f32; // [r][lane]: element r of the lane's float16
+
+/// tmm_acc: x[r][lane] += sum_{p = 0..15} L[16 a + r][16 b + p] T[16 b + p][16 c + lane], p ascending.
+fn tmmAcc(x: *Blk, mat: *const Mat, a: usize, b: usize, c: usize) void {
+    for (0..16) |lane| {
+        var tc: [16]f32 = undefined;
+        for (0..16) |p| {
+            const s = mat[matAt(16 * c + lane, 16 * b + p)];
+            tc[p] = if (b != c or p > lane) s else if (p == lane) 1.0 else 0.0;
+        }
+        for (0..16) |p| for (0..16) |r| {
+            x[r][lane] = @mulAdd(f32, mat[matAt(16 * a + r, 16 * b + p)], tc[p], x[r][lane]);
+        };
+    }
+}
+
+/// tmm_store: T[16 a + r][16 c + lane] = -sum_{p = 0..r} T[16 a + r][16 a + p] x[p][lane] at AT(16 c + lane, 16 a + r).
+fn tmmStore(nxt: *Mat, mat: *const Mat, x: *const Blk, a: usize, c: usize) void {
+    for (0..16) |lane| for (0..16) |r| {
+        var acc: f32 = 0.0;
+        for (0..r + 1) |p| {
+            const tr: f32 = if (p < r) mat[matAt(16 * a + p, 16 * a + r)] else 1.0;
+            acc = @mulAdd(f32, tr, x[p][lane], acc);
+        }
+        nxt[matAt(16 * c + lane, 16 * a + r)] = -acc;
+    };
+}
+
+/// Mirror of fn_gdn_chunk_prep, work-group (c, hv): sub-groups sg = 0 .. 7. In each phase between two barriers the
+/// SLM reads see `mat` as the last barrier left it, and the SLM writes go to `nxt`, which becomes `mat` at the next
+/// barrier: a read of a slot that another sub-group writes in the same phase gets the old value (NaN before the
+/// first write).
 fn prepGroup(d: *const Data, sc: Scratch, c: usize, hv: usize) void {
     const nk = d.nk;
     const nv = d.nv;
@@ -324,34 +361,46 @@ fn prepGroup(d: *const Data, sc: Scratch, c: usize, hv: usize) void {
     const kh = d.kn[(r0 * nk + hk) * dk ..];
     const vh = d.v[(r0 * nv + hv) * dk ..];
     const dv = sc.dv[ch * dv_ch ..][0..dv_ch];
-    var mat: [ck * ms]f32 = @splat(nan_f32);
-    var gs: [ck]f32 = @splat(nan_f32);
-    var bs: [ck]f32 = @splat(nan_f32);
-    var cs: [ck]f32 = @splat(nan_f32);
+    var mat: Mat = @splat(nan_f32);
+    var nxt = mat;
 
-    // 1. decay and beta
-    for (0..ck) |th| {
-        gs[th] = if (th < m) d.gb[((r0 + th) * nv + hv) * 2 + 0] else 1.0;
-        bs[th] = if (th < m) d.gb[((r0 + th) * nv + hv) * 2 + 1] else 0.0;
+    // 1. g, beta, gamma (left to right) and beta gamma of the 64 rows, the same in every sub-group; sub-group 0
+    // writes gamma
+    var gv: [ck]f32 = undefined;
+    var bv: [ck]f32 = undefined;
+    var cv: [ck]f32 = undefined;
+    for (0..ck) |i| {
+        const x = d.gb[((r0 + @min(i, m - 1)) * nv + hv) * 2 ..][0..2];
+        gv[i] = if (i < m) x[0] else 1.0;
+        bv[i] = if (i < m) x[1] else 0.0;
     }
-    // 2. column th of D, D[63][th], gamma_th, beta_th gamma_th
+    var gp = gv[0];
+    for (0..ck) |i| {
+        if (i > 0) gp = gp * gv[i];
+        cv[i] = bv[i] * gp;
+        dv[i] = gp;
+    }
+
+    // 2. column th of D (sub-groups 0 .. 3, th = 16 sg + lane), D[63][th]
     for (0..ck) |th| {
         var dd: f32 = 1.0;
-        mat[th * ms + th] = 1.0;
-        for (th + 1..ck) |i| {
-            dd = dd * gs[i];
-            mat[i * ms + th] = dd;
+        for (1..ck) |i| {
+            if (i > th) dd = dd * gv[i];
+            nxt[if (i > th) matAt(i, th) else matAt(th, th)] = dd;
         }
         dv[ck + th] = if (th < m) dd else 0.0;
-        var p = gs[0];
-        for (1..th + 1) |i| p = p * gs[i];
-        dv[th] = p;
-        cs[th] = bs[th] * p;
     }
-    // 3. K K^T and Q K^T, row tiles {sg, 7 - sg}, column tiles tj <= ti / 2
-    for (0..4) |sg| for (0..2) |w| {
-        const ti = if (w == 0) sg else 7 - sg;
-        for (0..ti / 2 + 1) |tj| {
+    mat = nxt; // barrier
+
+    // 3. K K^T and Q K^T: the tiles of row tiles P and 7 - P (P = sg % 4), the first 3 in sub-group P, the last 2 in
+    // sub-group P + 4
+    for (0..8) |sg| {
+        const pr = sg & 3;
+        const n0 = pr / 2 + 1;
+        var e: usize = if (sg < 4) 0 else 3;
+        while (e < @as(usize, if (sg < 4) 3 else 5)) : (e += 1) {
+            const ti = if (e < n0) pr else 7 - pr;
+            const tj = if (e < n0) e else e - n0;
             var kk = acc_zero;
             var qk = acc_zero;
             for (0..dk / 16) |kc| {
@@ -363,17 +412,15 @@ fn prepGroup(d: *const Data, sc: Scratch, c: usize, hv: usize) void {
                 var bl: BTile = undefined;
                 for (0..16) |lane| {
                     for (0..8) |r| {
-                        const i = ti * 8 + r;
-                        const kx = if (i < m) kh[i * qs + kc * 16 + lane] else 0.0;
-                        const qx = if (i < m) qh[i * qs + kc * 16 + lane] else 0.0;
+                        const o = @min(ti * 8 + r, m - 1) * qs + kc * 16 + lane;
+                        const kx = kh[o];
+                        const qx = qh[o];
                         akh[r][lane] = toBf(kx);
                         akl[r][lane] = loBf(kx, akh[r][lane]);
                         aqh[r][lane] = toBf(qx);
                         aql[r][lane] = loBf(qx, aqh[r][lane]);
                     }
-                    const j = tj * 16 + lane;
-                    var kr: [16]f32 = @splat(0.0);
-                    if (j < m) kr = kh[j * qs + kc * 16 ..][0..16].*;
+                    const kr: [16]f32 = kh[@min(tj * 16 + lane, m - 1) * qs + kc * 16 ..][0..16].*;
                     for (0..8) |p| {
                         bh[p][lane] = hi2(kr[2 * p], kr[2 * p + 1]);
                         bl[p][lane] = lo2(kr[2 * p], kr[2 * p + 1]);
@@ -389,10 +436,11 @@ fn prepGroup(d: *const Data, sc: Scratch, c: usize, hv: usize) void {
             for (0..16) |lane| for (0..8) |r| {
                 const i = ti * 8 + r;
                 const j = tj * 16 + lane;
-                const dij = if (j <= i) mat[i * ms + j] else 0.0;
-                const l = if (j < i and i < m) (bs[i] * dij) * kk[r][lane] else 0.0;
-                const a = if (j <= i and i < m) dij * qk[r][lane] else 0.0;
-                mat[i * ms + j] = l;
+                const s = mat[matAt(i, j)];
+                const dij: f32 = if (j < i) s else if (j == i) 1.0 else 0.0;
+                const l: f32 = if (j < i and i < m) (bv[i] * dij) * kk[r][lane] else 0.0;
+                const a: f32 = if (j <= i and i < m) dij * qk[r][lane] else 0.0;
+                nxt[if (j < i) matAt(i, j) else matAt(j, j)] = l;
                 oh[r][lane] = toBf(a);
                 ol[r][lane] = loBf(a, oh[r][lane]);
             };
@@ -400,105 +448,121 @@ fn prepGroup(d: *const Data, sc: Scratch, c: usize, hv: usize) void {
             writeA(qt[0..128], &oh);
             writeA(qt[128..256], &ol);
         }
-    };
-    // 4. T = (I + L)^-1, column th by thread th, T[i][th] at mat[th * ms + i]
-    for (0..ck) |th| {
-        const j0 = (th / 16) * 16;
-        var i = j0 + 1;
-        while (i < m) : (i += 1) {
-            var x: f32 = 0.0;
-            for (j0..i) |p| {
-                const tp: f32 = if (p > th) mat[th * ms + p] else if (p == th) 1.0 else 0.0;
-                x = @mulAdd(f32, mat[i * ms + p], tp, x);
+    }
+    mat = nxt; // barrier
+
+    // 4a. diagonal block b = sg < 4 of T by forward substitution, lane l column l
+    for (0..4) |sg| {
+        const o = 16 * sg;
+        for (0..16) |lane| {
+            var tc: [16]f32 = undefined;
+            for (0..16) |i| {
+                var x: f32 = 0.0;
+                for (0..i) |p| x = @mulAdd(f32, mat[matAt(o + i, o + p)], tc[p], x);
+                tc[i] = if (i > lane) -x else if (i == lane) 1.0 else 0.0;
             }
-            if (i > th) mat[th * ms + i] = -x;
+            for (1..16) |i| nxt[matAt(o + lane, o + (if (i > lane) i else lane))] = tc[i];
         }
     }
-    // 5. W = T diag(beta gamma) K and U = T diag(beta) V, row tiles {sg, 7 - sg}
-    for (0..4) |sg| for (0..2) |w| {
-        const ti = if (w == 0) sg else 7 - sg;
-        for (0..dk / 16) |dt| {
-            var wa = acc_zero;
-            var ua = acc_zero;
-            for (0..ti / 2 + 1) |q| {
-                var awh: ATile = undefined;
-                var awl: ATile = undefined;
-                var auh: ATile = undefined;
-                var aul: ATile = undefined;
-                var bkh: BTile = undefined;
-                var bkl: BTile = undefined;
-                var bvh: BTile = undefined;
-                var bvl: BTile = undefined;
-                for (0..16) |lane| {
-                    const p = q * 16 + lane;
-                    for (0..8) |r| {
-                        const i = ti * 8 + r;
-                        const tv: f32 = if (i >= m) 0.0 else if (i == p) 1.0 else if (i > p) mat[p * ms + i] else 0.0;
-                        const xw = tv * cs[p];
-                        const xu = tv * bs[p];
-                        awh[r][lane] = toBf(xw);
-                        awl[r][lane] = loBf(xw, awh[r][lane]);
-                        auh[r][lane] = toBf(xu);
-                        aul[r][lane] = loBf(xu, auh[r][lane]);
+    mat = nxt; // barrier
+
+    // 4b. T_ac = -T_aa X_ac, X_ac = sum_{b = c}^{a - 1} L_ab T_bc: one block per sub-group sg < 6, 3 steps
+    var xs: [6]Blk = @splat(@splat(@splat(0.0)));
+    for (0..3) |s| {
+        for (0..6) |sg| {
+            const a: usize = if (sg < 3) sg + 1 else if (sg < 5) sg - 1 else 3;
+            const cb: usize = if (sg < 3) sg else if (sg < 5) sg - 3 else 0;
+            if (cb + s < a) {
+                tmmAcc(&xs[sg], &mat, a, cb + s, cb);
+                if (cb + s == a - 1) tmmStore(&nxt, &mat, &xs[sg], a, cb);
+            }
+        }
+        mat = nxt; // barrier
+    }
+
+    // 5. W = T diag(beta gamma) K (sub-groups 0 .. 3) and U = T diag(beta) V (sub-groups 4 .. 7), row tiles P and
+    // 7 - P, V columns in two halves of 4 tiles
+    for (0..8) |sg| {
+        const pr = sg & 3;
+        const isu = sg >= 4;
+        const src = if (isu) vh else kh;
+        const ss = if (isu) vs else qs;
+        const sv: *const [ck]f32 = if (isu) &bv else &cv;
+        for (0..2) |w| {
+            const ti = if (w == 0) pr else 7 - pr;
+            for (0..2) |hf| {
+                var acc: [4]Acc = @splat(acc_zero);
+                for (0..ti / 2 + 1) |q| {
+                    var ah: ATile = undefined;
+                    var al: ATile = undefined;
+                    for (0..16) |lane| {
+                        const p = q * 16 + lane;
+                        for (0..8) |r| {
+                            const i = ti * 8 + r;
+                            const s = mat[matAt(p, i)];
+                            const tv: f32 = if (i >= m) 0.0 else if (i == p) 1.0 else if (i > p) s else 0.0;
+                            const x = tv * sv[p];
+                            ah[r][lane] = toBf(x);
+                            al[r][lane] = loBf(x, ah[r][lane]);
+                        }
                     }
-                    for (0..8) |pp| {
-                        const p0 = q * 16 + 2 * pp;
-                        const k0 = if (p0 < m) kh[p0 * qs + dt * 16 + lane] else 0.0;
-                        const k1 = if (p0 + 1 < m) kh[(p0 + 1) * qs + dt * 16 + lane] else 0.0;
-                        const v0 = if (p0 < m) vh[p0 * vs + dt * 16 + lane] else 0.0;
-                        const v1 = if (p0 + 1 < m) vh[(p0 + 1) * vs + dt * 16 + lane] else 0.0;
-                        bkh[pp][lane] = hi2(k0, k1);
-                        bkl[pp][lane] = lo2(k0, k1);
-                        bvh[pp][lane] = hi2(v0, v1);
-                        bvl[pp][lane] = lo2(v0, v1);
+                    for (0..4) |u| {
+                        var bh: BTile = undefined;
+                        var bl: BTile = undefined;
+                        for (0..8) |pp| for (0..16) |lane| {
+                            const p0 = q * 16 + 2 * pp;
+                            const x0 = src[hf * 64 + @min(p0, m - 1) * ss + u * 16 + lane];
+                            const x1 = src[hf * 64 + @min(p0 + 1, m - 1) * ss + u * 16 + lane];
+                            bh[pp][lane] = hi2(x0, x1);
+                            bl[pp][lane] = lo2(x0, x1);
+                        };
+                        dpas3(&acc[u], &ah, &al, &expandB(&bh), &expandB(&bl));
                     }
                 }
-                dpas3(&wa, &awh, &awl, &expandB(&bkh), &expandB(&bkl));
-                dpas3(&ua, &auh, &aul, &expandB(&bvh), &expandB(&bvl));
+                for (0..4) |u| {
+                    const dt = hf * 4 + u;
+                    if (isu) {
+                        for (0..8) |r| for (0..16) |lane| {
+                            sc.ut[ch * ut_ch + (ti * 8 + r) * dk + dt * 16 + lane] = acc[u][r][lane];
+                        };
+                    } else {
+                        var oh: ATile = undefined;
+                        var ol: ATile = undefined;
+                        for (0..8) |r| for (0..16) |lane| {
+                            oh[r][lane] = toBf(acc[u][r][lane]);
+                            ol[r][lane] = loBf(acc[u][r][lane], oh[r][lane]);
+                        };
+                        const wt = sc.wt[ch * wt_ch + (ti * 8 + dt) * 256 ..];
+                        writeA(wt[0..128], &oh);
+                        writeA(wt[128..256], &ol);
+                    }
+                }
             }
-            var oh: ATile = undefined;
-            var ol: ATile = undefined;
-            for (0..16) |lane| for (0..8) |r| {
-                oh[r][lane] = toBf(wa[r][lane]);
-                ol[r][lane] = loBf(wa[r][lane], oh[r][lane]);
-                sc.ut[ch * ut_ch + (ti * 8 + r) * dk + dt * 16 + lane] = ua[r][lane];
-            };
-            const wt = sc.wt[ch * wt_ch + (ti * 8 + dt) * 256 ..];
-            writeA(wt[0..128], &oh);
-            writeA(wt[128..256], &ol);
         }
-    };
+    }
 }
 
-/// pack_h: sub-group sg's H rows (h[u][r] = row 16 sg + 8 u + r) as the bf16 B tile of K tile sg in `hi`. `lo` gets
-/// the lo parts of the 2-pass split H (mirror only).
-fn packH(h: *const [2]Acc, hi: []u32, lo: []u32) void {
+/// pack_h: sub-group sg's H rows (h[u][r] = row 16 sg + 8 u + r) as the split B tile of K tile sg: hi at dst[0 ..
+/// 128], lo at dst[128 .. 256].
+fn packH(h: *const [2]Acc, dst: *[256]u32) void {
     for (0..4) |p| for (0..16) |lane| {
-        hi[p * 16 + lane] = hi2(h[0][2 * p][lane], h[0][2 * p + 1][lane]);
-        hi[(4 + p) * 16 + lane] = hi2(h[1][2 * p][lane], h[1][2 * p + 1][lane]);
-        lo[p * 16 + lane] = lo2(h[0][2 * p][lane], h[0][2 * p + 1][lane]);
-        lo[(4 + p) * 16 + lane] = lo2(h[1][2 * p][lane], h[1][2 * p + 1][lane]);
+        dst[p * 16 + lane] = hi2(h[0][2 * p][lane], h[0][2 * p + 1][lane]);
+        dst[(4 + p) * 16 + lane] = hi2(h[1][2 * p][lane], h[1][2 * p + 1][lane]);
+        dst[128 + p * 16 + lane] = lo2(h[0][2 * p][lane], h[0][2 * p + 1][lane]);
+        dst[128 + (4 + p) * 16 + lane] = lo2(h[1][2 * p][lane], h[1][2 * p + 1][lane]);
     };
-}
-
-/// A split, B = H: the kernel's DPAS2 (al * bh, then ah * bh) on bf16(H), or with `h_split` the 2-pass DPAS3.
-fn dpasH(acc: *Acc, ah: *const ATile, al: *const ATile, h: *const [2]BRows, h_split: bool) void {
-    if (h_split) return dpas3(acc, ah, al, &h[0], &h[1]);
-    dpas(acc, al, &h[0]);
-    dpas(acc, ah, &h[0]);
 }
 
 /// Mirror of fn_gdn_chunk_scan, work-group (vt, hv): sub-groups sg = 0 .. 7, H rows 16 sg + 8 u + r in h[sg][u][r].
 /// `raw` gets the f32 readout before its bf16 rounding.
-fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys: []f32, raw: []f32, h_split: bool) void {
+fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys: []f32, raw: []f32) void {
     const nk = d.nk;
     const nv = d.nv;
     const hk = hv / (nv / nk);
     const v0 = vt * 16;
     const qs = nk * dk;
-    var hb: [2 * 8 * 128]u32 = @splat(0xFFFF_FFFF);
-    var hl: [2 * 8 * 128]u32 = @splat(0xFFFF_FFFF); // the lo parts of the 2-pass split H (not in the kernel)
-    var db: [4 * 2 * 128]u32 = @splat(0xFFFF_FFFF);
+    var hb: [8 * 256]u32 = @splat(0xFFFF_FFFF);
+    var db: [4 * 256]u32 = @splat(0xFFFF_FFFF);
     var h: [8][2]Acc = undefined;
     for (0..8) |sg| for (0..16) |lane| {
         const sat = hv * dk * dk + (v0 + lane) * dk + sg * 16;
@@ -507,32 +571,36 @@ fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys
             h[sg][1][r][lane] = d.s0[sat + 8 + r];
         }
     };
-    for (0..8) |sg| packH(&h[sg], hb[sg * 128 ..][0..128], hl[sg * 128 ..][0..128]);
+    for (0..8) |sg| packH(&h[sg], hb[sg * 256 ..][0..256]);
+    // barrier
 
     const nc = (d.rows + ck - 1) / ck;
     for (0..nc) |c| {
-        const buf = c & 1;
         const r0 = c * ck;
         const m = @min(ck, d.rows - r0);
         const ch = c * nv + hv;
         const qh = d.qn[(r0 * nk + hk) * dk ..];
         const kh = d.kn[(r0 * nk + hk) * dk ..];
         const dv = sc.dv[ch * dv_ch ..][0..dv_ch];
-        const hcur = hb[buf * 1024 ..][0..1024];
-        const lcur = hl[buf * 1024 ..][0..1024];
-        // the SLM H tiles do not change until the next barrier: read them once for every sub-group
+        // 1. Delta = U - W H and Y = (gamma . Q) H, rows 8 sg + r, from the H tiles as the barrier left them
         var hx: [8][2]BRows = undefined;
         for (0..8) |kc| for (0..2) |pl| {
-            hx[kc][pl] = readB((if (pl == 0) hcur else lcur)[kc * 128 ..][0..128]);
+            hx[kc][pl] = readB(hb[kc * 256 + pl * 128 ..][0..128]);
         };
-        // 1. Delta = U - W H, rows 8 sg + r
+        var y: [8]Acc = @splat(acc_zero);
         for (0..8) |sg| {
             var acc = acc_zero;
             for (0..8) |kc| {
                 const wt = sc.wt[ch * wt_ch + (sg * 8 + kc) * 256 ..];
-                const ah = readA(wt[0..128]);
-                const al = readA(wt[128..256]);
-                dpasH(&acc, &ah, &al, &hx[kc], h_split);
+                dpas3(&acc, &readA(wt[0..128]), &readA(wt[128..256]), &hx[kc][0], &hx[kc][1]);
+                var ah: ATile = undefined;
+                var al: ATile = undefined;
+                for (0..8) |r| for (0..16) |lane| {
+                    const x = dv[sg * 8 + r] * qh[@min(sg * 8 + r, m - 1) * qs + kc * 16 + lane];
+                    ah[r][lane] = toBf(x);
+                    al[r][lane] = loBf(x, ah[r][lane]);
+                };
+                dpas3(&y[sg], &ah, &al, &hx[kc][0], &hx[kc][1]);
             }
             var dl: Acc = undefined;
             for (0..8) |r| for (0..16) |lane| {
@@ -549,30 +617,16 @@ fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys
             dx[jj][pl] = readB(db[jj * 256 + pl * 128 ..][0..128]);
         };
         for (0..8) |sg| {
-            // 2. Y = (gamma . Q) H + QKc Delta, rows 8 sg + r
-            var y = acc_zero;
-            for (0..8) |kc| {
-                var ah: ATile = undefined;
-                var al: ATile = undefined;
-                for (0..8) |r| for (0..16) |lane| {
-                    const i = sg * 8 + r;
-                    const x = if (i < m) dv[i] * qh[i * qs + kc * 16 + lane] else 0.0;
-                    ah[r][lane] = toBf(x);
-                    al[r][lane] = loBf(x, ah[r][lane]);
-                };
-                dpasH(&y, &ah, &al, &hx[kc], h_split);
-            }
+            // 2. Y += QKc Delta, rows 8 sg + r
             for (0..sg / 2 + 1) |jj| {
                 const qt = sc.qkt[ch * qkt_ch + (sg * 4 + jj) * 256 ..];
-                const ah = readA(qt[0..128]);
-                const al = readA(qt[128..256]);
-                dpas3(&y, &ah, &al, &dx[jj][0], &dx[jj][1]);
+                dpas3(&y[sg], &readA(qt[0..128]), &readA(qt[128..256]), &dx[jj][0], &dx[jj][1]);
             }
             for (0..8) |r| for (0..16) |lane| {
                 const i = sg * 8 + r;
                 if (i < m) {
-                    raw[((r0 + i) * nv + hv) * dk + v0 + lane] = y[r][lane];
-                    ys[((r0 + i) * nv + hv) * dk + v0 + lane] = rbf(y[r][lane]);
+                    raw[((r0 + i) * nv + hv) * dk + v0 + lane] = y[sg][r][lane];
+                    ys[((r0 + i) * nv + hv) * dk + v0 + lane] = rbf(y[sg][r][lane]);
                 }
             };
             // 3. H = gamma_63 H + (D[63][.] . K)^T Delta
@@ -589,8 +643,7 @@ fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys
                 for (0..16) |lane| {
                     const j = jj * 16 + lane;
                     const de = dv[ck + j];
-                    var kx: [16]f32 = @splat(0.0);
-                    if (j < m) kx = kh[j * qs + sg * 16 ..][0..16].*;
+                    const kx: [16]f32 = kh[@min(j, m - 1) * qs + sg * 16 ..][0..16].*;
                     for (0..8) |r| {
                         const x0 = de * kx[r];
                         const x1 = de * kx[8 + r];
@@ -604,7 +657,7 @@ fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys
                 dpas3(&hn[1], &a1h, &a1l, &dx[jj][0], &dx[jj][1]);
             }
             h[sg] = hn;
-            packH(&h[sg], hb[(buf ^ 1) * 1024 + sg * 128 ..][0..128], hl[(buf ^ 1) * 1024 + sg * 128 ..][0..128]);
+            packH(&h[sg], hb[sg * 256 ..][0..256]);
         }
         // barrier
     }
@@ -656,6 +709,11 @@ const Err = struct {
     fn within(e: Err) bool {
         return e.nonfinite == 0 and e.ys_max <= 2e-3 and e.ys_median <= 5e-4 and e.ys_p99 <= 5e-4 and e.ys_cos >= 0.99999 and e.st_max <= 2e-3 and e.st_rel_l2 <= 1e-3;
     }
+
+    /// WP-K9c (2-pass split H): ys p99 = 0, f32 before rbf <= 5e-6, cosine >= 0.9999999, and `within`.
+    fn exact(e: Err) bool {
+        return e.within() and e.ys_p99 == 0.0 and e.raw_max <= 5e-6 and e.ys_cos >= 0.9999999;
+    }
 };
 
 fn compare(gpa: std.mem.Allocator, d: *const Data, heads: []const usize, ref: Outs, got: Outs) !Err {
@@ -706,7 +764,7 @@ const Case = struct {
 };
 
 /// fn_gdn_rows and the chunked-WY prep + scan on `heads` of `d`; returns the error of the chunked outputs.
-fn runCase(gpa: std.mem.Allocator, d: *const Data, heads: []const usize, h_split: bool) !Err {
+fn runCase(gpa: std.mem.Allocator, d: *const Data, heads: []const usize) !Err {
     const ref = try Outs.init(gpa, d);
     defer ref.deinit(gpa);
     const got = try Outs.init(gpa, d);
@@ -715,13 +773,13 @@ fn runCase(gpa: std.mem.Allocator, d: *const Data, heads: []const usize, h_split
     const sc = try Scratch.init(gpa, d.nv, d.rows);
     defer sc.deinit(gpa);
     for (0..ld.gdnChunkCount(d.rows)) |c| for (heads) |hv| prepGroup(d, sc, c, hv);
-    for (heads) |hv| for (0..ld.gdn_chunk_vtiles) |vt| scanGroup(d, sc, vt, hv, got.s, got.ys, got.raw, h_split);
+    for (heads) |hv| for (0..ld.gdn_chunk_vtiles) |vt| scanGroup(d, sc, vt, hv, got.s, got.ys, got.raw);
     return compare(gpa, d, heads, ref, got);
 }
 
-fn report(tag: []const u8, c: Case, rows: usize, kind: Kind, h_split: bool, e: Err) void {
-    std.debug.print("xpu gdn chunk {s} nk={d} nv={d} R={d} {s} H={s}: ys max_abs_err={e:.3} median={e:.3} p99={e:.3} cos={d:.9} (f32 before rbf: {e:.3}); state max_abs_err={e:.3} rel_l2_err={e:.3}; nonfinite={d}\n", .{
-        tag, c.nk, c.nv, rows, @tagName(kind), if (h_split) "2-pass" else "1-pass", e.ys_max, e.ys_median, e.ys_p99, e.ys_cos, e.raw_max, e.st_max, e.st_rel_l2, e.nonfinite,
+fn report(tag: []const u8, c: Case, rows: usize, kind: Kind, e: Err) void {
+    std.debug.print("xpu gdn chunk {s} nk={d} nv={d} R={d} {s}: ys max_abs_err={e:.3} median={e:.3} p99={e:.3} cos={d:.9} (f32 before rbf: {e:.3}); state max_abs_err={e:.3} rel_l2_err={e:.3}; nonfinite={d}\n", .{
+        tag, c.nk, c.nv, rows, @tagName(kind), e.ys_max, e.ys_median, e.ys_p99, e.ys_cos, e.raw_max, e.st_max, e.st_rel_l2, e.nonfinite,
     });
 }
 
@@ -780,27 +838,34 @@ test "xpu gdn chunk: prep + scan match fn_gdn_rows on R = 32 .. 512 (35B, 125B, 
         for (cases, 0..) |c, ci| for ([_]Kind{ .realistic, .edge }) |kind| {
             const d = try Data.init(gpa, c.nk, c.nv, rows, kind, 0x8b_c4a7 + rows * 16 + ci * 2 + @backingInt(kind));
             defer d.deinit(gpa);
-            const e = try runCase(gpa, &d, c.heads, false);
-            if (rows >= 512 or !e.within()) report("prep+scan", c, rows, kind, false, e);
+            const e = try runCase(gpa, &d, c.heads);
+            if (rows >= 512 or !e.within()) report("prep+scan", c, rows, kind, e);
             try t.expect(e.within());
         };
     }
 }
 
-test "xpu gdn chunk: R = 2048 with 1-pass bf16 H within the WP-K8b tolerance of fn_gdn_rows (2-pass split H reported)" {
+test "xpu gdn chunk: R = 2048, 2-pass split H: ys p99 = 0, f32 before rbf <= 5e-6, cos >= 0.9999999 (35B, 125B)" {
     const gpa = t.allocator;
     for (cases[0..2], 0..) |c, ci| for ([_]Kind{ .realistic, .edge }) |kind| {
         const d = try Data.init(gpa, c.nk, c.nv, 2048, kind, 0x2048_8b + ci * 2 + @backingInt(kind));
         defer d.deinit(gpa);
         const heads = c.heads[0..2];
-        const cs: Case = .{ .nk = c.nk, .nv = c.nv, .heads = heads };
-        const e = try runCase(gpa, &d, heads, false);
-        report("R2048", cs, 2048, kind, false, e);
-        try t.expect(e.within());
-        if (kind == .realistic) {
-            const e2 = try runCase(gpa, &d, heads, true);
-            report("R2048", cs, 2048, kind, true, e2);
-            try t.expect(e2.within());
-        }
+        const e = try runCase(gpa, &d, heads);
+        report("R2048", .{ .nk = c.nk, .nv = c.nv, .heads = heads }, 2048, kind, e);
+        try t.expect(e.exact());
     };
+}
+
+test "xpu gdn chunk: R = 8192 (128 chunks), 2-pass split H: ys p99 = 0, f32 before rbf <= 5e-6, cos >= 0.9999999 (35B)" {
+    const gpa = t.allocator;
+    const c = cases[0];
+    for ([_]Kind{ .realistic, .edge }) |kind| {
+        const d = try Data.init(gpa, c.nk, c.nv, 8192, kind, 0x8192_9c + @as(u64, @backingInt(kind)));
+        defer d.deinit(gpa);
+        const heads = c.heads[1..3];
+        const e = try runCase(gpa, &d, heads);
+        report("R8192", .{ .nk = c.nk, .nv = c.nv, .heads = heads }, 8192, kind, e);
+        try t.expect(e.exact());
+    }
 }
