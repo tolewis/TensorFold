@@ -311,17 +311,37 @@ pub const Q4FastKernels = struct {
     moe_down_1: ze.H,
     moe_down_mr: ze.H,
 };
+/// XPU_FAST_CTRL=1 control kernels from `fn_ctrl_fast.cl` (image flashnext_ctrlfast / flashnext35_ctrlfast).
+pub const CtrlFastKernels = struct {
+    hc_writeback_norm: ze.H,
+    route_topk: ze.H,
+    moe_compact: ze.H,
+    moe_combine: ze.H,
+    gdn_step_1: ze.H,
+    /// Value heads per key head that `gdn_step_1` was compiled for (FN_GDN_RATIO): 3 for 125B, 2 for 35B.
+    gdn_ratio: usize,
+    qsa_hist: ze.H,
+    qsa_collect: ze.H,
+    qsa_refine: ze.H,
+    qsa_emit: ze.H,
+};
+
+/// QSA fast-select partitions of a score row (QSA_P in fn_ctrl_fast.cl) and its coarse histogram bins (QSA_NB).
+pub const qsa_parts: usize = 16;
+pub const qsa_bins: usize = 2048;
+ (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
 
 pub const Dev = struct {
     g: ze.Gpu,
     list: ze.H,
     k: Kernels,
     kv_int8: bool = false,
-    kf_kv: ?KvFastKernels = null, // set when `kv_int8`
+    kf_kv: ?KvFastKernels = null, // set when `kv_int8` (feat(xpu/flashnext): opt-in XPU_FAST_CTRL=1 control kernels (fn_ctrl_fast.cl))
     staging: []u8 = &.{},
     staging_used: usize = 0,
     allocated: usize = 0,
     kf_q4: ?Q4FastKernels = null, // set by loadQ4Fast: the ops then run 1..16-row Q4 projections on the fast image
+    kf_ctrl: ?CtrlFastKernels = null, // set by loadCtrl: the ops then run ctrl kernels from fn_ctrl_fast.cl
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -413,6 +433,24 @@ pub const Dev = struct {
             .moe_up_mr = try d.loadK(m, "fn_moe_up_mr", q4f.wg_moe_up),
             .moe_down_1 = try d.loadK(m, "fn_moe_down_1_fast", q4f.wg_moe_down),
             .moe_down_mr = try d.loadK(m, "fn_moe_down_mr", q4f.wg_moe_down),
+        };
+    }
+
+    /// Load the XPU_FAST_CTRL=1 kernel image for `variant` into `d.kf_ctrl`.
+    pub fn loadCtrl(d: *Dev, variant: Variant) !void {
+        const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35_ctrlfast else &kbin.flashnext_ctrlfast);
+        const ratio: usize = if (variant == .qwen4_35b) 2 else 3;
+        d.kf_ctrl = .{
+            .hc_writeback_norm = try d.loadK(m, "fn_hc_writeback_norm_fast", 256),
+            .route_topk = try d.loadK(m, "fn_route_topk_fast", 16),
+            .moe_compact = try d.loadK(m, "fn_moe_compact_fast", 256),
+            .moe_combine = try d.loadK(m, "fn_moe_combine_fast", 64),
+            .gdn_step_1 = try d.loadK(m, "fn_gdn_step_fused_1", @intCast(256 * ratio)),
+            .gdn_ratio = ratio,
+            .qsa_hist = try d.loadK(m, "fn_qsa_fast_hist", 256),
+            .qsa_collect = try d.loadK(m, "fn_qsa_fast_collect", 256),
+            .qsa_refine = try d.loadK(m, "fn_qsa_fast_refine", 256),
+            .qsa_emit = try d.loadK(m, "fn_qsa_fast_emit", 256),
         };
     }
 
@@ -581,6 +619,7 @@ pub const Dev = struct {
         }
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, ev, 0, null));
     }
+
 };
 
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
