@@ -4,7 +4,7 @@ const golden_build = @import("golden.zig");
 const kolibri1Module = @import("kolibri.zig").module;
 
 /// Registers the server host steps; returns the template and server test modules the later CUDA host tests import.
-pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Module, mods: anytype, native_modules: anytype, build_options: *std.Build.Step.Options, windows_port: *std.Build.Step, step: *std.Build.Step, server_steps: bool) struct { *std.Build.Module, *std.Build.Module } {
+pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Module, mods: anytype, native_modules: anytype, build_options: *std.Build.Step.Options, windows_port: *std.Build.Step, step: *std.Build.Step, server_steps: bool, shape_is_35b: bool) struct { *std.Build.Module, *std.Build.Module } {
     // the HTTP server's unit tests (zig/src/server/root.zig), which the macOS build runs, on Linux hosts too
     const template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = host, .optimize = .debug, .link_libc = true });
     const server_tests = b.createModule(.{
@@ -190,7 +190,7 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
         @import("stream_scan_bench.zig").add(b, host, native_modules.api, mods.tokenizer, template, mods.core);
         // the PDF render worker from this host's CUDA tensorfold-native, as metal_targets.zig has it; POSIX only
         if (host.result.os.tag != .windows) {
-            const server = @import("cuda.zig").nativeServer(b, host, .debug, cuda, mods.core, mods.lanes, mods.nemotron, mods.heat, mods.qwen35, mods.qwen_vision, mods.tokenizer, mods.living, build_options, false, null);
+            const server = @import("cuda.zig").nativeServer(b, host, .debug, cuda, mods.core, mods.lanes, mods.nemotron, mods.heat, mods.qwen35, mods.qwen_vision, mods.tokenizer, mods.living, build_options, false, null, shape_is_35b);
             const worker_exe = b.addOptions();
             worker_exe.addOptionPath("path", server.getEmittedBin());
             const pdf_worker = b.createModule(.{ .root_source_file = b.path("zig/src/server/pdf_worker_test.zig"), .target = host, .optimize = .debug, .link_libc = true });

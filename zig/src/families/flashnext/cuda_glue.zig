@@ -4,6 +4,10 @@ const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const Heads = @import("cuda_heads.zig").Heads;
+const shape = @import("cuda_shape.zig");
+
+/// The writeback-norm kernel suffix: "" on the 125B shape, "_35b" on the Qwen4-35B shape.
+const wb_suffix: [:0]const u8 = if (shape.is_35b) "_35b" else "";
 
 /// The attention tiles' head width and query heads a KV head (flashnext_attn.cu's HD and QR).
 const tile_head_dim = 256;
@@ -132,9 +136,9 @@ pub const Glue = struct {
             .wb0 = try g.hc.function("fn_hc_writeback0"),
             .wb_moe = try g.hc.function("fn_hc_writeback_moe"),
             .wb_slices = try g.hc.function("fn_hc_writeback_slices"),
-            .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
-            .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
-            .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices"),
+            .wbn0 = try g.hc.function("fn_hc_writeback_norm0" ++ wb_suffix),
+            .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe" ++ wb_suffix),
+            .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices" ++ wb_suffix),
             .normalize = try g.hc.function("fn_hc_normalize"),
             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
             .dense_mix8 = try g.hc.function("fn_hc_dense_mix8"),
@@ -463,7 +467,7 @@ pub const Glue = struct {
 
     /// hcWriteback then hcNormalize with `scale` into `norm`, one block a row: Flash Next's 2560 columns and 4 streams.
     pub fn hcWritebackNorm(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, eps: f32, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
-        if (dims != 2560 or streams != 4) return error.RowShape;
+        if (dims != wt.dims or streams != wt.streams) return error.RowShape;
         var a: cuda.Args = .{};
         const grid: [3]usize = .{ rows, 1, 1 };
         switch (mode) {

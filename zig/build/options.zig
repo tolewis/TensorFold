@@ -17,6 +17,7 @@ pub const Cuda = struct {
     flashnext_ids: ?[]const u8,
     flashnext_count: []const u8,
     flashnext_fixtures: ?[]const u8,
+    flashnext_35b: bool,
 };
 
 /// The CUDA options for every target: a script that passes them where no CUDA step runs is not refused.
@@ -39,6 +40,7 @@ pub fn cuda(b: *std.Build) Cuda {
         .flashnext_ids = b.option([]const u8, "flashnext_ids", "file of prompt token ids for the Flash Next prompt check"),
         .flashnext_count = b.option([]const u8, "flashnext_count", "greedy tokens to emit") orelse "8",
         .flashnext_fixtures = b.option([]const u8, "flashnext_fixtures", "capture_sparse.sh's selection fixtures folder"),
+        .flashnext_35b = b.option(bool, "flashnext-35b", "Flash Next: serve the Qwen4-35B-A3B (qwen4_moe) checkpoint shape (default false: the 125B shape)") orelse false,
     };
 }
 

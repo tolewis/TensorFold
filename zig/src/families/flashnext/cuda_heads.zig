@@ -3,6 +3,7 @@
 const std = @import("std");
 const gdn = @import("cuda_gdn.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const shape = @import("cuda_shape.zig");
 
 pub const Heads = struct {
     nk: u32,
@@ -11,9 +12,9 @@ pub const Heads = struct {
     kv: u32,
 
     /// The checkpoint's whole layer: what one rank holds today, and the MTP head always.
-    pub const full: Heads = .{ .nk = 16, .nv = 48, .q = 24, .kv = 2 };
-    /// One rank's half under the head split: key and value heads halved (1:3 kept), one KV head and its 12 queries.
-    pub const half: Heads = .{ .nk = 8, .nv = 24, .q = 12, .kv = 1 };
+    pub const full: Heads = .{ .nk = shape.gdn_nk, .nv = shape.gdn_nv, .q = shape.q_heads, .kv = shape.kv_heads };
+    /// One rank's half under the head split: key and value heads halved, one KV head and its queries.
+    pub const half: Heads = .{ .nk = shape.gdn_nk / 2, .nv = shape.gdn_nv / 2, .q = shape.q_heads / 2, .kv = shape.kv_heads / 2 };
 
     pub fn eql(a: Heads, b: Heads) bool {
         return a.nk == b.nk and a.nv == b.nv and a.q == b.q and a.kv == b.kv;
@@ -59,7 +60,7 @@ comptime {
     std.debug.assert(f.nk == gdn.nk and f.nv == gdn.nv and f.q == wt.q_heads and f.kv == wt.kv_heads);
     std.debug.assert(f.convDim() == gdn.conv_dim and f.projWidth() == gdn.proj_width and f.valueDim() == gdn.value_dim);
     std.debug.assert(f.projN() == wt.proj_n and f.kvRow() == wt.kv_heads * wt.head_dim * 2);
-    for ([_]Heads{ f, Heads.half }) |h| std.debug.assert(h.q * wt.head_dim == h.valueDim() and h.nv == 3 * h.nk);
+    for ([_]Heads{ f, Heads.half }) |h| std.debug.assert(h.q * wt.head_dim == h.valueDim() and h.nv == (if (shape.is_35b) 2 else 3) * h.nk);
 }
 
 test "the full heads' widths are the checkpoint constants they replace" {
@@ -73,13 +74,13 @@ test "the full heads' widths are the checkpoint constants they replace" {
     try std.testing.expectEqual(@as(usize, 1024), f.kvRow());
 }
 
-test "half the heads: 5,120 conv channels, 8,240-wide DeltaNet rows, 3,072 values, 7,296-wide attention rows" {
+test "half the heads: halved key and value heads, one KV head and its queries" {
     const h = Heads.half;
-    try std.testing.expectEqual(@as(usize, 5120), h.convDim());
-    try std.testing.expectEqual(@as(usize, 8240), h.projWidth());
-    try std.testing.expectEqual(@as(usize, 3072), h.valueDim());
-    try std.testing.expectEqual(@as(usize, 7296), h.projN());
-    try std.testing.expectEqual(@as(usize, 512), h.kvRow());
+    try std.testing.expectEqual(2 * h.nk * gdn.dk + h.nv * gdn.dv, h.convDim());
+    try std.testing.expectEqual(h.convDim() + h.nv * gdn.dv + 2 * h.nv, h.projWidth());
+    try std.testing.expectEqual(h.nv * gdn.dv, h.valueDim());
+    try std.testing.expectEqual((2 * h.q + 2 * h.kv) * wt.head_dim + wt.index_heads * wt.index_dim + wt.index_dim, h.projN());
+    try std.testing.expectEqual(h.kv * wt.head_dim * 2, h.kvRow());
     try std.testing.expectEqual(h.q / h.kv, Heads.full.q / Heads.full.kv);
 }
 
