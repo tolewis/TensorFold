@@ -12,6 +12,11 @@ pub const Error = error{ PromptTooLong, PositionMismatch, WindowTooWide, NotPipe
 /// Rows of a drafted window at most (the pending token and up to 15 drafts).
 const max_rows = 16;
 
+/// A sampled draw the device race can take (an engine's raceKept / raceRows): every token a candidate, no cut.
+pub fn raceable(s: lanes.Sampling) bool {
+    return s.temperature > 0 and s.top_k == 0 and s.top_p >= 1.0 and s.min_p <= 0.0;
+}
+
 /// The top_k largest logits (all if 0, ties to the lower id) are the candidates; the keyed sampler picks one.
 pub fn draw(gpa: std.mem.Allocator, logits: []const f32, s: lanes.Sampling, position: u64) !u32 {
     const k: usize = if (s.top_k == 0) logits.len else @min(logits.len, s.top_k);
@@ -165,7 +170,8 @@ pub fn Xpu(comptime S: type) type {
             return self.drawKept(sampling, position);
         }
 
-        /// The window's rows drawn: greedy on the device, else each row's logits drawn at its keyed position.
+        /// The window's rows drawn: greedy on the device, a raceable draw on the device when the engine races
+        /// (XPU_GPU_SAMPLE=1), else each row's logits drawn at its keyed position.
         pub fn drawRows(self: *Self, base: usize, rows: usize, sampling: ?lanes.Sampling, positions: []const u64, out: []u32) !void {
             if (comptime !has_head) unreachable;
             const greedy = if (sampling) |s| s.temperature <= 0 else true;
@@ -175,6 +181,10 @@ pub fn Xpu(comptime S: type) type {
                 for (out[0..rows], g[base .. base + rows]) |*o, t| o.* = @intCast(t);
                 return;
             }
+            if (comptime @hasDecl(S.Engine, "raceRows")) if (raceable(sampling.?) and self.e.gpuSampleOn()) {
+                try self.e.raceRows(base, positions[0..rows], sampling.?.seed, sampling.?.temperature, out[0..rows]);
+                return;
+            };
             if (comptime @hasDecl(S.Engine, "rowCandidates")) if (sampling.?.top_k > 0 and sampling.?.top_k <= 64) {
                 const k = sampling.?.top_k; // each row's top_k from the card
                 for (0..rows) |r| {
@@ -234,10 +244,12 @@ pub fn Xpu(comptime S: type) type {
             return self.drawKept(sampling, position);
         }
 
-        /// The kept row's draw: the device argmax when greedy, else the keyed draw over the top_k (card) or all (host).
+        /// The kept row's draw: the device argmax when greedy, the device race for a raceable draw (XPU_GPU_SAMPLE=1),
+        /// else the keyed draw over the top_k (card) or all (host).
         fn drawKept(self: *Self, sampling: ?lanes.Sampling, position: u64) !u32 {
             const s = sampling orelse return self.e.argmax();
             if (s.temperature <= 0) return self.e.argmax();
+            if (comptime @hasDecl(S.Engine, "raceKept")) if (raceable(s) and self.e.gpuSampleOn()) return self.e.raceKept(position, s.seed, s.temperature);
             if (comptime @hasDecl(S.Engine, "candidates")) if (s.top_k > 0 and s.top_k <= 64) { // the card keeps the top_k largest
                 var v32: [64]f32 = undefined;
                 var ids: [64]u32 = undefined;
@@ -551,6 +563,16 @@ test "a sampled draw is keyed: same seed and position repeat, top_k 1 is the arg
     const s: lanes.Sampling = .{ .seed = 77, .temperature = 0.8, .top_k = 20, .top_p = 0.95 };
     for ([_]u64{ 0, 5, 1000 }) |pos| try std.testing.expectEqual(try draw(gpa, &logits, s, pos), try draw(gpa, &logits, s, pos));
     try std.testing.expectEqual(@as(u32, 9), try draw(gpa, &logits, .{ .seed = 1, .temperature = 1.0, .top_k = 1 }, 3));
+}
+
+test "draft sources: the XPU lane races on the device only uncut sampled draws (top_k 0, top_p 1, min_p 0, T > 0)" {
+    try std.testing.expect(raceable(.{ .seed = 1, .temperature = 1.0, .top_k = 0, .top_p = 1.0 }));
+    try std.testing.expect(raceable(.{ .seed = 1, .temperature = 0.6, .top_k = 0, .top_p = 1.0, .min_p = 0.0 }));
+    try std.testing.expect(!raceable(.{ .seed = 1, .temperature = 0, .top_k = 0, .top_p = 1.0 }));
+    try std.testing.expect(!raceable(.{ .seed = 1, .temperature = 1.0, .top_k = 20, .top_p = 1.0 }));
+    try std.testing.expect(!raceable(.{ .seed = 1, .temperature = 1.0, .top_k = 0, .top_p = 0.95 }));
+    try std.testing.expect(!raceable(.{ .seed = 1, .temperature = 1.0, .top_k = 0, .top_p = 1.0, .min_p = 0.05 }));
+    try std.testing.expect(!raceable(.{ .seed = 1 })); // the defaults: top_k 20, top_p 0.95
 }
 
 test "draws over many positions follow the softmax of the temperature-scaled logits" {

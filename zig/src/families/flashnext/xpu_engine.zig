@@ -32,6 +32,8 @@ pub const Options = struct {
     fast_q4: bool = false,
     /// XPU_FAST_CTRL=1: run the fn_ctrl_fast.cl control kernels (QSA select, MoE compact/combine/top-k, HC norm, GDN step).
     fast_ctrl: bool = false,
+    /// XPU_GPU_SAMPLE=1: draw sampled rows (top_k 0, top_p 1, min_p 0) with the GPU race (fn_sample.cl), not on the host.
+    gpu_sample: bool = false,
 };
 
 pub const Engine = struct {
@@ -58,6 +60,10 @@ pub const Engine = struct {
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
         const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp, cap_in, o.kv_int8, o.fast_ctrl);
         if (o.fast_q4) runner.loadFastQ4() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.gpu_sample) runner.loadSample() catch |err| {
             runner.deinit();
             return err;
         };
@@ -88,6 +94,28 @@ pub const Engine = struct {
     /// The control kernel set for the startup banner: "fast" (XPU_FAST_CTRL=1) or "ref" (stock).
     pub fn ctrlName(e: *const Engine) []const u8 {
         return if (e.r.devs[0].kf_ctrl != null) "fast" else "ref";
+    }
+
+    /// The sampler for the startup banner: "gpu" (XPU_GPU_SAMPLE=1) or "host" (stock).
+    pub fn sampleName(e: *const Engine) []const u8 {
+        return if (e.gpuSampleOn()) "gpu" else "host";
+    }
+
+    /// Sampled rows with top_k 0, top_p 1 and min_p 0 race on the device (XPU_GPU_SAMPLE=1).
+    pub fn gpuSampleOn(e: *const Engine) bool {
+        return e.r.gpu_sample;
+    }
+
+    /// The last forward's kept row (row 0) drawn on the device at `position` (`gpuSampleOn` only).
+    pub fn raceKept(e: *Engine, position: u64, seed: u64, temperature: f64) !u32 {
+        var out: [1]u32 = undefined;
+        try e.r.sampleRaceRows(0, &.{position}, seed, temperature, &out);
+        return out[0];
+    }
+
+    /// The last forward's rows `base .. base + positions.len` drawn on the device, row r at `positions[r]`.
+    pub fn raceRows(e: *Engine, base: usize, positions: []const u64, seed: u64, temperature: f64, out: []u32) !void {
+        try e.r.sampleRaceRows(base, positions, seed, temperature, out);
     }
 
     pub fn maxDrafts(e: *const Engine) u32 {
@@ -351,6 +379,7 @@ test {
     _ = @import("xpu_kv_test.zig");
     _ = @import("xpu_q4fast_test.zig");
     _ = @import("xpu_ctrlfast_test.zig");
+    _ = @import("xpu_sample_test.zig");
 }
 
 test "flashnext xpu: TP={1,2,4} sharding geometry and invalid degree refusal" {

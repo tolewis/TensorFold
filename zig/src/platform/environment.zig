@@ -142,6 +142,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_MTP_CONF", .scope = .xpu, .kind = .signed_real, .forms = "a finite cumulative log-probability cut (default -0.4)" },
     .{ .name = "XPU_KV_INT8", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 keeps attention keys and values as int8 with a scale a head; default 0)" },
     .{ .name = "XPU_FAST_CTRL", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the fn_ctrl_fast.cl control kernels)" },
+    .{ .name = "XPU_GPU_SAMPLE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 draws Flash Next sampled rows with top_k 0, top_p 1 and min_p 0 on the GPU; default 0)" },
     .{ .name = "XPU_CHUNK", .scope = .xpu, .kind = .u32, .min = 1, .max = 2048, .forms = "a whole busy prompt row count from 1 to 2048 (default 64)" },
     .{ .name = "XPU_CHUNK_SOLO", .scope = .xpu, .kind = .u32, .min = 1, .max = 2048, .forms = "a whole solo prompt row count from busy to 2048 (default 2048)" },
     .{ .name = "XPU_VERIFY_TEST", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs stand-in verify checks)" },

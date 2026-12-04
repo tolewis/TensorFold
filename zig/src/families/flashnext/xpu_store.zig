@@ -326,6 +326,15 @@ pub const CtrlFastKernels = struct {
     qsa_emit: ze.H,
 };
 
+/// XPU_GPU_SAMPLE=1 keyed Gumbel race sampler from `fn_sample.cl` (image flashnext_sample, shape-free), rank 0 only.
+pub const SampleKernels = struct {
+    race_part: ze.H,
+    race_final: ze.H,
+};
+
+/// Parts of a logits row in the GPU race (SMP_W in fn_sample.cl; the 256 parts of fn_logits_part).
+pub const race_parts: usize = 256;
+
 /// QSA fast-select partitions of a score row (QSA_P in fn_ctrl_fast.cl) and its coarse histogram bins (QSA_NB).
 pub const qsa_parts: usize = 16;
 pub const qsa_bins: usize = 2048;
@@ -341,6 +350,7 @@ pub const Dev = struct {
     allocated: usize = 0,
     kf_q4: ?Q4FastKernels = null, // set by loadQ4Fast: the ops then run 1..16-row Q4 projections on the fast image
     kf_ctrl: ?CtrlFastKernels = null, // set by loadCtrl: the ops then run ctrl kernels from fn_ctrl_fast.cl
+    kf_sample: ?SampleKernels = null, // set by loadSample (rank 0): sampled draws race on the device
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -453,6 +463,15 @@ pub const Dev = struct {
         };
     }
 
+    /// Load the XPU_GPU_SAMPLE=1 race sampler image (`fn_sample.cl`, both shapes) into `d.kf_sample`.
+    pub fn loadSample(d: *Dev) !void {
+        const m = try d.g.module(&kbin.flashnext_sample);
+        d.kf_sample = .{
+            .race_part = try d.loadK(m, "fn_sample_race_part", race_parts),
+            .race_final = try d.loadK(m, "fn_sample_race_final", race_parts),
+        };
+    }
+
     fn loadK(d: *Dev, m: ze.H, name: [*:0]const u8, wg: u32) !ze.H {
         const k = try d.g.kernel(m, name);
         try ze.check(d.g.api.zeKernelSetGroupSize(k, wg, 1, 1));
@@ -489,7 +508,7 @@ pub const Dev = struct {
 
     pub fn profReport(d: *Dev, label: []const u8, wall_ms: f64, steps: usize) void {
         if (!d.prof.on) return;
-        var idx: [64]usize = undefined;
+        var idx: [d.prof.names.len]usize = undefined;
         var n_active: usize = 0;
         var gpu_ms: f64 = 0;
         for (0..d.prof.name_count) |i| {

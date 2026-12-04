@@ -13,6 +13,8 @@ pub const Seq = st.Seq;
 pub const Snap = st.Snap;
 pub const RankActs = st.RankActs;
 pub const LogitsMode = enum { none, last, all };
+/// The GPU race's token for a row with a nonfinite logit (SMP_NONE in fn_sample.cl).
+pub const race_none: u32 = 0xFFFF_FFFF;
 
 const layers_n = ld.layers_n;
 const linear_n = ld.linear_n;
@@ -49,6 +51,7 @@ pub const Runner = struct {
     has_mtp: bool = false,
     kv_int8: bool = false, // XPU_KV_INT8=1: int8 K/V and pooled keys with f32 scales, a 4096-row indexer-key ring
     fast_ctrl: bool = false, // XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf_ctrl) replace the stock ones where they apply
+    gpu_sample: bool = false, // XPU_GPU_SAMPLE=1: sampled draws race on rank 0 (devs[0].kf_sample, acts[0].race); set by loadSample
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
@@ -56,6 +59,8 @@ pub const Runner = struct {
     host_best: []f32 = &.{},
     host_topv: []f32 = &.{},
     host_topi: []i32 = &.{},
+    host_race_pos: []u64 = &.{}, // [16] XPU_GPU_SAMPLE=1 row positions
+    host_race_tok: []u32 = &.{}, // [16] XPU_GPU_SAMPLE=1 drawn tokens
     // Sequence binding
     own: Seq = undefined,
     cur: *Seq = undefined,
@@ -158,6 +163,17 @@ pub const Runner = struct {
             try r.devs[rk].loadQ4Fast(r.shp.ms.variant());
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
+    }
+
+    /// XPU_GPU_SAMPLE=1: loads the race sampler image (fn_sample.cl) and its scratch on rank 0, where the logits are.
+    pub fn loadSample(r: *Runner) !void {
+        try r.devs[0].loadSample();
+        try st.allocSample(&r.devs[0], &r.acts[0]);
+        r.gpus[0] = r.devs[0].g; // keep the module, kernel and buffer handles tracked in gpus[0].owned
+        r.host_race_pos = try st.allocHostSlice(u64, &r.devs[0], r.gpus[0..r.tp], max_verify_rows);
+        r.host_race_tok = try st.allocHostSlice(u32, &r.devs[0], r.gpus[0..r.tp], max_verify_rows);
+        r.gpus[0] = r.devs[0].g;
+        r.gpu_sample = true;
     }
 
     pub fn syncAll(r: *Runner) !void {
@@ -553,6 +569,33 @@ pub const Runner = struct {
             cursor[best_g] += 1;
             v_out[out_idx] = best_v;
             id_out[out_idx] = @intCast(best_id);
+        }
+    }
+
+    /// XPU_GPU_SAMPLE=1: one token for each logits row `base .. base + positions.len` of the last forward, drawn by the
+    /// keyed Gumbel race (fn_sample.cl) at `positions[r]` with `seed` and `temperature` (top_k 0, top_p 1, min_p 0).
+    /// Only the tokens come back to the host. A nonfinite logit in a row is error.NonfiniteLogits.
+    pub fn sampleRaceRows(r: *Runner, base: usize, positions: []const u64, seed: u64, temperature: f64, out: []u32) !void {
+        const d0 = &r.devs[0];
+        const a0 = &r.acts[0];
+        const ks = d0.kf_sample orelse return error.GpuSampleOff;
+        const sc = a0.race orelse return error.GpuSampleOff;
+        const rows = positions.len;
+        if (rows == 0 or rows > max_verify_rows or out.len < rows or base + rows > r.last_rows) return error.WindowTooWide;
+        @memcpy(r.host_race_pos[0..rows], positions);
+        try d0.copy(sc.pos, r.host_race_pos.ptr, rows * 8);
+        const inv_t: f32 = @floatCast(1.0 / @max(temperature, 1e-6)); // gpu_rule.rule's 1 / T
+        try d0.launch(ks.race_part, .{ .x = ld.race_parts, .y = @intCast(rows) }, .{
+            a0.logits_bf16.?, a0.out_best.?,            sc.pos,                    sc.s,                            sc.k,  sc.i,
+            @as(i32, vocab),  @as(i32, @intCast(base)), @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), inv_t,
+        });
+        try d0.launch(ks.race_final, .{ .x = @intCast(rows) }, .{ sc.s, sc.k, sc.i, sc.tok });
+        try d0.copy(r.host_race_tok.ptr, sc.tok, rows * 4);
+        try d0.sync();
+        for (out[0..rows], r.host_race_tok[0..rows]) |*o, t| {
+            if (t == race_none) return error.NonfiniteLogits;
+            if (t >= vocab) return error.InvalidTokenId;
+            o.* = t;
         }
     }
 
