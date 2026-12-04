@@ -136,6 +136,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const fast_q4: bool = try settings.read(bool, "XPU_FAST_Q4", false);
     const fast_ctrl: bool = try settings.read(bool, "XPU_FAST_CTRL", false);
     const fuse_step: bool = try settings.read(bool, "XPU_FUSE_STEP", false);
+    const fast_prefill: bool = try settings.read(bool, "XPU_FAST_PREFILL", false);
     const gpu_sample: bool = try settings.read(bool, "XPU_GPU_SAMPLE", false);
 
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
@@ -151,6 +152,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .fast_q4 = fast_q4,
         .fast_ctrl = fast_ctrl,
         .fuse_step = fuse_step,
+        .fast_prefill = fast_prefill,
         .gpu_sample = gpu_sample,
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,
@@ -207,7 +209,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const variant = engine.r.shp.ms.name();
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, ctrl={s}, fuse={s}, sample={s}, cache={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, sample={s}, cache={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             variant,
             tp,
@@ -222,6 +224,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             mtp_conf,
             if (kv_int8) "int8" else "bf16",
             engine.q4Name(),
+            engine.prefillName(),
             engine.ctrlName(),
             engine.fuseName(),
             engine.sampleName(),

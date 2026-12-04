@@ -356,6 +356,20 @@ pub const GdnExactKernels = struct {
     ratio: usize,
 };
 
+/// XPU_FAST_PREFILL=1 rows > 16 Q4-G32 GEMMs from `fn_prefill_fast.cl` (image flashnext_prefillfast /
+/// flashnext35_prefillfast): the generic linear, hyper-connection down and up-mix, routed and shared MoE projections.
+pub const PrefillFastKernels = struct {
+    qmm_bf16: ze.H,
+    qmm_f32: ze.H,
+    hc_down: ze.H,
+    hc_upmix: ze.H,
+    moe_up: ze.H,
+    moe_down: ze.H,
+    sh_up: ze.H,
+    /// hc_down column tiles per work-group the image was compiled for (HCD_T): 6 for 35B, 7 for 125B.
+    hcd_tiles: usize,
+};
+
 /// XPU_GPU_SAMPLE=1 keyed Gumbel race sampler from `fn_sample.cl` (image flashnext_sample, shape-free), rank 0 only.
 pub const SampleKernels = struct {
     race_part: ze.H,
@@ -405,6 +419,7 @@ pub const Dev = struct {
     kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
     kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
+    kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1): Q4 projections on rows > 16
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -536,6 +551,24 @@ pub const Dev = struct {
             .step_1 = try d.loadK(mg, "fn_gdn_step_1_exact", @intCast(256 * ratio)),
             .step_mr = try d.loadK(mg, "fn_gdn_step_mr_exact", @intCast(256 * ratio)),
             .ratio = ratio,
+        };
+    }
+
+    /// Load the XPU_FAST_PREFILL=1 image for `variant` into `d.kf_prefill`.
+    pub fn loadPrefillFast(d: *Dev, variant: Variant) !void {
+        const pf = @import("xpu_prefill.zig");
+        const is35 = variant == .qwen4_35b;
+        const ms = if (is35) ModelShape.qwen4_35b else ModelShape.fn125b;
+        const m = try d.g.module(if (is35) &kbin.flashnext35_prefillfast else &kbin.flashnext_prefillfast);
+        d.kf_prefill = .{
+            .qmm_bf16 = try d.loadK(m, "fn_qmm_bf16_fast", pf.wg_qmm),
+            .qmm_f32 = try d.loadK(m, "fn_qmm_f32_fast", pf.wg_qmm),
+            .hc_down = try d.loadK(m, "fn_hc_down_wide_fast", pf.wgHcDown(ms.low)),
+            .hc_upmix = try d.loadK(m, "fn_hc_upmix_dpas_fast", pf.wg_hc_upmix),
+            .moe_up = try d.loadK(m, "fn_moe_up_dpas_fast", pf.wg_moe_up),
+            .moe_down = try d.loadK(m, "fn_moe_down_dpas_fast", pf.wg_moe_down),
+            .sh_up = try d.loadK(m, "fn_moe_sh_up_dpas_fast", pf.wg_sh_up),
+            .hcd_tiles = pf.hcDownTilesPerWg(ms.low),
         };
     }
 

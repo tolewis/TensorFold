@@ -180,6 +180,14 @@ pub const Runner = struct {
         r.fuse_step = true;
     }
 
+    /// XPU_FAST_PREFILL=1: loads the rows > 16 prefill image (fn_prefill_fast.cl) on every rank. No buffers.
+    pub fn loadPrefillFast(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadPrefillFast(r.shp.ms.variant());
+            r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
+        }
+    }
+
     /// XPU_GPU_SAMPLE=1: loads the race sampler image (fn_sample.cl) and its scratch on rank 0, where the logits are.
     pub fn loadSample(r: *Runner) !void {
         try r.devs[0].loadSample();

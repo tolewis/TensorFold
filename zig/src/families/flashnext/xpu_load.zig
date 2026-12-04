@@ -52,6 +52,7 @@ pub const CtrlFastKernels = st.CtrlFastKernels;
 pub const SampleKernels = st.SampleKernels;
 pub const FuseKernels = st.FuseKernels;
 pub const GdnExactKernels = st.GdnExactKernels;
+pub const PrefillFastKernels = st.PrefillFastKernels;
 pub const race_parts = st.race_parts;
 pub const qsa_parts = st.qsa_parts;
 pub const qsa_bins = st.qsa_bins;

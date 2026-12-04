@@ -4,6 +4,7 @@ const ld = @import("xpu_load.zig");
 const st = @import("xpu_state.zig");
 const fwd = @import("xpu_forward.zig");
 const q4f = @import("xpu_q4fast.zig");
+const pf = @import("xpu_prefill.zig");
 
 const Runner = fwd.Runner;
 const RankSeq = st.RankSeq;
@@ -60,6 +61,9 @@ pub fn linearBf16(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !vo
         try d.launch(d.k.qmv1_bf16, .{ .x = gx_small }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i });
     } else if (rows <= 16) {
         try d.launch(d.k.qmv16_bf16, .{ .x = gx_small, .y = 1 }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
+    } else if (d.kf_prefill) |kp| {
+        const ks: i32 = @intCast(q4f.qmvPlan(q.k, q.n).ks);
+        try d.launch(kp.qmm_bf16, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i, ks });
     } else {
         try d.launch(d.k.qmm_bf16, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     }
@@ -88,6 +92,9 @@ pub fn linearF32(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !voi
         try d.launch(d.k.qmv1_f32, .{ .x = gx_small }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i });
     } else if (rows <= 16) {
         try d.launch(d.k.qmv16_f32, .{ .x = gx_small, .y = 1 }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
+    } else if (d.kf_prefill) |kp| {
+        const ks: i32 = @intCast(q4f.qmvPlan(q.k, q.n).ks);
+        try d.launch(kp.qmm_f32, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i, ks });
     } else {
         try d.launch(d.k.qmm_f32, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     }
@@ -116,6 +123,13 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
         });
         try d.launch(d.k.hc_upmix_1, .{ .x = @intCast(hc.up.n / 256), .y = @intCast(rows) }, .{
             a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed,
+        });
+    } else if (d.kf_prefill) |kp| {
+        try d.launch(kp.hc_down, .{ .x = pf.hcDownX(hc.n_down, kp.hcd_tiles), .y = pf.rowTiles(rows) }, .{
+            a.norm, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj,
+        });
+        try d.launch(kp.hc_upmix, .{ .x = pf.hcUpmixX(hc.up.n), .y = pf.rowTiles(rows) }, .{
+            a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed, r_i,
         });
     } else {
         try d.launch(d.k.hc_down_wide, .{ .x = @intCast((hc.n_down + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{
@@ -407,6 +421,14 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         try d.launch(d.k.moe_down_1, .{ .x = @intCast(shp.ms.dims / 16), .y = max_p }, .{
             a.moe_act, a.active, a.n_act, lw.routed_down.w.?, lw.routed_down.s.?, lw.routed_down.b.?, a.moe_down,
         });
+    } else if (d.kf_prefill) |kp| {
+        const groups = pf.moeGroups(rows, shp.ms.topk, shp.local_e);
+        try d.launch(kp.moe_up, .{ .x = pf.moeUpX(shp.ms.moe_w), .y = groups }, .{
+            a.mixed, a.active, a.exp_grp, a.n_act, lw.routed_gate.w.?, lw.routed_gate.s.?, lw.routed_gate.b.?, lw.routed_up.w.?, lw.routed_up.s.?, lw.routed_up.b.?, a.moe_act,
+        });
+        try d.launch(kp.moe_down, .{ .x = pf.moeDownX(shp.ms.dims), .y = groups }, .{
+            a.moe_act, a.exp_grp, a.n_act, lw.routed_down.w.?, lw.routed_down.s.?, lw.routed_down.b.?, a.moe_down,
+        });
     } else {
         const max_grp: u32 = @intCast(@min(rows * shp.ms.topk, shp.local_e + (rows * shp.ms.topk) / 32));
         try d.launch(d.k.moe_up_dpas, .{ .x = @intCast(shp.ms.moe_w / 64), .y = max_grp }, .{
@@ -429,6 +451,8 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
             try d.launch(d.k.moe_sh_up_1, .{ .x = @intCast(shp.sh_w / 16), .y = @intCast(rows) }, .{
                 a.mixed, lw.shared_gate.w.?, lw.shared_gate.s.?, lw.shared_gate.b.?, lw.shared_up.w.?, lw.shared_up.s.?, lw.shared_up.b.?, a.sh_act, sh_w_i,
             });
+        } else if (d.kf_prefill) |kp| {
+            try d.launch(kp.sh_up, .{ .x = pf.shUpX(shp.sh_w), .y = pf.rowTiles(rows) }, sh_args ++ .{r_i});
         } else {
             try d.launch(d.k.moe_sh_up_dpas, .{ .x = @intCast((shp.sh_w + 31) / 32), .y = @intCast((rows + 31) / 32) }, .{
                 a.mixed, lw.shared_gate.w.?, lw.shared_gate.s.?, lw.shared_gate.b.?, lw.shared_up.w.?, lw.shared_up.s.?, lw.shared_up.b.?, a.sh_act, sh_w_i, r_i,
