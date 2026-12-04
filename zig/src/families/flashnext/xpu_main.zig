@@ -23,6 +23,7 @@ pub fn main(init: std.process.Init) !void {
     const mtp_depth: u32 = try env.read(u32, "XPU_MTP_DEPTH", 6);
     const mtp_conf: f64 = try env.read(f64, "XPU_MTP_CONF", -0.4);
     const kv_int8: bool = try env.read(bool, "XPU_KV_INT8", false);
+    const fast_q4: bool = try env.read(bool, "XPU_FAST_Q4", false);
 
     var bench_lens: std.ArrayList(usize) = .empty;
     defer bench_lens.deinit(gpa);
@@ -46,13 +47,14 @@ pub fn main(init: std.process.Init) !void {
         .mtp_drafts = mtp_depth,
         .mtp_conf = mtp_conf,
         .kv_int8 = kv_int8,
+        .fast_q4 = fast_q4,
     });
     defer e.deinit();
     e.r.ngram.waitWarm();
 
     std.debug.print(
-        "loaded {s} (tp={d}, chunk={d}, mtp={}, kv={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
-        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, if (e.r.kv_int8) "int8" else "bf16", @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
+        "loaded {s} (tp={d}, chunk={d}, mtp={}, kv={s}, q4={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
+        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
     );
 
     if (bench_lens.items.len > 0) {

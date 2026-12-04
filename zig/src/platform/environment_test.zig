@@ -171,6 +171,8 @@ const valid = [_]Case{
     .{ .name = "XPU_TP", .raw = "2", .n = 2 },
     .{ .name = "XPU_TP", .raw = "4", .n = 4 },
     .{ .name = "XPU_DUMP_H", .raw = "/tmp/qwen27_h.bin", .n = 0 },
+    .{ .name = "XPU_FAST_Q4", .raw = "0", .n = 0 },
+    .{ .name = "XPU_FAST_Q4", .raw = "1", .n = 1 },
     .{ .name = "XPU_CTX", .raw = "16384", .n = 16384 },
     .{ .name = "XPU_MTP", .raw = "0", .n = 0 },
     .{ .name = "XPU_MTP", .raw = "1", .n = 1 },

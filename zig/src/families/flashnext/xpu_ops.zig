@@ -3,6 +3,7 @@ const std = @import("std");
 const ld = @import("xpu_load.zig");
 const st = @import("xpu_state.zig");
 const fwd = @import("xpu_forward.zig");
+const q4f = @import("xpu_q4fast.zig");
 
 const Runner = fwd.Runner;
 const RankSeq = st.RankSeq;
@@ -41,6 +42,16 @@ pub fn linearBf16(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !vo
     const k_i: i32 = @intCast(q.k);
     const n_i: i32 = @intCast(q.n);
     const r_i: i32 = @intCast(rows);
+    if (d.kf_q4) |kf| if (rows <= q4f.max_rows) {
+        const plan = q4f.qmvPlan(q.k, q.n);
+        const ks: i32 = @intCast(plan.ks);
+        if (rows == 1) {
+            try d.launch(kf.qmv1_bf16, .{ .x = plan.x }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, ks });
+        } else {
+            try d.launch(kf.qmv16_bf16, .{ .x = plan.x }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i, ks });
+        }
+        return;
+    };
     const groups = q.k / 32;
     const split4 = (groups >= 16) and ((groups & 3) == 0);
     const nb_total = (q.n + 15) / 16;
@@ -59,6 +70,16 @@ pub fn linearF32(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !voi
     const k_i: i32 = @intCast(q.k);
     const n_i: i32 = @intCast(q.n);
     const r_i: i32 = @intCast(rows);
+    if (d.kf_q4) |kf| if (rows <= q4f.max_rows) {
+        const plan = q4f.qmvPlan(q.k, q.n);
+        const ks: i32 = @intCast(plan.ks);
+        if (rows == 1) {
+            try d.launch(kf.qmv1_f32, .{ .x = plan.x }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, ks });
+        } else {
+            try d.launch(kf.qmv16_f32, .{ .x = plan.x }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i, ks });
+        }
+        return;
+    };
     const groups = q.k / 32;
     const split4 = (groups >= 16) and ((groups & 3) == 0);
     const nb_total = (q.n + 15) / 16;
@@ -76,6 +97,18 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
     try d.launch(d.k.hc_writeback_norm, .{ .x = 4, .y = @intCast(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br });
     const ndn_i: i32 = @intCast(hc.n_down);
     const r_i: i32 = @intCast(rows);
+    if (d.kf_q4) |kf| if (rows <= q4f.max_rows) {
+        const down_args = .{ a.norm, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, ndn_i, hc.has_inj };
+        const up_args = .{ a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed };
+        if (rows == 1) {
+            try d.launch(kf.hc_down_1, .{ .x = q4f.hcDownTiles(hc.n_down) }, down_args);
+            try d.launch(kf.hc_upmix_1, .{ .x = q4f.hcUpmixTiles(hc.up.n) }, up_args);
+        } else {
+            try d.launch(kf.hc_down_mr, .{ .x = q4f.hcDownTiles(hc.n_down) }, down_args ++ .{r_i});
+            try d.launch(kf.hc_upmix_mr, .{ .x = q4f.hcUpmixTiles(hc.up.n) }, up_args ++ .{r_i});
+        }
+        return;
+    };
     if (rows <= 16) {
         try d.launch(d.k.hc_down_1, .{ .x = @intCast((hc.n_down + 15) / 16), .y = @intCast(rows) }, .{
             a.norm, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, ndn_i, hc.has_inj,
@@ -272,7 +305,14 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const local_e: i32 = @intCast(shp.local_e);
     const sh_w_i: i32 = @intCast(shp.sh_w);
 
-    if (rows <= 16) {
+    const fast: ?ld.Q4FastKernels = if (rows <= q4f.max_rows) d.kf_q4 else null;
+    if (fast) |kf| {
+        if (rows == 1) {
+            try d.launch(kf.router_1, .{ .x = q4f.routerTiles(shp.ms.experts_n) }, .{ a.mixed, lw.router, a.router_l });
+        } else {
+            try d.launch(kf.router_mr, .{ .x = q4f.routerTiles(shp.ms.experts_n) }, .{ a.mixed, lw.router, a.router_l, r_i });
+        }
+    } else if (rows <= 16) {
         try d.launch(d.k.router_1, .{ .x = @intCast((shp.ms.experts_n + 1 + 15) / 16), .y = @intCast(rows) }, .{ a.mixed, lw.router, a.router_l });
     } else {
         try d.launch(d.k.router_mm, .{ .x = @intCast((shp.ms.experts_n + 1 + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ a.mixed, lw.router, a.router_l, r_i });
@@ -280,7 +320,28 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     try d.launch(d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
     try d.launch(d.k.moe_compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
 
-    if (rows <= 16) {
+    if (fast) |kf| {
+        const gate = lw.routed_gate;
+        const up = lw.routed_up;
+        const down = lw.routed_down;
+        if (rows == 1) {
+            const pairs = q4f.moePairs(rows, shp.ms.topk, shp.local_e);
+            try d.launch(kf.moe_up_1, .{ .x = @intCast(shp.ms.moe_w / 16), .y = pairs }, .{
+                a.mixed, a.active, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
+            });
+            try d.launch(kf.moe_down_1, .{ .x = @intCast(shp.ms.dims / 16), .y = pairs }, .{
+                a.moe_act, a.active, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+            });
+        } else {
+            const experts = q4f.moeExperts(rows, shp.ms.topk, shp.local_e);
+            try d.launch(kf.moe_up_mr, .{ .x = @intCast(shp.ms.moe_w / 16), .y = experts }, .{
+                a.mixed, a.active, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
+            });
+            try d.launch(kf.moe_down_mr, .{ .x = @intCast(shp.ms.dims / 16), .y = experts }, .{
+                a.moe_act, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+            });
+        }
+    } else if (rows <= 16) {
         const max_p: u32 = @intCast(rows * @min(@as(usize, shp.ms.topk), shp.local_e));
         try d.launch(d.k.moe_up_1, .{ .x = @intCast(shp.ms.moe_w / 16), .y = max_p }, .{
             a.mixed, a.active, a.n_act, lw.routed_gate.w.?, lw.routed_gate.s.?, lw.routed_gate.b.?, lw.routed_up.w.?, lw.routed_up.s.?, lw.routed_up.b.?, a.moe_act,
@@ -299,7 +360,14 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     }
 
     if (shp.sh_w > 0) {
-        if (rows <= 16) {
+        const sh_args = .{ a.mixed, lw.shared_gate.w.?, lw.shared_gate.s.?, lw.shared_gate.b.?, lw.shared_up.w.?, lw.shared_up.s.?, lw.shared_up.b.?, a.sh_act, sh_w_i };
+        if (fast) |kf| {
+            if (rows == 1) {
+                try d.launch(kf.sh_up_1, .{ .x = q4f.shUpTiles(shp.sh_w) }, sh_args);
+            } else {
+                try d.launch(kf.sh_up_mr, .{ .x = q4f.shUpTiles(shp.sh_w) }, sh_args ++ .{r_i});
+            }
+        } else if (rows <= 16) {
             try d.launch(d.k.moe_sh_up_1, .{ .x = @intCast(shp.sh_w / 16), .y = @intCast(rows) }, .{
                 a.mixed, lw.shared_gate.w.?, lw.shared_gate.s.?, lw.shared_gate.b.?, lw.shared_up.w.?, lw.shared_up.s.?, lw.shared_up.b.?, a.sh_act, sh_w_i,
             });

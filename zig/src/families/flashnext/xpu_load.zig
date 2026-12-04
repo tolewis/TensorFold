@@ -47,6 +47,7 @@ pub const ModelShape = st.ModelShape;
 pub const Variant = st.Variant;
 pub const Kernels = st.Kernels;
 pub const Dev = st.Dev;
+pub const FastKernels = st.FastKernels;
 pub const off = st.off;
 pub const detectDeviceId = st.detectDeviceId;
 pub const Store = st.Store;
