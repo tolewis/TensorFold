@@ -140,13 +140,13 @@ fn qsaPrep(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, p: *anyopaque, 
     const inv = r.weights[rk].inv_freq;
     const pool_groups = (pos0 + m) / index_ratio - pos0 / index_ratio;
     if (r.kv_int8) {
-        try d.launch(d.kf.attn_prep_int8, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
+        try d.launch(d.kf_kv.?.attn_prep_int8, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
             p,      pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, inv,
             q,      kv.kc,  kv.kc_s.?,    kv.vc,        kv.vc_s.?,    iq,
             kv.ikc, eps,    pw_i,         nq_i,         nkv_i,
         });
         if (pool_groups > 0) {
-            try d.launch(d.kf.qsa_pool_int8, .{ .x = @intCast(pool_groups) }, .{
+            try d.launch(d.kf_kv.?.qsa_pool_int8, .{ .x = @intCast(pool_groups) }, .{
                 kv.ikc, kv.pooled, kv.pooled_s.?, pos0_i, lw.ik_scale.?, inv, eps, m_i,
             });
         }
@@ -200,18 +200,18 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
 
     if (r.kv_int8) {
         if (complete_max > ld.index_top) {
-            try d.launch(d.kf.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
+            try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
                 t.iq, kv.pooled, kv.pooled_s.?, pos0_i, t.sc, nb_max, rows_i,
             });
         }
         try d.launch(d.k.qsa_select, .{ .x = @intCast(t.rows) }, .{ t.sc, pos0_i, t.ids, t.nkr, t.spr, nb_max });
         const args = .{ t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, t.ids, t.nkr, t.spr, t.pm, t.pl, t.po, ns_i, nq_i, nkv_i };
         if (useGqa8(shp.nq, shp.nkv)) {
-            try d.launch(d.kf.attn_sparse_gqa8_int8, .{ .x = @intCast(ns), .y = @intCast(shp.nkv), .z = @intCast(t.rows) }, args);
+            try d.launch(d.kf_kv.?.attn_sparse_gqa8_int8, .{ .x = @intCast(ns), .y = @intCast(shp.nkv), .z = @intCast(t.rows) }, args);
         } else {
-            try d.launch(d.kf.attn_sparse_int8, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = @intCast(t.rows) }, args);
+            try d.launch(d.kf_kv.?.attn_sparse_int8, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = @intCast(t.rows) }, args);
         }
-        try d.launch(d.kf.attn_merge_gate, .{ .x = @intCast(shp.nq), .y = @intCast(t.rows) }, .{
+        try d.launch(d.kf_kv.?.attn_merge_gate, .{ .x = @intCast(shp.nq), .y = @intCast(t.rows) }, .{
             t.pm, t.pl, t.po, t.nkr, t.p, t.ag, ns_i, nq_i, pw_i,
         });
         return;
