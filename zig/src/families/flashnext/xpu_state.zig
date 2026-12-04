@@ -330,7 +330,30 @@ pub const RankActs = struct {
     row_f32: ?*anyopaque = null, // [vocab] f32
     // XPU_FAST_CTRL=1 QSA select scratch (rows of one 64-row attention tile; see allocFastCtrl)
     qsa_fast: ?QsaFast = null,
+    // XPU_GPU_SAMPLE=1 race sampler scratch (rank 0; see allocSample)
+    race: ?Race = null,
 };
+
+/// Scratch of the GPU race sampler (fn_sample_race_part / fn_sample_race_final in fn_sample.cl), `max_verify_rows` rows.
+pub const Race = struct {
+    pos: *anyopaque, // [16] u64 keyed position of each row
+    s: *anyopaque, // [16, 256] f32 best score of each part
+    k: *anyopaque, // [16, 256] u32 its order key
+    i: *anyopaque, // [16, 256] u32 its token id
+    tok: *anyopaque, // [16] u32 the drawn token (0xFFFFFFFF: a nonfinite logit)
+};
+
+/// Allocate the XPU_GPU_SAMPLE=1 race scratch of rank 0 (48 KiB of parts, the positions and the tokens).
+pub fn allocSample(d: *Dev, a: *RankActs) !void {
+    const parts = max_verify_rows * ld.race_parts;
+    a.race = .{
+        .pos = try d.allocZero(max_verify_rows * 8),
+        .s = try d.allocZero(parts * 4),
+        .k = try d.allocZero(parts * 4),
+        .i = try d.allocZero(parts * 4),
+        .tok = try d.allocZero(max_verify_rows * 4),
+    };
+}
 
 /// Scratch of the 4-launch QSA fast select (fn_qsa_fast_* in fn_ctrl_fast.cl) for `attn_tile_rows` rows.
 pub const QsaFast = struct {

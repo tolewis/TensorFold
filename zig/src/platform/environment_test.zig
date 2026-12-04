@@ -184,6 +184,8 @@ const valid = [_]Case{
     .{ .name = "XPU_PROFILE", .raw = "1", .n = 1 },
     .{ .name = "XPU_FAST_CTRL", .raw = "0", .n = 0 },
     .{ .name = "XPU_FAST_CTRL", .raw = "1", .n = 1 },
+    .{ .name = "XPU_GPU_SAMPLE", .raw = "0", .n = 0 },
+    .{ .name = "XPU_GPU_SAMPLE", .raw = "1", .n = 1 },
     .{ .name = "XPU_CHUNK", .raw = "64", .n = 64 },
     .{ .name = "XPU_CHUNK_SOLO", .raw = "2048", .n = 2048 },
     .{ .name = "XPU_VERIFY_TEST", .raw = "0", .n = 0 },
