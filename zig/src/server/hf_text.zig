@@ -153,7 +153,7 @@ pub const HfText = struct {
             problem.* = try std.fmt.allocPrint(pa, "invalid checkpoint EOS ({s})", .{@errorName(e)});
             return error.Load;
         };
-        try t.readPostProcessor(io, a, dir);
+        try t.readPostProcessor(io, a, read);
         if (t.source.len > 0) {
             var diag: template.Diag = .{};
             defer if (diag.msg.len > 0) gpa.free(diag.msg);

@@ -21,11 +21,18 @@ pub fn readEosJson(io: std.Io, a: Allocator, dir: []const u8, name: []const u8, 
     return doc;
 }
 
-/// The checkpoint's tokenizer.json, else the tokenizer/ folder a pipeline keeps it in; `path` names what was read.
+fn hasRootTokenizerJson(io: std.Io, a: Allocator, dir: []const u8) bool {
+    const p = std.fs.path.join(a, &.{ dir, "tokenizer.json" }) catch return false;
+    std.Io.Dir.cwd().access(io, p, .{}) catch return false;
+    return true;
+}
+
+/// The checkpoint's tokenizer.json, else the tokenizer/ or tokenizer-compat/ folder; `path` names what was read.
 pub fn openTokenizer(io: std.Io, a: Allocator, gpa: Allocator, dir: []const u8, path: *[]const u8) !tokenizer.Tokenizer {
     path.* = dir;
     return tokenizer.loadTokenizer(io, gpa, dir) catch |e| {
-        if (e != error.FileNotFound) return e;
+        const missing_root = e == error.FileNotFound or (e == error.UnsupportedModel and !hasRootTokenizerJson(io, a, dir));
+        if (!missing_root) return e;
         // the join lives in the caller's arena, so the fallback costs no allocation of its own
         const tok_dir = try std.fs.path.join(a, &.{ dir, "tokenizer" });
         path.* = tok_dir;
@@ -117,6 +124,23 @@ test "tokenizer.json: a folder holding only tokenizer-compat/ is opened there an
     const a = arena.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = mini });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var path: []const u8 = "";
+    var t = try openTokenizer(io, a, std.testing.allocator, dir, &path);
+    defer t.deinit();
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "tokenizer-compat" }), path);
+}
+
+test "tokenizer.json: root Qwen4Tokenizer tokenizer_config.json without root tokenizer.json falls back to tokenizer-compat/" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"tokenizer_class\":\"Qwen4Tokenizer\"}" });
     try tmp.dir.createDirPath(io, "tokenizer-compat");
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = mini });
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
