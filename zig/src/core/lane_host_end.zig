@@ -46,6 +46,28 @@ pub fn takeCancels(h: *LaneHost) void {
             h.finish(job, .cancelled, "");
         }
     }
+    trimQueuedWarm(h);
+}
+
+/// Drops oldest queued background warm turns past `h.info_.lanes` so sustained foreground load cannot accumulate stale warm jobs.
+fn trimQueuedWarm(h: *LaneHost) void {
+    if (!h.info_.warm_turns) return;
+    const cap: usize = @max(1, h.info_.lanes);
+    while (true) {
+        var dropped: ?*Job = null;
+        h.lock();
+        var count: usize = 0;
+        var oldest: ?usize = null;
+        for (h.queued.items, 0..) |job, i| {
+            if (job.request.background and job.request.max_tokens == 0 and !job.request.promptOnly()) {
+                if (oldest == null) oldest = i;
+                count += 1;
+            }
+        }
+        if (count > cap) dropped = h.queued.orderedRemove(oldest.?);
+        h.unlock();
+        if (dropped) |job| h.finish(job, .cancelled, "") else return;
+    }
 }
 
 /// The backend's failure hook hears a round's or request's error; the caller chooses the message.

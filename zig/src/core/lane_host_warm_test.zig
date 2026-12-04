@@ -538,3 +538,71 @@ test "a re-rendered tool history restores its rewind row and matches a fresh rep
     try std.testing.expectEqual(@as(u32, 0), fresh_reply.cached);
     try std.testing.expectEqualSlices(u32, &fresh_reply.ids, &warm_reply.ids);
 }
+
+test "queued background warm turns are capped at lanes and do not pin prompt-cache states against foreground eviction" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+
+    const Snap = struct {
+        saved: usize = 0,
+        dropped: usize = 0,
+        fn bytes(_: *anyopaque, at: u32) u64 {
+            return at;
+        }
+        fn save(ptr: *anyopaque, _: ?*anyopaque, _: u32) anyerror!*anyopaque {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.saved += 1;
+            return ptr;
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: *anyopaque) anyerror!void {}
+        fn drop(ptr: *anyopaque, _: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.dropped += 1;
+        }
+        const vtable: prompt_cache.Snapshots.VTable = .{ .bytes = bytes, .save = save, .restore = restore, .drop = drop };
+    };
+    var snap: Snap = .{};
+    // Budget holds exactly 1 state of 10 tokens: if a queued warm turn pinned it, the foreground lookup could not evict it.
+    var store = prompt_cache.Store.init(gpa, .{ .ptr = &snap, .vtable = &Snap.vtable }, .{ .min_prompt = 0, .min_gap = 0, .warm = .on }, 10);
+    defer store.deinit();
+
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .warm_turns = true });
+    defer host.stop();
+    host.cache = &store;
+    host.advertiseCache(&store);
+
+    // Seed one 10-token kept state for conversation A
+    const conv_a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    try std.testing.expect(store.keep(&conv_a, 10, &snap, &.{}, &.{}));
+    try std.testing.expectEqual(@as(usize, 1), store.entries.items.len);
+
+    // Queue 4 background warm turns extending conv_a (without running the engine thread): takeCancels must cap them at lanes=2
+    const warm_a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const warm_req: Request = .{ .prompt = &warm_a, .max_tokens = 0, .background = true, .history_len = warm_a.len, .born = 10 };
+    var boxes: [4]Box = .{ .{}, .{}, .{}, .{} };
+    for (&boxes, 0..) |*b, i| try host.engine().submit(10 + i, &warm_req, .{ .ctx = b, .event = Box.event });
+    defer @import("lane_host_end.zig").closeAll(&host);
+    try std.testing.expectEqual(@as(usize, 4), host.queued.items.len);
+    @import("lane_host_end.zig").takeCancels(&host);
+    // Oldest 2 warm turns cancelled immediately; newest 2 remain queued
+    try std.testing.expectEqual(@as(usize, 2), host.queued.items.len);
+    try std.testing.expectEqual(Reason.cancelled, boxes[0].wait());
+    try std.testing.expectEqual(Reason.cancelled, boxes[1].wait());
+
+    // Now a foreground request for conversation B runs lookup() while those 2 warm turns for conv_a are still queued:
+    // the queued background warm turns must NOT protect conv_a's state from eviction!
+    const conv_b = [_]u32{ 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 };
+    const fg_req: Request = .{ .prompt = &conv_b, .max_tokens = 4, .history_len = 8 };
+    var fg_box: Box = .{};
+    var fg_job: LaneHost.Job = .{ .host = &host, .id = 99, .request = &fg_req, .sink = .{ .ctx = &fg_box, .event = Box.event }, .submitted = 0 };
+    const found = try @import("lane_cache_queue.zig").lookup(&host, &fg_job);
+    defer gpa.free(found.marks);
+    try std.testing.expectEqual(@as(usize, 0), store.entries.items.len); // conv_a evicted to make room for conv_b
+    try std.testing.expectEqual(@as(usize, 1), snap.dropped);
+}

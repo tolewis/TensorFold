@@ -15,7 +15,8 @@ const Snapshot = struct {
         errdefer out.entries.deinit(h.gpa);
         h.lock();
         defer h.unlock();
-        for (h.queued.items) |job| try out.protect(h, current, job);
+        // Queued background warm turns must not pin prompt-cache states and starve foreground eviction under load.
+        for (h.queued.items) |job| if (!job.request.background) try out.protect(h, current, job);
         for (h.admitted.items) |job| {
             try out.protect(h, current, job);
             if (job != current) {
