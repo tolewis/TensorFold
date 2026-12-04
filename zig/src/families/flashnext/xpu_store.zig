@@ -379,8 +379,8 @@ pub const GdnChunkKernels = struct {
 
 /// Rows of one chunk of the chunked-WY prefill (CK in fn_gdn_chunk.cl); fewer rows stay on fn_gdn_rows.
 pub const gdn_chunk_rows: usize = 64;
-/// Work-group sizes of fn_gdn_chunk_prep (4 sub-groups) and fn_gdn_chunk_scan (8 sub-groups).
-pub const gdn_chunk_wg_prep: u32 = 64;
+/// Work-group sizes of fn_gdn_chunk_prep and fn_gdn_chunk_scan (8 sub-groups each).
+pub const gdn_chunk_wg_prep: u32 = 128;
 pub const gdn_chunk_wg_scan: u32 = 128;
 /// fn_gdn_chunk_scan work-groups per value head: 16 V columns each.
 pub const gdn_chunk_vtiles: u32 = 8;
