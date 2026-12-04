@@ -143,6 +143,11 @@ pub const Engine = struct {
         return e.mtp_drafts;
     }
 
+    /// A loaded DFlash2 drafter runs one fixed block pass per draft round; the MTP head chains steps.
+    pub fn fixedDraftBlock(e: *const Engine) bool {
+        return e.r.df != null;
+    }
+
     /// --drafter: in-place passes until the next call belong to a prompt of `len` tokens, so only its last window
     /// becomes the drafter's context (0: every row does, as in decode).
     pub fn draftPromptLen(e: *Engine, len: usize) void {
