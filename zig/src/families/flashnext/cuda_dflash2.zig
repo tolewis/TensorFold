@@ -9,7 +9,30 @@ const ops = @import("cuda_dflash2_ops.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
+const Cost = lanes.config.Cost;
 const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55 };
+// Modeled RTX 5090 target verify curve (ms by verified rows) so depth.zig unlocks full block-8
+// instead of falling into the empty-costs 1..3 cap; observed round times refine this live.
+const default_window_costs = [_]Cost{
+    .{ .width = 1, .ms = 7.4 },
+    .{ .width = 2, .ms = 7.7 },
+    .{ .width = 3, .ms = 7.9 },
+    .{ .width = 4, .ms = 8.1 },
+    .{ .width = 5, .ms = 8.3 },
+    .{ .width = 6, .ms = 8.5 },
+    .{ .width = 7, .ms = 8.7 },
+    .{ .width = 8, .ms = 8.9 },
+};
+const default_lane_costs = [_]Cost{
+    .{ .width = 1, .ms = 7.4 },
+    .{ .width = 2, .ms = 7.7 },
+    .{ .width = 4, .ms = 8.1 },
+    .{ .width = 8, .ms = 8.9 },
+    .{ .width = 16, .ms = 10.5 },
+    .{ .width = 24, .ms = 12.0 },
+    .{ .width = 32, .ms = 13.5 },
+};
+const default_step_ms: f64 = 2.8 / @as(f64, @floatFromInt(cfg.block_size - 1));
 
 pub const scratchBytes = cfg.scratchBytes;
 pub const streamBytes = cfg.streamBytes;
@@ -344,7 +367,17 @@ pub const Drafter = struct {
 
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const d = cast(ptr);
-        return .{ .fixed_block = true, .depth = cfg.block_size - 1, .step_ms = d.step_ms, .prior = &draft_prior, .plain_guard = false, .stream_bytes = @intCast(streamBytes()) };
+        const step = if (d.step_ms > 0.0) d.step_ms else default_step_ms;
+        return .{
+            .fixed_block = true,
+            .depth = cfg.block_size - 1,
+            .step_ms = step,
+            .prior = &draft_prior,
+            .plain_guard = false,
+            .stream_bytes = @intCast(streamBytes()),
+            .window_costs = &default_window_costs,
+            .lane_costs = &default_lane_costs,
+        };
     }
 
     fn openFn(ptr: *anyopaque, stream: *Stream) anyerror!void {
