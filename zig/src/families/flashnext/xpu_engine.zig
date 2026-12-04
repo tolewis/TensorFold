@@ -36,8 +36,8 @@ pub const Options = struct {
     gpu_sample: bool = false,
     /// --drafter / XPU_DRAFTER: a DFlash2 drafter folder; it drafts instead of the MTP head (tp 1 only).
     drafter: ?[]const u8 = null,
-    /// XPU_DFLASH2_TAP_MODE=mixed: the drafter's taps are the next layer's attention input, not the streams' mean.
-    dflash2_tap_mixed: bool = false,
+    /// XPU_DFLASH2_TAP_MODE: true (mixed, default for RadixArk Qwen4-35B-A3B-Dflash2) captures next layer's attention input; false (mean) averages the 4 mHC streams.
+    dflash2_tap_mixed: bool = true,
 };
 
 pub const Engine = struct {

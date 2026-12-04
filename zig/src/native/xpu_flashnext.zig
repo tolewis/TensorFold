@@ -116,7 +116,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     // --drafter: the DFlash2 drafter drafts instead of the MTP head
     const drafter: ?[]const u8 = if (o.drafts) o.drafter else null;
     const want_mtp = if (mtp_env == false or drafter != null) false else o.drafts;
-    const tap_mixed = (try settings.read(u32, "XPU_DFLASH2_TAP_MODE", 0)) == 1;
+    const tap_mixed = (try settings.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
     const chunk_busy: u32 = try settings.read(u32, "XPU_CHUNK", @intCast(fn_xpu.ld.chunk_rows));
     const solo_default: u32 = @max(chunk_busy, @as(u32, @intCast(fn_xpu.ld.default_solo_rows)));
     const chunk_solo: u32 = try settings.read(u32, "XPU_CHUNK_SOLO", solo_default);
