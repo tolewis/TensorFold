@@ -53,6 +53,7 @@ pub const Runner = struct {
     fast_ctrl: bool = false, // XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf_ctrl) replace the stock ones where they apply
     gpu_sample: bool = false, // XPU_GPU_SAMPLE=1: sampled draws race on rank 0 (devs[0].kf_sample, acts[0].race); set by loadSample
     df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (tp 1, no MTP head)
+    host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
@@ -67,7 +68,7 @@ pub const Runner = struct {
     cur: *Seq = undefined,
     last_rows: u32 = 0,
 
-    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, kv_int8: bool, fast_ctrl: bool) !*Runner {
+    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, kv_int8: bool, fast_ctrl: bool, host_cache: bool) !*Runner {
         const chunk_cap = @min(@max(chunk_cap_in, ld.chunk_rows), ld.max_chunk_rows);
         const ms = try ld.ModelShape.detect(gpa, io, dir);
         const shp = try TpShape.forTpShape(tp, ms);
@@ -85,6 +86,7 @@ pub const Runner = struct {
             .ngram = undefined,
             .kv_int8 = kv_int8,
             .fast_ctrl = fast_ctrl,
+            .host_cache = host_cache,
         };
 
         const dev_id = try ld.detectDeviceId();
@@ -151,6 +153,7 @@ pub const Runner = struct {
 
     pub fn deinit(r: *Runner) void {
         r.syncAll() catch {};
+        for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
         if (r.draft_ids.len > 0) r.gpa.free(r.draft_ids);
         if (r.df) |df| r.gpa.destroy(df);

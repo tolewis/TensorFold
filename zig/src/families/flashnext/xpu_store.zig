@@ -365,6 +365,9 @@ pub const Dev = struct {
     kf_kv: ?KvFastKernels = null, // set when `kv_int8`
     staging: []u8 = &.{},
     staging_used: usize = 0,
+    /// Pinned 32 MiB host staging for host-cache snapshot DMA (lazy); freed by `deinit`.
+    snap_staging: []u8 = &.{},
+    snap_staging_used: usize = 0,
     allocated: usize = 0,
     kf_q4: ?Q4FastKernels = null, // set by loadQ4Fast: the ops then run 1..16-row Q4 projections on the fast image
     kf_ctrl: ?CtrlFastKernels = null, // set by loadCtrl: the ops then run ctrl kernels from fn_ctrl_fast.cl
@@ -603,6 +606,16 @@ pub const Dev = struct {
         }
     }
 
+    /// Release the pinned host staging buffer (and its `owned.mems` entry) after a final sync.
+    pub fn deinit(d: *Dev) void {
+        if (d.snap_staging.len > 0) {
+            d.sync() catch {};
+            d.g.free(d.snap_staging.ptr);
+            d.snap_staging = &.{};
+            d.snap_staging_used = 0;
+        }
+    }
+
     pub fn copyIn(d: *Dev, dst: *anyopaque, bytes: []const u8) !void {
         if (bytes.len == 0) return;
         if (d.staging.len == 0) {
@@ -683,6 +696,109 @@ pub const Dev = struct {
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
     return @ptrFromInt(@intFromPtr(p) + bytes);
 }
+
+/// The pinned staging buffer for host-cache snapshot DMA: a lazily allocated 32 MiB hostAlloc.
+/// Callers must set `r.gpus[rk] = d.g` after the first allocation so `owned.mems` stays tracked.
+pub fn snapStaging(d: *Dev) ![]u8 {
+    if (d.snap_staging.len == 0) {
+        const cap: usize = 32 << 20;
+        d.snap_staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+        d.snap_staging_used = 0;
+    }
+    return d.snap_staging;
+}
+
+/// Queue a host -> device copy of `src_host_bytes` (the full tensor) into `dst_dev`.
+/// Small tensors pack into the 64-byte-aligned pinned staging buffer; sync+reset only when full.
+/// Tensors larger than the staging buffer loop in staging-sized chunks.
+pub fn copyFromHost(d: *Dev, dst_dev: *anyopaque, src_host_bytes: []const u8) !void {
+    if (src_host_bytes.len == 0) return;
+    const staging = try snapStaging(d);
+    var done: usize = 0;
+    while (done < src_host_bytes.len) {
+        const n = @min(staging.len - d.snap_staging_used, src_host_bytes.len - done);
+        @memcpy(staging[d.snap_staging_used..][0..n], src_host_bytes[done .. done + n]);
+        const dst = off(dst_dev, done);
+        const s_ptr: *const anyopaque = @ptrCast(staging.ptr + d.snap_staging_used);
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dst, s_ptr, n, null, 0, null));
+        d.snap_staging_used = std.mem.alignForward(usize, d.snap_staging_used + n, 64);
+        done += n;
+        if (d.snap_staging_used + 64 >= staging.len) {
+            try d.sync();
+            d.snap_staging_used = 0;
+        }
+    }
+}
+
+/// One staged device -> host copy pending in a `SaveBatch`.
+pub const SavePending = struct { dst: []u8, off: usize, len: usize };
+
+/// One staged-save chunk: `len` bytes at `off` of the source.
+pub const SaveChunk = struct { off: usize, len: usize };
+
+/// Pure chunk math for a staged save: fills `out` with the `(offset, len)` chunks that move `n` bytes
+/// through a `staging_len` buffer. Returns the chunk count. Each chunk is at most `staging_len`.
+pub fn saveChunks(n: usize, staging_len: usize, out: []SaveChunk) usize {
+    std.debug.assert(staging_len > 0);
+    var count: usize = 0;
+    var done: usize = 0;
+    while (done < n) {
+        const len = @min(staging_len, n - done);
+        out[count] = .{ .off = done, .len = len };
+        count += 1;
+        done += len;
+    }
+    return count;
+}
+
+/// Batched device -> host transfer through the pinned staging buffer. Pending slices are memcpy'd
+/// out of staging at `flush()` (or when the staging buffer or the pending array is full).
+pub const SaveBatch = struct {
+    d: *Dev,
+    staging: []u8,
+    used: usize = 0,
+    pending: [256]SavePending = undefined,
+    pending_n: usize = 0,
+
+    pub fn init(d: *Dev, staging: []u8) SaveBatch {
+        return .{ .d = d, .staging = staging };
+    }
+
+    pub fn add(self: *SaveBatch, dst: []u8, src_dev: *anyopaque, n: usize) !void {
+        if (n == 0) return;
+        if (n > self.staging.len) {
+            // Oversized tensor: flush pending first, then stream through staging in chunks.
+            try self.flush();
+            var done: usize = 0;
+            while (done < n) {
+                const chunk_n = @min(self.staging.len, n - done);
+                const src = off(src_dev, done);
+                try ze.check(self.d.g.api.zeCommandListAppendMemoryCopy(self.d.list, self.staging.ptr, src, chunk_n, null, 0, null));
+                try self.d.sync();
+                @memcpy(dst[done .. done + chunk_n], self.staging[0..chunk_n]);
+                done += chunk_n;
+            }
+            return;
+        }
+        if (self.pending_n >= self.pending.len or self.used + n > self.staging.len) try self.flush();
+        const off_at = self.used;
+        try ze.check(self.d.g.api.zeCommandListAppendMemoryCopy(self.d.list, self.staging.ptr + off_at, src_dev, n, null, 0, null));
+        self.pending[self.pending_n] = .{ .dst = dst, .off = off_at, .len = n };
+        self.pending_n += 1;
+        self.used = std.mem.alignForward(usize, self.used + n, 64);
+    }
+
+    /// Sync, then memcpy every pending slice out of staging into its host destination.
+    pub fn flush(self: *SaveBatch) !void {
+        if (self.pending_n == 0) return;
+        try self.d.sync();
+        for (self.pending[0..self.pending_n]) |p| {
+            @memcpy(p.dst, self.staging[p.off..][0..p.len]);
+        }
+        self.pending_n = 0;
+        self.used = 0;
+    }
+};
 
 /// Discover the first Xe2 GPU's PCI device ID on the system (defaulting to 0xe211 B70 if XPU_DEVICE_ID is unset).
 pub fn detectDeviceId() !u32 {

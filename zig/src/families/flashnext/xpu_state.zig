@@ -2,6 +2,7 @@
 const std = @import("std");
 const ze = @import("ze");
 const ld = @import("xpu_load.zig");
+const store = @import("xpu_store.zig");
 const fwd = @import("xpu_forward.zig");
 const dflash2 = @import("xpu_dflash2.zig");
 const Runner = fwd.Runner;
@@ -156,6 +157,12 @@ fn allocOne(d: *Dev, bytes: usize, zero: bool) !*anyopaque {
     return if (zero) d.allocZero(bytes) else d.allocBuf(bytes);
 }
 
+/// A pointer into a host slab at `offset` (unaligned on purpose: the slab is 4096-aligned, the parts are 64-aligned).
+fn slabPtr(slab: []align(4096) u8, offset: usize) *anyopaque {
+    const p: [*]u8 = slab.ptr;
+    return @ptrCast(@alignCast(p + offset));
+}
+
 fn allocKv(d: *Dev, b: AttnBytes, zero: bool) !KvRefs {
     return .{
         .kc = try allocOne(d, b.kv, zero),
@@ -237,6 +244,8 @@ pub const Snap = struct {
     last_streams: [max_tp]*anyopaque = undefined,
     df_ring: ?*anyopaque = null, // --drafter: the stream's DFlash2 ring (rank 0)
     df_cur: dflash2.Cursor = .{},
+    /// Host-cache snapshot: one contiguous page-allocated slab backing every tensor (null in VRAM mode).
+    host_slab: ?[]align(4096) u8 = null,
 
     fn layerKv(sn: *const Snap, rk: usize, ai: usize) KvRefs {
         return .{ .kc = sn.kc[rk][ai], .vc = sn.vc[rk][ai], .ikc = sn.ikc[rk][ai], .pooled = sn.pooled[rk][ai], .kc_s = sn.kc_s[rk][ai], .vc_s = sn.vc_s[rk][ai], .pooled_s = sn.pooled_s[rk][ai] };
@@ -580,6 +589,134 @@ pub fn resetSeq(r: *Runner, s: *Seq) !void {
 
 // Prompt Cache Snapshots
 
+/// Byte offsets of one snapshot's tensors inside a single contiguous host slab.
+pub const SlabCursor = struct {
+    offset: usize = 0,
+
+    /// Reserve `bytes` at the next 64-byte-aligned offset; returns the offset.
+    pub fn take(c: *SlabCursor, bytes: usize) usize {
+        const start = std.mem.alignForward(usize, c.offset, 64);
+        c.offset = start + bytes;
+        return start;
+    }
+
+    /// Total slab size, rounded up to the 4096-byte page boundary.
+    pub fn total(c: *const SlabCursor) usize {
+        return std.mem.alignForward(usize, c.offset, 4096);
+    }
+};
+
+/// One tensor's slot in a host slab.
+pub const SlabPart = struct { offset: usize, len: usize, tag: []const u8 };
+
+/// Pure layout calculator: fills `out` with the 64-byte-aligned slots of every tensor a snapshot
+/// holds across all `tp` ranks (linear conv + state, attention KV/scales/ikc/pooled, ple_tail,
+/// last_streams, optional MTP KV, optional DFlash2 ring). Returns the part count.
+pub fn hostSlabParts(shp: TpShape, tp: usize, has_mtp: bool, kv_int8: bool, at: u32, df_ring_bytes: usize, out: []SlabPart) usize {
+    const conv_b: usize = (gdn_taps - 1) * shp.gdn_conv * 2;
+    const st_b: usize = shp.nv * 128 * 128 * 4;
+    const ab = AttnBytes.snap(shp.nkv, at, kv_int8);
+    const ple_b: usize = ple_tail_n * shp.ms.wide * 2;
+    const last_b: usize = shp.ms.wide * 2;
+    var cur = SlabCursor{};
+    var n: usize = 0;
+    for (0..tp) |_| {
+        for (0..shp.ms.linear_n) |_| {
+            out[n] = .{ .offset = cur.take(conv_b), .len = conv_b, .tag = "conv" };
+            n += 1;
+            out[n] = .{ .offset = cur.take(st_b), .len = st_b, .tag = "state" };
+            n += 1;
+        }
+        for (0..shp.ms.attn_n) |_| {
+            out[n] = .{ .offset = cur.take(ab.kv), .len = ab.kv, .tag = "kc" };
+            n += 1;
+            out[n] = .{ .offset = cur.take(ab.kv), .len = ab.kv, .tag = "vc" };
+            n += 1;
+            out[n] = .{ .offset = cur.take(ab.ik), .len = ab.ik, .tag = "ikc" };
+            n += 1;
+            out[n] = .{ .offset = cur.take(ab.pl), .len = ab.pl, .tag = "pooled" };
+            n += 1;
+            if (ab.kv_s > 0) {
+                out[n] = .{ .offset = cur.take(ab.kv_s), .len = ab.kv_s, .tag = "kc_s" };
+                n += 1;
+                out[n] = .{ .offset = cur.take(ab.kv_s), .len = ab.kv_s, .tag = "vc_s" };
+                n += 1;
+                out[n] = .{ .offset = cur.take(ab.pl_s), .len = ab.pl_s, .tag = "pooled_s" };
+                n += 1;
+            }
+        }
+        out[n] = .{ .offset = cur.take(ple_b), .len = ple_b, .tag = "ple_tail" };
+        n += 1;
+        out[n] = .{ .offset = cur.take(last_b), .len = last_b, .tag = "last_streams" };
+        n += 1;
+        if (has_mtp) {
+            out[n] = .{ .offset = cur.take(ab.kv), .len = ab.kv, .tag = "mtp_kc" };
+            n += 1;
+            out[n] = .{ .offset = cur.take(ab.kv), .len = ab.kv, .tag = "mtp_vc" };
+            n += 1;
+            out[n] = .{ .offset = cur.take(ab.ik), .len = ab.ik, .tag = "mtp_ikc" };
+            n += 1;
+            out[n] = .{ .offset = cur.take(ab.pl), .len = ab.pl, .tag = "mtp_pooled" };
+            n += 1;
+            if (ab.kv_s > 0) {
+                out[n] = .{ .offset = cur.take(ab.kv_s), .len = ab.kv_s, .tag = "mtp_kc_s" };
+                n += 1;
+                out[n] = .{ .offset = cur.take(ab.kv_s), .len = ab.kv_s, .tag = "mtp_vc_s" };
+                n += 1;
+                out[n] = .{ .offset = cur.take(ab.pl_s), .len = ab.pl_s, .tag = "mtp_pooled_s" };
+                n += 1;
+            }
+        }
+    }
+    if (df_ring_bytes > 0) {
+        out[n] = .{ .offset = cur.take(df_ring_bytes), .len = df_ring_bytes, .tag = "df_ring" };
+        n += 1;
+    }
+    return n;
+}
+
+/// The exact host-slab size (4096-aligned) for a snapshot at position `at`.
+pub fn hostSlabLayout(shp: TpShape, tp: usize, has_mtp: bool, kv_int8: bool, at: u32, df_ring_bytes: usize) usize {
+    var cur = SlabCursor{};
+    const conv_b: usize = (gdn_taps - 1) * shp.gdn_conv * 2;
+    const st_b: usize = shp.nv * 128 * 128 * 4;
+    const ab = AttnBytes.snap(shp.nkv, at, kv_int8);
+    const ple_b: usize = ple_tail_n * shp.ms.wide * 2;
+    const last_b: usize = shp.ms.wide * 2;
+    for (0..tp) |_| {
+        for (0..shp.ms.linear_n) |_| {
+            _ = cur.take(conv_b);
+            _ = cur.take(st_b);
+        }
+        for (0..shp.ms.attn_n) |_| {
+            _ = cur.take(ab.kv);
+            _ = cur.take(ab.kv);
+            _ = cur.take(ab.ik);
+            _ = cur.take(ab.pl);
+            if (ab.kv_s > 0) {
+                _ = cur.take(ab.kv_s);
+                _ = cur.take(ab.kv_s);
+                _ = cur.take(ab.pl_s);
+            }
+        }
+        _ = cur.take(ple_b);
+        _ = cur.take(last_b);
+        if (has_mtp) {
+            _ = cur.take(ab.kv);
+            _ = cur.take(ab.kv);
+            _ = cur.take(ab.ik);
+            _ = cur.take(ab.pl);
+            if (ab.kv_s > 0) {
+                _ = cur.take(ab.kv_s);
+                _ = cur.take(ab.kv_s);
+                _ = cur.take(ab.pl_s);
+            }
+        }
+    }
+    if (df_ring_bytes > 0) _ = cur.take(df_ring_bytes);
+    return cur.total();
+}
+
 pub fn snapBytesFor(shp: TpShape, tp: usize, has_mtp: bool, kv_int8: bool, at: u32) u64 {
     const conv_b: u64 = (gdn_taps - 1) * shp.gdn_conv * 2;
     const st_b: u64 = shp.nv * 128 * 128 * 4;
@@ -590,6 +727,10 @@ pub fn snapBytesFor(shp: TpShape, tp: usize, has_mtp: bool, kv_int8: bool, at: u
 }
 
 pub fn snapBytes(r: *const Runner, at: u32) u64 {
+    if (r.host_cache) {
+        const df_ring_bytes: usize = if (r.df) |df| df.ringBytes() else 0;
+        return hostSlabLayout(r.shp, r.tp, r.has_mtp, r.kv_int8, at, df_ring_bytes);
+    }
     return snapBytesFor(r.shp, r.tp, r.has_mtp, r.kv_int8, at) + if (r.df) |df| @as(u64, df.ringBytes()) else 0;
 }
 
@@ -603,6 +744,7 @@ pub fn snapSave(r: *Runner, at: u32) !*Snap {
     const st_b = r.shp.nv * 128 * 128 * 4;
     const ab = AttnBytes.snap(r.shp.nkv, at, r.kv_int8);
     const ik_at: usize = if (r.kv_int8) ringBlockRow(at) * index_dim * 2 else 0;
+    if (r.host_cache) return snapSaveHost(r, sn, s, at, conv_b, st_b, ab, ik_at);
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
         const rs = &s.ranks[rk];
@@ -637,9 +779,123 @@ pub fn snapSave(r: *Runner, at: u32) !*Snap {
     return sn;
 }
 
+fn snapSaveHost(r: *Runner, sn: *Snap, s: *Seq, at: u32, conv_b: usize, st_b: usize, ab: AttnBytes, ik_at: usize) !*Snap {
+    _ = at;
+    const df_ring_bytes: usize = if (r.df) |df| df.ringBytes() else 0;
+    const total = hostSlabLayout(r.shp, r.tp, r.has_mtp, r.kv_int8, sn.at, df_ring_bytes);
+    const slab = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), total);
+    errdefer std.heap.page_allocator.free(slab);
+    sn.host_slab = slab;
+    var cur = SlabCursor{};
+    for (0..r.tp) |rk| {
+        const d = &r.devs[rk];
+        const rs = &s.ranks[rk];
+        const staging = try store.snapStaging(d);
+        r.gpus[rk] = d.g; // keep the host-allocated staging buffer tracked in owned.mems
+        var batch = store.SaveBatch.init(d, staging);
+        for (0..r.shp.ms.linear_n) |li| {
+            const conv_off = cur.take(conv_b);
+            sn.conv[rk][li] = slabPtr(slab, conv_off);
+            try batch.add(slab[conv_off..][0..conv_b], rs.conv[li], conv_b);
+            const st_off = cur.take(st_b);
+            sn.state[rk][li] = slabPtr(slab, st_off);
+            try batch.add(slab[st_off..][0..st_b], rs.state[li], st_b);
+        }
+        for (0..r.shp.ms.attn_n) |ai| {
+            const live = rs.layerKv(ai);
+            var kept: KvRefs = undefined;
+            const kc_off = cur.take(ab.kv);
+            kept.kc = slabPtr(slab, kc_off);
+            try batch.add(slab[kc_off..][0..ab.kv], live.kc, ab.kv);
+            const vc_off = cur.take(ab.kv);
+            kept.vc = slabPtr(slab, vc_off);
+            try batch.add(slab[vc_off..][0..ab.kv], live.vc, ab.kv);
+            const ik_off = cur.take(ab.ik);
+            kept.ikc = slabPtr(slab, ik_off);
+            try batch.add(slab[ik_off..][0..ab.ik], off(live.ikc, ik_at), ab.ik);
+            const pl_off = cur.take(ab.pl);
+            kept.pooled = slabPtr(slab, pl_off);
+            try batch.add(slab[pl_off..][0..ab.pl], live.pooled, ab.pl);
+            if (ab.kv_s > 0) {
+                const kc_s_off = cur.take(ab.kv_s);
+                kept.kc_s = slabPtr(slab, kc_s_off);
+                try batch.add(slab[kc_s_off..][0..ab.kv_s], live.kc_s.?, ab.kv_s);
+                const vc_s_off = cur.take(ab.kv_s);
+                kept.vc_s = slabPtr(slab, vc_s_off);
+                try batch.add(slab[vc_s_off..][0..ab.kv_s], live.vc_s.?, ab.kv_s);
+                const pl_s_off = cur.take(ab.pl_s);
+                kept.pooled_s = slabPtr(slab, pl_s_off);
+                try batch.add(slab[pl_s_off..][0..ab.pl_s], live.pooled_s.?, ab.pl_s);
+            } else {
+                kept.kc_s = null;
+                kept.vc_s = null;
+                kept.pooled_s = null;
+            }
+            sn.setLayer(rk, ai, kept);
+        }
+        const ple_b = ple_tail_n * r.shp.ms.wide * 2;
+        const ple_off = cur.take(ple_b);
+        sn.ple_tail[rk] = slabPtr(slab, ple_off);
+        try batch.add(slab[ple_off..][0..ple_b], rs.ple_tail, ple_b);
+        const last_b = r.shp.ms.wide * 2;
+        const last_off = cur.take(last_b);
+        sn.last_streams[rk] = slabPtr(slab, last_off);
+        try batch.add(slab[last_off..][0..last_b], rs.last_streams, last_b);
+        if (r.has_mtp) {
+            const live = rs.mtpKv();
+            var kept: KvRefs = undefined;
+            const mtp_kc_off = cur.take(ab.kv);
+            kept.kc = slabPtr(slab, mtp_kc_off);
+            try batch.add(slab[mtp_kc_off..][0..ab.kv], live.kc, ab.kv);
+            const mtp_vc_off = cur.take(ab.kv);
+            kept.vc = slabPtr(slab, mtp_vc_off);
+            try batch.add(slab[mtp_vc_off..][0..ab.kv], live.vc, ab.kv);
+            const mtp_ik_off = cur.take(ab.ik);
+            kept.ikc = slabPtr(slab, mtp_ik_off);
+            try batch.add(slab[mtp_ik_off..][0..ab.ik], off(live.ikc, ik_at), ab.ik);
+            const mtp_pl_off = cur.take(ab.pl);
+            kept.pooled = slabPtr(slab, mtp_pl_off);
+            try batch.add(slab[mtp_pl_off..][0..ab.pl], live.pooled, ab.pl);
+            if (ab.kv_s > 0) {
+                const mtp_kc_s_off = cur.take(ab.kv_s);
+                kept.kc_s = slabPtr(slab, mtp_kc_s_off);
+                try batch.add(slab[mtp_kc_s_off..][0..ab.kv_s], live.kc_s.?, ab.kv_s);
+                const mtp_vc_s_off = cur.take(ab.kv_s);
+                kept.vc_s = slabPtr(slab, mtp_vc_s_off);
+                try batch.add(slab[mtp_vc_s_off..][0..ab.kv_s], live.vc_s.?, ab.kv_s);
+                const mtp_pl_s_off = cur.take(ab.pl_s);
+                kept.pooled_s = slabPtr(slab, mtp_pl_s_off);
+                try batch.add(slab[mtp_pl_s_off..][0..ab.pl_s], live.pooled_s.?, ab.pl_s);
+            } else {
+                kept.kc_s = null;
+                kept.vc_s = null;
+                kept.pooled_s = null;
+            }
+            sn.setMtp(rk, kept);
+        }
+        try batch.flush();
+        r.gpus[rk] = d.g;
+    }
+    if (r.df) |df| {
+        const d0 = &r.devs[0];
+        const df_off = cur.take(df.ringBytes());
+        sn.df_ring = slabPtr(slab, df_off);
+        sn.df_cur = s.df.cur;
+        const staging0 = try store.snapStaging(d0);
+        r.gpus[0] = d0.g;
+        var batch0 = store.SaveBatch.init(d0, staging0);
+        try batch0.add(slab[df_off..][0..df.ringBytes()], s.df.ring.?, df.ringBytes());
+        try batch0.flush();
+        r.gpus[0] = d0.g;
+    }
+    try r.syncAll();
+    return sn;
+}
+
 pub fn snapRestore(r: *Runner, sn: *const Snap) !void {
     const s = r.cur;
     try r.syncAll();
+    if (r.host_cache) return snapRestoreHost(r, sn, s);
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
     const ab = AttnBytes.snap(r.shp.nkv, sn.at, r.kv_int8);
@@ -670,7 +926,96 @@ pub fn snapRestore(r: *Runner, sn: *const Snap) !void {
     s.win_rows = 0;
 }
 
+fn snapRestoreHost(r: *Runner, sn: *const Snap, s: *Seq) !void {
+    const slab = sn.host_slab.?;
+    const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
+    const st_b = r.shp.nv * 128 * 128 * 4;
+    const ab = AttnBytes.snap(r.shp.nkv, sn.at, r.kv_int8);
+    const ik_at: usize = if (r.kv_int8) ringBlockRow(sn.at) * index_dim * 2 else 0;
+    var cur = SlabCursor{};
+    for (0..r.tp) |rk| {
+        const d = &r.devs[rk];
+        const rs = &s.ranks[rk];
+        _ = try store.snapStaging(d);
+        r.gpus[rk] = d.g;
+        for (0..r.shp.ms.linear_n) |li| {
+            const conv_off = cur.take(conv_b);
+            try store.copyFromHost(d, rs.conv[li], slab[conv_off..][0..conv_b]);
+            const st_off = cur.take(st_b);
+            try store.copyFromHost(d, rs.state[li], slab[st_off..][0..st_b]);
+        }
+        for (0..r.shp.ms.attn_n) |ai| {
+            const live = rs.layerKv(ai);
+            const kc_off = cur.take(ab.kv);
+            try store.copyFromHost(d, live.kc, slab[kc_off..][0..ab.kv]);
+            const vc_off = cur.take(ab.kv);
+            try store.copyFromHost(d, live.vc, slab[vc_off..][0..ab.kv]);
+            const ik_off = cur.take(ab.ik);
+            try store.copyFromHost(d, off(live.ikc, ik_at), slab[ik_off..][0..ab.ik]);
+            const pl_off = cur.take(ab.pl);
+            try store.copyFromHost(d, live.pooled, slab[pl_off..][0..ab.pl]);
+            if (ab.kv_s > 0) {
+                const kc_s_off = cur.take(ab.kv_s);
+                try store.copyFromHost(d, live.kc_s.?, slab[kc_s_off..][0..ab.kv_s]);
+                const vc_s_off = cur.take(ab.kv_s);
+                try store.copyFromHost(d, live.vc_s.?, slab[vc_s_off..][0..ab.kv_s]);
+                const pl_s_off = cur.take(ab.pl_s);
+                try store.copyFromHost(d, live.pooled_s.?, slab[pl_s_off..][0..ab.pl_s]);
+            }
+        }
+        const ple_b = ple_tail_n * r.shp.ms.wide * 2;
+        const ple_off = cur.take(ple_b);
+        try store.copyFromHost(d, rs.ple_tail, slab[ple_off..][0..ple_b]);
+        const last_b = r.shp.ms.wide * 2;
+        const last_off = cur.take(last_b);
+        try store.copyFromHost(d, rs.last_streams, slab[last_off..][0..last_b]);
+        if (r.has_mtp) {
+            const live = rs.mtpKv();
+            const mtp_kc_off = cur.take(ab.kv);
+            try store.copyFromHost(d, live.kc, slab[mtp_kc_off..][0..ab.kv]);
+            const mtp_vc_off = cur.take(ab.kv);
+            try store.copyFromHost(d, live.vc, slab[mtp_vc_off..][0..ab.kv]);
+            const mtp_ik_off = cur.take(ab.ik);
+            try store.copyFromHost(d, off(live.ikc, ik_at), slab[mtp_ik_off..][0..ab.ik]);
+            const mtp_pl_off = cur.take(ab.pl);
+            try store.copyFromHost(d, live.pooled, slab[mtp_pl_off..][0..ab.pl]);
+            if (ab.kv_s > 0) {
+                const mtp_kc_s_off = cur.take(ab.kv_s);
+                try store.copyFromHost(d, live.kc_s.?, slab[mtp_kc_s_off..][0..ab.kv_s]);
+                const mtp_vc_s_off = cur.take(ab.kv_s);
+                try store.copyFromHost(d, live.vc_s.?, slab[mtp_vc_s_off..][0..ab.kv_s]);
+                const mtp_pl_s_off = cur.take(ab.pl_s);
+                try store.copyFromHost(d, live.pooled_s.?, slab[mtp_pl_s_off..][0..ab.pl_s]);
+            }
+        }
+        r.gpus[rk] = d.g;
+    }
+    if (r.df) |df| {
+        const d0 = &r.devs[0];
+        const df_off = cur.take(df.ringBytes());
+        if (sn.df_ring != null) {
+            try store.copyFromHost(d0, s.df.ring.?, slab[df_off..][0..df.ringBytes()]);
+            s.df.cur = sn.df_cur;
+        } else {
+            try df.resetSeq(d0, &s.df);
+        }
+        r.gpus[0] = d0.g;
+    }
+    try r.syncAll();
+    s.pos = sn.at;
+    s.history = sn.history;
+    s.win_open = false;
+    s.win_rows = 0;
+}
+
 pub fn snapDrop(r: *Runner, sn: *Snap) void {
+    if (sn.host_slab) |slab| {
+        r.syncAll() catch {};
+        std.heap.page_allocator.free(slab);
+        sn.host_slab = null;
+        r.gpa.destroy(sn);
+        return;
+    }
     r.syncAll() catch {};
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
