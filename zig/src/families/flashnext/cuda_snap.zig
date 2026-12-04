@@ -72,7 +72,11 @@ pub const layout = struct {
     }
     /// The n-gram tail of a state after `n` tokens (after every attention cache's rows).
     pub fn tail(n: usize) u64 {
-        return wt.linear_n * (conv_bytes + state_bytes) + wt.attn_n * attnBytes(n, .full);
+        return tailMode(n, false);
+    }
+    /// The n-gram tail of a state after `n` tokens, `kv8` the FP8 KV layout.
+    pub fn tailMode(n: usize, kv8: bool) u64 {
+        return wt.linear_n * (conv_bytes + state_bytes) + wt.attn_n * attnBytesMode(n, .full, kv8);
     }
 };
 
