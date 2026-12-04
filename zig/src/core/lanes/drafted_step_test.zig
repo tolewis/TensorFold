@@ -318,6 +318,31 @@ test "shared_costs from drafter facts prevents width-8 extrapolation cliff at c=
     };
     var out: [2]i64 = undefined;
     try @import("shared_drafts.zig").budgets(&engine, &plans, &.{ 0, 1 }, &out);
-    try std.testing.expectEqual(@as(i64, 7), out[0]);
-    try std.testing.expectEqual(@as(i64, 7), out[1]);
+    try std.testing.expectEqual(@as(i64, 6), out[0]);
+    try std.testing.expectEqual(@as(i64, 6), out[1]);
+
+    // Contrast: without shared_costs, extendCosts extrapolates past width=8 at 8.9/8 = 1.1125 ms/row, capping c=2 at 3.
+    var cliff_head: FakeDrafter = .{ .facts_ = .{
+        .fixed_block = true,
+        .depth = 7,
+        .step_ms = 2.4 / 7.0,
+        .prior = &prior,
+        .plain_guard = false,
+        .window_costs = &win_costs,
+        .lane_costs = &shared_costs,
+    } };
+    defer cliff_head.deinit();
+    var cliff_wrapped = try Drafted.init(gpa, target.backend(), cliff_head.drafter());
+    defer cliff_wrapped.deinit();
+    var cliff_m = cliff_wrapped.facts(.{ .exact_width = 8, .hidden_rows = true, .batch_rows = 64 });
+    cliff_m.allocate_shared_drafts = true;
+    var cliff_cfg = try Config.init(gpa, cliff_m, 8, 7);
+    defer cliff_cfg.deinit(gpa);
+    try std.testing.expectApproxEqAbs(@as(f64, 17.8), cliff_cfg.shared_costs.get(16).?, 1e-6);
+    var cliff_engine = Engine.init(gpa, &cliff_cfg, cliff_wrapped.backend(), clock.clock());
+    defer cliff_engine.deinit();
+    var cliff_out: [2]i64 = undefined;
+    try @import("shared_drafts.zig").budgets(&cliff_engine, &plans, &.{ 0, 1 }, &cliff_out);
+    try std.testing.expectEqual(@as(i64, 3), cliff_out[0]);
+    try std.testing.expectEqual(@as(i64, 3), cliff_out[1]);
 }
