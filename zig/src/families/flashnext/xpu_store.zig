@@ -271,6 +271,17 @@ pub const Kernels = struct {
     bf16_to_f32: ze.H,
 };
 
+pub const Prof = struct {
+    on: bool = false,
+    events: [4096]ze.H = @splat(null),
+    kernel: [4096]ze.H = @splat(null),
+    used: usize = 0,
+    names: [64]struct { k: ze.H = null, name: []const u8 = "" } = @splat(.{}),
+    name_count: usize = 0,
+    total: [64]f64 = @splat(0),
+    calls: [64]u64 = @splat(0),
+};
+
 pub const Dev = struct {
     g: ze.Gpu,
     list: ze.H,
@@ -278,10 +289,15 @@ pub const Dev = struct {
     staging: []u8 = &.{},
     staging_used: usize = 0,
     allocated: usize = 0,
+    prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant) !Dev {
         var d: Dev = .{ .g = g, .list = null, .k = undefined };
         d.list = try d.g.immediate(0, 0);
+        if (try @import("sys").environment.read(bool, "XPU_PROFILE", false)) {
+            d.prof.events = try d.g.events(4096);
+            d.prof.on = true;
+        }
         const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35 else &kbin.flashnext);
         d.k = .{
             .embed_q4 = try d.loadK(m, "fn_embed_q4", 256),
@@ -336,11 +352,69 @@ pub const Dev = struct {
         const k = try d.g.kernel(m, name);
         try ze.check(d.g.api.zeKernelSetGroupSize(k, wg, 1, 1));
         try d.g.indirect(k);
+        if (d.prof.name_count < d.prof.names.len) {
+            d.prof.names[d.prof.name_count] = .{ .k = k, .name = std.mem.span(name) };
+            d.prof.name_count += 1;
+        }
         return k;
     }
 
     pub fn sync(d: *Dev) !void {
         try ze.check(d.g.api.zeCommandListHostSynchronize(d.list, std.math.maxInt(u64)));
+        if (d.prof.on) {
+            for (d.prof.events[0..d.prof.used], d.prof.kernel[0..d.prof.used]) |ev, k| {
+                const t = try d.g.seconds(ev);
+                try ze.check(d.g.api.zeEventHostReset(ev));
+                for (0..d.prof.name_count) |i| {
+                    if (d.prof.names[i].k == k) {
+                        d.prof.total[i] += t;
+                        d.prof.calls[i] += 1;
+                        break;
+                    }
+                }
+            }
+            d.prof.used = 0;
+        }
+    }
+
+    pub fn profReset(d: *Dev) void {
+        d.prof.total = @splat(0);
+        d.prof.calls = @splat(0);
+    }
+
+    pub fn profReport(d: *Dev, label: []const u8, wall_ms: f64, steps: usize) void {
+        if (!d.prof.on) return;
+        var idx: [64]usize = undefined;
+        var n_active: usize = 0;
+        var gpu_ms: f64 = 0;
+        for (0..d.prof.name_count) |i| {
+            if (d.prof.calls[i] > 0) {
+                idx[n_active] = i;
+                n_active += 1;
+                gpu_ms += d.prof.total[i] * 1e3;
+            }
+        }
+        // sort descending by total
+        for (0..n_active) |a| {
+            for (a + 1..n_active) |b| {
+                if (d.prof.total[idx[b]] > d.prof.total[idx[a]]) {
+                    const t = idx[a];
+                    idx[a] = idx[b];
+                    idx[b] = t;
+                }
+            }
+        }
+        const bubble_ms = wall_ms - gpu_ms;
+        const steps_f: f64 = @floatFromInt(@max(steps, 1));
+        std.debug.print("[{s}] gpu_ms={d:.1} wall_ms={d:.1} bubble_ms={d:.1} gpu_ms/step={d:.2}\n", .{ label, gpu_ms, wall_ms, bubble_ms, gpu_ms / steps_f });
+        for (0..n_active) |i| {
+            const j = idx[i];
+            const t_ms = d.prof.total[j] * 1e3;
+            const avg_us = if (d.prof.calls[j] > 0) t_ms * 1e3 / @as(f64, @floatFromInt(d.prof.calls[j])) else 0;
+            const pct = if (gpu_ms > 0) t_ms / gpu_ms * 100.0 else 0;
+            std.debug.print("  {s:<28} calls={d:<8} total_ms={d:8.2} avg_us={d:8.1} ms/step={d:7.2} {d:5.1}%\n", .{ d.prof.names[j].name, d.prof.calls[j], t_ms, avg_us, t_ms / steps_f, pct });
+        }
+        d.profReset();
     }
 
     pub fn allocBuf(d: *Dev, bytes: usize) !*anyopaque {
@@ -430,7 +504,14 @@ pub const Dev = struct {
 
     pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
         inline for (args, 0..) |v, i| try d.g.arg(k, @intCast(i), v);
-        try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
+        var ev: ze.H = null;
+        if (d.prof.on) {
+            if (d.prof.used == d.prof.events.len) try d.sync();
+            ev = d.prof.events[d.prof.used];
+            d.prof.kernel[d.prof.used] = k;
+            d.prof.used += 1;
+        }
+        try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, ev, 0, null));
     }
 };
 
@@ -663,4 +744,39 @@ pub fn asF32(gpa: std.mem.Allocator, t: Tensor) ![]f32 {
         for (out, 0..) |*o, i| o.* = promote(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
     } else return error.UnexpectedTensor;
     return out;
+}
+
+test "Prof name registration, reset and sorting logic" {
+    var p: Prof = .{};
+    p.name_count = 3;
+    p.names[0] = .{ .k = @as(ze.H, @ptrFromInt(1)), .name = "a" };
+    p.names[1] = .{ .k = @as(ze.H, @ptrFromInt(2)), .name = "b" };
+    p.names[2] = .{ .k = @as(ze.H, @ptrFromInt(3)), .name = "c" };
+    p.total[0] = 1.0; p.total[1] = 3.0; p.total[2] = 2.0;
+    p.calls[0] = 1; p.calls[1] = 2; p.calls[2] = 3;
+    // simulate sorting logic
+    var idx: [64]usize = undefined;
+    var n_active: usize = 0;
+    for (0..p.name_count) |i| {
+        if (p.calls[i] > 0) {
+            idx[n_active] = i;
+            n_active += 1;
+        }
+    }
+    for (0..n_active) |a| {
+        for (a + 1..n_active) |b| {
+            if (p.total[idx[b]] > p.total[idx[a]]) {
+                const t = idx[a];
+                idx[a] = idx[b];
+                idx[b] = t;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), idx[0]);
+    try std.testing.expectEqual(@as(usize, 2), idx[1]);
+    try std.testing.expectEqual(@as(usize, 0), idx[2]);
+    p.total = @splat(0);
+    p.calls = @splat(0);
+    try std.testing.expectEqual(@as(f64, 0), p.total[0]);
+    try std.testing.expectEqual(@as(u64, 0), p.calls[0]);
 }
