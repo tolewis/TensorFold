@@ -345,7 +345,65 @@ pub const RankActs = struct {
     qsa_fast: ?QsaFast = null,
     // XPU_GPU_SAMPLE=1 race sampler scratch (rank 0; see allocSample)
     race: ?Race = null,
+    // XPU_GDN_CHUNK=1 chunked-WY GDN prefill scratch (see allocGdnChunk); null and 0 bytes when off
+    gdn_chunk: ?GdnChunkScratch = null,
 };
+
+/// Scratch of the XPU_GDN_CHUNK=1 prefill: fn_gdn_chunk_prep writes it, fn_gdn_chunk_scan reads it (fn_gdn_chunk.cl).
+/// One slot per (chunk c, value head hv), slot ch = c * nv + hv, for up to `chunk_cap` rows.
+pub const GdnChunkScratch = struct {
+    wt: *anyopaque, // [ch][8 row tiles][8 k tiles][hi, lo][8][16] bf16: W = T diag(beta gamma) K as DPAS A tiles
+    ut: *anyopaque, // [ch][64][128] f32: U = T diag(beta) V
+    qkt: *anyopaque, // [ch][8 row tiles][4 j tiles][hi, lo][8][16] bf16: QKc = D . tril(Q K^T) as DPAS A tiles
+    dv: *anyopaque, // [ch][gamma[64], D[63][0..63]] f32
+    bytes: Bytes,
+
+    pub const Bytes = struct {
+        wt: usize,
+        ut: usize,
+        qkt: usize,
+        dv: usize,
+
+        pub fn total(b: Bytes) usize {
+            return b.wt + b.ut + b.qkt + b.dv;
+        }
+    };
+
+    /// Per-slot element counts (WT_CH, UT_CH, QKT_CH, DV_CH in fn_gdn_chunk.cl).
+    pub const wt_slot: usize = 8 * 8 * 2 * 128;
+    pub const ut_slot: usize = ld.gdn_chunk_rows * 128;
+    pub const qkt_slot: usize = 8 * 4 * 2 * 128;
+    pub const dv_slot: usize = 2 * ld.gdn_chunk_rows;
+
+    /// The bytes for `nv` value heads and up to `chunk_cap` rows.
+    pub fn bytesFor(nv: usize, chunk_cap: usize) Bytes {
+        const n = ld.gdnChunkCount(chunk_cap) * nv;
+        return .{ .wt = n * wt_slot * 2, .ut = n * ut_slot * 4, .qkt = n * qkt_slot * 2, .dv = n * dv_slot * 4 };
+    }
+};
+
+/// Allocate the XPU_GDN_CHUNK=1 scratch of one rank for `nv` value heads and up to `chunk_cap` rows.
+pub fn allocGdnChunk(d: *Dev, a: *RankActs, nv: usize, chunk_cap: usize) !void {
+    const b = GdnChunkScratch.bytesFor(nv, chunk_cap);
+    const wt = try d.allocBuf(b.wt);
+    errdefer d.freeBuf(wt, b.wt);
+    const ut = try d.allocBuf(b.ut);
+    errdefer d.freeBuf(ut, b.ut);
+    const qkt = try d.allocBuf(b.qkt);
+    errdefer d.freeBuf(qkt, b.qkt);
+    const dv = try d.allocBuf(b.dv);
+    a.gdn_chunk = .{ .wt = wt, .ut = ut, .qkt = qkt, .dv = dv, .bytes = b };
+}
+
+/// Free the XPU_GDN_CHUNK=1 scratch of one rank (after a sync); a no-op when it is off.
+pub fn freeGdnChunk(d: *Dev, a: *RankActs) void {
+    const sc = a.gdn_chunk orelse return;
+    d.freeBuf(sc.wt, sc.bytes.wt);
+    d.freeBuf(sc.ut, sc.bytes.ut);
+    d.freeBuf(sc.qkt, sc.bytes.qkt);
+    d.freeBuf(sc.dv, sc.bytes.dv);
+    a.gdn_chunk = null;
+}
 
 /// Scratch of the GPU race sampler (fn_sample_race_part / fn_sample_race_final in fn_sample.cl), `max_verify_rows` rows.
 pub const Race = struct {

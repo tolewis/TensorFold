@@ -144,6 +144,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_FAST_CTRL", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the fn_ctrl_fast.cl control kernels)" },
     .{ .name = "XPU_FUSE_STEP", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs Flash Next 1..16-row GDN and MoE steps on the fused kernels; default 0)" },
     .{ .name = "XPU_FAST_PREFILL", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs Flash Next Q4 projections over 16 rows on the fast prefill kernels; default 0)" },
+    .{ .name = "XPU_GDN_CHUNK", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next Gated DeltaNet prefill of 64 rows or more on the chunked-WY DPAS kernels; default 0)" },
     .{ .name = "XPU_GPU_SAMPLE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 draws Flash Next sampled rows with top_k 0, top_p 1 and min_p 0 on the GPU; default 0)" },
     .{ .name = "XPU_DRAFTER", .scope = .xpu, .kind = .path, .forms = "a DFlash2 drafter folder without control characters (Flash Next drafts with it instead of MTP)" },
     .{ .name = "XPU_DFLASH2_TAP_MODE", .scope = .xpu, .kind = .word, .words = &.{ "mean", "mixed" }, .forms = "mean or mixed (the DFlash2 target taps: the mean of the four streams, or the next layer's attention input; default mixed)" },

@@ -42,6 +42,8 @@ pub const Options = struct {
     drafter: ?[]const u8 = null,
     /// XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM instead of VRAM.
     host_cache: bool = false,
+    /// XPU_GDN_CHUNK=1: run the >= 64-row Gated DeltaNet prefill on the chunked-WY kernels (fn_gdn_chunk.cl).
+    gdn_chunk: bool = false,
     /// XPU_DFLASH2_TAP_MODE: true (mixed, default for RadixArk Qwen4-35B-A3B-Dflash2) captures next layer's attention input; false (mean) averages the 4 mHC streams.
     dflash2_tap_mixed: bool = true,
 };
@@ -78,6 +80,10 @@ pub const Engine = struct {
             return err;
         };
         if (o.fast_prefill) runner.loadPrefillFast() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.gdn_chunk) runner.loadGdnChunk() catch |err| {
             runner.deinit();
             return err;
         };
@@ -132,6 +138,11 @@ pub const Engine = struct {
     /// The step fusion for the startup banner: "on" (XPU_FUSE_STEP=1) or "off" (stock launches).
     pub fn fuseName(e: *const Engine) []const u8 {
         return if (e.r.fuse_step) "on" else "off";
+    }
+
+    /// The GDN prefill for the startup banner: "on" (XPU_GDN_CHUNK=1, chunked-WY) or "off" (fn_gdn_rows).
+    pub fn gdnChunkName(e: *const Engine) []const u8 {
+        return if (e.r.gdn_chunk) "on" else "off";
     }
 
     /// The sampler for the startup banner: "gpu" (XPU_GPU_SAMPLE=1) or "host" (stock).
@@ -463,6 +474,7 @@ test {
     _ = @import("xpu_ctrlfast_test.zig");
     _ = @import("xpu_fuse_test.zig");
     _ = @import("xpu_prefill_test.zig");
+    _ = @import("xpu_gdn_chunk_test.zig");
     _ = @import("xpu_sample_test.zig");
 }
 
