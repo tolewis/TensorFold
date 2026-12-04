@@ -66,21 +66,21 @@ pub fn better(_: void, a: Cand, b: Cand) bool {
 }
 
 /// One row's draw under the kernel's rule; `ids` maps columns to token ids (a draft head's subset vocabulary).
-pub fn sample(gpa: Allocator, logits: []const f32, s: ?Sampling, position: u32, ids: ?[]const u32) !u32 {
+pub fn sample(_: Allocator, logits: []const f32, s: ?Sampling, position: u32, ids: ?[]const u32) !u32 {
     const st = s orelse {
         const at = argmax(logits);
         return if (ids) |m| m[at] else at;
     };
-    const inv_t = rule(st).inv_t;
-    const all = try gpa.alloc(Cand, logits.len);
-    defer gpa.free(all);
+    const r = rule(st);
+    const inv_t = r.inv_t;
+    const kc = r.top_k;
+    const cap: usize = if (kc == 0 or kc > candidates) candidates else kc;
     var m = -std.math.inf(f32);
-    for (all, logits, 0..) |*c, l, i| {
-        c.* = .{ .v = l * inv_t, .i = @intCast(i) };
-        m = @max(m, c.v);
-    }
-    const z = threadSum(all, m);
-    std.mem.sort(Cand, all, {}, better);
+    for (logits) |l| m = @max(m, l * inv_t);
+    const z: f32 = if (kc == 0) threadSum(logits, inv_t, m) else 0.0; // pick reads z only with top_k off
+    const n: usize = @min(@min(logits.len, candidates), cap);
+    var kept: [candidates]Cand = undefined;
+    const all = @import("gpu_select.zig").top(logits, inv_t, n, &kept); // the full sort's first n, in its order
     return pick(all, m, z, st, position, ids);
 }
 
@@ -132,9 +132,9 @@ pub fn pick(top: []const Cand, m: f32, z: f32, st: Sampling, position: u32, ids:
 }
 
 /// The row's normalizer in the kernel's order: 1024 strided thread sums, a 32-lane butterfly, simdgroups in order.
-fn threadSum(all: []const Cand, m: f32) f32 {
+fn threadSum(logits: []const f32, inv_t: f32, m: f32) f32 {
     var lanes: [1024]f32 = @splat(0.0);
-    for (all, 0..) |c, i| lanes[i % 1024] += @exp(c.v - m);
+    for (logits, 0..) |l, i| lanes[i % 1024] += @exp(l * inv_t - m);
     return lanesSum(&lanes);
 }
 
