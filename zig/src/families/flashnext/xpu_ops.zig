@@ -139,6 +139,11 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
     try linearBf16(d, lw.proj, a.mixed, proj_dst, rows);
     const st_out = if (inplace) rs.state[li] else rs.tmp_state[li];
 
+    if (gdnExact(d, shp, rows)) |gx| {
+        try gdnStep(d, gx, shp, lw, proj_dst, rs.conv[li], rs.state[li], st_out, a.gout, rows, inplace);
+        try linearF32(d, lw.out, a.gout, out_f32, rows);
+        return;
+    }
     try d.launch(d.k.gdn_front, .{ .x = @intCast(rows), .y = @intCast(shp.nk + shp.nv) }, .{
         proj_dst, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
     });
@@ -154,6 +159,27 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
         });
     }
     try linearF32(d, lw.out, a.gout, out_f32, rows);
+}
+
+/// XPU_FUSE_STEP=1: the one-launch exact GDN step for 1..16 rows, when its image's head ratio is this rank's.
+pub fn gdnExact(d: *const Dev, shp: ld.TpShape, rows: usize) ?ld.GdnExactKernels {
+    const gx = d.kf_gdnx orelse return null;
+    if (rows == 0 or rows > q4f.max_rows or shp.nv != shp.nk * gx.ratio) return null;
+    return gx;
+}
+
+/// fn_gdn_front + fn_gdn_rows + fn_gdn_norm (+ fn_shift_window of `rows` rows when `inplace`) in one launch:
+/// `rows` projection rows `p` from window `conv`, `state_in` -> `state_out`, gated output rows to `out`.
+pub fn gdnStep(d: *Dev, gx: ld.GdnExactKernels, shp: ld.TpShape, lw: *const LayerW, p: *anyopaque, conv: *anyopaque, state_in: *anyopaque, state_out: *anyopaque, out: *anyopaque, rows: usize, inplace: bool) !void {
+    const nk_i: i32 = @intCast(shp.nk);
+    const nv_i: i32 = @intCast(shp.nv);
+    const in_i: i32 = @intFromBool(inplace);
+    const head = .{ p, conv, lw.cw.?, lw.a_log.?, lw.dt.?, lw.norm.?, state_in, state_out, out, eps };
+    if (rows == 1) {
+        try d.launch(gx.step_1, .{ .x = @intCast(shp.nk) }, head ++ .{ in_i, nk_i, nv_i });
+    } else {
+        try d.launch(gx.step_mr, .{ .x = @intCast(shp.nk) }, head ++ .{ @as(i32, @intCast(rows)), in_i, nk_i, nv_i });
+    }
 }
 
 /// The int8 sparse attention shares one work-group per KV head when its query heads fit in 8 sub-groups.
@@ -336,9 +362,21 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         try d.launch(d.k.router_mm, .{ .x = @intCast((shp.ms.experts_n + 1 + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ a.mixed, lw.router, a.router_l, r_i });
     }
     const kf_ctrl = d.kf_ctrl;
-    try d.launch(if (kf_ctrl) |f| f.route_topk else d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
-    const compact = if (kf_ctrl != null and rows <= 16) kf_ctrl.?.moe_compact else d.k.moe_compact;
-    try d.launch(compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
+    const fuse: ?ld.FuseKernels = if (rows <= q4f.max_rows) d.kf_fuse else null;
+    const route = .{ a.router_l, a.picks, a.wts, a.active, a.exp_grp, a.n_act, a.row_list };
+    if (fuse) |kf| {
+        if (rows == 1) {
+            try d.launch(kf.topk_compact_1, .{ .x = 1 }, route ++ .{ first_e, local_e });
+        } else {
+            try d.launch(kf.topk_compact_mr, .{ .x = 1 }, route ++ .{ r_i, first_e, local_e });
+        }
+    } else {
+        try d.launch(if (kf_ctrl) |f| f.route_topk else d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
+        const compact = if (kf_ctrl != null and rows <= 16) kf_ctrl.?.moe_compact else d.k.moe_compact;
+        try d.launch(compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
+    }
+
+    if (fuse != null and fast != null and shp.sh_w > 0) return moeFused(d, a, lw, shp, fuse.?, rows, out_f32);
 
     if (fast) |kf| {
         const gate = lw.routed_gate;
@@ -404,6 +442,34 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     });
 }
 
+/// XPU_FUSE_STEP=1 MoE after the fused top-k + compaction, 1..16 rows on the fast Q4 math: routed + shared SwiGLU
+/// up in one launch, then routed down + shared down + combine into `out_f32` in one launch (5 launches -> 2).
+fn moeFused(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kf: ld.FuseKernels, rows: usize, out_f32: *anyopaque) !void {
+    const gate = lw.routed_gate;
+    const up = lw.routed_up;
+    const down = lw.routed_down;
+    const sg = lw.shared_gate;
+    const su = lw.shared_up;
+    const sd = lw.shared_down;
+    const r_i: i32 = @intCast(rows);
+    const plan = q4f.qmvPlan(sd.k, sd.n);
+    const sh_up = .{ sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, @as(i32, @intCast(shp.sh_w)) };
+    const sh_down = .{ a.sh_act, sd.w.?, sd.s.?, sd.b.?, out_f32, @as(i32, @intCast(sd.k)), @as(i32, @intCast(plan.ks)), @as(i32, 1) };
+    const routed_up = .{ gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act };
+    const routed_down = .{ a.row_list, a.wts, down.w.?, down.s.?, down.b.? };
+    const up_tiles: u32 = @intCast(@max(shp.ms.moe_w, shp.sh_w) / 16);
+    const d_tiles: u32 = @intCast(shp.ms.dims / 16);
+    if (rows == 1) {
+        const pairs = q4f.moePairs(rows, shp.ms.topk, shp.local_e);
+        try d.launch(kf.up_all_1, .{ .x = up_tiles, .y = pairs + 1 }, .{ a.mixed, a.active, a.n_act } ++ routed_up ++ sh_up);
+        try d.launch(kf.down_combine_1, .{ .x = d_tiles }, .{ a.moe_act, a.active, a.n_act } ++ routed_down ++ sh_down);
+    } else {
+        const experts = q4f.moeExperts(rows, shp.ms.topk, shp.local_e);
+        try d.launch(kf.up_all_mr, .{ .x = up_tiles, .y = experts + 1 }, .{ a.mixed, a.active, a.exp_grp, a.n_act } ++ routed_up ++ sh_up ++ .{r_i});
+        try d.launch(kf.down_combine_mr, .{ .x = d_tiles }, .{ a.moe_act, a.active, a.exp_grp, a.n_act } ++ routed_down ++ sh_down ++ .{r_i});
+    }
+}
+
 pub fn pleRank(r: *Runner, rk: usize, lw: *const LayerW, rs: *RankSeq, rows: usize, inplace: bool) !void {
     const d = &r.devs[rk];
     const a = &r.acts[rk];
@@ -450,6 +516,11 @@ pub fn gdnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, seqs: [
         const ggb_s = off(a.ggb, row0 * shp.nv * 2 * 4);
         const ys_s = off(a.ys, row0 * shp.nv * 128 * 4);
         const gout_s = off(a.gout, row0 * shp.gdn_vdim * 2);
+        if (gdnExact(d, shp, m)) |gx| {
+            try gdnStep(d, gx, shp, lw, p_s, rs.conv[li], rs.state[li], rs.tmp_state[li], gout_s, m, false);
+            row0 += m;
+            continue;
+        }
         try d.launch(d.k.gdn_front, .{ .x = @intCast(m), .y = @intCast(shp.nk + shp.nv) }, .{
             p_s, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, gq_s, gk_s, gv_s, ggb_s, nk_i, nv_i,
         });

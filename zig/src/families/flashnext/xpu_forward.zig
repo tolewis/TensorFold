@@ -52,6 +52,7 @@ pub const Runner = struct {
     kv_int8: bool = false, // XPU_KV_INT8=1: int8 K/V and pooled keys with f32 scales, a 4096-row indexer-key ring
     fast_ctrl: bool = false, // XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf_ctrl) replace the stock ones where they apply
     gpu_sample: bool = false, // XPU_GPU_SAMPLE=1: sampled draws race on rank 0 (devs[0].kf_sample, acts[0].race); set by loadSample
+    fuse_step: bool = false, // XPU_FUSE_STEP=1: fused GDN step and MoE step kernels (devs[rk].kf_gdnx, kf_fuse) on 1..16 rows; set by loadFuse
     df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (tp 1, no MTP head)
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
@@ -165,6 +166,15 @@ pub const Runner = struct {
             try r.devs[rk].loadQ4Fast(r.shp.ms.variant());
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
+    }
+
+    /// XPU_FUSE_STEP=1: loads the fused step images (fn_fuse_fast.cl, fn_gdn_exact.cl) on every rank. No buffers.
+    pub fn loadFuse(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadFuse(r.shp.ms.variant());
+            r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
+        }
+        r.fuse_step = true;
     }
 
     /// XPU_GPU_SAMPLE=1: loads the race sampler image (fn_sample.cl) and its scratch on rank 0, where the logits are.
@@ -449,6 +459,11 @@ pub const Runner = struct {
                     if (!ld.linearLayer(l)) continue;
                     const li = ld.linearIndex(l);
                     const lw = &r.weights[rk].layers[l];
+                    if (ops.gdnExact(d, r.shp, k)) |gx| {
+                        // the fused step also writes the gated output rows to a.gout (scratch, unused here)
+                        try ops.gdnStep(d, gx, r.shp, lw, rs.saved_proj[li], rs.conv[li], rs.state[li], rs.state[li], a.gout, k, true);
+                        continue;
+                    }
                     try d.launch(d.k.gdn_front, .{ .x = @intCast(k), .y = @intCast(r.shp.nk + r.shp.nv) }, .{
                         rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
                     });
