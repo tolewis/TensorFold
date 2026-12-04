@@ -389,6 +389,19 @@ pub const gdn_chunk_vtiles: u32 = 8;
 pub fn gdnChunkCount(rows: usize) usize {
     return (rows + gdn_chunk_rows - 1) / gdn_chunk_rows;
 }
+
+/// XPU_ATTN_PREFILL=1 one-pass GQA-8 prefill attention over the int8 K/V cache from `fn_attn_prefill.cl` (image
+/// flashnext_attnprefill, shape-free): replaces fn_attn_sparse_gqa8_int8 + fn_attn_merge_gate on rows > 16.
+pub const AttnPrefillKernels = struct {
+    gqa8: ze.H,
+};
+
+/// Work-group size of fn_attn_prefill_gqa8_int8: 16 sub-groups of 16 head dims.
+pub const attn_prefill_wg: u32 = 256;
+/// The most keys a dense row can have: 512 complete blocks of 4 keys and a 3-key tail (fn_qsa_select). A chunk whose
+/// last row has at most this many keys runs as one dense launch, without the select.
+pub const attn_dense_keys: usize = index_top * index_ratio + index_ratio - 1; // 2051
+
 /// XPU_GPU_SAMPLE=1 keyed Gumbel race sampler from `fn_sample.cl` (image flashnext_sample, shape-free), rank 0 only.
 pub const SampleKernels = struct {
     race_part: ze.H,
@@ -440,6 +453,7 @@ pub const Dev = struct {
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
     kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1): Q4 projections on rows > 16
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
+    kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -599,6 +613,12 @@ pub const Dev = struct {
             .prep = try d.loadK(m, "fn_gdn_chunk_prep", gdn_chunk_wg_prep),
             .scan = try d.loadK(m, "fn_gdn_chunk_scan", gdn_chunk_wg_scan),
         };
+    }
+
+    /// Load the XPU_ATTN_PREFILL=1 image (`fn_attn_prefill.cl`, both shapes) into `d.kf_attnprefill`.
+    pub fn loadAttnPrefill(d: *Dev) !void {
+        const m = try d.g.module(&kbin.flashnext_attnprefill);
+        d.kf_attnprefill = .{ .gqa8 = try d.loadK(m, "fn_attn_prefill_gqa8_int8", attn_prefill_wg) };
     }
 
     /// Load the XPU_GPU_SAMPLE=1 race sampler image (`fn_sample.cl`, both shapes) into `d.kf_sample`.
