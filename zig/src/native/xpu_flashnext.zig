@@ -185,15 +185,25 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     errdefer h.core.deinit();
 
     const drafted = facts.exact_width > 1;
+    const variant = engine.r.shp.ms.name();
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: Qwen3.8 Flash Next (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s))",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, mtp_depth={d}, mtp_conf={d:.2}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
+            variant,
             tp,
             @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),
             @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30),
             window,
             if (drafted) ", MTP drafts on" else ", plain decode",
+            h.backend.streams,
+            engine.head != null,
+            mtp_depth,
+            mtp_conf,
+            chunks.busy,
+            chunks.solo,
+            @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),
+            @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30),
             h.backend.streams,
         },
     );

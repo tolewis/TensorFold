@@ -6,6 +6,47 @@
 #define SG 16
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 
+#ifndef FN_SHAPE
+#define FN_SHAPE 125
+#endif
+#if FN_SHAPE == 35
+#define FN_D 2048
+#define FN_WIDE 8192
+#define FN_LOW 256
+#define FN_EXPERTS 256
+#define FN_TOPK 8
+#define FN_SLOTS 9
+#define FN_MOE_W 512
+#define FN_D_CHUNKS 8
+#define FN_D_GROUPS 64
+#define FN_D_TILES 128
+#define FN_WIDE_GROUPS 256
+#define FN_LOW_GROUPS 8
+#define FN_ROUTER_NB 17
+#define FN_MOE_TILES 32
+#define FN_MOE_GROUPS 16
+#define FN_MOE_SUB 4
+#elif FN_SHAPE == 125
+#define FN_D 2560
+#define FN_WIDE 10240
+#define FN_LOW 320
+#define FN_EXPERTS 512
+#define FN_TOPK 10
+#define FN_SLOTS 11
+#define FN_MOE_W 640
+#define FN_D_CHUNKS 10
+#define FN_D_GROUPS 80
+#define FN_D_TILES 160
+#define FN_WIDE_GROUPS 320
+#define FN_LOW_GROUPS 10
+#define FN_ROUTER_NB 33
+#define FN_MOE_TILES 40
+#define FN_MOE_GROUPS 20
+#define FN_MOE_SUB 5
+#else
+#error "Unsupported FN_SHAPE"
+#endif
+
 static inline float bf(ushort h) { return as_float((uint)h << 16); }
 static inline ushort to_bf(float f) { return intel_convert_bfloat16_as_ushort(f); }
 static inline float rbf(float f) { return bf(to_bf(f)); }
@@ -90,12 +131,12 @@ KERNEL(256) void fn_hc_writeback_norm(global ushort *H, global const float *BR, 
                                       global const float *SCALE, global ushort *NORM, float eps, int has_br) {
   local float red[16];
   const int s = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
-  const int D = 2560;
+  const int D = FN_D;
   const float inj_v = has_br ? bf(INJ[(long)r * 4 + s]) : 0.0f;
   const long base = (long)r * (4 * D) + (long)s * D;
-  float hv[10];
+  float hv[FN_D_CHUNKS];
   float ss = 0.0f;
-  for (int c = 0; c < 10; c++) {
+  for (int c = 0; c < FN_D_CHUNKS; c++) {
     const int d = c * 256 + lid;
     float v = bf(H[base + d]);
     if (has_br) {
@@ -108,17 +149,17 @@ KERNEL(256) void fn_hc_writeback_norm(global ushort *H, global const float *BR, 
   }
   const float tot = wg_sum(ss, red, 16);
   const float rinv = rsqrt(tot / (float)D + eps);
-  for (int c = 0; c < 10; c++) {
+  for (int c = 0; c < FN_D_CHUNKS; c++) {
     const int d = c * 256 + lid;
     NORM[base + d] = to_bf((hv[c] * rinv) * SCALE[s * D + d]);
   }
 }
 
-// Writeback only (without NORM), used before final head or Layer 1 PLE: grid (rows, 10), WG = 256.
+// Writeback only (without NORM), used before final head or Layer 1 PLE: grid (rows, FN_D_CHUNKS), WG = 256.
 KERNEL(256) void fn_hc_writeback_only(global ushort *H, global const float *BR, global const ushort *INJ, int has_br) {
   if (!has_br) return;
   const int r = get_group_id(0), c = get_group_id(1), lid = get_local_id(0);
-  const int D = 2560, d = c * 256 + lid;
+  const int D = FN_D, d = c * 256 + lid;
   const float branch = rbf(BR[(long)r * D + d]);
   for (int s = 0; s < 4; s++) {
     const long at = (long)r * (4 * D) + (long)s * D + d;

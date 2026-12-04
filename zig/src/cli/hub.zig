@@ -147,7 +147,8 @@ pub fn modelType(a: Allocator, io: std.Io, dir: []const u8) []const u8 {
     defer parsed.deinit();
     if (parsed.value != .object) return "unknown";
     const t = parsed.value.object.get("model_type") orelse return "unknown";
-    return if (t == .string) a.dupe(u8, t.string) catch "unknown" else "unknown";
+    if (t != .string) return "unknown";
+    return a.dupe(u8, @import("checkpoint_config").canonicalModelType(t.string)) catch "unknown";
 }
 
 const ConfigDetails = struct { is_bolt: bool, modelopt_formats: ?[]const []const u8 = null };

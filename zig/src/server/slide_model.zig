@@ -22,7 +22,7 @@ pub const Model = struct {
 /// The family a config names by its model_type; Nemotron's for one that names none (as configs before families did).
 fn familyOf(o: std.json.ObjectMap) ?Family {
     const v = o.get("model_type") orelse return families.nemotron_h;
-    return if (v == .string) families.byModelType(v.string) else null;
+    return if (v == .string) families.byModelType(@import("checkpoint_config").canonicalModelType(v.string)) else null;
 }
 
 /// The folder's config, shard headers and stats; the pocket's rows read where the shards hold one.

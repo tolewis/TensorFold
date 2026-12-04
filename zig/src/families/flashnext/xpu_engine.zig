@@ -343,6 +343,65 @@ test "flashnext xpu: TP={1,2,4} sharding geometry and invalid degree refusal" {
     try std.testing.expectEqual(ld.vocab, s4.vocab_per * 4);
 }
 
+test "flashnext xpu: 35B TP={1,2,4} sharding geometry and ModelShape.fromConfig" {
+    const ms125 = ld.ModelShape.fn125b;
+    const ms35 = ld.ModelShape.qwen4_35b;
+    try std.testing.expectEqual(@as(usize, 2560), ms125.dims);
+    try std.testing.expectEqual(@as(usize, 2048), ms35.dims);
+    try std.testing.expectEqual(@as(usize, 48), ms125.layers_n);
+    try std.testing.expectEqual(@as(usize, 40), ms35.layers_n);
+    try std.testing.expectEqual(@as(usize, 512), ms125.experts_n);
+    try std.testing.expectEqual(@as(usize, 256), ms35.experts_n);
+    try std.testing.expectEqual(@as(usize, 10), ms125.topk);
+    try std.testing.expectEqual(@as(usize, 8), ms35.topk);
+    try std.testing.expectEqual(@as(usize, 640), ms125.moe_w);
+    try std.testing.expectEqual(@as(usize, 512), ms35.moe_w);
+
+    const cfg125 =
+        \\{"model_type":"qwen4_exp","hidden_size":2560,"num_hidden_layers":48,"num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":640,"num_attention_heads":24,"linear_num_value_heads":48}
+    ;
+    const cfg35 =
+        \\{"model_type":"qwen4_moe","hidden_size":2048,"num_hidden_layers":40,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"num_attention_heads":16,"linear_num_value_heads":32}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const from125 = try ld.ModelShape.fromConfigBytes(a, cfg125);
+    const from35 = try ld.ModelShape.fromConfigBytes(a, cfg35);
+    try std.testing.expectEqual(ms125.dims, from125.dims);
+    try std.testing.expectEqual(ms35.dims, from35.dims);
+    try std.testing.expectEqual(.qwen4_35b, from35.variant());
+    try std.testing.expectEqual(.fn125b, from125.variant());
+
+    const s35_1 = try ld.TpShape.forTpShape(1, ms35);
+    const s35_2 = try ld.TpShape.forTpShape(2, ms35);
+    const s35_4 = try ld.TpShape.forTpShape(4, ms35);
+    try std.testing.expectEqual(@as(usize, 256), s35_1.local_e);
+    try std.testing.expectEqual(@as(usize, 128), s35_2.local_e);
+    try std.testing.expectEqual(@as(usize, 64), s35_4.local_e);
+    try std.testing.expectEqual(@as(usize, 32), s35_1.nv);
+    try std.testing.expectEqual(@as(usize, 16), s35_2.nv);
+    try std.testing.expectEqual(@as(usize, 8), s35_4.nv);
+    try std.testing.expectEqual(@as(usize, 16), s35_1.nq);
+    try std.testing.expectEqual(@as(usize, 8), s35_2.nq);
+    try std.testing.expectEqual(@as(usize, 4), s35_4.nq);
+    try std.testing.expectEqual(@as(usize, 2), s35_1.nkv);
+    try std.testing.expectEqual(@as(usize, 1), s35_2.nkv);
+    try std.testing.expectEqual(@as(usize, 1), s35_4.nkv);
+    try std.testing.expectEqual(@as(usize, 512), s35_1.sh_w);
+    try std.testing.expectEqual(@as(usize, 256), s35_2.sh_w);
+    try std.testing.expectEqual(@as(usize, 128), s35_4.sh_w);
+
+    const s125_1 = try ld.TpShape.forTpShape(1, ms125);
+    const s125_4 = try ld.TpShape.forTpShape(4, ms125);
+    try std.testing.expectEqual(@as(usize, 512), s125_1.local_e);
+    try std.testing.expectEqual(@as(usize, 128), s125_4.local_e);
+
+    try std.testing.expectError(error.UnsupportedFlashNextShape, ld.ModelShape.fromConfigBytes(a,
+        \\{"hidden_size":4096,"num_hidden_layers":48,"num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":640,"num_attention_heads":24,"linear_num_value_heads":48}
+    ));
+}
+
 test "flashnext xpu: token IDs at or past vocab are refused before upload" {
     try fwd.ops.checkIds(&.{ 0, 1, ld.vocab - 1 });
     try std.testing.expectError(error.InvalidTokenId, fwd.ops.checkIds(&.{ld.vocab}));

@@ -20,6 +20,117 @@ pub const slots: usize = 11;
 pub const moe_w: usize = 640;
 pub const q_heads: usize = 24;
 pub const kv_heads: usize = 2;
+
+pub const Variant = enum { fn125b, qwen4_35b };
+
+pub const ModelShape = struct {
+    layers_n: usize,
+    linear_n: usize,
+    attn_n: usize,
+    dims: usize,
+    wide: usize,
+    low: usize,
+    experts_n: usize,
+    topk: usize,
+    slots: usize,
+    moe_w: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    gdn_nk: usize,
+    gdn_nv: usize,
+    gdn_full_qkv: usize,
+    gdn_full_z: usize,
+    gdn_full_ba: usize,
+    attn_full_q: usize,
+    attn_full_o: usize,
+
+    pub const fn125b: ModelShape = .{
+        .layers_n = 48,
+        .linear_n = 36,
+        .attn_n = 12,
+        .dims = 2560,
+        .wide = 10240,
+        .low = 320,
+        .experts_n = 512,
+        .topk = 10,
+        .slots = 11,
+        .moe_w = 640,
+        .q_heads = 24,
+        .kv_heads = 2,
+        .gdn_nk = 16,
+        .gdn_nv = 48,
+        .gdn_full_qkv = 10240,
+        .gdn_full_z = 6144,
+        .gdn_full_ba = 48,
+        .attn_full_q = 12288,
+        .attn_full_o = 6144,
+    };
+    pub const qwen4_35b: ModelShape = .{
+        .layers_n = 40,
+        .linear_n = 30,
+        .attn_n = 10,
+        .dims = 2048,
+        .wide = 8192,
+        .low = 256,
+        .experts_n = 256,
+        .topk = 8,
+        .slots = 9,
+        .moe_w = 512,
+        .q_heads = 16,
+        .kv_heads = 2,
+        .gdn_nk = 16,
+        .gdn_nv = 32,
+        .gdn_full_qkv = 8192,
+        .gdn_full_z = 4096,
+        .gdn_full_ba = 32,
+        .attn_full_q = 8192,
+        .attn_full_o = 4096,
+    };
+
+    pub fn name(self: ModelShape) []const u8 {
+        if (self.layers_n == 40 and self.dims == 2048) return "Qwen4-35B-A3B";
+        return "Qwen3.8-125B";
+    }
+
+    pub fn variant(self: ModelShape) Variant {
+        if (self.layers_n == 40 and self.dims == 2048) return .qwen4_35b;
+        return .fn125b;
+    }
+
+    pub fn fromConfigBytes(gpa: std.mem.Allocator, bytes: []const u8) !ModelShape {
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return error.UnsupportedFlashNextShape;
+        defer parsed.deinit();
+        const root = parsed.value;
+        if (root != .object) return error.UnsupportedFlashNextShape;
+        const text = if (root.object.get("text_config")) |v| if (v == .object) v.object else root.object else root.object;
+        const hidden = num(text.get("hidden_size")) orelse return error.UnsupportedFlashNextShape;
+        const layers = num(text.get("num_hidden_layers")) orelse return error.UnsupportedFlashNextShape;
+        const experts = num(text.get("num_experts")) orelse return error.UnsupportedFlashNextShape;
+        const topk_n = num(text.get("num_experts_per_tok")) orelse return error.UnsupportedFlashNextShape;
+        const moe_w_n = num(text.get("moe_intermediate_size")) orelse return error.UnsupportedFlashNextShape;
+        const q_heads_n = num(text.get("num_attention_heads")) orelse return error.UnsupportedFlashNextShape;
+        const gdn_nv_n = num(text.get("linear_num_value_heads")) orelse return error.UnsupportedFlashNextShape;
+        if (hidden == 2048 and layers == 40 and experts == 256 and topk_n == 8 and moe_w_n == 512 and q_heads_n == 16 and gdn_nv_n == 32) return .qwen4_35b;
+        if (hidden == 2560 and layers == 48 and experts == 512 and topk_n == 10 and moe_w_n == 640 and q_heads_n == 24 and gdn_nv_n == 48) return .fn125b;
+        return error.UnsupportedFlashNextShape;
+    }
+
+    pub fn detect(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !ModelShape {
+        const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+        defer gpa.free(path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
+        defer gpa.free(bytes);
+        return fromConfigBytes(gpa, bytes);
+    }
+};
+
+fn num(v: ?std.json.Value) ?usize {
+    const x = v orelse return null;
+    if (x == .integer) return @intCast(x.integer);
+    if (x == .float) return @intFromFloat(x.float);
+    return null;
+}
+
 pub const head_dim: usize = 256;
 pub const index_heads: usize = 4;
 pub const index_dim: usize = 128;
@@ -57,6 +168,7 @@ pub fn promote(bits: u16) f32 {
 }
 
 pub const TpShape = struct {
+    ms: ModelShape,
     tp: usize,
     nk: usize,
     nv: usize,
@@ -71,18 +183,19 @@ pub const TpShape = struct {
     sh_w: usize,
     vocab_per: usize,
 
-    pub fn forTp(tp: usize) !TpShape {
+    pub fn forTpShape(tp: usize, ms: ModelShape) !TpShape {
         if (tp != 1 and tp != 2 and tp != 4) return error.InvalidTpDegree;
-        const nk = 16 / tp;
-        const nv = 48 / tp;
+        const nk = ms.gdn_nk / tp;
+        const nv = ms.gdn_nv / tp;
         const gdn_conv = 2 * nk * 128 + nv * 128;
         const gdn_vdim = nv * 128;
         const gdn_pw = gdn_conv + gdn_vdim + 2 * nv;
-        const nq = 24 / tp;
-        const nkv: usize = if (tp == 1) 2 else 1;
+        const nq = ms.q_heads / tp;
+        const nkv: usize = if (tp == 1) ms.kv_heads else 1;
         const attn_pw = nq * 512 + 2 * nkv * 256 + 640;
         const attn_odim = nq * 256;
         return .{
+            .ms = ms,
             .tp = tp,
             .nk = nk,
             .nv = nv,
@@ -93,10 +206,14 @@ pub const TpShape = struct {
             .nkv = nkv,
             .attn_pw = attn_pw,
             .attn_odim = attn_odim,
-            .local_e = experts_n / tp,
-            .sh_w = moe_w / tp,
+            .local_e = ms.experts_n / tp,
+            .sh_w = ms.moe_w / tp,
             .vocab_per = vocab / tp,
         };
+    }
+
+    pub fn forTp(tp: usize) !TpShape {
+        return forTpShape(tp, .fn125b);
     }
 
     pub fn draftSlice(self: TpShape, rk: usize, total: usize) struct { lo: usize, len: usize } {
@@ -162,10 +279,10 @@ pub const Dev = struct {
     staging_used: usize = 0,
     allocated: usize = 0,
 
-    pub fn initFromGpu(g: ze.Gpu) !Dev {
+    pub fn initFromGpu(g: ze.Gpu, variant: Variant) !Dev {
         var d: Dev = .{ .g = g, .list = null, .k = undefined };
         d.list = try d.g.immediate(0, 0);
-        const m = try d.g.module(&kbin.flashnext);
+        const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35 else &kbin.flashnext);
         d.k = .{
             .embed_q4 = try d.loadK(m, "fn_embed_q4", 256),
             .embed_bf16 = try d.loadK(m, "fn_embed_bf16", 256),
@@ -414,14 +531,14 @@ pub const Store = struct {
         self.parsed.deinit();
     }
 
-    pub fn detectNorms(self: *Store) !void {
+    pub fn detectNorms(self: *Store, shp: TpShape) !void {
         var means: [layers_n]f64 = undefined;
         var buf: [160]u8 = undefined;
-        for (0..layers_n) |i| {
+        for (0..shp.ms.layers_n) |i| {
             const name = try std.fmt.bufPrint(&buf, "language_model.model.layers.{d}.attn_hyper_connection.hc_norm.weight", .{i});
             const values = try asF32(self.gpa, try self.tensor(name));
             defer self.gpa.free(values);
-            if (values.len != wide) return error.UnexpectedTensor;
+            if (values.len != shp.ms.wide) return error.UnexpectedTensor;
             var sum: f64 = 0;
             for (values) |v| {
                 if (!std.math.isFinite(v)) return error.InvalidNormConvention;
@@ -429,7 +546,12 @@ pub const Store = struct {
             }
             means[i] = sum / @as(f64, @floatFromInt(values.len));
         }
-        self.norm_offset = try norms.offset(layers_n, means);
+        self.norm_offset = if (shp.ms.layers_n == 48)
+            try norms.offset(48, means)
+        else if (shp.ms.layers_n == 40)
+            try norms.offset(40, means[0..40].*)
+        else
+            return error.UnsupportedFlashNextShape;
     }
 
     pub fn normScale(self: *const Store, gpa: std.mem.Allocator, t: Tensor) ![]f32 {
