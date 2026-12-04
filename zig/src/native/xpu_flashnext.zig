@@ -132,6 +132,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const mtp_depth: u32 = try settings.read(u32, "XPU_MTP_DEPTH", 6);
     const mtp_conf: f64 = try settings.read(f64, "XPU_MTP_CONF", -0.4);
     const kv_int8: bool = try settings.read(bool, "XPU_KV_INT8", false);
+    const host_cache: bool = try settings.read(bool, "XPU_HOST_CACHE", false);
     const fast_q4: bool = try settings.read(bool, "XPU_FAST_Q4", false);
     const fast_ctrl: bool = try settings.read(bool, "XPU_FAST_CTRL", false);
     const fuse_step: bool = try settings.read(bool, "XPU_FUSE_STEP", false);
@@ -146,6 +147,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .mtp_drafts = mtp_depth,
         .mtp_conf = mtp_conf,
         .kv_int8 = kv_int8,
+        .host_cache = host_cache,
         .fast_q4 = fast_q4,
         .fast_ctrl = fast_ctrl,
         .fuse_step = fuse_step,
@@ -167,10 +169,12 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const per_seq = engine.r.seqBytesPerRank(@intCast(window));
     // First sequence (`own`) is already allocated inside `engine.r.devs[0].allocated`!
     const ask_extra: u32 = if (o.lanes > 1) @min(o.lanes - 1, 31) else 0;
+    // Host mode keeps snapshots out of VRAM, so no VRAM is withheld for the prompt cache.
+    const want_vram_reserve: u64 = if (host_cache) 0 else want_cache;
     const extra = admit.streamsThatFit(
         .{ .free = mem_free, .size = mem_size, .allocated = engine.r.devs[0].allocated },
         margin,
-        want_cache,
+        want_vram_reserve,
         per_seq,
         ask_extra,
         31,
@@ -203,7 +207,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const variant = engine.r.shp.ms.name();
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, ctrl={s}, fuse={s}, sample={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, ctrl={s}, fuse={s}, sample={s}, cache={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             variant,
             tp,
@@ -221,6 +225,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             engine.ctrlName(),
             engine.fuseName(),
             engine.sampleName(),
+            engine.cacheName(),
             chunks.busy,
             chunks.solo,
             @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),
@@ -239,10 +244,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     });
 
     const left_after_streams = mem_free -| (@as(u64, extra) * per_seq);
-    const cache_budget: u64 = if (drafted and left_after_streams > margin)
-        @min(want_cache, left_after_streams - margin) * tp
-    else
-        0;
+    const cache_budget: u64 = fn_xpu.ld.resolveCacheBudget(host_cache, drafted, want_cache, left_after_streams, margin, tp);
     if (drafted and cache_budget > 0) {
         h.cache = api.prompt_cache.Store.init(gpa, h.backend.snapshots(), Spec.cache_rules, cache_budget);
         h.host.cache = &h.cache.?;

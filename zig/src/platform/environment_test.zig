@@ -182,6 +182,8 @@ const valid = [_]Case{
     .{ .name = "XPU_KV_INT8", .raw = "1", .n = 1 },
     .{ .name = "XPU_PROFILE", .raw = "0", .n = 0 },
     .{ .name = "XPU_PROFILE", .raw = "1", .n = 1 },
+    .{ .name = "XPU_HOST_CACHE", .raw = "0", .n = 0 },
+    .{ .name = "XPU_HOST_CACHE", .raw = "1", .n = 1 },
     .{ .name = "XPU_FAST_CTRL", .raw = "0", .n = 0 },
     .{ .name = "XPU_FAST_CTRL", .raw = "1", .n = 1 },
     .{ .name = "XPU_FUSE_STEP", .raw = "0", .n = 0 },

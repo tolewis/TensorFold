@@ -38,6 +38,8 @@ pub const Options = struct {
     gpu_sample: bool = false,
     /// --drafter / XPU_DRAFTER: a DFlash2 drafter folder; it drafts instead of the MTP head (tp 1 only).
     drafter: ?[]const u8 = null,
+    /// XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM instead of VRAM.
+    host_cache: bool = false,
     /// XPU_DFLASH2_TAP_MODE: true (mixed, default for RadixArk Qwen4-35B-A3B-Dflash2) captures next layer's attention input; false (mean) averages the 4 mHC streams.
     dflash2_tap_mixed: bool = true,
 };
@@ -64,7 +66,7 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
-        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.kv_int8, o.fast_ctrl);
+        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.kv_int8, o.fast_ctrl, o.host_cache);
         if (o.fast_q4) runner.loadFastQ4() catch |err| {
             runner.deinit();
             return err;
@@ -99,6 +101,11 @@ pub const Engine = struct {
         e.seqs[0] = &e.own;
         e.r.bind(&e.own);
         return e;
+    }
+
+    /// The prompt-cache home for the startup banner: "host" (XPU_HOST_CACHE=1) or "vram" (stock).
+    pub fn cacheName(e: *const Engine) []const u8 {
+        return if (e.r.host_cache) "host" else "vram";
     }
 
     /// The Q4 kernel set for the startup banner: "fast" (XPU_FAST_Q4=1) or "ref" (stock).
@@ -438,6 +445,7 @@ pub const Engine = struct {
 
 test {
     _ = @import("xpu_dflash2_config.zig");
+    _ = @import("xpu_host_cache_test.zig");
     _ = @import("xpu_dflash2_test.zig");
     _ = @import("xpu_kv_test.zig");
     _ = @import("xpu_q4fast_test.zig");

@@ -23,6 +23,7 @@ pub fn main(init: std.process.Init) !void {
     const mtp_depth: u32 = try env.read(u32, "XPU_MTP_DEPTH", 6);
     const mtp_conf: f64 = try env.read(f64, "XPU_MTP_CONF", -0.4);
     const kv_int8: bool = try env.read(bool, "XPU_KV_INT8", false);
+    const host_cache: bool = try env.read(bool, "XPU_HOST_CACHE", false);
     const fast_q4: bool = try env.read(bool, "XPU_FAST_Q4", false);
     const fast_ctrl: bool = try env.read(bool, "XPU_FAST_CTRL", false);
     const fuse_step: bool = try env.read(bool, "XPU_FUSE_STEP", false);
@@ -50,6 +51,7 @@ pub fn main(init: std.process.Init) !void {
         .mtp_drafts = mtp_depth,
         .mtp_conf = mtp_conf,
         .kv_int8 = kv_int8,
+        .host_cache = host_cache,
         .fast_q4 = fast_q4,
         .fast_ctrl = fast_ctrl,
         .fuse_step = fuse_step,
@@ -60,8 +62,8 @@ pub fn main(init: std.process.Init) !void {
     e.r.ngram.waitWarm();
 
     std.debug.print(
-        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, ctrl={s}, fuse={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
-        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.ctrlName(), e.fuseName(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
+        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, ctrl={s}, fuse={s}, cache={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
+        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.ctrlName(), e.fuseName(), e.cacheName(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
     );
 
     if (bench_lens.items.len > 0) {
@@ -199,9 +201,11 @@ fn prefillPlain(e: *Engine, prompt_ids: []const u32) !void {
 fn runOnePrompt(e: *Engine, prompt_ids: []const u32, steps: usize, verify_test: bool) !void {
     // 1. Plain prefill + serial greedy decode
     try e.reset();
+    e.r.devs[0].profReset();
     const t0 = eng.nowSec();
     try prefillPlain(e, prompt_ids);
     const t1 = eng.nowSec();
+    e.r.devs[0].profReport("prefill", (t1 - t0) * 1e3, 1);
 
     var serial: std.ArrayList(u32) = .empty;
     defer serial.deinit(gpa);
