@@ -152,3 +152,122 @@ test "a drafted backend forwards optional prompt cancellation and its failure be
         try std.testing.expectEqual(@as(u32, 0), head.releases);
     };
 }
+
+test "a cached-resume stream waiting on KV-pool mapping returns false without UnknownStream, handles cancel, then completes" {
+    const WaitWrap = struct {
+        inner: @import("backend.zig").Backend,
+        waits: usize = 2,
+        feature_calls: usize = 0,
+        fn prefillStep(ptr: *anyopaque, s: *sm.Stream, max_rows: u32) anyerror!bool {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            if (w.waits > 0) {
+                w.waits -= 1;
+                return false; // simulate cuda_lanes kv.waits(): target lane NOT open yet
+            }
+            return w.inner.vtable.prefill_step.?(w.inner.ptr, s, max_rows);
+        }
+        fn features(ptr: *anyopaque, s: *sm.Stream, taps: []const u32, from: u64, count: u32) anyerror!@import("backend.zig").Features {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            w.feature_calls += 1;
+            return w.inner.vtable.features.?(w.inner.ptr, s, taps, from, count);
+        }
+        fn prefill(ptr: *anyopaque, s: *sm.Stream) anyerror!void {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            return w.inner.vtable.prefill(w.inner.ptr, s);
+        }
+        fn first(ptr: *anyopaque, s: *sm.Stream, pos: u64) anyerror!u64 {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            return w.inner.vtable.first(w.inner.ptr, s, pos);
+        }
+        fn queue(ptr: *anyopaque, s: *sm.Stream, feed: @import("backend.zig").Feed, pos: u64) anyerror!u64 {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            return w.inner.vtable.queue(w.inner.ptr, s, feed, pos);
+        }
+        fn read(ptr: *anyopaque, h: u64) anyerror!u32 {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            return w.inner.vtable.read(w.inner.ptr, h);
+        }
+        fn verify(ptr: *anyopaque, ws: []const @import("backend.zig").Window, out: []@import("backend.zig").Verified) anyerror!void {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            return w.inner.vtable.verify(w.inner.ptr, ws, out);
+        }
+        fn keep(ptr: *anyopaque, ws: []const @import("backend.zig").Window, paths: []const []const u32) anyerror!void {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            return w.inner.vtable.keep(w.inner.ptr, ws, paths);
+        }
+        fn draft(ptr: *anyopaque, reqs: []const @import("backend.zig").DraftRequest) anyerror!void {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            return w.inner.vtable.draft(w.inner.ptr, reqs);
+        }
+        fn release(ptr: *anyopaque, s: *sm.Stream) void {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            w.inner.vtable.release(w.inner.ptr, s);
+        }
+    };
+    var target: fake.Fake = .{ .gpa = gpa, .prefill_chunks = 2 };
+    defer target.deinit();
+    var early = try sm.Stream.init(gpa, .{ .id = "early", .prompt = long[0..8], .max_new = 1, .eos = &.{96} });
+    defer early.deinit(gpa);
+    try target.backend().prefill(&early);
+    const saved = try target.save(&early, 8);
+    defer target.drop(saved);
+    target.backend().release(&early);
+
+    var wait: WaitWrap = .{ .inner = target.stepped(), .waits = 2 };
+    var vt = wait.inner.vtable.*;
+    vt.prefill = WaitWrap.prefill;
+    vt.prefill_step = WaitWrap.prefillStep;
+    vt.features = WaitWrap.features;
+    vt.first = WaitWrap.first;
+    vt.queue = WaitWrap.queue;
+    vt.read = WaitWrap.read;
+    vt.verify = WaitWrap.verify;
+    vt.keep = WaitWrap.keep;
+    vt.draft = WaitWrap.draft;
+    vt.release = WaitWrap.release;
+
+    var head: FakeDrafter = .{ .facts_ = .{ .depth = 6, .step_ms = 0.5 } };
+    defer head.deinit();
+    var wrapped = try Drafted.init(gpa, .{ .ptr = &wait, .vtable = &vt }, head.drafter());
+    defer wrapped.deinit();
+    var cfg = try Config.init(gpa, wrapped.facts(base()), 16, 15);
+    defer cfg.deinit(gpa);
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, wrapped.backend(), clock.clock());
+    defer engine.deinit();
+
+    var p = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+    defer p.deinit();
+    // Stream.init sets fill_at = reuse.at (8) while cached = 0; two KV-pool wait calls must not open drafter or call features()
+    var s = try sm.Stream.init(gpa, .{ .id = "resumed", .prompt = &long, .max_new = 4, .eos = &.{96}, .proposer = p.proposer(), .reuse = .{ .saved = saved, .at = 8 } });
+    defer s.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 8), s.fill_at.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), s.cached);
+    try std.testing.expect(!try engine.fillStream(&s, true));
+    try std.testing.expectEqual(@as(u32, 0), head.opens);
+    try std.testing.expectEqual(@as(usize, 0), wait.feature_calls);
+    try std.testing.expect(!try engine.fillStream(&s, false));
+    try std.testing.expectEqual(@as(u32, 0), head.opens);
+    try std.testing.expectEqual(@as(usize, 0), wait.feature_calls);
+    // Once the wait clears, target opens, restores cached=8, drafter opens, and stream completes normally
+    while (!try engine.fillStream(&s, false)) {}
+    try std.testing.expectEqual(@as(u32, 1), head.opens);
+    try std.testing.expectEqual(@as(u32, 8), s.cached);
+    while (engine.activeCount() > 0) try engine.step();
+    try std.testing.expectEqual(@as(usize, 4), s.emitted().len);
+}
+
+test "a max_new == 0 warm pass through Drafted.prefill skips opening the drafter and calling features" {
+    var target: fake.Fake = .{ .gpa = gpa, .prefill_chunks = 2 };
+    defer target.deinit();
+    var head: FakeDrafter = .{ .facts_ = .{ .depth = 6, .step_ms = 0.5 } };
+    defer head.deinit();
+    var wrapped = try Drafted.init(gpa, target.backend(), head.drafter());
+    defer wrapped.deinit();
+    var s = try sm.Stream.init(gpa, .{ .id = "warm", .prompt = &long, .max_new = 0, .drafts = true });
+    defer s.deinit(gpa);
+    try wrapped.backend().prefill(&s);
+    defer wrapped.backend().release(&s);
+    try std.testing.expectEqual(@as(u32, 0), head.opens);
+    try std.testing.expectEqual(@as(u32, 0), head.absorbs);
+}

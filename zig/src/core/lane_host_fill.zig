@@ -224,8 +224,8 @@ fn fillAt(h: *LaneHost, at: usize) void {
         };
         return;
     };
-    // a backend restores a kept state in its pass's first call: the store gets it back now, not at the pass's end
-    if (first and restoreSettled(&job.stream)) job.reported();
+    // a backend restores a kept state once its lane opens (which may follow a KV-pool wait call): report as soon as settled
+    if (job.entry != null and restoreSettled(&job.stream)) job.reported();
     if (job.refusesHandover()) { // #2349: before any round can send a token of the fresh prefill
         unfill(h, job);
         _ = h.drop(job, LaneHost.Job.refused_reason);

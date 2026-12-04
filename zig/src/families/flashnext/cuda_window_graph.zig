@@ -173,6 +173,17 @@ pub const SharedKey = struct {
             h.fixed(l.rows);
             h.geometry(.at(l.pos + l.rows, l.seq.cap));
             h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits });
+            if (retainSettleGraphs()) {
+                var parity: u64 = 0;
+                if (l.keep) |keep| if (l.seq.state.len != 0) {
+                    for (keep.layers) |layer| {
+                        if (layer.state_out == 0) continue;
+                        parity = @intFromBool(l.seq.state[0].ptr < layer.state_out);
+                        break;
+                    }
+                };
+                h.fixed(parity);
+            }
             h.keep(l.keep);
             rows += l.rows;
         }

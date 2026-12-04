@@ -153,7 +153,7 @@ pub const Drafted = struct {
     /// The target's prompt pass, then the drafter absorbs its rows but the last; a later failure releases both.
     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const x = self(ptr);
-        if (s.drafts) if (x.target.vtable.prefill_features) |streamed| { // chunk by chunk: no whole prompt's taps held
+        if (s.drafts and s.max_new > 0) if (x.target.vtable.prefill_features) |streamed| { // chunk by chunk: no whole prompt's taps held
             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
             try x.drafter.open(s);
             x.lanes.putAssumeCapacity(s, .{});
@@ -161,7 +161,7 @@ pub const Drafted = struct {
             return streamed(x.target.ptr, s, x.drafter.taps(), .{ .ptr = x, .take = take });
         };
         try x.target.prefill(s);
-        if (!s.drafts) return;
+        if (!s.drafts or s.max_new == 0) return;
         errdefer x.dropStream(s);
         try x.lanes.ensureUnusedCapacity(x.gpa, 1); // before open: a stream opened is always one the wrapper releases
         try x.drafter.open(s);
@@ -180,19 +180,25 @@ pub const Drafted = struct {
         const step = x.target.vtable.prefill_step.?;
         if (!s.drafts) return step(x.target.ptr, s, max_rows);
         errdefer x.dropStream(s);
+        const before_fill = s.fill_at.load(.monotonic);
+        const before_cached = s.cached;
+        const before_failed = s.reuse_failed;
         const done = try step(x.target.ptr, s, max_rows);
-        const to: u64 = if (done) s.prompt().len else s.fill_at.load(.monotonic);
-        const progressed = done or to > s.cached;
+        const after_fill = s.fill_at.load(.monotonic);
+        // Stream.init pre-seeds fill_at with reuse.at before target open(); detect real step progress vs a KV pool wait.
+        const progressed = done or after_fill != before_fill or s.cached != before_cached or s.reuse_failed != before_failed;
         if (!x.lanes.contains(s)) {
             if (!progressed) return false; // KV pool wait: target lane not open yet
             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
             try x.drafter.open(s);
             x.lanes.putAssumeCapacity(s, .{});
         }
+        if (!progressed) return false;
         const lane = x.lanes.getPtr(s).?;
         const from = lane.stepped orelse s.cached; // a resumed pass starts at its kept state
+        const to: u64 = if (done) s.prompt().len else after_fill;
         lane.stepped = if (done) null else to;
-        if (to > from and progressed) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
+        if (to > from) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
         return done;
     }
 

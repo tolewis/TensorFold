@@ -300,6 +300,16 @@ pub const Pool = struct {
         const x = p.laneOf(seq) orelse return false;
         if (!x.used) return true;
         cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a closed stream did not drain");
+        // a rollback-only draft (external drafter) owns its spare buffers; Draft.settle() may swap them into seq.state
+        const none: cuda.DeviceBuffer = .{ .d = p.e.driver, .ptr = 0, .len = 0, .borrowed = true };
+        for (x.seq.conv) |*b| {
+            b.free();
+            b.* = none;
+        }
+        for (x.seq.state) |*b| {
+            b.free();
+            b.* = none;
+        }
         p.pool.releaseRun(x.run, p.layout.runPages());
         p.pool.finish(&x.lease);
         p.mapAhead(false); // on the arena's thread: the reply's last token, sent after this, does not wait for it

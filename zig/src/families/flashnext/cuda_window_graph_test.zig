@@ -321,6 +321,8 @@ test "window graph parity: both settle directions replay identical payload bytes
     _ = env.unsetenv(name);
     defer _ = env.unsetenv(name);
     try t.expect(wg.retainSettleGraphs() == @import("cuda_shape.zig").is_35b);
+    try t.expectEqual(@as(c_int, 0), env.setenv(name, "0", 1));
+    try t.expect(!wg.retainSettleGraphs());
     const off = try runSettles();
     try t.expectEqual([4]u64{ 6, 1, 0, 4 }, off.counts);
     try t.expectEqual([5]usize{ 5, 1, 4, 1, 5 }, off.fake);
@@ -390,4 +392,34 @@ test "shared window keys: any lane's layer at a new address is a new key on the 
         }
     }
     try t.expectEqual(base, sharedKey(&lanes));
+}
+
+test "shared window keys: settle parity buckets each lane's state/spare direction into its own graph slot" {
+    const env = @import("sys").env;
+    const name = "TF_FLASHNEXT_WINDOW_GRAPH_PARITY";
+    try t.expectEqual(@as(c_int, 0), env.setenv(name, "1", 1));
+    defer _ = env.unsetenv(name);
+    var d: cuda.Driver = undefined;
+    const q0: Seq = .at(1, 0x1000_0000);
+    const q1: Seq = .at(2, 0x2000_0000);
+    var b0: [2 * linear_n + 4 * attn_n]cuda.DeviceBuffer = undefined;
+    var b1: [2 * linear_n + 4 * attn_n]cuda.DeviceBuffer = undefined;
+    var lanes = [_]parts.Lane{ laneOf(&d, &q0, &b0), laneOf(&d, &q1, &b1) };
+    var k0: parts.Keep = .{};
+    var k1: parts.Keep = .{};
+    k0.layers[0].state_out = lanes[0].seq.state[0].ptr + 0x1000;
+    k1.layers[0].state_out = lanes[1].seq.state[0].ptr + 0x1000;
+    lanes[0].keep = &k0;
+    lanes[1].keep = &k1;
+    const before = sharedKey(&lanes);
+    // Flip lane 1's state/spare direction as Draft.settle() does on a whole-window accept
+    const s1 = lanes[1].seq.state[0].ptr;
+    lanes[1].seq.state[0].ptr = k1.layers[0].state_out;
+    k1.layers[0].state_out = s1;
+    const flipped = sharedKey(&lanes);
+    try t.expect(!std.meta.eql(wg.slotOf(before), wg.slotOf(flipped)));
+    // Flip back: exact same slot as before
+    lanes[1].seq.state[0].ptr = s1;
+    k1.layers[0].state_out = s1 + 0x1000;
+    try t.expectEqual(wg.slotOf(before), wg.slotOf(sharedKey(&lanes)));
 }

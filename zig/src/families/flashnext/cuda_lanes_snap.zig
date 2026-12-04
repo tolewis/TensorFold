@@ -1,8 +1,20 @@
 //! The prompt cache's copies of a Flash Next lane's state (cuda_snap.zig), called with the lane namespace's target.
 const std = @import("std");
+const cuda = @import("cuda");
 const lanes = @import("lanes");
 const snap = @import("cuda_snap.zig");
 const parts = @import("cuda_batch_state.zig");
+
+/// Minimum free VRAM kept when pre-allocating an in-pass snapshot before prompt-cache eviction runs.
+const inpass_headroom: usize = 256 << 20;
+
+/// True when free device memory covers `need` plus headroom so in-pass prepare never triggers cuMemAlloc OOM.
+pub fn hasHeadroom(driver: *const cuda.Driver, need: usize) bool {
+    var free: usize = 0;
+    var total: usize = 0;
+    if (driver.api.cuMemGetInfo_v2(&free, &total) != cuda.abi.success) return true;
+    return free >= need +| inpass_headroom;
+}
 
 /// Marks inside a chunk kept without cutting the pass (TF_FLASHNEXT_KEEP_INPASS=0: cut there), read once at load.
 pub fn keepInPass() bool {
@@ -26,12 +38,15 @@ pub fn Snaps(comptime Cuda: type) type {
             const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
             for (s.reuse.marks) |m| if (m > at and m < stop0) {
                 if (inpass and n < parts.max_marks) {
-                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), headDraft(self, l) != null, l.seq.heads, l.seq.kv8)) |p| {
-                        l.prepared[n] = p;
-                        marks[n] = .{ .at = m, .base = p.buf.ptr };
-                        n += 1;
-                        continue;
-                    } else |_| {} // no room for it now: the pass stops at the mark as before
+                    const need = snap.bytesMode(m, headDraft(self, l) != null, l.seq.heads, l.seq.kv8);
+                    if (hasHeadroom(self.engine.driver, need)) {
+                        if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), headDraft(self, l) != null, l.seq.heads, l.seq.kv8)) |p| {
+                            l.prepared[n] = p;
+                            marks[n] = .{ .at = m, .base = p.buf.ptr };
+                            n += 1;
+                            continue;
+                        } else |_| {} // no room for it now: the pass stops at the mark as before
+                    }
                 }
                 return .{ .stop = m, .kept = n };
             };
@@ -111,4 +126,24 @@ pub fn Snaps(comptime Cuda: type) type {
             snap.drop(self.gpa, self.stream, @ptrCast(@alignCast(saved)));
         }
     };
+}
+
+test "hasHeadroom: skips in-pass prepare when free VRAM cannot cover snapshot plus headroom" {
+    const Mock = struct {
+        var free_bytes: usize = 0;
+        var rc: cuda.abi.Result = cuda.abi.success;
+        fn memInfo(free: *usize, total: *usize) callconv(.c) cuda.abi.Result {
+            free.* = free_bytes;
+            total.* = 32 << 30;
+            return rc;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuMemGetInfo_v2 = Mock.memInfo;
+    Mock.rc = cuda.abi.success;
+    Mock.free_bytes = 1200 << 20;
+    try std.testing.expect(!hasHeadroom(&d, 1100 << 20)); // 1100 + 256 > 1200 MiB
+    try std.testing.expect(hasHeadroom(&d, 900 << 20)); // 900 + 256 <= 1200 MiB
+    Mock.rc = 1; // driver query failure falls back to trying prepare as before
+    try std.testing.expect(hasHeadroom(&d, 2000 << 20));
 }
