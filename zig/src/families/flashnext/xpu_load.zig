@@ -55,6 +55,16 @@ pub const GdnExactKernels = st.GdnExactKernels;
 pub const race_parts = st.race_parts;
 pub const qsa_parts = st.qsa_parts;
 pub const qsa_bins = st.qsa_bins;
+/// The prompt-cache budget in bytes. Host mode sizes it directly from `want_cache` (total host RAM
+/// across all ranks, never multiplied by `tp`); VRAM mode clamps it to the free VRAM left after
+/// the admitted streams, as before.
+pub fn resolveCacheBudget(host_cache: bool, drafted: bool, want_cache: u64, left_after_streams: u64, margin: u64, tp: usize) u64 {
+    if (!drafted) return 0;
+    if (host_cache) return want_cache;
+    if (left_after_streams <= margin) return 0;
+    return @min(want_cache, left_after_streams - margin) * tp;
+}
+
 pub const Dev = st.Dev;
 pub const off = st.off;
 pub const detectDeviceId = st.detectDeviceId;
