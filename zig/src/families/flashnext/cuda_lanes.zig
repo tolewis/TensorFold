@@ -229,6 +229,7 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
                 const scoring_table: be.Backend.VTable = .{
                     .prefill = prefillFn,
                     .prefill_step = prefillStepFn,
+                    .reports_fill = true,
                     .cancel_prefill = cancelPrefillFn,
                     .first = firstFn,
                     .queue = queueFn,
@@ -368,7 +369,8 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
                 const last = cut.stop == ids.len;
                 self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
-                if (l.draft) |*d| {
+                if (self.head != null and l.draft != null) {
+                    const d = &l.draft.?;
                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
                 } else if (self.ranks) |r| {
                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
@@ -385,6 +387,7 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
                     }
                 }
                 l.filled = if (last) null else cut.stop;
+                s.fill_at.store(@intCast(cut.stop), .release);
                 if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
                 if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
                 return last;
@@ -476,7 +479,10 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
             own.logits.free();
             if (own.head) |h| h.deinit();
             if (own.scorer) |sc| sc.deinit();
-            if (own.df2_gemms) |g| g.deinit();
+            if (own.df2_gemms) |g| {
+                g.deinit();
+                own.gpa.destroy(g);
+            }
             if (own.vision) |v| v.deinit();
             if (own.ranks) |r| r.deinit();
             if (own.kv.pool) |kp| kp.deinit();
@@ -662,7 +668,7 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
         fn treeFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
             const self = of(ptr);
             const l = try self.lane(s);
-            if (l.draft == null) return null;
+            if (self.head == null or l.draft == null) return null;
             return .{ .count = @intCast(l.chain.n), .tokens = try gpa.dupe(u32, l.chain.slice()) };
         }
 
@@ -670,7 +676,7 @@ pub fn NamespaceKind(comptime Tri: type, comptime kind: []const u8) type {
         fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
             const self = of(ptr);
             const l = try self.lane(s);
-            if (l.draft == null or out.len > l.chain.n) return false;
+            if (self.head == null or l.draft == null or out.len > l.chain.n) return false;
             var chance: f64 = 1;
             for (out, l.chain.probs[0..out.len]) |*o, p| {
                 chance *= p;

@@ -26,7 +26,7 @@ pub fn Snaps(comptime Cuda: type) type {
             const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
             for (s.reuse.marks) |m| if (m > at and m < stop0) {
                 if (inpass and n < parts.max_marks) {
-                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.draft != null, l.seq.heads, l.seq.kv8)) |p| {
+                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), headDraft(self, l) != null, l.seq.heads, l.seq.kv8)) |p| {
                         l.prepared[n] = p;
                         marks[n] = .{ .at = m, .base = p.buf.ptr };
                         n += 1;
@@ -40,7 +40,7 @@ pub fn Snaps(comptime Cuda: type) type {
 
         /// After the pass: each kept state finished (its attention rows), then offered to the cache (save takes it).
         pub fn handOver(self: *Cuda, s: *lanes.Stream, l: anytype, marks: []const parts.Mark) !void {
-            for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, if (l.draft) |*d| d else null, p.?);
+            for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, headDraft(self, l), p.?);
             try self.stream.synchronize();
             if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
         }
@@ -55,6 +55,10 @@ pub fn Snaps(comptime Cuda: type) type {
 
         fn of(ptr: *anyopaque) *Cuda {
             return @ptrCast(@alignCast(ptr));
+        }
+
+        fn headDraft(self: *const Cuda, l: anytype) ?*@import("cuda_mtp.zig").Draft {
+            return if (self.head != null and l.draft != null) &l.draft.? else null;
         }
 
         pub fn bytes(ptr: *anyopaque, at: u32) u64 {
@@ -74,8 +78,8 @@ pub fn Snaps(comptime Cuda: type) type {
             if (l.seq.fed != at) return error.NotAtMark;
             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
             if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
-            if (self.ranks) |r| return try r.save(&l.seq, if (l.draft) |*d| d else null);
-            return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null);
+            if (self.ranks) |r| return try r.save(&l.seq, headDraft(self, l));
+            return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, headDraft(self, l));
         }
 
         /// The kept state the stream's reuse names, restored when it fits: the prompt pass starts there.
@@ -84,7 +88,7 @@ pub fn Snaps(comptime Cuda: type) type {
             const kept: *snap.Snap = @ptrCast(@alignCast(saved));
             if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len) {
                 s.reuse_failed = true;
-            } else if (if (self.ranks) |r| r.restore(&l.seq, if (l.draft) |*d| d else null, kept) else snap.restore(self.stream, &l.seq, if (l.draft) |*d| d else null, kept)) |_| {
+            } else if (if (self.ranks) |r| r.restore(&l.seq, headDraft(self, l), kept) else snap.restore(self.stream, &l.seq, headDraft(self, l), kept)) |_| {
                 l.filled = kept.at;
                 s.cached = @intCast(kept.at);
             } else |err| switch (err) {
@@ -97,8 +101,8 @@ pub fn Snaps(comptime Cuda: type) type {
             const self = of(ptr);
             const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
             const l = try self.lane(s);
-            if (self.ranks) |r| return r.restore(&l.seq, if (l.draft) |*d| d else null, @ptrCast(@alignCast(saved)));
-            try snap.restore(self.stream, &l.seq, if (l.draft) |*d| d else null, @ptrCast(@alignCast(saved)));
+            if (self.ranks) |r| return r.restore(&l.seq, headDraft(self, l), @ptrCast(@alignCast(saved)));
+            try snap.restore(self.stream, &l.seq, headDraft(self, l), @ptrCast(@alignCast(saved)));
         }
 
         pub fn drop(ptr: *anyopaque, saved: *anyopaque) void {
