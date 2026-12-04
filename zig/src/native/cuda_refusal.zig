@@ -503,7 +503,7 @@ test "GLM keeps its prompt states on disk with --learn-conversations alone, and 
 /// The scopes this open's startup check covers, from its flags and model type.
 fn startupFlags(o: api.Open) @import("sys").environment.Flags {
     const flashnext = @import("flashnext").native.model_type; // families/flashnext/cuda_lanes.zig declares it
-    return .{ .cuda = true, .slide = o.slide, .device = o.device, .segments = o.segments, .flashnext = std.mem.eql(u8, o.model_type, flashnext) };
+    return .{ .cuda = true, .slide = o.slide, .device = o.device, .segments = o.segments, .flashnext = std.mem.eql(u8, o.model_type, flashnext) or std.mem.eql(u8, o.model_type, "qwen4_moe") };
 }
 
 const TopkFixture = struct {

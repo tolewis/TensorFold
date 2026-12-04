@@ -13,6 +13,7 @@ pub const python_066 = [_][]const u8{
     "qwen3_5_moe",
     "qwen3_8_flash_next",
     "qwen4_exp",
+    "qwen4_moe",
 };
 
 /// Whether the Python engine 0.6.6 serves `model_type`.

@@ -589,10 +589,6 @@ test "qwen4_moe: a synthetic Qwen4-35B-A3B config parses cleanly under the 35B s
     if (!@import("cuda_shape.zig").is_35b) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var kinds: []const u8 = "";
-    _ = &kinds;
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(std.testing.allocator);
     const a = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
@@ -608,6 +604,7 @@ test "qwen4_moe: a synthetic Qwen4-35B-A3B config parses cleanly under the 35B s
     try buf.appendSlice(a, "],\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25,\"rope_type\":\"default\"},\"mtp\":{\"rope_theta\":10000000,\"num_hidden_layers\":1,\"layer_types\":[\"full_attention\"]}}}");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = buf.items });
     const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir);
     const w = try widthsIn(a, std.testing.io, dir);
     try std.testing.expect(w.isDefault() or w.shared == 512);
 }
