@@ -119,7 +119,8 @@ __device__ __forceinline__ void norm_rows(const float (*ys)[DV], const __nv_bflo
 }
 
 // CUTS: the chain also stores its state after two given rows (prompt cache marks inside the pass)
-template <int NK, int NV, bool CUTS>
+// SPLIT: producers run their own batch loop (the same barriers) and leave, so no barrier holds both sides' registers
+template <int NK, int NV, bool CUTS, bool SPLIT = false>
 __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
                                     const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
                                     const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
@@ -155,6 +156,7 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
         for (int l = 0; l < L; ++l)
 #pragma unroll
             for (int i = 0; i < 4; ++i) s[l][i] = state_in[sbase + (l * TPR + t) * 4 + i];
+        if constexpr (SPLIT) __syncthreads();
     } else {
 #pragma unroll
         for (int c3 = 0; c3 < 3; ++c3)
@@ -163,8 +165,17 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
         nea = -expf(a_log[hv]);
         dtb = dt_bias[hv];
         if (batches > 0) fill(0);
+        if constexpr (SPLIT) {
+            // whole warps: each __syncthreads here meets one of the chain's, and the chain's state is never live here
+            __syncthreads();
+            for (int bi = 0; bi < batches; ++bi) {
+                if (bi + 1 < batches) fill(bi + 1);
+                __syncthreads();
+            }
+            return;
+        }
     }
-    __syncthreads();
+    if constexpr (!SPLIT) __syncthreads();
     for (int bi = 0; bi < batches; ++bi) {
         const int r0 = bi * STEPS, n = min(STEPS, rows - r0);
         if (producer) {
@@ -254,4 +265,25 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_h8
         float* __restrict__ ys_out) {
     // the marks run with whole heads only: a rank's half set never cuts
     gdn_fused::run<8, 24, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+}
+
+// fn_gdn_fused on Qwen4-35B-A3B's 16 key and 32 value heads (12,352-wide projection rows, an 8,192-channel conv window).
+extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_35b(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
+        const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+        float* __restrict__ ys_out, int cut0, float* cut0_state, int cut1, float* cut1_state) {
+    if (cut0 == 0 && cut1 == 0)
+        gdn_fused::run<16, 32, false, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+    else
+        gdn_fused::run<16, 32, true, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, cut0, cut0_state, cut1, cut1_state);
+}
+
+// fn_gdn_fused_35b on one rank's 8 key and 16 value heads (6,176-wide projection rows, a 4,096-channel conv window).
+extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_h8_35b(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
+        const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+        float* __restrict__ ys_out) {
+    gdn_fused::run<8, 16, false, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
 }

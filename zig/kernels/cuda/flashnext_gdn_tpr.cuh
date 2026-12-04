@@ -127,3 +127,16 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr_h8(const floa
                                                                     float* state_out, int rows, float* ys_out) {
     gdn_tpr::chain<8, 24, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
+
+// fn_gdn_chain_tpr on Qwen4-35B-A3B's 16 key and 32 value heads, and one rank's 8 and 16.
+extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr_35b(const float* qn, const float* kn, const float* v,
+                                                                     const float* gb, const float* state_in, float* state_out,
+                                                                     int rows, float* ys_out) {
+    gdn_tpr::chain<16, 32, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr_h8_35b(const float* qn, const float* kn, const float* v,
+                                                                        const float* gb, const float* state_in,
+                                                                        float* state_out, int rows, float* ys_out) {
+    gdn_tpr::chain<8, 16, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+}

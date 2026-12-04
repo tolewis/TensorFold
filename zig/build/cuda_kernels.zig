@@ -83,6 +83,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "route_rows", .flags = glue }, // ours: router logits and softmax top-k rows (cuda/route_rows.zig)
     .{ .name = "flashnext_hc", .flags = glue }, // ours: Flash Next's hyper-connection and n-gram glue
     .{ .name = "flashnext_attn", .flags = glue }, // ours: Flash Next's attention glue and its indexer's pooling and scores
+    .{ .name = "flashnext_dflash2", .src = "flashnext_dflash2", .flags = glue }, // ours: Qwen4-35B-A3B's DFlash2 block, causal block-8 attention and selector
     .{ .name = "experts3", .flags = &.{"-O3"} }, // ours: 3-bit experts on experts.cu's steps, nibble words from planes
     .{ .name = "experts3_prefill", .flags = &.{"-O3"} },
     .{ .name = "moe", .flags = &.{"-O3"} }, // cuda/moe.py: softmax top-k routing with a sigmoid-gated shared expert

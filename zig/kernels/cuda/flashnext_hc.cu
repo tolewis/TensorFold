@@ -587,3 +587,19 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_upmix_up(const __nv_bflo
         XSM[static_cast<long long>(m0 + threadIdx.x) * (D / 32) + j] = sum;
     }
 }
+
+// Qwen4-35B-A3B's shape: 2048 columns (8 slices), 4 streams.
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm0_35b(const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM, float eps) {
+    hc_writeback_norm<0, 8, 4>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1);
+}
+
+// one block a SM as the bound: ptxas otherwise holds this one to 48 registers and spills 8 bytes
+extern "C" __global__ void __launch_bounds__(256, 1) fn_hc_writeback_norm_moe_35b(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
+    const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS) {
+    hc_writeback_norm<2, 8, 4>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices_35b(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
+    const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD) {
+    hc_writeback_norm<4, 8, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
+}

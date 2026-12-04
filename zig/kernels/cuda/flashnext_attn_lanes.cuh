@@ -11,6 +11,9 @@ __device__ __forceinline__ int lane(const int* LI, int r) { return LI[4 * MAX + 
 __device__ __forceinline__ __nv_bfloat16* at(const unsigned long long* LP, int l, int k) {
     return reinterpret_cast<__nv_bfloat16*>(LP[4 * l + k]);
 }
+__device__ __forceinline__ uint8_t* at8(const unsigned long long* LP, int l, int k) {  // an FP8 E4M3 cache
+    return reinterpret_cast<uint8_t*>(LP[4 * l + k]);
+}
 }  // namespace fn_lanes
 
 // fn_attn_prep over a shared round's rows: each row's caches and position from its lane.
@@ -22,6 +25,18 @@ extern "C" __global__ void __launch_bounds__(256)
     const int l = fn_lanes::lane(LI, blockIdx.x);
     fn_attn_prep_body<false>(P, fn_lanes::shift(LI, l), QW, KW, IW, INV, Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1),
                              IQ, fn_lanes::at(LP, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0, 0, Pg{});
+}
+
+// fn_attn_prep_lanes into FP8 E4M3 caches: each lane's K and V caches hold kv8_row_bytes(NKV) rows.
+extern "C" __global__ void __launch_bounds__(256)
+    fn_attn_prep_fp8_lanes(const __nv_bfloat16* __restrict__ P, const unsigned long long* __restrict__ LP,
+                           const int* __restrict__ LI, const float* __restrict__ QW, const float* __restrict__ KW,
+                           const float* __restrict__ IW, const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
+                           __nv_bfloat16* __restrict__ IQ, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
+    const int l = fn_lanes::lane(LI, blockIdx.x);
+    fn_attn_prep_body<false, true>(P, fn_lanes::shift(LI, l), QW, KW, IW, INV, Q, fn_lanes::at8(LP, l, 0),
+                                   fn_lanes::at8(LP, l, 1), IQ, fn_lanes::at(LP, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF,
+                                   nullptr, 0, 0, Pg{});
 }
 
 // fn_qsa_pool over a shared round's lanes, lane blockIdx.y: its rows' completed blocks of its own indexer keys.
@@ -42,6 +57,18 @@ extern "C" __global__ void __launch_bounds__(128)
     const int l = fn_lanes::lane(LI, blockIdx.x);
     attn_chunks<2>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM, PL, IDS, NKR, SPR,
                    H, HK, G, CH, NCH, SCALE, IDW, QSA);
+}
+
+// fn_attn_chunks_lanes on FP8 E4M3 caches (kv8_row_bytes(HK) rows): the same sums once unpacked.
+extern "C" __global__ void __launch_bounds__(128)
+    fn_attn_chunks_fp8_lanes(const __nv_bfloat16* __restrict__ Q, const unsigned long long* __restrict__ LP,
+                             const int* __restrict__ LI, float* __restrict__ PO, float* __restrict__ PM,
+                             float* __restrict__ PL, const int* __restrict__ IDS, const int* __restrict__ NKR,
+                             const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
+                             int QSA) {
+    const int l = fn_lanes::lane(LI, blockIdx.x);
+    attn_chunks<2, false, false, false, true>(Q, fn_lanes::at8(LP, l, 0), fn_lanes::at8(LP, l, 1), fn_lanes::shift(LI, l),
+                                              PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
 // fn_attn_merge over a shared round's rows: each row's position from its lane.

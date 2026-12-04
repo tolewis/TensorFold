@@ -75,8 +75,10 @@ static __device__ __forceinline__ float conv_act(const __nv_bfloat16* __restrict
 // A layer's pending-row log: log_rows rows of k [NK, DK], v [NV, DV], decay and beta [NV, 2], fp32; ctl first | n << 16
 namespace fn_late {
 using namespace fn_gdn;
+template <int NK, int NV>
 static __device__ __forceinline__ const float* vs(const float* log, int log_rows) { return log + (size_t)log_rows * NK * DK; }
-static __device__ __forceinline__ const float* gbs(const float* log, int log_rows) { return vs(log, log_rows) + (size_t)log_rows * NV * DV; }
+template <int NK, int NV>
+static __device__ __forceinline__ const float* gbs(const float* log, int log_rows) { return vs<NK, NV>(log, log_rows) + (size_t)log_rows * NV * DV; }
 }  // namespace fn_late
 
 // Program (row, unit), 256 threads: key head u's normed q and k (u < NK), else a value head's v, decay g and beta.
@@ -127,8 +129,9 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
     gdn_front<16, 48, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
 }
 
-// fn_gdn_front (whole heads) with the window's k, v and gates into the log after its pending rows (q as there).
-extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
+// gdn_front with the window's k, v and gates into the log after its pending rows (q as there).
+template <int NK, int NV>
+static __device__ __forceinline__ void gdn_front_log(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
         float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows) {
@@ -137,12 +140,43 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
     gdn_front<NK, NV, true>(P, cs, cw, a_log, dt_bias, qn, log, vl, vl + (size_t)log_rows * NV * DV, ctl, log_rows);
 }
 
+// fn_gdn_front (whole heads) with the window's k, v and gates into the log after its pending rows (q as there).
+extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+        float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows) {
+    gdn_front_log<fn_gdn::NK, fn_gdn::NV>(P, cs, cw, a_log, dt_bias, qn, log, ctl, log_rows);
+}
+
 // fn_gdn_front on one rank's 8 key and 24 value heads (a projection row 8,240 wide, 5,120 conv channels).
 extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
     gdn_front<8, 24, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+}
+
+// Qwen4-35B-A3B's DeltaNet: 16 key and 32 value heads (8,192 conv channels, 12,352-wide projection rows).
+extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_35b(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+        float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+    gdn_front<16, 32, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+}
+
+// fn_gdn_front_35b on one rank's 8 key and 16 value heads (a projection row 6,176 wide, 4,096 conv channels).
+extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8_35b(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+        float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+    gdn_front<8, 16, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log_35b(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+        float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows) {
+    gdn_front_log<16, 32>(P, cs, cw, a_log, dt_bias, qn, log, ctl, log_rows);
 }
 
 // The chain through the chunk from state_in to state_out (in place, or apart for a rollback): a warp 4 state rows.
@@ -225,7 +259,20 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
     gdn_rows<16, 48>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_35b(
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+        const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+    gdn_rows<16, 32>(qn, kn, v, gb, state, state, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_35b(
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+        const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+    gdn_rows<16, 32>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+}
+
 // A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows' sums
+template <int NK, int NV>
 static __device__ __forceinline__ void gdn_rows_late(
         const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
         int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
@@ -233,8 +280,8 @@ static __device__ __forceinline__ void gdn_rows_late(
     const int hv = blockIdx.x, hk = hv / (NV / NK), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = blockIdx.y * 16 + warp * 4;
     const size_t sbase = (size_t)hv * DV * DK;
-    const float* vl = fn_late::vs(log, log_rows);
-    const float* gl = fn_late::gbs(log, log_rows);
+    const float* vl = fn_late::vs<NK, NV>(log, log_rows);
+    const float* gl = fn_late::gbs<NK, NV>(log, log_rows);
     const unsigned first = *ctl & 0xffffu, np = *ctl >> 16;
     float s[4][4];
 #pragma unroll
@@ -290,7 +337,14 @@ static __device__ __forceinline__ void gdn_rows_late(
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late(
         const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
         int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
-    gdn_rows_late(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
+    gdn_rows_late<fn_gdn::NK, fn_gdn::NV>(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
+}
+
+// fn_gdn_rows_late on Qwen4-35B-A3B's 16 key and 32 value heads (the log's rows that wide).
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late_35b(
+        const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
+        int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+    gdn_rows_late<16, 32>(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
 }
 
 // A rolled-back lane's conv windows and n-gram tail in one launch: each window is its copy moved on by `keep` rows.
@@ -335,6 +389,19 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_h8(
     gdn_rows<8, 24>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
+// fn_gdn_rows_35b and fn_gdn_rows_to_35b on one rank's 8 key and 16 value heads.
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_h8_35b(
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+        const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+    gdn_rows<8, 16>(qn, kn, v, gb, state, state, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_h8_35b(
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+        const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+    gdn_rows<8, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+}
+
 template <int NK, int NV>
 static __device__ __forceinline__ void gdn_norm(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
@@ -376,6 +443,37 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
     gdn_norm<8, 24>(ys_in, P, norm_w, eps, out, xs);
+}
+
+// fn_gdn_norm on Qwen4-35B-A3B's 32 value heads (z from its 12,352-wide projection rows), and one rank's 16.
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_35b(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+    gdn_norm<16, 32>(ys_in, P, norm_w, eps, out, xs);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8_35b(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+    gdn_norm<8, 16>(ys_in, P, norm_w, eps, out, xs);
+}
+
+// fn_gdn_norm over a shared pass's lanes (grid: the widest lane's rows, NV, lanes): each lane's rows and projection.
+template <int NK, int NV>
+static __device__ __forceinline__ void gdn_lanes_norm(const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ norm_w,
+                                                      float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+                                                      const fn_lanes::Lanes& t) {
+    using namespace fn_gdn;
+    const fn_lanes::Lane& l = t.l[blockIdx.z];
+    if ((int)blockIdx.x >= l.rows) return;
+    const size_t r0 = (size_t)l.row0;
+    gdn_norm<NK, NV>(ys_in + r0 * NV * DV, l.proj, norm_w, eps, out + r0 * NV * DV, xs + r0 * (NV * DV / 32));
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_35b(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
+        float* __restrict__ xs, const fn_lanes::Lanes t) {
+    gdn_lanes_norm<16, 32>(ys_in, norm_w, eps, out, xs, t);
 }
 
 // ---- sparse attention (QSA): each row's blocks ----------------------------------------------------------------------
