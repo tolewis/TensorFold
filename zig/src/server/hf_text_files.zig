@@ -27,8 +27,19 @@ pub fn openTokenizer(io: std.Io, a: Allocator, gpa: Allocator, dir: []const u8, 
     return tokenizer.loadTokenizer(io, gpa, dir) catch |e| {
         if (e != error.FileNotFound) return e;
         // the join lives in the caller's arena, so the fallback costs no allocation of its own
-        path.* = try std.fs.path.join(a, &.{ dir, "tokenizer" });
-        return tokenizer.loadTokenizer(io, gpa, path.*);
+        const tok_dir = try std.fs.path.join(a, &.{ dir, "tokenizer" });
+        path.* = tok_dir;
+        return tokenizer.loadTokenizer(io, gpa, tok_dir) catch |e2| {
+            if (e2 != error.FileNotFound) return e2;
+            const compat_dir = try std.fs.path.join(a, &.{ dir, "tokenizer-compat" });
+            const tok = tokenizer.loadTokenizer(io, gpa, compat_dir) catch |e3| {
+                if (e3 != error.FileNotFound) return e3;
+                path.* = tok_dir;
+                return error.FileNotFound;
+            };
+            path.* = compat_dir;
+            return tok;
+        };
     };
 }
 
@@ -97,4 +108,20 @@ test "tokenizer.json: neither place has it, so the loader's own error is the ans
     var path: []const u8 = "";
     try std.testing.expectError(error.FileNotFound, openTokenizer(io, a, std.testing.allocator, dir, &path));
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "tokenizer" }), path);
+}
+
+test "tokenizer.json: a folder holding only tokenizer-compat/ is opened there and `path` names that join" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = mini });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var path: []const u8 = "";
+    var t = try openTokenizer(io, a, std.testing.allocator, dir, &path);
+    defer t.deinit();
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "tokenizer-compat" }), path);
 }

@@ -584,3 +584,30 @@ fn addMxfp8(a: std.mem.Allocator, entries: *std.json.ObjectMap, layer: usize, pr
 test {
     _ = @import("cuda_widths.zig");
 }
+
+test "qwen4_moe: a synthetic Qwen4-35B-A3B config parses cleanly under the 35B shape" {
+    if (!@import("cuda_shape.zig").is_35b) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var kinds: []const u8 = "";
+    _ = &kinds;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(std.testing.allocator);
+    const a = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a, "{\"model_type\":\"qwen4_moe\",\"text_config\":{");
+    try buf.appendSlice(a, "\"hidden_size\":2048,\"num_hidden_layers\":40,\"full_attention_interval\":4,\"vocab_size\":248320,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":256,\"moe_intermediate_size\":512,\"hc_count\":4,\"hc_lowrank\":256,\"linear_num_key_heads\":16,\"linear_num_value_heads\":32,\"linear_key_head_dim\":128,\"linear_value_head_dim\":128,\"linear_conv_kernel_dim\":4,\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_compress_ratio\":4,\"mtp_num_hidden_layers\":1,\"num_experts_per_tok\":8,\"shared_expert_intermediate_size\":512,\"rms_norm_eps\":1e-06,\"output_gate_type\":\"sigmoid\",\"hidden_act\":\"silu\",\"attention_bias\":false,\"mamba_ssm_dtype\":\"float32\",\"tie_word_embeddings\":false,\"mtp_use_dedicated_embeddings\":false,\"indexer_budget\":2048,\"indexer_kv_heads\":1,\"ple_embed_dim\":2048,\"ple_conv_kernel_size\":4,\"ngram_size\":3,\"ple_layer_ids\":[2],\"layer_types\":[");
+    for (0..40) |i| {
+        if (i > 0) try buf.append(a, ',');
+        const want = if (i % 4 == 3) "full_attention" else "linear_attention";
+        try buf.appendSlice(a, "\"");
+        try buf.appendSlice(a, want);
+        try buf.appendSlice(a, "\"");
+    }
+    try buf.appendSlice(a, "],\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25,\"rope_type\":\"default\"},\"mtp\":{\"rope_theta\":10000000,\"num_hidden_layers\":1,\"layer_types\":[\"full_attention\"]}}}");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = buf.items });
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const w = try widthsIn(a, std.testing.io, dir);
+    try std.testing.expect(w.isDefault() or w.shared == 512);
+}
