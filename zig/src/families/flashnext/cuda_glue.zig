@@ -537,7 +537,9 @@ pub const Glue = struct {
     }
 
     /// Router logits [rows, experts + 1] fp32: the experts' rows, then the shared expert's gate row (core route rows).
+    /// The 35B's few-row rounds take one-warp blocks of 8 experts (the same bits; 33 blocks for its 257 rows).
     pub fn routerMany(g: *const Glue, s: cuda.Stream, x: u64, w: u64, out: u64, x_stride: usize, rows: usize) !void {
+        if (shape.is_35b) return g.route.logitsNarrow(s, x, x_stride, w, out, rows, wt.dims, wt.experts_n + 1);
         try g.route.logits(s, x, x_stride, w, out, rows, wt.dims, wt.experts_n + 1);
     }
 

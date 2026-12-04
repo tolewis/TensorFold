@@ -67,8 +67,8 @@ extern "C" __global__ void __launch_bounds__(128)
                              const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
                              int QSA) {
     const int l = fn_lanes::lane(LI, blockIdx.x);
-    attn_chunks<2, false, false, false, true>(Q, fn_lanes::at8(LP, l, 0), fn_lanes::at8(LP, l, 1), fn_lanes::shift(LI, l),
-                                              PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+    attn_chunks_fp8_ahead<false>(Q, fn_lanes::at8(LP, l, 0), fn_lanes::at8(LP, l, 1), fn_lanes::shift(LI, l), PO, PM, PL, IDS,
+                                 NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
 // fn_attn_merge over a shared round's rows: each row's position from its lane.

@@ -16,6 +16,8 @@ pub const dyn_width = 2 * conv_groups * 2; // 512
 pub const block_size = 8;
 pub const rank = 256;
 pub const top_k = 16;
+/// Vocabulary slices of the drafter's two-pass top-k (tf_fn_df2_topk16_part and _merge): one a lane of the merge.
+pub const topk_splits = 32;
 pub const window_size = 2048;
 pub const ring_size = std.mem.alignForward(usize, window_size + block_size, 128); // 2176
 pub const vocab = 248320; // unpadded, exact
@@ -140,7 +142,7 @@ pub fn isDFlash2Dir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
 pub const absorb_rows = 256;
 pub const max_chunks = (window_size + block_size + 127) / 128; // 17
 
-pub fn scratchSizes() [27]usize {
+pub fn scratchSizes() [29]usize {
     const n = block_size;
     const d = n - 1;
     const a = absorb_rows;
@@ -173,6 +175,8 @@ pub fn scratchSizes() [27]usize {
         a * hidden * bf, // hctx
         a * kv_width * bf, // ck
         a * kv_width * bf, // cv
+        d * topk_splits * top_k * 4, // tpv: the top-k's slice picks, f32
+        d * topk_splits * top_k * 4, // tpi: their ids, u32
     };
 }
 

@@ -86,6 +86,8 @@ const Scratch = struct {
     hctx: cuda.DeviceBuffer,
     ck: cuda.DeviceBuffer,
     cv: cuda.DeviceBuffer,
+    tpv: cuda.DeviceBuffer,
+    tpi: cuda.DeviceBuffer,
 
     fn init(d: *const cuda.Driver) !Scratch {
         @setEvalBranchQuota(10_000);
@@ -310,7 +312,7 @@ pub const Drafter = struct {
         const x_draft = s.x.ptr + cfg.hidden * 2;
         try s_target.lm_head(s_target.lm_head_ctx, x_draft, s.logits.ptr, draft_rows);
         try s_target.gemm(s_target.gemm_ctx, d.loaded.hidden_proj, x_draft, s.hid.ptr, draft_rows, cfg.rank, cfg.hidden);
-        try ops.topk(&d.kernels, s_target.stream, s.logits.ptr, s.tval.ptr, s.tid.ptr, draft_rows);
+        try ops.topk(&d.kernels, s_target.stream, s.logits.ptr, s.tpv.ptr, s.tpi.ptr, s.tval.ptr, s.tid.ptr, draft_rows);
         try ops.walk(&d.kernels, s_target.stream, s.tval.ptr, s.tid.ptr, s.hid.ptr, d.loaded.pred_cb, d.loaded.succ_cb, s.seq.ptr, &d.config);
         try s_target.stream.synchronize();
         var seq: [n]u32 = undefined;

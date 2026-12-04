@@ -42,6 +42,81 @@ __device__ __forceinline__ void block_best(float& v, int& i, float (*sv)[NT / 32
         }
 }
 
+constexpr int NARROW_STAGES = 6;  // tf_route_logits_narrow: stages of NARROW_KC in flight, one warp a block
+constexpr int NARROW_KC = 256;
+constexpr int NARROW_ROWS = 16 + 8;  // 16 input rows, then 8 expert rows
+constexpr int NARROW_LD = NARROW_KC + 8;
+
+// tf_router_mma::logits<1, NARROW_STAGES, NARROW_KC> in EFAST block order: OUT[m, e] = x[m] . w[e] for 16 rows and 8
+// experts a warp, one mma chain from zero, K ascending. A whole stage's 16 fragment pairs are read before its 16 mma, so
+// the reads overlap; the chain and its bits are logits' (and tf_route_logits_few's) at every row count.
+__device__ __forceinline__ void narrow(const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W,
+                                       float* __restrict__ OUT, int M, int D, int E) {
+    constexpr int KC = NARROW_KC, XR = 16, EB = 8, STAGES = NARROW_STAGES;
+    extern __shared__ __align__(16) unsigned char narrow_raw[];
+    auto tile = reinterpret_cast<__nv_bfloat16 (*)[NARROW_ROWS][NARROW_LD]>(narrow_raw);
+    const int m0 = blockIdx.y * XR, e0 = blockIdx.x * EB;
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int stages = (D + KC - 1) / KC;
+    const int xr = min(XR, M - m0);  // input rows past M stay zero: written once, never staged
+    for (int v = lane; v < STAGES * (XR - xr) * (KC / 8); v += 32) {
+        const int per = (XR - xr) * (KC / 8);
+        *reinterpret_cast<uint4*>(&tile[v / per][xr + (v % per) / (KC / 8)][8 * (v % (KC / 8))]) = make_uint4(0, 0, 0, 0);
+    }
+    auto stage = [&](int st) {
+        const int k0 = st * KC, buf = st % STAGES;
+        for (int v = lane; v < (xr + EB) * (KC / 8); v += 32) {
+            const int i = v / (KC / 8), k = k0 + 8 * (v % (KC / 8));
+            const bool x_row = i < xr;
+            const int row = x_row ? i : XR + i - xr;
+            const int r = x_row ? m0 + i : e0 + i - xr;
+            const bool read = k < D && (x_row || r < E);
+            const __nv_bfloat16* src = x_row ? X + static_cast<long long>(r) * x_ld + (read ? k : 0)
+                                             : W + static_cast<long long>(read ? r : 0) * D + (read ? k : 0);
+            qmm_frag::cp16z(&tile[buf][row][8 * (v % (KC / 8))], src, read);
+        }
+    };
+    float acc[4] = {};
+    for (int st = 0; st < STAGES - 1; ++st) {
+        if (st < stages) stage(st);
+        qmm_frag::commit();
+    }
+    for (int st = 0; st < stages; ++st) {
+        if (st + STAGES - 1 < stages) stage(st + STAGES - 1);
+        qmm_frag::commit();
+        qmm_frag::wait<STAGES - 1>();
+        __syncthreads();
+        const int buf = st % STAGES;
+        const int steps = min(KC, D - st * KC) / 16;
+        if (steps == KC / 16) {
+            uint32_t a[KC / 16][4], b[KC / 16][2];
+#pragma unroll
+            for (int kk = 0; kk < KC / 16; ++kk) {
+                qmm_frag::ldmatrix2(b[kk], &tile[buf][XR + lane % 8][kk * 16 + ((lane / 8) % 2) * 8]);
+                qmm_frag::ldmatrix4(a[kk], &tile[buf][lane % 16][kk * 16 + (lane / 16) * 8]);
+            }
+#pragma unroll
+            for (int kk = 0; kk < KC / 16; ++kk) qmm_frag::mma(acc, a[kk], b[kk][0], b[kk][1]);
+        } else {
+            for (int kk = 0; kk < steps; ++kk) {
+                uint32_t a[4], b[2];
+                qmm_frag::ldmatrix2(b, &tile[buf][XR + lane % 8][kk * 16 + ((lane / 8) % 2) * 8]);
+                qmm_frag::ldmatrix4(a, &tile[buf][lane % 16][kk * 16 + (lane / 16) * 8]);
+                qmm_frag::mma(acc, a, b[0], b[1]);
+            }
+        }
+        __syncthreads();
+    }
+    const int e = e0 + 2 * t;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = m0 + g + 8 * h;
+        if (r >= M) continue;
+        if (e < E) OUT[static_cast<long long>(r) * E + e] = acc[2 * h];
+        if (e + 1 < E) OUT[static_cast<long long>(r) * E + e + 1] = acc[2 * h + 1];
+    }
+}
+
 }  // namespace tf_route
 
 using namespace tf_route;
@@ -65,6 +140,14 @@ extern "C" __global__ void __launch_bounds__(128) tf_route_logits_few(const __nv
                                                                      const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
                                                                      int M, int D, int E) {
     tf_router_mma::logits<4, 3, 256>(X, x_ld, W, OUT, M, D, E);
+}
+
+// route_logits over 8 experts a one-warp block, grid (ceil(E / 8), ceil(M / 16)): tf_route_logits_few's bits on four
+// times its blocks, for a few rows over many experts (Qwen4-35B: 257 router rows of 2048).
+extern "C" __global__ void __launch_bounds__(32) tf_route_logits_narrow(const __nv_bfloat16* __restrict__ X, int x_ld,
+                                                                        const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
+                                                                        int M, int D, int E) {
+    tf_route::narrow(X, x_ld, W, OUT, M, D, E);
 }
 
 // A row's TOPK largest of NE logits (lower id on ties), bf16(e^(l_k - l_0) / sum); `shared`: slot TOPK gated by NE.

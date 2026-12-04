@@ -44,6 +44,8 @@ pub const Kernels = struct {
     merge_fn: cuda.Function,
     silu_fn: cuda.Function,
     topk_fn: cuda.Function,
+    topk_part_fn: cuda.Function,
+    topk_merge_fn: cuda.Function,
     walk_fn: cuda.Function,
 
     /// Loads the fatbin bytes directly (used before WP-1A merges, when no `flashnext_dflash2` is embedded).
@@ -64,6 +66,8 @@ pub const Kernels = struct {
             .merge_fn = try mod.function("tf_fn_df2_attend_merge"),
             .silu_fn = try mod.function("tf_fn_df2_silu_mul"),
             .topk_fn = try mod.function("tf_fn_df2_topk16"),
+            .topk_part_fn = try mod.function("tf_fn_df2_topk16_part"),
+            .topk_merge_fn = try mod.function("tf_fn_df2_topk16_merge"),
             .walk_fn = try mod.function("tf_fn_df2_walk"),
         };
     }
@@ -181,7 +185,7 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, ring_
     args.add(ring_v);
     args.add(a);
     args.add(part);
-    try go(k.attend_fn, s, .{ .x = cfg.kv_heads, .y = a.rows, .z = a.chunks }, 64, &args);
+    try go(k.attend_fn, s, .{ .x = cfg.kv_heads, .y = a.rows, .z = a.chunks }, 128, &args);
     var merge: cuda.Args = .{};
     merge.add(part);
     merge.add(a);
@@ -199,14 +203,24 @@ pub fn silu(k: *const Kernels, s: cuda.Stream, gate: u64, up: u64, out: u64, cou
     try go(k.silu_fn, s, .{ .x = @intCast((count + 255) / 256) }, 256, &a);
 }
 
-pub fn topk(k: *const Kernels, s: cuda.Stream, logits: u64, vals: u64, ids: u64, rows: usize) !void {
+/// Each row's best top_k logits in two passes: the best of each of cfg.topk_splits vocabulary slices into
+/// part_vals and part_ids ([rows][topk_splits][16] f32 and u32), then a warp a row merges the slices'.
+pub fn topk(k: *const Kernels, s: cuda.Stream, logits: u64, part_vals: u64, part_ids: u64, vals: u64, ids: u64, rows: usize) !void {
     if (rows == 0 or rows != cfg.block_size - 1) return error.DFlash2Shape;
+    const shape: TopkArgs = .{ .rows = @intCast(rows), .vocab = cfg.vocab, .k = cfg.top_k, .stride = cfg.vocab };
     var a: cuda.Args = .{};
     a.add(logits);
-    a.add(TopkArgs{ .rows = @intCast(rows), .vocab = cfg.vocab, .k = cfg.top_k, .stride = cfg.vocab });
-    a.add(vals);
-    a.add(ids);
-    try go(k.topk_fn, s, .{ .x = @intCast(rows) }, 256, &a);
+    a.add(shape);
+    a.add(part_vals);
+    a.add(part_ids);
+    try go(k.topk_part_fn, s, .{ .x = cfg.topk_splits, .y = @intCast(rows) }, 256, &a);
+    var m: cuda.Args = .{};
+    m.add(part_vals);
+    m.add(part_ids);
+    m.add(shape);
+    m.add(vals);
+    m.add(ids);
+    try go(k.topk_merge_fn, s, .{ .x = @intCast(rows) }, 32, &m);
 }
 
 pub fn walk(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, h: u64, pred: u64, succ: u64, seq: u64, c: *const cfg.Config) !void {
@@ -243,7 +257,7 @@ test "DFlash2 launch shape errors precede undefined driver handles" {
     const c: cfg.Config = .{};
     try std.testing.expectError(error.DFlash2Shape, norm16(&k, undefined, 0, 0, 0, 0, &c));
     try std.testing.expectError(error.DFlash2Shape, conv(&k, undefined, 0, 0, 0, 0, cfg.block_size, 2));
-    try std.testing.expectError(error.DFlash2Shape, topk(&k, undefined, 0, 0, 0, 1));
+    try std.testing.expectError(error.DFlash2Shape, topk(&k, undefined, 0, 0, 0, 0, 0, 1));
     try std.testing.expectError(error.DFlash2Shape, ctxKv(&k, undefined, 0, 0, 0, 0, 0, 1, @as(u64, std.math.maxInt(u32)), &c));
     try std.testing.expectError(error.DFlash2Shape, tapCat(&k, undefined, 0, 0, 0, cfg.hidden, 0, cfg.taps_n));
     try std.testing.expectError(error.DFlash2Shape, tapCat(&k, undefined, 0, 0, 1, cfg.hidden, cfg.taps_n, cfg.taps_n));
