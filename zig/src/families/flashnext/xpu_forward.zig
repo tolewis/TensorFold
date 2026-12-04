@@ -55,6 +55,7 @@ pub const Runner = struct {
     fuse_step: bool = false, // XPU_FUSE_STEP=1: fused GDN step and MoE step kernels (devs[rk].kf_gdnx, kf_fuse) on 1..16 rows; set by loadFuse
     df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (tp 1, no MTP head)
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
+    gdn_chunk: bool = false, // XPU_GDN_CHUNK=1: >= 64-row GDN prefill on the chunked-WY kernels (devs[rk].kf_gdnchunk, acts[rk].gdn_chunk); set by loadGdnChunk
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
@@ -154,6 +155,7 @@ pub const Runner = struct {
 
     pub fn deinit(r: *Runner) void {
         r.syncAll() catch {};
+        for (0..r.tp) |rk| st.freeGdnChunk(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
         if (r.draft_ids.len > 0) r.gpa.free(r.draft_ids);
@@ -186,6 +188,16 @@ pub const Runner = struct {
             try r.devs[rk].loadPrefillFast(r.shp.ms.variant());
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
+    }
+
+    /// XPU_GDN_CHUNK=1: loads the chunked-WY GDN prefill image (fn_gdn_chunk.cl) and its scratch on every rank.
+    pub fn loadGdnChunk(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadGdnChunk(r.shp.ms.variant());
+            try st.allocGdnChunk(&r.devs[rk], &r.acts[rk], r.shp.nv, r.chunk_cap);
+            r.gpus[rk] = r.devs[rk].g; // keep the module, kernel and buffer handles tracked in gpus[rk].owned
+        }
+        r.gdn_chunk = true;
     }
 
     /// XPU_GPU_SAMPLE=1: loads the race sampler image (fn_sample.cl) and its scratch on rank 0, where the logits are.

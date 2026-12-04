@@ -161,9 +161,19 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
     try d.launch(d.k.gdn_front, .{ .x = @intCast(rows), .y = @intCast(shp.nk + shp.nv) }, .{
         proj_dst, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
     });
-    try d.launch(d.k.gdn_rows, .{ .x = 16, .y = @intCast(shp.nv) }, .{
-        a.gq, a.gk, a.gv, a.ggb, rs.state[li], st_out, r_i, a.ys, nk_i, nv_i,
-    });
+    if (gdnChunk(d, a, rows)) |kc| {
+        const sc = a.gdn_chunk.?;
+        try d.launch(kc.prep, .{ .x = @intCast(ld.gdnChunkCount(rows)), .y = @intCast(shp.nv) }, .{
+            a.gq, a.gk, a.gv, a.ggb, sc.wt, sc.ut, sc.qkt, sc.dv, r_i, nk_i, nv_i,
+        });
+        try d.launch(kc.scan, .{ .x = ld.gdn_chunk_vtiles, .y = @intCast(shp.nv) }, .{
+            a.gq, a.gk, sc.wt, sc.ut, sc.qkt, sc.dv, rs.state[li], st_out, r_i, a.ys, nk_i, nv_i,
+        });
+    } else {
+        try d.launch(d.k.gdn_rows, .{ .x = 16, .y = @intCast(shp.nv) }, .{
+            a.gq, a.gk, a.gv, a.ggb, rs.state[li], st_out, r_i, a.ys, nk_i, nv_i,
+        });
+    }
     try d.launch(d.k.gdn_norm, .{ .x = @intCast(rows), .y = @intCast(shp.nv) }, .{
         a.ys, proj_dst, lw.norm.?, eps, a.gout, nk_i, nv_i,
     });
@@ -173,6 +183,19 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
         });
     }
     try linearF32(d, lw.out, a.gout, out_f32, rows);
+}
+
+/// XPU_GDN_CHUNK=1: fn_gdn_chunk_prep + fn_gdn_chunk_scan replace fn_gdn_rows for `rows` >= 64 when the image and
+/// the scratch are loaded; fewer rows stay on fn_gdn_rows.
+pub fn gdnChunk(d: *const Dev, a: *const RankActs, rows: usize) ?ld.GdnChunkKernels {
+    const kc = d.kf_gdnchunk orelse return null;
+    if (a.gdn_chunk == null or !gdnChunkRows(rows)) return null;
+    return kc;
+}
+
+/// The chunked-WY prefill takes `rows` rows: at least one full chunk.
+pub fn gdnChunkRows(rows: usize) bool {
+    return rows >= ld.gdn_chunk_rows;
 }
 
 /// XPU_FUSE_STEP=1: the one-launch exact GDN step for 1..16 rows, when its image's head ratio is this rank's.
