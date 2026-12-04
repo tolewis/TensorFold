@@ -148,6 +148,14 @@ pub const Runner = struct {
         r.gpa.destroy(r);
     }
 
+    /// XPU_FAST_Q4=1: loads the fast Q4-G32 image on every rank (1..16-row projections then run on it).
+    pub fn loadFastQ4(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadQ4Fast(r.shp.ms.variant());
+            r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
+        }
+    }
+
     pub fn syncAll(r: *Runner) !void {
         try r.comm.syncAll(r.gpus[0..r.tp], r.lists[0..r.tp]);
     }

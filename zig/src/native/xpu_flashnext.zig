@@ -129,6 +129,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const mtp_depth: u32 = try settings.read(u32, "XPU_MTP_DEPTH", 6);
     const mtp_conf: f64 = try settings.read(f64, "XPU_MTP_CONF", -0.4);
     const kv_int8: bool = try settings.read(bool, "XPU_KV_INT8", false);
+    const fast_q4: bool = try settings.read(bool, "XPU_FAST_Q4", false);
 
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
         .context = @intCast(window),
@@ -139,6 +140,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .mtp_drafts = mtp_depth,
         .mtp_conf = mtp_conf,
         .kv_int8 = kv_int8,
+        .fast_q4 = fast_q4,
     }) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load Qwen3.8 Flash Next from {s} at tp={d}: {s}", .{ o.dir, tp, @errorName(err) });
         return null;
@@ -190,7 +192,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const variant = engine.r.shp.ms.name();
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             variant,
             tp,
@@ -203,6 +205,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             mtp_depth,
             mtp_conf,
             if (kv_int8) "int8" else "bf16",
+            engine.q4Name(),
             chunks.busy,
             chunks.solo,
             @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),

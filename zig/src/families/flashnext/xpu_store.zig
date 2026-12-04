@@ -292,6 +292,26 @@ pub const KvFastKernels = struct {
     attn_merge_gate: ze.H,
 };
 
+/// The fast Q4-G32 image (`XPU_FAST_Q4=1`, fn_q4_fast.cl): 1-row and 2..16-row kernels of every Q4 projection.
+pub const Q4FastKernels = struct {
+    hc_down_1: ze.H,
+    hc_down_mr: ze.H,
+    hc_upmix_1: ze.H,
+    hc_upmix_mr: ze.H,
+    sh_up_1: ze.H,
+    sh_up_mr: ze.H,
+    router_1: ze.H,
+    router_mr: ze.H,
+    qmv1_bf16: ze.H,
+    qmv1_f32: ze.H,
+    qmv16_bf16: ze.H,
+    qmv16_f32: ze.H,
+    moe_up_1: ze.H,
+    moe_up_mr: ze.H,
+    moe_down_1: ze.H,
+    moe_down_mr: ze.H,
+};
+
 pub const Dev = struct {
     g: ze.Gpu,
     list: ze.H,
@@ -301,6 +321,7 @@ pub const Dev = struct {
     staging: []u8 = &.{},
     staging_used: usize = 0,
     allocated: usize = 0,
+    kf_q4: ?Q4FastKernels = null, // set by loadQ4Fast: the ops then run 1..16-row Q4 projections on the fast image
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -369,6 +390,30 @@ pub const Dev = struct {
             };
         }
         return d;
+    }
+
+    /// Loads the fast Q4-G32 image for this variant (35B or 125B shape); the ops use it while `kf_q4` is set.
+    pub fn loadQ4Fast(d: *Dev, variant: Variant) !void {
+        const q4f = @import("xpu_q4fast.zig");
+        const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35_q4fast else &kbin.flashnext_q4fast);
+        d.kf_q4 = .{
+            .hc_down_1 = try d.loadK(m, "fn_hc_down_1_fast", q4f.wg_hc_down),
+            .hc_down_mr = try d.loadK(m, "fn_hc_down_mr", q4f.wg_hc_down),
+            .hc_upmix_1 = try d.loadK(m, "fn_hc_upmix_1_fast", q4f.wg_hc_upmix),
+            .hc_upmix_mr = try d.loadK(m, "fn_hc_upmix_mr", q4f.wg_hc_upmix),
+            .sh_up_1 = try d.loadK(m, "fn_moe_sh_up_1_fast", q4f.wg_sh_up),
+            .sh_up_mr = try d.loadK(m, "fn_moe_sh_up_mr", q4f.wg_sh_up),
+            .router_1 = try d.loadK(m, "fn_router_1_fast", q4f.wg_router),
+            .router_mr = try d.loadK(m, "fn_router_mr", q4f.wg_router),
+            .qmv1_bf16 = try d.loadK(m, "fn_qmv1_bf16_fast", q4f.wg_qmv),
+            .qmv1_f32 = try d.loadK(m, "fn_qmv1_f32_fast", q4f.wg_qmv),
+            .qmv16_bf16 = try d.loadK(m, "fn_qmv16_bf16_fast", q4f.wg_qmv),
+            .qmv16_f32 = try d.loadK(m, "fn_qmv16_f32_fast", q4f.wg_qmv),
+            .moe_up_1 = try d.loadK(m, "fn_moe_up_1_fast", q4f.wg_moe_up),
+            .moe_up_mr = try d.loadK(m, "fn_moe_up_mr", q4f.wg_moe_up),
+            .moe_down_1 = try d.loadK(m, "fn_moe_down_1_fast", q4f.wg_moe_down),
+            .moe_down_mr = try d.loadK(m, "fn_moe_down_mr", q4f.wg_moe_down),
+        };
     }
 
     fn loadK(d: *Dev, m: ze.H, name: [*:0]const u8, wg: u32) !ze.H {

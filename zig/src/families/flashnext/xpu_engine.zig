@@ -28,6 +28,8 @@ pub const Options = struct {
     mtp_drafts: u32 = 6,
     mtp_conf: f64 = -0.4,
     kv_int8: bool = false, // XPU_KV_INT8=1
+    /// XPU_FAST_Q4: run 1..16-row Q4 projections on the fast image (fn_q4_fast.cl).
+    fast_q4: bool = false,
 };
 
 pub const Engine = struct {
@@ -53,6 +55,10 @@ pub const Engine = struct {
         errdefer gpa.destroy(e);
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
         const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp, cap_in, o.kv_int8);
+        if (o.fast_q4) runner.loadFastQ4() catch |err| {
+            runner.deinit();
+            return err;
+        };
         e.* = .{
             .gpa = gpa,
             .r = runner,
@@ -70,6 +76,11 @@ pub const Engine = struct {
         e.seqs[0] = &e.own;
         e.r.bind(&e.own);
         return e;
+    }
+
+    /// The Q4 kernel set for the startup banner: "fast" (XPU_FAST_Q4=1) or "ref" (stock).
+    pub fn q4Name(e: *const Engine) []const u8 {
+        return if (e.r.devs[0].kf_q4 != null) "fast" else "ref";
     }
 
     pub fn maxDrafts(e: *const Engine) u32 {
@@ -331,6 +342,7 @@ pub const Engine = struct {
 
 test {
     _ = @import("xpu_kv_test.zig");
+    _ = @import("xpu_q4fast_test.zig");
 }
 
 test "flashnext xpu: TP={1,2,4} sharding geometry and invalid degree refusal" {
