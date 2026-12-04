@@ -34,6 +34,10 @@ pub const Options = struct {
     fast_ctrl: bool = false,
     /// XPU_GPU_SAMPLE=1: draw sampled rows (top_k 0, top_p 1, min_p 0) with the GPU race (fn_sample.cl), not on the host.
     gpu_sample: bool = false,
+    /// --drafter / XPU_DRAFTER: a DFlash2 drafter folder; it drafts instead of the MTP head (tp 1 only).
+    drafter: ?[]const u8 = null,
+    /// XPU_DFLASH2_TAP_MODE=mixed: the drafter's taps are the next layer's attention input, not the streams' mean.
+    dflash2_tap_mixed: bool = false,
 };
 
 pub const Engine = struct {
@@ -58,12 +62,17 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
-        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp, cap_in, o.kv_int8, o.fast_ctrl);
+        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.kv_int8, o.fast_ctrl);
         if (o.fast_q4) runner.loadFastQ4() catch |err| {
             runner.deinit();
             return err;
         };
         if (o.gpu_sample) runner.loadSample() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed) catch |err| {
+            std.log.err("the DFlash2 drafter in {s} did not load: {s}", .{ dd, @errorName(err) });
             runner.deinit();
             return err;
         };
@@ -76,7 +85,7 @@ pub const Engine = struct {
             .mtp_drafts = @min(@max(o.mtp_drafts, 1), 15),
             .mtp_conf = o.mtp_conf,
             .load_seconds = nowSec() - t0,
-            .head = if (runner.has_mtp) 1 else null,
+            .head = if (runner.has_mtp or runner.df != null) 1 else null,
             .own = runner.own,
             .m = .{ .pos = 0 },
         };
@@ -119,7 +128,25 @@ pub const Engine = struct {
     }
 
     pub fn maxDrafts(e: *const Engine) u32 {
+        if (e.r.df) |df| return @intCast(df.cfg.block - 1);
         return e.mtp_drafts;
+    }
+
+    /// --drafter: in-place passes until the next call belong to a prompt of `len` tokens, so only its last window
+    /// becomes the drafter's context (0: every row does, as in decode).
+    pub fn draftPromptLen(e: *Engine, len: usize) void {
+        if (e.r.df) |df| df.skip_below = len -| df.cfg.window;
+    }
+
+    /// The drafter for the startup banner: "dflash2", "mtp" or "none".
+    pub fn draftName(e: *const Engine) []const u8 {
+        return if (e.r.df != null) "dflash2" else if (e.r.has_mtp) "mtp" else "none";
+    }
+
+    /// Up to `depth` DFlash2 drafts after `anchor`, the token at the bound stream's position.
+    fn dflashDrafts(e: *Engine, anchor: u32, depth: u32, out: []u32, probs: []f64) !usize {
+        const room = e.r.cur.cap -| (@as(usize, e.m.pos) + 1);
+        return e.r.dflashPropose(anchor, e.m.pos, @min(@as(usize, depth), room), out, probs);
     }
 
     pub fn deinit(e: *Engine) void {
@@ -245,6 +272,8 @@ pub const Engine = struct {
         var save_dsts: [ld.max_tp]*anyopaque = undefined;
         for (0..e.r.tp) |rk| save_dsts[rk] = e.r.acts[rk].prompt_streams;
 
+        e.draftPromptLen(prompt.len);
+        defer e.draftPromptLen(0);
         var t: usize = from;
         while (t < to) {
             const n = @min(step, to - t);
@@ -260,6 +289,7 @@ pub const Engine = struct {
     }
 
     pub fn draftFirstProbs(e: *Engine, first: u32, depth: u32, out: []u32, probs: []f64) !usize {
+        if (e.r.df != null) return e.dflashDrafts(first, depth, out, probs);
         var st: [ld.max_tp]*anyopaque = undefined;
         for (0..e.r.tp) |rk| st[rk] = e.r.cur.ranks[rk].last_streams;
         const pk = try e.r.forwardMtp(&.{first}, st, e.m.pos - 1, depth > 0, depth > 0);
@@ -267,6 +297,8 @@ pub const Engine = struct {
     }
 
     pub fn draftKeptProbs(e: *Engine, follow: []const u32, start: u32, depth: u32, out: []u32, probs: []f64) !usize {
+        // the anchor is the target's token after the last kept row, at the position the kept rows end
+        if (e.r.df != null) return if (follow.len == 0) 0 else e.dflashDrafts(follow[follow.len - 1], depth, out, probs);
         var st: [ld.max_tp]*anyopaque = undefined;
         for (0..e.r.tp) |rk| st[rk] = e.r.cur.ranks[rk].verify_streams;
         const pk = try e.r.forwardMtp(follow, st, start, depth > 0, depth > 0);
@@ -361,6 +393,19 @@ pub const Engine = struct {
             }
             out.* = median(&runs);
         }
+        if (e.r.df) |df| {
+            // one proposal yields block - 1 drafts at once: its time a draft
+            var dd: [16]u32 = undefined;
+            var pp: [16]f64 = undefined;
+            const want: u32 = @intCast(df.cfg.block - 1);
+            for (&runs) |*rv| {
+                const t0 = nowNs();
+                _ = try e.draftFirstProbs(ids[0], want, &dd, &pp);
+                rv.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+            }
+            try e.reset();
+            return median(&runs) / @as(f64, @floatFromInt(want));
+        }
         var d: [1]u32 = undefined;
         _ = try e.draftFirst(ids[0], 1, &d);
         var mtp_st: [ld.max_tp]*anyopaque = undefined;
@@ -376,6 +421,8 @@ pub const Engine = struct {
 };
 
 test {
+    _ = @import("xpu_dflash2_config.zig");
+    _ = @import("xpu_dflash2_test.zig");
     _ = @import("xpu_kv_test.zig");
     _ = @import("xpu_q4fast_test.zig");
     _ = @import("xpu_ctrlfast_test.zig");

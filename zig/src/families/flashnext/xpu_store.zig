@@ -335,6 +335,24 @@ pub const SampleKernels = struct {
 /// Parts of a logits row in the GPU race (SMP_W in fn_sample.cl; the 256 parts of fn_logits_part).
 pub const race_parts: usize = 256;
 
+/// The DFlash2 drafter (`--drafter`, `fn_dflash2.cl`, image flashnext_dflash2): shape-free over both targets.
+pub const DFlash2Kernels = struct {
+    tap_hc_mean: ze.H,
+    tap_copy: ze.H,
+    embed_bf16: ze.H,
+    embed_q4: ze.H,
+    rmsnorm: ze.H,
+    add_rmsnorm: ze.H,
+    conv: ze.H,
+    ctx_kv: ze.H,
+    block_qkv: ze.H,
+    attend: ze.H,
+    attend_merge: ze.H,
+    silu_mul: ze.H,
+    topk_1: ze.H,
+    topk_2: ze.H,
+    walk: ze.H,
+};
 /// QSA fast-select partitions of a score row (QSA_P in fn_ctrl_fast.cl) and its coarse histogram bins (QSA_NB).
 pub const qsa_parts: usize = 16;
 pub const qsa_bins: usize = 2048;
@@ -351,6 +369,7 @@ pub const Dev = struct {
     kf_q4: ?Q4FastKernels = null, // set by loadQ4Fast: the ops then run 1..16-row Q4 projections on the fast image
     kf_ctrl: ?CtrlFastKernels = null, // set by loadCtrl: the ops then run ctrl kernels from fn_ctrl_fast.cl
     kf_sample: ?SampleKernels = null, // set by loadSample (rank 0): sampled draws race on the device
+    kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -469,6 +488,28 @@ pub const Dev = struct {
         d.kf_sample = .{
             .race_part = try d.loadK(m, "fn_sample_race_part", race_parts),
             .race_final = try d.loadK(m, "fn_sample_race_final", race_parts),
+        };
+    }
+
+    /// Load the DFlash2 drafter image (`--drafter`) into `d.kf_df2`.
+    pub fn loadDFlash2(d: *Dev) !void {
+        const m = try d.g.module(&kbin.flashnext_dflash2);
+        d.kf_df2 = .{
+            .tap_hc_mean = try d.loadK(m, "fn_df2_tap_hc_mean", 256),
+            .tap_copy = try d.loadK(m, "fn_df2_tap_copy", 256),
+            .embed_bf16 = try d.loadK(m, "fn_df2_embed_bf16", 256),
+            .embed_q4 = try d.loadK(m, "fn_df2_embed_q4", 256),
+            .rmsnorm = try d.loadK(m, "fn_df2_rmsnorm", 256),
+            .add_rmsnorm = try d.loadK(m, "fn_df2_add_rmsnorm", 256),
+            .conv = try d.loadK(m, "fn_df2_conv", 256),
+            .ctx_kv = try d.loadK(m, "fn_df2_ctx_kv", 16),
+            .block_qkv = try d.loadK(m, "fn_df2_block_qkv", 16),
+            .attend = try d.loadK(m, "fn_df2_attend", 128),
+            .attend_merge = try d.loadK(m, "fn_df2_attend_merge", 16),
+            .silu_mul = try d.loadK(m, "fn_df2_silu_mul", 256),
+            .topk_1 = try d.loadK(m, "fn_df2_topk16_stage1", 256),
+            .topk_2 = try d.loadK(m, "fn_df2_topk16_stage2", 256),
+            .walk = try d.loadK(m, "fn_df2_walk", 256),
         };
     }
 

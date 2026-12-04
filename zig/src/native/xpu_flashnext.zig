@@ -113,7 +113,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         return null;
     }
     const mtp_env = try settings.read(?bool, "XPU_MTP", null);
-    const want_mtp = if (mtp_env == false) false else o.drafts;
+    // --drafter: the DFlash2 drafter drafts instead of the MTP head
+    const drafter: ?[]const u8 = if (o.drafts) o.drafter else null;
+    const want_mtp = if (mtp_env == false or drafter != null) false else o.drafts;
+    const tap_mixed = (try settings.read(u32, "XPU_DFLASH2_TAP_MODE", 0)) == 1;
     const chunk_busy: u32 = try settings.read(u32, "XPU_CHUNK", @intCast(fn_xpu.ld.chunk_rows));
     const solo_default: u32 = @max(chunk_busy, @as(u32, @intCast(fn_xpu.ld.default_solo_rows)));
     const chunk_solo: u32 = try settings.read(u32, "XPU_CHUNK_SOLO", solo_default);
@@ -145,6 +148,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .fast_q4 = fast_q4,
         .fast_ctrl = fast_ctrl,
         .gpu_sample = gpu_sample,
+        .drafter = drafter,
+        .dflash2_tap_mixed = tap_mixed,
     }) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load Qwen3.8 Flash Next from {s} at tp={d}: {s}", .{ o.dir, tp, @errorName(err) });
         return null;
@@ -196,16 +201,17 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const variant = engine.r.shp.ms.name();
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, ctrl={s}, sample={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, ctrl={s}, sample={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             variant,
             tp,
             @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),
             @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30),
             window,
-            if (drafted) ", MTP drafts on" else ", plain decode",
+            if (!drafted) ", plain decode" else if (engine.r.df != null) ", DFlash2 drafts on" else ", MTP drafts on",
             h.backend.streams,
             engine.head != null,
+            engine.draftName(),
             mtp_depth,
             mtp_conf,
             if (kv_int8) "int8" else "bf16",
@@ -226,6 +232,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .context_window = @intCast(window),
         .context_fitted = true,
         .startup = h.startup,
+        .draft_sources = .{ .drafter = if (engine.r.df != null) .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter orelse "" } else null },
     });
 
     const left_after_streams = mem_free -| (@as(u64, extra) * per_seq);
