@@ -73,6 +73,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank);
     errdefer own.engine.deinit();
     own.engine.chunk = chunk;
+    own.engine.kv8 = o.kv8;
+    own.engine.fp8 = if (o.kv8) try @import("cuda_glue_fp8.zig").Fp8.load(driver) else null;
     if (own.ranks) |r| {
         r.engine = own.engine;
         own.engine.collective = &r.collective;
@@ -122,23 +124,23 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.lanes = .empty;
     own.next = 0;
     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
-    const own_seq_bytes = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
+    const own_seq_bytes = try prompt.seqBytesPagedMode(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads, o.kv8);
     var stream_bytes = own_seq_bytes;
     if (own.head) |h| {
-        stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
-    } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
+        stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads, o.kv8);
+    } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads, o.kv8);
     if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
     if (page_tokens > 0) {
         // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
         own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
-        const head_bytes = if (own.head) |h| mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads) else 0;
-        own.kv.layout = @import("cuda_kv_lanes.zig").layout(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
+        const head_bytes = if (own.head) |h| mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads, o.kv8) else 0;
+        own.kv.layout = @import("cuda_kv_lanes.zig").layoutMode(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes, o.kv8);
     }
     if (own.ranks) |r| try load_cache.finishAfter(.{ r, std.math.maxInt(u64) }, ranks.Session.room) else load_cache.finish();
     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
     own.engine.ngram.warm();
     var facts = own.facts();
-    if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
+    if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytesMode(window, .full, o.kv8), .dtype = if (o.kv8) .fp8 else .bf16, .scope = .stream_limit };
     return .{
         .layout = own.kv.layout,
         .vision = own.vision,

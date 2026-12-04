@@ -297,6 +297,7 @@ pub fn Trainer(comptime Tri: type) type {
                 .io = e.io,
                 .stream = stream,
                 .tri = t.tri,
+                .fp8 = if (e.fp8) |*f| f else null,
                 .k = &e.batch_k,
                 .s = s,
                 .m = e.model(),

@@ -90,9 +90,12 @@ pub const max_tokens: usize = weights.window;
 const sizes = @import("cuda_seq_bytes.zig");
 pub const seqBytes = sizes.seqBytes;
 pub const seqBytesPaged = sizes.seqBytesPaged;
+pub const seqBytesPagedMode = sizes.seqBytesPagedMode;
+pub const kvBytesMode = sizes.kvBytesMode;
 pub const pooledBytes = sizes.pooledBytes;
 const Heads = @import("cuda_heads.zig").Heads;
 const round_graph = @import("cuda_round_graph.zig");
+const Fp8 = @import("cuda_glue_fp8.zig").Fp8;
 const pages = @import("cuda_pages.zig");
 /// One loaded checkpoint: the embedding table, every layer, the mixer and head, and the batched pass's scratch.
 pub const Engine = struct {
@@ -123,6 +126,10 @@ pub const Engine = struct {
     busy_chunk: usize = batch.default_chunk,
     /// The heads every model layer holds on this rank, which each stream's caches take (the MTP head's are full).
     heads: Heads = .full,
+    /// The FP8 E4M3 layout every stream's KV caches take (the indexer stays bf16).
+    kv8: bool = false,
+    /// The FP8 glue, loaded when kv8 is on (the BF16 glue otherwise).
+    fp8: ?Fp8 = null,
     round_graph: round_graph.Cache = .{},
     graphs: @import("cuda_window_graph.zig").Graphs = .{}, // drafted windows, draft-head pieces, rollbacks on one GPU
     image_factory: ?*@import("cuda_images.zig").Vision = null,
@@ -243,6 +250,7 @@ pub const Engine = struct {
         if (e.batch_s) |*bs| bs.free(e.gpa);
         if (e.scores) |*b| b.free();
         e.batch_k.deinit();
+        if (e.fp8) |*f| f.deinit();
         e.ngram.deinit();
         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
         e.head_q.free();
@@ -307,11 +315,12 @@ pub const Engine = struct {
         errdefer if (paged) |*p| p.deinit(e.gpa);
         e.round_graph.clear();
         if (cap == 0 or cap > max_tokens) return error.UnexpectedTensor;
-        _ = try seqBytesPaged(cap, if (paged) |p| p.tokens else 0, e.heads);
+        _ = try sizes.seqBytesPagedMode(cap, if (paged) |p| p.tokens else 0, e.heads, e.kv8);
         var seq: Seq = .{
             .gen = @import("cuda_window_graph.zig").nextGen(),
             .stream = e.stream.*,
             .heads = e.heads,
+            .kv8 = e.kv8,
             .paged = paged,
             .conv = &.{},
             .state = &.{},
@@ -331,8 +340,8 @@ pub const Engine = struct {
         seq.logits = try e.gpa.alloc(u8, vocab * 2);
         seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.convBytes(e.heads));
         seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.stateBytes(e.heads));
-        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads));
-        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads));
+        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytesMode(cap, e.heads, e.kv8));
+        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytesMode(cap, e.heads, e.kv8));
         seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
         seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, pooledBytes(cap));
         seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
@@ -412,6 +421,7 @@ pub const Engine = struct {
             .io = e.io,
             .stream = e.stream.*,
             .tri = tri,
+            .fp8 = if (e.fp8) |*f| f else null,
             .k = &e.batch_k,
             .s = s,
             .m = if (seq.untaught) e.shipped() else e.model(),
@@ -466,6 +476,7 @@ pub const Engine = struct {
             .io = e.io,
             .stream = e.stream.*,
             .tri = tri,
+            .fp8 = if (e.fp8) |*f| f else null,
             .k = &e.batch_k,
             .s = s,
             .m = if (reads == .none) e.shipped() else e.model(),
@@ -499,6 +510,8 @@ pub const Seq = struct {
     gen: u64 = 0, // its graphs' keys (cuda_window_graph.nextGen): unique among the engine's sequences
     /// The heads its DeltaNet states and KV caches hold (its engine's), which a snapshot's save and restore read.
     heads: Heads = .full,
+    /// The FP8 E4M3 layout its KV caches take (the indexer stays bf16).
+    kv8: bool = false,
     conv: []cuda.DeviceBuffer,
     state: []cuda.DeviceBuffer,
     kc: []cuda.DeviceBuffer,
@@ -517,7 +530,7 @@ pub const Seq = struct {
 
     /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
     pub fn view(s: *Seq, scores: u64) batch.SeqState {
-        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg() };
+        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg(), .kv8 = s.kv8 };
     }
 
     /// The attention kernels' page argument (zero: contiguous caches).

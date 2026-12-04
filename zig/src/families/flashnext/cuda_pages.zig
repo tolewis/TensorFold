@@ -6,6 +6,10 @@ const wt = @import("cuda_prompt_wt.zig");
 const Pg = @import("cuda_glue.zig").Pg;
 
 const kv_row = wt.kv_heads * wt.head_dim * 2;
+/// FP8 row stride: NKV * 256 codes + 16 bytes of inline scales and padding (2 KV heads: 528).
+pub fn kvRowBytes(kv8: bool) usize {
+    return if (kv8) wt.kv_heads * 256 + 16 else kv_row;
+}
 const index_row = wt.index_dim * 2;
 const ratio = wt.index_ratio;
 
@@ -13,8 +17,13 @@ pub const Part = enum { key, value, index, pooled };
 
 /// Bytes one row of `part` takes: a position's (a block's for pooled).
 pub fn rowBytes(part: Part) usize {
+    return rowBytesMode(part, false);
+}
+
+/// Bytes one row of `part` takes, `kv8` the FP8 layout.
+pub fn rowBytesMode(part: Part, kv8: bool) usize {
     return switch (part) {
-        .key, .value => kv_row,
+        .key, .value => kvRowBytes(kv8),
         .index, .pooled => index_row,
     };
 }
@@ -26,27 +35,47 @@ pub fn rows(part: Part, tokens: usize) usize {
 
 /// Bytes one attention layer's share of a page takes.
 pub fn layerBytes(tokens: usize) usize {
-    return tokens * (2 * kv_row + index_row) + tokens / ratio * index_row;
+    return layerBytesMode(tokens, false);
+}
+
+/// Bytes one attention layer's share of a page takes, `kv8` the FP8 layout.
+pub fn layerBytesMode(tokens: usize, kv8: bool) usize {
+    return tokens * (2 * kvRowBytes(kv8) + index_row) + tokens / ratio * index_row;
 }
 
 /// Bytes a page takes: every attention layer's share.
 pub fn pageBytes(tokens: usize) usize {
-    return pageBytesOf(tokens, wt.attn_n);
+    return pageBytesMode(tokens, false);
+}
+
+/// Bytes a page takes, `kv8` the FP8 layout.
+pub fn pageBytesMode(tokens: usize, kv8: bool) usize {
+    return pageBytesOfMode(tokens, wt.attn_n, kv8);
 }
 
 /// Bytes a page of `layers` attention layers takes (the model's, and the MTP head's cache when it drafts).
 pub fn pageBytesOf(tokens: usize, layers: usize) usize {
-    return layers * layerBytes(tokens);
+    return pageBytesOfMode(tokens, layers, false);
+}
+
+/// Bytes a page of `layers` attention layers takes, `kv8` the FP8 layout.
+pub fn pageBytesOfMode(tokens: usize, layers: usize, kv8: bool) usize {
+    return layers * layerBytesMode(tokens, kv8);
 }
 
 /// Where `part` of attention layer `layer` starts inside a page.
 pub fn offset(tokens: usize, layer: usize, part: Part) usize {
-    const at = layer * layerBytes(tokens);
+    return offsetMode(tokens, layer, part, false);
+}
+
+/// Where `part` of attention layer `layer` starts inside a page, `kv8` the FP8 layout.
+pub fn offsetMode(tokens: usize, layer: usize, part: Part, kv8: bool) usize {
+    const at = layer * layerBytesMode(tokens, kv8);
     return at + switch (part) {
         .key => 0,
-        .value => tokens * kv_row,
-        .index => 2 * tokens * kv_row,
-        .pooled => 2 * tokens * kv_row + tokens * index_row,
+        .value => tokens * kvRowBytes(kv8),
+        .index => 2 * tokens * kvRowBytes(kv8),
+        .pooled => 2 * tokens * kvRowBytes(kv8) + tokens * index_row,
     };
 }
 
@@ -66,10 +95,15 @@ pub fn pageTest() !usize {
 pub const Layout = struct { pages: usize, arena: usize, table: usize, total: usize };
 
 pub fn checkedLayout(cap: usize, tokens: usize) !Layout {
+    return checkedLayoutMode(cap, tokens, false);
+}
+
+/// A bounded diagnostic allocation, `kv8` the FP8 layout.
+pub fn checkedLayoutMode(cap: usize, tokens: usize, kv8: bool) !Layout {
     if (cap == 0 or cap > wt.window or !valid(tokens)) return error.BadFlashNextPageTest;
     const n = cap / tokens + @intFromBool(cap % tokens != 0);
     if (n > std.math.maxInt(c_int)) return error.BadFlashNextPageTest;
-    const stride = std.math.mul(usize, tokens, wt.attn_n * (2 * kv_row + index_row + index_row / ratio)) catch return error.BadFlashNextPageTest;
+    const stride = std.math.mul(usize, tokens, wt.attn_n * (2 * kvRowBytes(kv8) + index_row + index_row / ratio)) catch return error.BadFlashNextPageTest;
     const arena = std.math.mul(usize, n, stride) catch return error.BadFlashNextPageTest;
     const table = std.math.mul(usize, n, @sizeOf(u32)) catch return error.BadFlashNextPageTest;
     if (arena / 2 > std.math.maxInt(i64)) return error.BadFlashNextPageTest;
@@ -93,20 +127,22 @@ pub const Paged = struct {
     /// Attention layers a page holds: the model's, and the MTP head's after them in a pool's pages.
     layers: usize = wt.attn_n,
     stream: ?cuda.Stream = null,
+    /// The FP8 E4M3 layout the page's KV rows take (the indexer stays bf16).
+    kv8: bool = false,
 
     pub fn pg(p: *const Paged) Pg {
-        return .{ .pt = p.table.ptr, .ps = @intCast(pageBytesOf(p.tokens, p.layers) / 2), .ptok = @intCast(p.tokens) };
+        return .{ .pt = p.table.ptr, .ps = @intCast(pageBytesOfMode(p.tokens, p.layers, p.kv8) / 2), .ptok = @intCast(p.tokens) };
     }
 
     /// `part` of attention layer `layer` in page 0: the cache pointer a kernel takes beside pg().
     pub fn at(p: *const Paged, layer: usize, part: Part) u64 {
-        return p.base + offset(p.tokens, layer, part);
+        return p.base + offsetMode(p.tokens, layer, part, p.kv8);
     }
 
     /// Byte address of row `row` of `part` of `layer` (a position, or a block for pooled).
     pub fn rowAt(p: *const Paged, layer: usize, part: Part, row: usize) u64 {
         const per = rows(part, p.tokens);
-        return p.base + @as(u64, p.ids[row / per]) * pageBytesOf(p.tokens, p.layers) + offset(p.tokens, layer, part) + (row % per) * rowBytes(part);
+        return p.base + @as(u64, p.ids[row / per]) * pageBytesOfMode(p.tokens, p.layers, p.kv8) + offsetMode(p.tokens, layer, part, p.kv8) + (row % per) * rowBytesMode(part, p.kv8);
     }
 
     /// Borrowed views of each attention layer's `part` in page 0 (what kc, vc, ikc and pooled hold when paged).
@@ -181,4 +217,28 @@ test "blank TF_FLASHNEXT_KV_PAGE_TEST: unset, empty or whitespace-only text read
 
 test {
     _ = @import("cuda_page_test_safety.zig");
+}
+
+test "fp8 pages: 528-byte rows, even stride, parts tile the page" {
+    const t = 16;
+    try std.testing.expectEqual(@as(usize, 528), kvRowBytes(true));
+    try std.testing.expectEqual(@as(usize, 1024), kvRowBytes(false));
+    try std.testing.expectEqual(@as(usize, 528), rowBytesMode(.key, true));
+    try std.testing.expectEqual(@as(usize, 256), rowBytesMode(.index, true));
+    try std.testing.expectEqual(@as(usize, 2 * 528 + 256), layerBytesMode(1, true));
+    try std.testing.expectEqual(@as(usize, 16 * (2 * 528 + 256) + 4 * 256), layerBytesMode(t, true));
+    // page stride is even (pg.ps is a bf16 element count) and non-overlapping
+    try std.testing.expectEqual(@as(usize, 0), pageBytesMode(t, true) % 2);
+    try std.testing.expectEqual(offsetMode(t, 0, .pooled, true) + t / ratio * index_row, offsetMode(t, 1, .key, true));
+    try std.testing.expectEqual(pageBytesMode(t, true), offsetMode(t, wt.attn_n - 1, .pooled, true) + t / ratio * index_row);
+    // ids and rowAt use the fp8 layout
+    var ids = [_]u32{ 2, 0, 1 };
+    const p: Paged = .{ .base = 1 << 20, .table = .{ .d = undefined, .ptr = 0, .len = 0, .borrowed = true }, .ids = &ids, .tokens = t, .kv8 = true };
+    try std.testing.expectEqual(p.base + offsetMode(t, 3, .value, true) + 528, p.rowAt(3, .value, 17));
+    try std.testing.expectEqual(p.base + offsetMode(t, 3, .pooled, true) + index_row, p.rowAt(3, .pooled, 5));
+    try std.testing.expectEqual(p.base + 2 * pageBytesMode(t, true) + offsetMode(t, 0, .index, true), p.rowAt(0, .index, 0));
+    // checkedLayoutMode gives a smaller arena than bf16 and a whole page count
+    const layout = try checkedLayoutMode(64, 16, true);
+    try std.testing.expectEqual(@as(usize, 4), layout.pages);
+    try std.testing.expectEqual(@as(usize, 0), layout.arena % 2);
 }

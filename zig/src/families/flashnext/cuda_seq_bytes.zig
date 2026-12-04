@@ -22,7 +22,17 @@ pub fn stateBytes(h: Heads) usize {
 
 /// One attention layer's keys (or values) for `cap` positions of the heads' KV heads.
 pub fn kvBytes(cap: usize, h: Heads) usize {
-    return cap * h.kvRow();
+    return kvBytesMode(cap, h, false);
+}
+
+/// The row byte stride of one KV head's codes: 2*256 + 16 for fp8 (NKV*256 + 16 for the heads), 2*256 for bf16.
+pub fn kvRowBytes(h: Heads, kv8: bool) usize {
+    return if (kv8) h.kv * 256 + 16 else h.kvRow();
+}
+
+/// One attention layer's keys (or values) for `cap` positions, `kv8` the FP8 layout.
+pub fn kvBytesMode(cap: usize, h: Heads, kv8: bool) usize {
+    return cap * kvRowBytes(h, kv8);
 }
 
 /// One attention layer's indexer keys for `cap` positions: whole on every rank.
@@ -37,23 +47,37 @@ pub fn pooledBytes(cap: usize) usize {
 
 /// Every attention layer's contiguous caches for `cap` positions: keys, values, indexer keys and pooled blocks.
 fn attnBytes(cap: usize, h: Heads) usize {
-    return attn_n * (2 * kvBytes(cap, h) + indexBytes(cap) + pooledBytes(cap));
+    return attnBytesMode(cap, h, false);
+}
+
+fn attnBytesMode(cap: usize, h: Heads, kv8: bool) usize {
+    return attn_n * (2 * kvBytesMode(cap, h, kv8) + indexBytes(cap) + pooledBytes(cap));
 }
 
 /// Device bytes `Engine.newSeq(cap)` allocates: conv tails, recurrent states, KV with indexer keys, the n-gram tail.
 pub fn seqBytes(cap: usize, h: Heads) usize {
+    return seqBytesMode(cap, h, false);
+}
+
+/// Device bytes `Engine.newSeq(cap)` allocates, `kv8` the FP8 layout.
+pub fn seqBytesMode(cap: usize, h: Heads, kv8: bool) usize {
     const linear = linear_n * (convBytes(h) + stateBytes(h));
-    return linear + attnBytes(cap, h) + wt.ple_tail_n * wt.wide * 2;
+    return linear + attnBytesMode(cap, h, kv8) + wt.ple_tail_n * wt.wide * 2;
 }
 
 /// Contiguous storage or the page diagnostic's rounded arena and table, with every live allocation priced.
 pub fn seqBytesPaged(cap: usize, tokens: usize, h: Heads) !usize {
+    return seqBytesPagedMode(cap, tokens, h, false);
+}
+
+/// Contiguous storage or the page diagnostic's rounded arena and table, `kv8` the FP8 layout.
+pub fn seqBytesPagedMode(cap: usize, tokens: usize, h: Heads, kv8: bool) !usize {
     if (cap == 0 or cap > max_tokens) return error.BadFlashNextPageTest;
-    if (tokens == 0) return seqBytes(cap, h);
+    if (tokens == 0) return seqBytesMode(cap, h, kv8);
     // the pages hold the whole layer's KV rows (cuda_pages.zig): a rank's half heads take none
     if (!h.eql(.full)) return error.FlashNextPagesUnsupported;
-    const p = try pages.checkedLayout(cap, tokens);
-    return std.math.add(usize, seqBytes(cap, h) - attnBytes(cap, h), p.total) catch error.BadFlashNextPageTest;
+    const p = try pages.checkedLayoutMode(cap, tokens, kv8);
+    return std.math.add(usize, seqBytesMode(cap, h, kv8) - attnBytesMode(cap, h, kv8), p.total) catch error.BadFlashNextPageTest;
 }
 
 test "a sequence's device bytes grow by the twelve attention layers' keys, values, indexer keys and pooled blocks" {
@@ -88,4 +112,23 @@ test "the page diagnostic prices the whole layer's pages and refuses a rank's ha
     try std.testing.expectError(error.FlashNextPagesUnsupported, seqBytesPaged(64, 16, .half));
     try std.testing.expect(try seqBytesPaged(64, 16, .full) > 0);
     try std.testing.expectError(error.BadFlashNextPageTest, seqBytesPaged(0, 0, .half));
+}
+
+test "fp8 caches: one token's attention bytes are attn_n * (2*528 + 256 + 64)" {
+    const h = Heads.full;
+    try std.testing.expectEqual(@as(usize, 2 * 528 + 256 + 64), kvBytesMode(1, h, true) * 2 + indexBytes(1) + pooledBytes(1));
+    try std.testing.expectEqual(@as(usize, attn_n * (2 * 528 + 256 + 64)), seqBytesMode(1, h, true) - seqBytesMode(0, h, true));
+    // half heads: 2*272 + 256 + 64 per token
+    const hh = Heads.half;
+    try std.testing.expectEqual(@as(usize, 2 * 272 + 256 + 64), kvBytesMode(1, hh, true) * 2 + indexBytes(1) + pooledBytes(1));
+    try std.testing.expectEqual(@as(usize, attn_n * (2 * 272 + 256 + 64)), seqBytesMode(1, hh, true) - seqBytesMode(0, hh, true));
+}
+
+test "fp8 paged layout: the diagnostic prices the whole layer's pages with 528-byte rows" {
+    const cap = 64;
+    const tokens = 16;
+    const p = try pages.checkedLayoutMode(cap, tokens, true);
+    const bf16 = try pages.checkedLayout(cap, tokens);
+    try std.testing.expect(p.total < bf16.total);
+    try std.testing.expectEqual(@as(usize, 0), p.total % 2);
 }

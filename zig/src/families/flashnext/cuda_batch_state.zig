@@ -535,6 +535,8 @@ pub const SeqState = struct {
     scores: u64,
     /// The attention caches' pages (pt 0: kc, vc, ikc and pooled are contiguous rows).
     pg: @import("cuda_glue.zig").Pg = .{},
+    /// The FP8 E4M3 layout the attention caches hold (the indexer stays bf16).
+    kv8: bool = false,
 };
 
 pub const scoreStride = sizes.scoreStride;
