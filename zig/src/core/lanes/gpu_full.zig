@@ -62,9 +62,15 @@ fn markOf(c: rule.Cand) Mark {
 pub fn plan(gpa: Allocator, logits: []const f32, s: Sampling) !Plan {
     const r = rule.rule(s);
     const inv_t = r.inv_t;
+    const top_p = r.top_p;
+    const needs_order = (s.top_k != 0 and s.top_k < logits.len) or (top_p > 0.0 and top_p < 1.0);
+    var m = -std.math.inf(f32);
+    if (!needs_order) {
+        for (logits) |l| m = @max(m, l * inv_t);
+        return planSorted(logits, &.{}, m, s);
+    }
     const order = try gpa.alloc(rule.Cand, logits.len);
     defer gpa.free(order);
-    var m = -std.math.inf(f32);
     for (order, logits, 0..) |*c, l, i| {
         c.* = .{ .v = l * inv_t, .i = @intCast(i) };
         m = @max(m, c.v);
