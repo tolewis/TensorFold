@@ -1,15 +1,17 @@
 //! Launch geometry of the fast Q4-G32 prefill kernels (`XPU_FAST_PREFILL=1`, zig/kernels/xpu/flashnext/fn_prefill_fast.cl)
-//! for rows > 16. The constants mirror the kernel's work-group macros (PF_ROWS, QMM_T ... SH_CT). Each sub-group owns
-//! 32 rows x 16 columns of one packed weight tile. Every projection keeps the K partition of its fn_q4_fast.cl
-//! 1..16-row kernel (`partition`), so a row gets the same bits in a prompt chunk as in a verify window.
+//! for rows > 16. The constants mirror the kernel's work-group macros (RB_WIDE, RB_MOE, PF_KC, QMM_T ... SH_CT).
+//! Each sub-group owns 64 rows (32 for the routed MoE) x 16 columns of one packed weight tile and keeps its sums in
+//! registers over the whole K loop, so a row gets the same bits in a prompt chunk of any size.
 //! xpu_prefill_test.zig checks the geometry and mirrors the kernel math on the CPU.
-const std = @import("std");
-const q4f = @import("xpu_q4fast.zig");
 
-/// Rows of one work-group tile (PF_ROWS: 4 DPAS blocks of 8).
-pub const tile_rows: usize = 32;
-/// K groups staged in SLM per chunk (PF_KC).
+/// Rows of one work-group tile of the row-tiled kernels (RB_WIDE = 8 DPAS blocks of 8).
+pub const tile_rows: usize = 64;
+/// Rows of one routed MoE tile (RB_MOE = 4 DPAS blocks of 8): one EXP_GRP entry holds at most 32 pairs.
+pub const moe_rows: usize = 32;
+/// K groups staged in SLM per chunk (PF_KC). Every chunk has this many groups (zero rows past the last group).
 pub const chunk_groups: usize = 2;
+/// qmm L2 swizzle: row tiles per band (QMM_SWZ).
+pub const qmm_swizzle: usize = 8;
 
 /// Column tiles (sub-groups) per work-group, per kernel.
 pub const qmm_tiles: usize = 8; // QMM_T
@@ -43,6 +45,19 @@ pub fn qmmX(n: usize) u32 {
     return @intCast(((n + 15) / 16 + qmm_tiles - 1) / qmm_tiles);
 }
 
+/// The (column work-group, row tile) that qmm work-group (gx, gy) of an (nx, ny) grid computes (qmm_tile):
+/// work-groups launch in x-major order and bands of qmm_swizzle row tiles walk the column work-groups, so the
+/// work-groups in flight share weight tiles in L2. A bijection of the grid.
+pub const QmmTile = struct { col: usize, row: usize };
+
+pub fn qmmTile(nx: usize, ny: usize, gx: usize, gy: usize) QmmTile {
+    const id = gy * nx + gx;
+    const band = id / (qmm_swizzle * nx);
+    const rows = @min(qmm_swizzle, ny - band * qmm_swizzle);
+    const in = id - band * qmm_swizzle * nx;
+    return .{ .col = in / rows, .row = band * qmm_swizzle + in % rows };
+}
+
 /// `per_wg`: hcDownTilesPerWg(low) of the image (PrefillFastKernels.hcd_tiles).
 pub fn hcDownX(n_down: usize, per_wg: usize) u32 {
     return @intCast(((n_down + 15) / 16 + per_wg - 1) / per_wg);
@@ -72,22 +87,15 @@ pub fn moeGroups(rows: usize, topk: usize, local_e: usize) u32 {
 
 pub const Kernel = enum { qmm, hc_down, hc_upmix, moe_up, moe_down, sh_up };
 
-/// Groups per K partition (the partial restarts and folds left after each), equal to fn_q4_fast.cl's split:
-/// hc_down 32 parts, hc_upmix 2 per stream, shared gate/up 16, routed gate/up 8, routed down 4, qmm `qmvPlan(k, n).ks`.
-pub fn partition(kernel: Kernel, k: usize, n: usize) usize {
-    const groups = k / 32;
-    const parts: usize = switch (kernel) {
-        .qmm => q4f.qmvPlan(k, n).ks,
-        .hc_down => q4f.hc_down_ks,
-        .hc_upmix => q4f.hc_upmix_ks,
-        .sh_up => q4f.sh_up_ks,
-        .moe_up => q4f.moe_up_ks,
-        .moe_down => q4f.moe_down_ks,
+/// Rows of one tile (sub-group sums: tileRows / 8 DPAS blocks).
+pub fn tileRows(kernel: Kernel) usize {
+    return switch (kernel) {
+        .moe_up, .moe_down => moe_rows,
+        else => tile_rows,
     };
-    return groups / parts;
 }
 
-/// Sub-groups of one work-group (each owns one 32 x 16 tile).
+/// Sub-groups of one work-group (each owns one tileRows x 16 tile).
 pub fn subGroups(kernel: Kernel, low: usize) usize {
     return switch (kernel) {
         .qmm => qmm_tiles,
@@ -99,12 +107,29 @@ pub fn subGroups(kernel: Kernel, low: usize) usize {
     };
 }
 
-/// SLM bytes of one work-group (ocloc slm_size): two BF16 A chunks, two f32 row-sum chunks, the 32 x 16 f32 folded
-/// sums of every sub-group, and for the routed gate/up its 32 gathered row ids.
-pub fn slmBytes(kernel: Kernel, low: usize) usize {
-    const a_chunks = 2 * chunk_groups * 32 * tile_rows * 2;
+/// SLM bytes of one work-group (ocloc slm_size): two BF16 A chunks of tileRows rows, two f32 row-sum chunks of 64
+/// rows, and for the routed gate/up its 32 gathered row ids. The epilogue exchanges reuse the A chunks.
+pub fn slmBytes(kernel: Kernel) usize {
+    const a_chunks = 2 * chunk_groups * 32 * tileRows(kernel) * 2;
     const xs_chunks = 2 * chunk_groups * tile_rows * 4;
-    const sums = subGroups(kernel, low) * tile_rows * 16 * 4;
-    const ids: usize = if (kernel == .moe_up) tile_rows * 4 else 0;
-    return a_chunks + xs_chunks + sums + ids;
+    const ids: usize = if (kernel == .moe_up) moe_rows * 4 else 0;
+    return a_chunks + xs_chunks + ids;
+}
+
+/// SLM bytes of an epilogue exchange, which must fit the A chunks it reuses: hc_upmix streams 1..3 hand BF16 terms
+/// of every column tile to stream 0 (both chunks); the gate/up kernels hand BF16 up values of every column tile to
+/// the gate sub-groups (the chunk the last K chunk did not use).
+pub fn exchangeBytes(kernel: Kernel) usize {
+    return switch (kernel) {
+        .hc_upmix => hc_upmix_tiles * 3 * tile_rows * 16 * 2,
+        .sh_up => sh_up_tiles * tile_rows * 16 * 2,
+        .moe_up => moe_up_tiles * moe_rows * 16 * 2,
+        else => 0,
+    };
+}
+
+/// A chunks an exchange may use: both for hc_upmix (after a work-group barrier), else the free one.
+pub fn exchangeRoom(kernel: Kernel) usize {
+    const chunk = chunk_groups * 32 * tileRows(kernel) * 2;
+    return if (kernel == .hc_upmix) 2 * chunk else chunk;
 }

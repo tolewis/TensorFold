@@ -62,8 +62,7 @@ pub fn linearBf16(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !vo
     } else if (rows <= 16) {
         try d.launch(d.k.qmv16_bf16, .{ .x = gx_small, .y = 1 }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     } else if (d.kf_prefill) |kp| {
-        const ks: i32 = @intCast(q4f.qmvPlan(q.k, q.n).ks);
-        try d.launch(kp.qmm_bf16, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i, ks });
+        try d.launch(kp.qmm_bf16, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     } else {
         try d.launch(d.k.qmm_bf16, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     }
@@ -93,8 +92,7 @@ pub fn linearF32(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !voi
     } else if (rows <= 16) {
         try d.launch(d.k.qmv16_f32, .{ .x = gx_small, .y = 1 }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     } else if (d.kf_prefill) |kp| {
-        const ks: i32 = @intCast(q4f.qmvPlan(q.k, q.n).ks);
-        try d.launch(kp.qmm_f32, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i, ks });
+        try d.launch(kp.qmm_f32, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     } else {
         try d.launch(d.k.qmm_f32, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     }
