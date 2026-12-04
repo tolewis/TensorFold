@@ -52,6 +52,12 @@ const Pick = mtp.Pick;
 const Sampling = mtp.Sampling;
 const promote = mtp.promote;
 
+/// The head, whatever the caller carries: the Ops struct's `?*Head` or the test flow's `*Head`.
+fn headOf(o: anytype) !*Head {
+    const h = o.h;
+    return if (@typeInfo(@TypeOf(h)) == .optional) h orelse error.NoDraftHead else h;
+}
+
 fn cint(v: usize) c_int {
     return @intCast(v);
 }
@@ -116,7 +122,7 @@ pub fn Ops(comptime Tri: type) type {
     return struct {
         e: *prompt.Engine,
         tri: Tri,
-        h: *Head,
+        h: ?*Head = null,
         main: ?Main = null,
 
         const Self = @This();
@@ -166,7 +172,7 @@ pub fn Ops(comptime Tri: type) type {
             std.debug.assert(!lean or !scores);
             const e = o.e;
             const tri = o.tri;
-            const h = o.h;
+            const h = try headOf(o);
             if (next.len == 0) return;
             if (d.len + next.len > d.cap) return error.PromptTooLong;
             const want = if (lean) plan.reservePrefillRows(next.len) else plan.reserveRows(next.len);
@@ -213,12 +219,14 @@ pub fn Ops(comptime Tri: type) type {
 
         /// The draft at `position` and its temperature-1 probability (Python Engine.sample_draft).
         pub fn pick(o: Self, d: *Draft, position: u64, sm: ?Sampling) !Pick {
-            return @import("cuda_draft_draw.zig").single(o.h, o.stream(), o.e.gpa, d, position, sm, o.h.draw_batch.on and o.main == null);
+            const h = try headOf(o);
+            return @import("cuda_draft_draw.zig").single(h, o.stream(), o.e.gpa, d, position, sm, h.draw_batch.on and o.main == null);
         }
 
         /// One shared verify group completes its reductions before drawing in stream order.
         pub fn drawsMany(o: Self, scores: u64, ds: []const *Draft, sms: []const ?Sampling, masks: []const []const u32, outs: []const []u32) !void {
-            return @import("cuda_draw_batch.zig").drawsMany(o.h, o.stream(), o.e.gpa, scores, ds, sms, masks, outs);
+            const h = try headOf(o);
+            return @import("cuda_draw_batch.zig").drawsMany(h, o.stream(), o.e.gpa, scores, ds, sms, masks, outs);
         }
 
         /// Python decode.draft: absorb the kept rows, then chain up to `count` drafts under mtp.Stop, the first kept.
@@ -277,7 +285,7 @@ pub fn Ops(comptime Tri: type) type {
         fn headGroup(o: Self, group: Group, s: *batch.Scratch, score_rows: u64) !void {
             const e = o.e;
             const tri = o.tri;
-            const h = o.h;
+            const h = try headOf(o);
             const ds = group.ds;
             const nexts = group.nexts;
             const n_l = ds.len;
@@ -414,7 +422,8 @@ pub fn Ops(comptime Tri: type) type {
 
         /// The window's rows drawn at their keyed positions (fed0 + 1 + r), each within its `masks` row if any.
         pub fn draws(o: Self, d: *Draft, sm: ?Sampling, masks: []const u32, out: []u32) !void {
-            return draw.draws(o.h, o.stream(), o.e.gpa, d, sm, masks, out);
+            const h = try headOf(o);
+            return draw.draws(h, o.stream(), o.e.gpa, d, sm, masks, out);
         }
 
         /// Keep the window's first `keep` rows (Python forward.commit) from its saved rows; a repeat is a no-op.
@@ -522,7 +531,7 @@ test "graph tail: a rank keeps eager copies and its draw's row best with the swi
 
 /// One shared head loop over its operator boundary: forward work, reductions, guarded picks and stop policy.
 pub fn draftMany(o: anytype, ds: []const *Draft, nexts: []const []const u32, rows: []const u64, counts: []const usize, positions: []const u64, sms: []const ?Sampling, confidences: []const f64, outs: []const *Chain) !void {
-    const h = o.h;
+    const h = try headOf(o);
     const n_l = ds.len;
     for (ds, outs) |d, out| {
         out.n = 0;

@@ -5,6 +5,13 @@ const mtp = @import("cuda_mtp.zig");
 const window_graph = @import("cuda_window_graph.zig");
 
 const dims = wt.dims;
+
+/// The head, whatever the caller carries.
+fn headOf(o: anytype) !*mtp.Head {
+    const h = o.h;
+    return if (@typeInfo(@TypeOf(h)) == .optional) h orelse error.NoDraftHead else h;
+}
+
 const streams = wt.streams;
 const wide = wt.wide;
 const eps = wt.eps;
@@ -29,7 +36,7 @@ pub fn Piece(comptime O: type, comptime P: type) type {
             const ps = pp.s;
             const ee = r.o.e;
             const t = r.o.tri;
-            const hh = r.o.h;
+            const hh = try headOf(r.o);
             const m = r.m;
             pp.pending = null;
             // the embedding branch: the token's row (stream 0 of the four copies), normed, fc_embedding
@@ -99,7 +106,7 @@ pub fn Group(comptime O: type, comptime P: type, comptime G: type) type {
             const ps = pp.s;
             const ee = r.o.e;
             const t = r.o.tri;
-            const hh = r.o.h;
+            const hh = try headOf(r.o);
             const tot = r.total;
             pp.pending = null;
             if (ee.table.dense) {
