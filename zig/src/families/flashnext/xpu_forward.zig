@@ -8,6 +8,7 @@ const ld = @import("xpu_load.zig");
 pub const st = @import("xpu_state.zig");
 pub const ops = @import("xpu_ops.zig");
 pub const dflash2 = @import("xpu_dflash2.zig");
+const pf = @import("xpu_prefill.zig");
 pub const RankSeq = st.RankSeq;
 pub const Seq = st.Seq;
 pub const Snap = st.Snap;
@@ -156,6 +157,7 @@ pub const Runner = struct {
     pub fn deinit(r: *Runner) void {
         r.syncAll() catch {};
         for (0..r.tp) |rk| st.freeGdnChunk(&r.devs[rk], &r.acts[rk]);
+        for (0..r.tp) |rk| st.freePrefillW8(&r.devs[rk]);
         for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
         if (r.draft_ids.len > 0) r.gpa.free(r.draft_ids);
@@ -182,11 +184,26 @@ pub const Runner = struct {
         r.fuse_step = true;
     }
 
-    /// XPU_FAST_PREFILL=1: loads the rows > 16 prefill image (fn_prefill_fast.cl) on every rank. No buffers.
-    pub fn loadPrefillFast(r: *Runner) !void {
+    /// XPU_FAST_PREFILL=1|2: loads the rows > 16 prefill image (fn_prefill_fast.cl) on every rank. Mode 1 uses no
+    /// buffers of its own. Mode 2 places its quantized activations (pf.W8Layout) in the rank's moe_down buffer, or
+    /// allocates them when they do not fit there.
+    pub fn loadPrefillFast(r: *Runner, mode: pf.Mode) !void {
+        if (mode == .off) return;
         for (0..r.tp) |rk| {
-            try r.devs[rk].loadPrefillFast(r.shp.ms.variant());
-            r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
+            const d = &r.devs[rk];
+            try d.loadPrefillFast(r.shp.ms.variant(), mode);
+            if (d.kf_prefill.?.w8) |*w8| {
+                const ms = r.shp.ms;
+                const l = pf.W8Layout.init(ms.dims, ms.moe_w, ms.wide, ms.topk, r.chunk_cap, st.moeDownBytes(ms, r.chunk_cap));
+                w8.layout = l;
+                if (l.shared) {
+                    w8.base = r.acts[rk].moe_down;
+                } else {
+                    w8.own = try d.allocBuf(l.total);
+                    w8.base = w8.own;
+                }
+            }
+            r.gpus[rk] = d.g; // keep the module, kernel and buffer handles tracked in gpus[rk].owned
         }
     }
 
