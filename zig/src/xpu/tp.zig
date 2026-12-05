@@ -78,6 +78,12 @@ pub const TpComm = struct {
     }
 
     /// Rank `r`'s current P2P send buffer so the preceding GEMM can write directly into it without an extra copy.
+    /// True when a recorded regular command list may hold the collectives: at tp 1 they append nothing. At tp 2 and 4
+    /// they rotate ring slots and reset events on the host each call, which a replay would not repeat.
+    pub fn isGraphSafe(c: *const TpComm) bool {
+        return c.tp == 1;
+    }
+
     pub fn currentSendBuf(c: *const TpComm, r: usize) *anyopaque {
         return c.send_buf[r][c.step % RING_SLOTS];
     }
