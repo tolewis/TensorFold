@@ -8,6 +8,7 @@ const ld = @import("xpu_load.zig");
 pub const st = @import("xpu_state.zig");
 pub const ops = @import("xpu_ops.zig");
 pub const dflash2 = @import("xpu_dflash2.zig");
+pub const graph = @import("xpu_graph.zig");
 pub const RankSeq = st.RankSeq;
 pub const Seq = st.Seq;
 pub const Snap = st.Snap;
@@ -65,6 +66,10 @@ pub const Runner = struct {
     host_topi: []i32 = &.{},
     host_race_pos: []u64 = &.{}, // [16] XPU_GPU_SAMPLE=1 row positions
     host_race_tok: []u32 = &.{}, // [16] XPU_GPU_SAMPLE=1 drawn tokens
+    // XPU_L0_GRAPH=1: 1..16-row passes replay recorded regular command lists (xpu_graph.zig); set by loadGraph
+    l0_graph: bool = false,
+    graphs: graph.GraphCache = .{},
+    host_pos: []i32 = &.{}, // [1] the pass's pos0, copied to acts[rk].d_pos first in a recorded pass
     // Sequence binding
     own: Seq = undefined,
     cur: *Seq = undefined,
@@ -155,6 +160,7 @@ pub const Runner = struct {
 
     pub fn deinit(r: *Runner) void {
         r.syncAll() catch {};
+        r.graphs.deinit(r.graphDropper()); // regular lists before the context goes
         for (0..r.tp) |rk| st.freeGdnChunk(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
@@ -210,6 +216,41 @@ pub const Runner = struct {
         }
     }
 
+    /// XPU_L0_GRAPH=1: loads the `_dpos` images (fn_graph_kv.cl), the device position and a regular queue on every
+    /// rank. Only with the int8 K/V cache and the fast control kernels (XPU_KV_INT8=1, XPU_FAST_CTRL=1), whose kernels
+    /// the `_dpos` ones copy; else 1..16-row passes stay on the immediate lists.
+    pub fn loadGraph(r: *Runner) !void {
+        if (!r.kv_int8 or !r.fast_ctrl or r.devs[0].kf_ctrl == null) return;
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadGraphKv();
+            r.acts[rk].d_pos = try r.devs[rk].allocZero(64);
+            r.gpus[rk] = r.devs[rk].g; // keep the module, kernel, queue and buffer handles tracked in gpus[rk].owned
+        }
+        r.host_pos = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..r.tp], 1);
+        r.gpus[0] = r.devs[0].g;
+        r.l0_graph = true;
+    }
+
+    /// Destroys the regular lists of recorded passes that leave the cache (eviction, a freed stream, deinit).
+    pub const GraphDropper = struct {
+        r: *Runner,
+
+        pub fn drop(self: GraphDropper, lists: [max_tp]ze.H) void {
+            const r = self.r;
+            for (0..r.tp) |rk| if (lists[rk]) |l| {
+                const d = &r.devs[rk];
+                // every replay waits for its queue, so this only covers one that failed
+                d.g.syncQueue(d.reg_queue) catch {};
+                d.g.destroyList(l);
+                r.gpus[rk] = d.g;
+            };
+        }
+    };
+
+    pub fn graphDropper(r: *Runner) GraphDropper {
+        return .{ .r = r };
+    }
+
     /// XPU_GPU_SAMPLE=1: loads the race sampler image (fn_sample.cl) and its scratch on rank 0, where the logits are.
     pub fn loadSample(r: *Runner) !void {
         try r.devs[0].loadSample();
@@ -256,6 +297,7 @@ pub const Runner = struct {
 
     pub fn syncAll(r: *Runner) !void {
         try r.comm.syncAll(r.gpus[0..r.tp], r.lists[0..r.tp]);
+        for (r.devs[0..r.tp]) |*d| d.imm_dirty = false;
     }
 
     pub const seqBytesPerRank = st.seqBytesPerRank;
@@ -296,13 +338,110 @@ pub const Runner = struct {
             @memcpy(s.win_ids[0..rows], ids);
         }
 
-        // Stage token IDs into USM & queue async DMA + Embed + ALL of Layer 0 BEFORE host PLE gather!
+        const graphed = r.graphConditions(rows, save_prompt_streams != null, df_row0).usable() and
+            try r.graphPass(s, ids, inplace, logits_mode, df_taps, pos0);
+        if (!graphed) try r.passBody(s, ids, inplace, logits_mode, save_prompt_streams, df_taps, df_row0, pos0, false);
+        r.last_rows = switch (logits_mode) {
+            .none => 0,
+            .last => 1,
+            .all => @intCast(rows),
+        };
+        // --drafter: absorb the pass's context rows now (queued after the readback; the next submission orders it)
+        if (inplace) if (r.df) |df| try df.absorb(&r.devs[0], &s.df, df.taps, pos0, rows, df.skip_below);
+        if (inplace) {
+            s.pos += @intCast(rows);
+            s.win_open = false;
+        } else {
+            s.win_open = true;
+        }
+    }
+
+    fn graphConditions(r: *const Runner, rows: usize, save_prompt_streams: bool, df_row0: usize) graph.Conditions {
+        return .{
+            .enabled = r.l0_graph,
+            .kv_int8 = r.kv_int8,
+            .fast_ctrl = r.devs[0].kf_ctrl != null and r.acts[0].qsa_fast != null,
+            .profiling = r.devs[0].prof.on,
+            .rows = rows,
+            .save_prompt_streams = save_prompt_streams,
+            .graph_safe_comm = r.comm.isGraphSafe(),
+            .df_row0 = df_row0,
+        };
+    }
+
+    /// XPU_L0_GRAPH=1: runs the pass as a replay of its recorded regular lists, recording them first when the cache
+    /// has no entry for its key. False when the pass is past the last KV bucket, or when recording failed (the graph
+    /// path is then off for the process and the caller runs the immediate pass). A failed replay is an error.
+    fn graphPass(r: *Runner, s: *Seq, ids: []const u32, inplace: bool, logits_mode: LogitsMode, df_taps: ?*anyopaque, pos0: usize) !bool {
+        const rows = ids.len;
+        const bucket = graph.kvBucket(pos0 + rows) orelse return false;
+        const key: graph.Key = .{
+            .seq_ptr = @intFromPtr(s),
+            .rows = @intCast(rows),
+            .inplace = inplace,
+            .logits_mode = @backingInt(logits_mode),
+            .bucket = bucket,
+            .has_df_taps = df_taps != null,
+        };
+        const lists = r.graphs.get(key) orelse r.recordGraph(s, ids, key, inplace, logits_mode, df_taps, pos0) catch |err| {
+            std.log.warn("XPU_L0_GRAPH: recording a {d}-row pass failed ({s}); passes run on the immediate lists from now on", .{ rows, @errorName(err) });
+            r.l0_graph = false;
+            r.graphs.deinit(r.graphDropper());
+            return false;
+        };
+        // the replay runs on each rank's regular queue: immediate work the pass reads (cache restores, window commits,
+        // drafter absorbs) must be done first
+        for (r.devs[0..r.tp]) |*d| if (d.imm_dirty) {
+            try r.syncAll();
+            break;
+        };
         for (ids, 0..) |tok, i| r.host_ids[i] = @intCast(tok);
+        r.host_pos[0] = @intCast(pos0);
+        try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * r.shp.ms.dims]);
+        for (0..r.tp) |rk| try r.devs[rk].g.execList(r.devs[rk].reg_queue, lists[rk]);
+        for (0..r.tp) |rk| try r.devs[rk].g.syncQueue(r.devs[rk].reg_queue);
+        return true;
+    }
+
+    /// Records the pass of `key` into one closed regular list a rank and adds it to the cache. Nothing runs.
+    fn recordGraph(r: *Runner, s: *Seq, ids: []const u32, key: graph.Key, inplace: bool, logits_mode: LogitsMode, df_taps: ?*anyopaque, pos0: usize) ![max_tp]ze.H {
+        var lists: [max_tp]ze.H = @splat(null);
+        errdefer r.graphDropper().drop(lists);
+        for (0..r.tp) |rk| {
+            lists[rk] = try r.devs[rk].g.regularList(0);
+            r.gpus[rk] = r.devs[rk].g;
+        }
+        for (0..r.tp) |rk| {
+            const d = &r.devs[rk];
+            d.list = lists[rk];
+            d.graph_dpos = r.acts[rk].d_pos.?;
+            d.graph_bucket = key.bucket;
+        }
+        defer for (r.devs[0..r.tp]) |*d| {
+            d.list = d.imm_list;
+            d.graph_dpos = null;
+            d.graph_bucket = 0;
+        };
+        try r.passBody(s, ids, inplace, logits_mode, null, df_taps, 0, pos0, true);
+        for (0..r.tp) |rk| try r.devs[rk].g.closeList(lists[rk]);
+        if (r.graphs.put(key, lists)) |old| r.graphDropper().drop(old.lists);
+        return lists;
+    }
+
+    /// The device work of one pass. `graph`: recording (XPU_L0_GRAPH=1, tp 1): the caller stages the ids, the PLE rows
+    /// and pos0 in pinned host memory before each replay, the pass copies pos0 to the device first, and nothing waits.
+    fn passBody(r: *Runner, s: *Seq, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque, df_taps: ?*anyopaque, df_row0: usize, pos0: usize, comptime graph_rec: bool) !void {
+        const rows = ids.len;
+        // Stage token IDs into USM & queue async DMA + Embed + ALL of Layer 0 BEFORE host PLE gather!
+        if (!graph_rec) for (ids, 0..) |tok, i| {
+            r.host_ids[i] = @intCast(tok);
+        };
         var br_dst: [max_tp]*anyopaque = undefined;
         for (0..r.tp) |rk| {
             br_dst[rk] = r.acts[rk].branch;
             const d = &r.devs[rk];
             const a = &r.acts[rk];
+            if (graph_rec) try d.copy(a.d_pos.?, r.host_pos.ptr, 4);
             try d.copy(a.ids, r.host_ids.ptr, rows * 4);
             const ew = r.weights[rk].embed;
             if (ew.dense) {
@@ -341,7 +480,7 @@ pub const Runner = struct {
         }
 
         // Gather Layer 1 PLE n-gram embeddings from host RAM while GPUs execute Layer 0!
-        try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * r.shp.ms.dims]);
+        if (!graph_rec) try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * r.shp.ms.dims]);
         for (0..r.tp) |rk| {
             try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * r.shp.ms.dims * 2);
             try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
@@ -414,7 +553,7 @@ pub const Runner = struct {
                 try ops.hcReadout(d, a, r.weights[rk].mixer, off(a.h, h_off), a.dummy, a.dummy, 0, l_rows);
                 try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, l_rows);
             }
-            try r.syncAll();
+            if (!graph_rec) try r.syncAll();
             if (r.tp > 1) {
                 const d0 = &r.devs[0];
                 const dst_base = r.acts[0].logits_bf16.?;
@@ -437,19 +576,9 @@ pub const Runner = struct {
                 a0.part_v.?, a0.part_i.?, a0.part_s.?, a0.out_tok.?, a0.out_best.?,
             });
             try d0.copy(r.host_tok.ptr, a0.out_tok.?, l_rows * 4);
-            try d0.sync();
-            r.last_rows = @intCast(l_rows);
+            if (!graph_rec) try d0.sync();
         } else {
-            try r.syncAll();
-            r.last_rows = 0;
-        }
-        // --drafter: absorb the pass's context rows now (queued after the readback; the next submission orders it)
-        if (inplace) if (r.df) |df| try df.absorb(&r.devs[0], &s.df, df.taps, pos0, rows, df.skip_below);
-        if (inplace) {
-            s.pos += @intCast(rows);
-            s.win_open = false;
-        } else {
-            s.win_open = true;
+            if (!graph_rec) try r.syncAll();
         }
     }
 

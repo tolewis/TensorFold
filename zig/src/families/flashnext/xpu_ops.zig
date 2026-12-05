@@ -5,6 +5,7 @@ const st = @import("xpu_state.zig");
 const fwd = @import("xpu_forward.zig");
 const q4f = @import("xpu_q4fast.zig");
 const pf = @import("xpu_prefill.zig");
+const graph = @import("xpu_graph.zig");
 
 const Runner = fwd.Runner;
 const RankSeq = st.RankSeq;
@@ -259,6 +260,19 @@ fn qsaPrep(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, p: *anyopaque, 
     const m_i: i32 = @intCast(m);
     const inv = r.weights[rk].inv_freq;
     const pool_groups = (pos0 + m) / index_ratio - pos0 / index_ratio;
+    if (d.graph_dpos) |dpos| {
+        // XPU_L0_GRAPH=1 recording: pos0 is read on the device, the pool grid covers any pos0 (xpu_graph.zig)
+        const kg = d.kf_graph.?;
+        try d.launch(kg.attn_prep, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
+            p,      dpos,  lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, inv,
+            q,      kv.kc, kv.kc_s.?,    kv.vc,        kv.vc_s.?,    iq,
+            kv.ikc, eps,   pw_i,         nq_i,         nkv_i,
+        });
+        try d.launch(kg.qsa_pool, .{ .x = graph.poolGroups(m) }, .{
+            kv.ikc, kv.pooled, kv.pooled_s.?, dpos, lw.ik_scale.?, inv, eps, m_i,
+        });
+        return;
+    }
     if (r.kv_int8) {
         try d.launch(d.kf_kv.?.attn_prep_int8, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
             p,      pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, inv,
@@ -336,6 +350,7 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
     const ns = @max((max_nkeys + 31) / 32, 1);
     const ns_i: i32 = @intCast(ns);
 
+    if (d.graph_dpos) |dpos| return qsaAttendGraph(r, rk, kv, t, dpos, nb_max);
     if (r.kv_int8) {
         if (complete_max > ld.index_top) {
             try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
@@ -374,6 +389,43 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
     });
     try d.launch(d.k.attn_gate, .{ .x = @intCast(t.rows), .y = @intCast(shp.nq) }, .{
         t.ao, t.p, t.ag, pw_i, nq_i,
+    });
+}
+
+/// XPU_L0_GRAPH=1 recording of `qsaAttend` (int8 K/V, fast select, 1..16 rows): the `_dpos` scores and select read
+/// pos0 from `dpos`, the grids cover every pos0 of the pass's KV bucket, and the stock sparse attention and merge run
+/// with NS = 65 slices. Each kernel's output equals the immediate pass's at the same pos0.
+fn qsaAttendGraph(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile, dpos: *anyopaque, nb_max: i32) !void {
+    const d = &r.devs[rk];
+    const shp = r.shp;
+    const kg = d.kf_graph.?;
+    const qf = r.acts[rk].qsa_fast.?;
+    const nq_i: i32 = @intCast(shp.nq);
+    const nkv_i: i32 = @intCast(shp.nkv);
+    const pw_i: i32 = @intCast(shp.attn_pw);
+    const rows_i: i32 = @intCast(t.rows);
+    const parts: u32 = @intCast(ld.qsa_parts);
+    const r_u: u32 = @intCast(t.rows);
+    std.debug.assert(t.prefill == null and t.rows <= max_verify_rows);
+    if (d.graph_bucket > 0) {
+        try d.launch(kg.qsa_scores, .{ .x = @intCast((t.rows + 15) / 16), .y = graph.scoreColumns(d.graph_bucket, @intCast(nb_max)) }, .{
+            t.iq, kv.pooled, kv.pooled_s.?, dpos, t.sc, nb_max, rows_i,
+        });
+        try d.launch(kg.qsa_hist, .{ .x = parts, .y = r_u }, .{ t.sc, dpos, qf.hist, nb_max });
+        try d.launch(kg.qsa_collect, .{ .x = parts, .y = r_u }, .{ t.sc, dpos, qf.hist, qf.cand, qf.cnt, qf.win, nb_max });
+        try d.launch(kg.qsa_refine, .{ .x = r_u }, .{ dpos, qf.hist, qf.cand, qf.cnt, qf.win, qf.meta, qf.offs, nb_max });
+    }
+    // bucket 0: every row is dense, and emit writes NKR = pos0 + r + 1 and SPR = 0 as fn_qsa_select does
+    try d.launch(kg.qsa_emit, .{ .x = parts, .y = r_u }, .{ t.sc, dpos, qf.meta, qf.offs, t.ids, t.nkr, t.spr, nb_max });
+    const ns_i: i32 = @intCast(graph.slices);
+    const args = .{ t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, t.ids, t.nkr, t.spr, t.pm, t.pl, t.po, ns_i, nq_i, nkv_i };
+    if (useGqa8(shp.nq, shp.nkv)) {
+        try d.launch(d.kf_kv.?.attn_sparse_gqa8_int8, .{ .x = graph.slices, .y = @intCast(shp.nkv), .z = r_u }, args);
+    } else {
+        try d.launch(d.kf_kv.?.attn_sparse_int8, .{ .x = graph.slices, .y = @intCast(shp.nq), .z = r_u }, args);
+    }
+    try d.launch(d.kf_kv.?.attn_merge_gate, .{ .x = @intCast(shp.nq), .y = r_u }, .{
+        t.pm, t.pl, t.po, t.nkr, t.p, t.ag, ns_i, nq_i, pw_i,
     });
 }
 

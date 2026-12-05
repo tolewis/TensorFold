@@ -46,6 +46,9 @@ pub const Options = struct {
     gdn_chunk: bool = false,
     /// XPU_ATTN_PREFILL=1: run the rows > 16 int8 GQA-8 attention on the one-pass prefill kernel (fn_attn_prefill.cl).
     attn_prefill: bool = false,
+    /// XPU_L0_GRAPH=1: replay 1..16-row passes from recorded Level Zero regular command lists (xpu_graph.zig); needs
+    /// XPU_KV_INT8=1 and XPU_FAST_CTRL=1, else it stays off.
+    l0_graph: bool = false,
     /// XPU_DFLASH2_TAP_MODE: true (mixed, default for RadixArk Qwen4-35B-A3B-Dflash2) captures next layer's attention input; false (mean) averages the 4 mHC streams.
     dflash2_tap_mixed: bool = true,
 };
@@ -90,6 +93,10 @@ pub const Engine = struct {
             return err;
         };
         if (o.attn_prefill) runner.loadAttnPrefill() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.l0_graph) runner.loadGraph() catch |err| {
             runner.deinit();
             return err;
         };
@@ -154,6 +161,12 @@ pub const Engine = struct {
     /// The rows > 16 int8 attention for the startup banner: "fast" (XPU_ATTN_PREFILL=1 on an int8 cache) or "ref".
     pub fn attnPrefillName(e: *const Engine) []const u8 {
         return if (e.r.devs[0].kf_attnprefill != null) "fast" else "ref";
+    }
+
+    /// The 1..16-row pass submission for the startup banner: "graph" (XPU_L0_GRAPH=1 with an int8 cache and the fast
+    /// control kernels) or "immediate".
+    pub fn l0GraphName(e: *const Engine) []const u8 {
+        return if (e.r.l0_graph) "graph" else "immediate";
     }
 
     /// The sampler for the startup banner: "gpu" (XPU_GPU_SAMPLE=1) or "host" (stock).
@@ -487,6 +500,7 @@ test {
     _ = @import("xpu_prefill_test.zig");
     _ = @import("xpu_gdn_chunk_test.zig");
     _ = @import("xpu_attn_prefill_test.zig");
+    _ = @import("xpu_graph_test.zig");
     _ = @import("xpu_sample_test.zig");
 }
 

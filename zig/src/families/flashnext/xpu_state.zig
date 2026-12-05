@@ -347,6 +347,8 @@ pub const RankActs = struct {
     race: ?Race = null,
     // XPU_GDN_CHUNK=1 chunked-WY GDN prefill scratch (see allocGdnChunk); null and 0 bytes when off
     gdn_chunk: ?GdnChunkScratch = null,
+    // XPU_L0_GRAPH=1: the stream position a recorded pass's `_dpos` kernels read (one i32 in 64 bytes; Runner.loadGraph)
+    d_pos: ?*anyopaque = null,
 };
 
 /// Scratch of the XPU_GDN_CHUNK=1 prefill: fn_gdn_chunk_prep writes it, fn_gdn_chunk_scan reads it (fn_gdn_chunk.cl).
@@ -592,6 +594,8 @@ pub fn freeSeq(r: *Runner, s: *Seq) void {
     if (s == &r.own) return;
     if (r.cur == s) r.cur = &r.own;
     r.syncAll() catch {};
+    // XPU_L0_GRAPH=1: the passes recorded on this stream point at the buffers freed below
+    r.graphs.invalidateSeq(@intFromPtr(s), r.graphDropper());
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
     const sproj_b = max_verify_rows * r.shp.gdn_pw * 2;
