@@ -508,11 +508,12 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .moe_down = try d.allocZero(chunk_cap * shp.ms.topk * shp.ms.dims * 4),
         .sh_act = try d.allocZero(chunk_cap * @max(shp.sh_w, 16) * 2),
         .sh_out = try d.allocZero(chunk_cap * shp.ms.dims * 4),
-        .shard_logits = try d.allocZero(max_verify_rows * shp.vocab_per * 2),
+        // TP > 1: rank 0 reads every rank's shard over P2P, so the shards are uncompressed
+        .shard_logits = if (shp.tp > 1) try d.allocZeroPeer(max_verify_rows * shp.vocab_per * 2) else try d.allocZero(max_verify_rows * shp.vocab_per * 2),
     };
     if (has_mtp) {
         const sl = shp.draftSlice(rk, draft_total);
-        a.shard_dlogits = try d.allocZero(@max(sl.len * 2, 64));
+        a.shard_dlogits = if (shp.tp > 1) try d.allocZeroPeer(@max(sl.len * 2, 64)) else try d.allocZero(@max(sl.len * 2, 64));
     }
     if (rk == 0) {
         a.logits_bf16 = if (shp.tp == 1) a.shard_logits else try d.allocZero(max_verify_rows * vocab * 2);

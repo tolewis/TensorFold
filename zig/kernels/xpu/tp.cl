@@ -152,3 +152,66 @@ KERNEL(256) void tp4_rs_f32(
     s = s + vload4(src, p3);
     vstore4(s, idx, rs_out);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// XPU_TP_SPIN=1: TP=2 FP32 AllReduce with no Level Zero events (peer store + device epoch flags).
+// One work-group of 256 per rank, at most TP_SPIN_MAX_N4 float4 (rows <= 16 of 2048: decode and verify).
+//
+// Per rank: RECV [2][slot_n4] float4 (the peer writes it), FLAG (the peer's arrival epoch, written by the peer),
+// EPOCH (this rank's last finished epoch). All three are uncompressed and resident on both GPUs; FLAG and EPOCH
+// start at 0. Each call: ep = EPOCH + 1, slot = ep & 1.
+//   1. store SEND into the peer's RECV[slot] (float4, coalesced)
+//   2. barrier with a global fence at all-devices scope, then thread 0 release-stores ep to the peer's FLAG
+//   3. thread 0 spins (acquire) until FLAG >= ep (wrap-safe), or sets ERR after TP_SPIN_WATCHDOG loads
+//   4. barrier, acquire fence; every thread sums SEND and RECV[slot] in rank order 0, 1 into OUT
+//   5. thread 0 writes EPOCH = ep (the epoch is not a kernel argument, so a recorded list replays unchanged)
+//
+// Two slots are enough (no ABA). Rank A writes the peer's RECV[slot] again at ep + 2. A starts ep + 2 only after it
+// finished ep + 1, and ep + 1 finished only after A saw the peer's FLAG >= ep + 1. The peer stores ep + 1 in its
+// ep + 1 kernel, which its in-order list starts only after its ep kernel finished reading RECV[slot]. So no store of
+// ep + 2 can reach RECV[slot] while the peer still reads ep's data there. The reverse direction is the same proof.
+// A FLAG that is already ahead (>= ep + 1) still means the peer stored ep's data first (step 1 before step 2).
+#define TP_SPIN_MAX_N4 8192
+#define TP_SPIN_WATCHDOG 50000000u
+
+KERNEL(256) void tp2_allreduce_f32_spin(
+    global const float *send,
+    global float *peer_recv,
+    global const float *local_recv,
+    global uint *peer_flag,
+    global uint *local_flag,
+    global uint *local_epoch,
+    global uint *err,
+    global float *out,
+    int n4,
+    int slot_n4,
+    int rank)
+{
+    local uint ep_s;
+    const int lid = get_local_id(0);
+    if (lid == 0) ep_s = *local_epoch + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep = ep_s;
+    const int base = (int)(ep & 1u) * slot_n4;
+    for (int i = lid; i < n4; i += 256) vstore4(vload4(i, send), base + i, peer_recv);
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    if (lid == 0) {
+        atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+        atomic_store_explicit((volatile global atomic_uint *)peer_flag, ep, memory_order_release, memory_scope_all_svm_devices);
+        uint spins = 0u;
+        while ((int)(atomic_load_explicit((volatile global atomic_uint *)local_flag, memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+            if (++spins >= TP_SPIN_WATCHDOG) {
+                *err = 1u;
+                break;
+            }
+        }
+    }
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+    for (int i = lid; i < n4; i += 256) {
+        const float4 mine = vload4(i, send);
+        const float4 peer = vload4(base + i, local_recv);
+        vstore4(rank == 0 ? mine + peer : peer + mine, i, out);
+    }
+    if (lid == 0) *local_epoch = ep;
+}

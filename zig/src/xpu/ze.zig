@@ -150,6 +150,11 @@ pub const queue_in_order: u32 = 1 << 1;
 pub const ListDesc = extern struct { stype: u32 = 0xf, pNext: ?*const anyopaque = null, ordinal: u32 = 0, flags: u32 = 0 };
 pub const list_in_order: u32 = 1 << 3;
 pub const DeviceAllocDesc = extern struct { stype: u32 = 0x15, pNext: ?*const anyopaque = null, flags: u32 = 0, ordinal: u32 = 0 };
+/// ze_memory_compression_hints_ext_desc_t (ZE_extension_memory_compression_hints), chained on DeviceAllocDesc.pNext.
+/// stype ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC is 0x1000b in level_zero/ze_api.h.
+pub const MemoryCompressionHintsExtDesc = extern struct { stype: u32 = 0x1000b, pNext: ?*const anyopaque = null, flags: u32 = compression_uncompressed };
+/// ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED: the driver keeps the allocation out of render compression.
+pub const compression_uncompressed: u32 = 1 << 1;
 pub const HostAllocDesc = extern struct { stype: u32 = 0x16, pNext: ?*const anyopaque = null, flags: u32 = 0 };
 pub const ModuleDesc = extern struct {
     stype: u32 = 0x1b,
@@ -457,6 +462,19 @@ pub const Gpu = struct {
         return g.keepMem(p.?);
     }
 
+    /// Device memory that a peer GPU writes or reads over P2P. Compute runtime 26.35+ (Xe KMD 7.2.7+) can compress
+    /// device memory, and a peer access to a compressed page returns wrong data, so the hint asks for none. A driver
+    /// that refuses the hint gets the plain `deviceAlloc` request.
+    pub fn deviceAllocUncompressed(g: *Gpu, size: usize) Error!*anyopaque {
+        const hint: MemoryCompressionHintsExtDesc = .{};
+        const desc: DeviceAllocDesc = .{ .pNext = &hint };
+        var p: ?*anyopaque = null;
+        const rc = g.api.zeMemAllocDevice(g.context, &desc, size, 4096, g.device, &p);
+        noteLost(rc, "zeMemAllocDevice (uncompressed)");
+        if (rc != 0 or p == null) return g.deviceAlloc(size);
+        return g.keepMem(p.?);
+    }
+
     pub fn hostAlloc(g: *Gpu, size: usize) Error!*anyopaque {
         var p: ?*anyopaque = null;
         try check(g.api.zeMemAllocHost(g.context, &.{}, size, 4096, &p));
@@ -570,6 +588,18 @@ test "close drains every list before it destroys anything, and destroys nothing 
     try std.testing.expect(Gpu.release(&api, null, &o));
     // both lists drained, then the kernel, both lists, the memory and the context
     try std.testing.expectEqualStrings("ssdddfd", Fake.calls[0..Fake.n]);
+}
+
+test "the compression hint chains as ze_memory_compression_hints_ext_desc_t" {
+    const hint: MemoryCompressionHintsExtDesc = .{};
+    try std.testing.expectEqual(@as(u32, 0x1000b), hint.stype);
+    try std.testing.expectEqual(@as(u32, 2), hint.flags);
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(MemoryCompressionHintsExtDesc, "stype"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(MemoryCompressionHintsExtDesc, "pNext"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(MemoryCompressionHintsExtDesc, "flags"));
+    const desc: DeviceAllocDesc = .{ .pNext = &hint };
+    try std.testing.expectEqual(@as(u32, 0x15), desc.stype);
+    try std.testing.expect(desc.pNext == @as(?*const anyopaque, &hint));
 }
 
 test "a device lost result ends the process through on_lost, other failures only return ZeFailed" {

@@ -53,7 +53,9 @@ pub const Runner = struct {
     fast_ctrl: bool = false, // XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf_ctrl) replace the stock ones where they apply
     gpu_sample: bool = false, // XPU_GPU_SAMPLE=1: sampled draws race on rank 0 (devs[0].kf_sample, acts[0].race); set by loadSample
     fuse_step: bool = false, // XPU_FUSE_STEP=1: fused GDN step and MoE step kernels (devs[rk].kf_gdnx, kf_fuse) on 1..16 rows; set by loadFuse
-    df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (tp 1, no MTP head)
+    df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (no MTP head); TP > 1 shards its LM head
+    // --drafter on TP > 1: device-scope events, [0] rank 0's draft rows are ready, [rk] rank rk's head slice is done
+    df_evs: [max_tp]ze.H = @splat(null),
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
     gdn_chunk: bool = false, // XPU_GDN_CHUNK=1: >= 64-row GDN prefill on the chunked-WY kernels (devs[rk].kf_gdnchunk, acts[rk].gdn_chunk); set by loadGdnChunk
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
@@ -222,17 +224,25 @@ pub const Runner = struct {
     }
 
     /// --drafter: loads the DFlash2 drafter in `dir` onto rank 0 and gives every stream (`own` too) its ring.
+    /// TP > 1: the drafter still runs on rank 0; its draft rows are resident on every rank, whose LM-head slices
+    /// project them (dflashPropose), and a set of device-scope events orders the exchange without the host.
     pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool) !void {
-        if (r.tp != 1) return error.DrafterNeedsTp1;
         if (r.has_mtp) return error.DrafterWithMtp;
         const d0 = &r.devs[0];
-        const df = try dflash2.Drafter.load(r.gpa, r.io, r.ngram.pool, d0, dir, r.shp.ms.dims, r.shp.ms.layers_n, vocab, r.chunk_cap, tap_mixed);
+        const df = try dflash2.Drafter.load(r.gpa, r.io, r.ngram.pool, d0, dir, r.shp.ms.dims, r.shp.ms.layers_n, vocab, r.chunk_cap, tap_mixed, r.tp > 1);
         errdefer r.gpa.destroy(df);
+        if (r.tp > 1) try dflash2.tpCheck(vocab, r.tp, df.cfg.block);
         r.gpus[0] = d0.g;
         df.host_id = try st.allocHostSlice(i32, d0, r.gpus[0..r.tp], dflash2.max_block);
         df.host_p = try st.allocHostSlice(f32, d0, r.gpus[0..r.tp], dflash2.max_block);
         try df.initSeq(d0, &r.own.df);
         r.gpus[0] = d0.g;
+        if (r.tp > 1) {
+            for (1..r.tp) |rk| try r.devs[rk].g.makeResident(df.h, dflash2.max_block * dflash2.hidden * 2);
+            for (0..r.tp) |rk| r.gpus[rk] = r.devs[rk].g;
+            try ze.Gpu.sharedEvents(r.gpus[0..r.tp], r.df_evs[0..r.tp]);
+            for (0..r.tp) |rk| r.devs[rk].g = r.gpus[rk];
+        }
         r.df = df;
     }
 
@@ -251,7 +261,55 @@ pub const Runner = struct {
     pub fn dflashPropose(r: *Runner, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
         const df = r.df orelse return 0;
         try ops.checkIds(&.{anchor});
-        return df.propose(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, want, out, probs);
+        if (r.tp == 1) return df.propose(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, want, out, probs);
+        return r.dflashProposeTp(df, anchor, committed, @min(want, @min(out.len, probs.len)), out, probs);
+    }
+
+    /// TP > 1 proposal with the full vocabulary: the drafter's layers on rank 0, then each rank projects the draft rows
+    /// on its LM-head slice, rank 0 gathers the slices into the drafter's [nd, vocab] logits and finishes. No host
+    /// round trip: rank 0 signals df_evs[0] after the layers, rank rk waits on it, copies the rows (P2P), projects
+    /// and signals df_evs[rk]; rank 0 waits on those before its gather. The events are reset after rank 0's readback.
+    fn dflashProposeTp(r: *Runner, df: *dflash2.Drafter, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
+        const d0 = &r.devs[0];
+        const nd = try df.proposeHidden(d0, &r.cur.df, r.weights[0].embed, anchor, committed, want);
+        if (nd == 0) return 0;
+        defer r.dflashResetEvents();
+        const rows_b = nd * dflash2.hidden * 2;
+        try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, r.df_evs[0]));
+        for (1..r.tp) |rk| {
+            const d = &r.devs[rk];
+            const a = &r.acts[rk];
+            try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+            try d.copy(a.mixed, df.drafts(), rows_b);
+            try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, nd);
+            try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, r.df_evs[rk]));
+        }
+        // rank 0's own slice and the selector's projection run while the other ranks project theirs
+        try ops.linearBf16(d0, r.weights[0].head, df.drafts(), r.acts[0].shard_logits, nd);
+        try df.proposeSelector(d0, nd);
+        try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), r.df_evs[1..r.tp].ptr));
+        const vp = r.shp.vocab_per;
+        for (0..nd) |row| for (0..r.tp) |src_rk| {
+            const cp = dflash2.shardCopy(row, src_rk, vocab, vp);
+            try d0.copy(off(df.logits, cp.dst), off(r.acts[src_rk].shard_logits, cp.src), cp.len);
+        };
+        return df.proposeFinish(d0, anchor, nd, out, probs);
+    }
+
+    /// Waits for every rank (the other ranks have nothing queued after their signal), then resets the draft events.
+    fn dflashResetEvents(r: *Runner) void {
+        for (1..r.tp) |rk| r.devs[rk].sync() catch {};
+        r.devs[0].sync() catch {};
+        for (r.df_evs[0..r.tp]) |ev| if (ev != null) {
+            ze.check(r.devs[0].g.api.zeEventHostReset(ev)) catch {};
+        };
+    }
+
+    /// XPU_TP_SPIN=1: decode and verify AllReduces (TP=2, up to 16 rows) run on the event-free spin kernel.
+    pub fn loadTpSpin(r: *Runner) !void {
+        for (0..r.tp) |rk| r.gpus[rk] = r.devs[rk].g;
+        try r.comm.enableSpin(r.gpus[0..r.tp], r.lists[0..r.tp]);
+        for (0..r.tp) |rk| r.devs[rk].g = r.gpus[rk];
     }
 
     pub fn syncAll(r: *Runner) !void {

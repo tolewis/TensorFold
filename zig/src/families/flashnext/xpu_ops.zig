@@ -422,6 +422,25 @@ pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usiz
     try linearF32(d, lw.out, a.agated, out_f32, rows);
 }
 
+/// The MoE launches of a step of `rows` rows (XPU_FAST_Q4 `fast`, XPU_FUSE_STEP `fuse`, `shared` expert present).
+pub const MoePlan = struct {
+    /// fn_route_topk_compact_{1,mr}_fast replaces route_topk + moe_compact.
+    fused_route: bool,
+    /// fn_moe_up_all_{1,mr}_fast runs the routed and the shared SwiGLU up in one launch.
+    up_all: bool,
+    /// fn_moe_down_combine_1_fast runs routed down + shared down + combine in one launch (1 row only).
+    down_combine: bool,
+};
+
+/// R = 1 takes every fused kernel. R = 2..16 keeps the fused route and up but runs the fast routed down
+/// (fn_moe_down_mr), the shared down and the combine apart: fn_moe_down_combine_mr_fast holds 40 KiB of SLM (one
+/// work-group a Xe core) and loops the experts serially, 3.2% slower than the split launches on an 8-row verify.
+pub fn moePlan(rows: usize, fast: bool, fuse: bool, shared: bool) MoePlan {
+    const fused_route = fuse and rows >= 1 and rows <= q4f.max_rows;
+    const up_all = fused_route and fast and shared;
+    return .{ .fused_route = fused_route, .up_all = up_all, .down_combine = up_all and rows == 1 };
+}
+
 pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *anyopaque) !void {
     const d = &r.devs[rk];
     const a = &r.acts[rk];
@@ -444,7 +463,8 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         try d.launch(d.k.router_mm, .{ .x = @intCast((shp.ms.experts_n + 1 + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ a.mixed, lw.router, a.router_l, r_i });
     }
     const kf_ctrl = d.kf_ctrl;
-    const fuse: ?ld.FuseKernels = if (rows <= q4f.max_rows) d.kf_fuse else null;
+    const plan = moePlan(rows, fast != null, d.kf_fuse != null, shp.sh_w > 0);
+    const fuse: ?ld.FuseKernels = if (plan.fused_route) d.kf_fuse else null;
     const route = .{ a.router_l, a.picks, a.wts, a.active, a.exp_grp, a.n_act, a.row_list };
     if (fuse) |kf| {
         if (rows == 1) {
@@ -458,13 +478,20 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         try d.launch(compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
     }
 
-    if (fuse != null and fast != null and shp.sh_w > 0) return moeFused(d, a, lw, shp, fuse.?, rows, out_f32);
+    if (plan.down_combine) return moeFused(d, a, lw, shp, fuse.?, out_f32);
+    if (plan.up_all) try moeUpAll(d, a, lw, shp, fuse.?, rows);
 
     if (fast) |kf| {
         const gate = lw.routed_gate;
         const up = lw.routed_up;
         const down = lw.routed_down;
-        if (rows == 1) {
+        if (plan.up_all) {
+            // routed and shared up already ran (moeUpAll): the fast routed down of the 2..16 rows
+            const experts = q4f.moeExperts(rows, shp.ms.topk, shp.local_e);
+            try d.launch(kf.moe_down_mr, .{ .x = @intCast(shp.ms.dims / 16), .y = experts }, .{
+                a.moe_act, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+            });
+        } else if (rows == 1) {
             const pairs = q4f.moePairs(rows, shp.ms.topk, shp.local_e);
             try d.launch(kf.moe_up_1, .{ .x = @intCast(shp.ms.moe_w / 16), .y = pairs }, .{
                 a.mixed, a.active, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
@@ -509,7 +536,9 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
 
     if (shp.sh_w > 0) {
         const sh_args = .{ a.mixed, lw.shared_gate.w.?, lw.shared_gate.s.?, lw.shared_gate.b.?, lw.shared_up.w.?, lw.shared_up.s.?, lw.shared_up.b.?, a.sh_act, sh_w_i };
-        if (fast) |kf| {
+        if (plan.up_all) {
+            // a.sh_act was written by moeUpAll
+        } else if (fast) |kf| {
             if (rows == 1) {
                 try d.launch(kf.sh_up_1, .{ .x = q4f.shUpTiles(shp.sh_w) }, sh_args);
             } else {
@@ -534,16 +563,15 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     });
 }
 
-/// XPU_FUSE_STEP=1 MoE after the fused top-k + compaction, 1..16 rows on the fast Q4 math: routed + shared SwiGLU
+/// XPU_FUSE_STEP=1 MoE of one row after the fused top-k + compaction, on the fast Q4 math: routed + shared SwiGLU
 /// up in one launch, then routed down + shared down + combine into `out_f32` in one launch (5 launches -> 2).
-fn moeFused(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kf: ld.FuseKernels, rows: usize, out_f32: *anyopaque) !void {
+fn moeFused(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kf: ld.FuseKernels, out_f32: *anyopaque) !void {
     const gate = lw.routed_gate;
     const up = lw.routed_up;
     const down = lw.routed_down;
     const sg = lw.shared_gate;
     const su = lw.shared_up;
     const sd = lw.shared_down;
-    const r_i: i32 = @intCast(rows);
     const plan = q4f.qmvPlan(sd.k, sd.n);
     const sh_up = .{ sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, @as(i32, @intCast(shp.sh_w)) };
     const sh_down = .{ a.sh_act, sd.w.?, sd.s.?, sd.b.?, out_f32, @as(i32, @intCast(sd.k)), @as(i32, @intCast(plan.ks)), @as(i32, 1) };
@@ -551,15 +579,23 @@ fn moeFused(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kf: ld.Fu
     const routed_down = .{ a.row_list, a.wts, down.w.?, down.s.?, down.b.? };
     const up_tiles: u32 = @intCast(@max(shp.ms.moe_w, shp.sh_w) / 16);
     const d_tiles: u32 = @intCast(shp.ms.dims / 16);
-    if (rows == 1) {
-        const pairs = q4f.moePairs(rows, shp.ms.topk, shp.local_e);
-        try d.launch(kf.up_all_1, .{ .x = up_tiles, .y = pairs + 1 }, .{ a.mixed, a.active, a.n_act } ++ routed_up ++ sh_up);
-        try d.launch(kf.down_combine_1, .{ .x = d_tiles }, .{ a.moe_act, a.active, a.n_act } ++ routed_down ++ sh_down);
-    } else {
-        const experts = q4f.moeExperts(rows, shp.ms.topk, shp.local_e);
-        try d.launch(kf.up_all_mr, .{ .x = up_tiles, .y = experts + 1 }, .{ a.mixed, a.active, a.exp_grp, a.n_act } ++ routed_up ++ sh_up ++ .{r_i});
-        try d.launch(kf.down_combine_mr, .{ .x = d_tiles }, .{ a.moe_act, a.active, a.exp_grp, a.n_act } ++ routed_down ++ sh_down ++ .{r_i});
-    }
+    const pairs = q4f.moePairs(1, shp.ms.topk, shp.local_e);
+    try d.launch(kf.up_all_1, .{ .x = up_tiles, .y = pairs + 1 }, .{ a.mixed, a.active, a.n_act } ++ routed_up ++ sh_up);
+    try d.launch(kf.down_combine_1, .{ .x = d_tiles }, .{ a.moe_act, a.active, a.n_act } ++ routed_down ++ sh_down);
+}
+
+/// XPU_FUSE_STEP=1 on 2..16 rows: routed + shared SwiGLU up in one launch (fn_moe_up_all_mr_fast writes a.moe_act
+/// like fn_moe_up_mr and a.sh_act like fn_moe_sh_up_mr); the caller runs the downs and the combine.
+fn moeUpAll(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kf: ld.FuseKernels, rows: usize) !void {
+    const gate = lw.routed_gate;
+    const up = lw.routed_up;
+    const sg = lw.shared_gate;
+    const su = lw.shared_up;
+    const sh_up = .{ sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, @as(i32, @intCast(shp.sh_w)) };
+    const routed_up = .{ gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act };
+    const up_tiles: u32 = @intCast(@max(shp.ms.moe_w, shp.sh_w) / 16);
+    const experts = q4f.moeExperts(rows, shp.ms.topk, shp.local_e);
+    try d.launch(kf.up_all_mr, .{ .x = up_tiles, .y = experts + 1 }, .{ a.mixed, a.active, a.exp_grp, a.n_act } ++ routed_up ++ sh_up ++ .{@as(i32, @intCast(rows))});
 }
 
 pub fn pleRank(r: *Runner, rk: usize, lw: *const LayerW, rs: *RankSeq, rows: usize, inplace: bool) !void {
