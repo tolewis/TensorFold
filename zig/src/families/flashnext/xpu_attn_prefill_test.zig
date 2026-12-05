@@ -121,7 +121,6 @@ const Data = struct {
         const shp = try ld.TpShape.forTpShape(o.tp, .qwen4_35b);
         const nq = shp.nq;
         const nkv = shp.nkv;
-        const gqa = nq / nkv;
         const cap = o.pos0 + o.rows;
         var rng: Rng = .{ .s = o.seed };
         var d: Data = .{
@@ -152,14 +151,7 @@ const Data = struct {
         for (0..nq) |h| for (&wq[h]) |*w| {
             w.* = rng.uniform(0.6, 1.6);
         };
-        var row: [head_dim]f32 = undefined;
-        for (0..cap) |pos| for (0..nkv) |h| {
-            const at = pos * nkv + h;
-            for (&row, 0..) |*x, i| x.* = wk[h][i] * rng.normal();
-            d.ks[at] = quantRow(&row, d.kc[at * head_dim ..][0..head_dim]);
-            for (&row, 0..) |*x, i| x.* = o.v_sigma * rng.normal() * (if (i == vout[h][0] or i == vout[h][1]) @as(f32, 4) else 1);
-            d.vs[at] = quantRow(&row, d.vc[at * head_dim ..][0..head_dim]);
-        };
+        for (0..cap) |pos| d.fillKey(&rng, &wk, &vout, o.v_sigma, pos);
         for (d.p) |*x| x.* = toBf(1.5 * rng.normal());
         // the select: complete blocks of 4 keys beyond 512 make a row sparse (fn_qsa_select)
         if (!o.dense) {
@@ -191,8 +183,27 @@ const Data = struct {
                 d.spr[r] = 1;
             }
         }
-        // queries: per-head temperature; head 0 of each KV head carries a needle on one of the row's keys
-        for (0..o.rows) |r| for (0..nq) |qh| {
+        d.fillQueries(&rng, &wq);
+        return d;
+    }
+
+    /// K and V of every KV head at `pos`: normal rows (key norm weights, two outlier value dims), int8 coded.
+    fn fillKey(d: *Data, rng: *Rng, wk: *const [2][head_dim]f32, vout: *const [2][2]usize, v_sigma: f32, pos: usize) void {
+        var row: [head_dim]f32 = undefined;
+        for (0..d.nkv) |h| {
+            const at = pos * d.nkv + h;
+            for (&row, 0..) |*x, i| x.* = wk[h][i] * rng.normal();
+            d.ks[at] = quantRow(&row, d.kc[at * head_dim ..][0..head_dim]);
+            for (&row, 0..) |*x, i| x.* = v_sigma * rng.normal() * (if (i == vout[h][0] or i == vout[h][1]) @as(f32, 4) else 1);
+            d.vs[at] = quantRow(&row, d.vc[at * head_dim ..][0..head_dim]);
+        }
+    }
+
+    /// Queries: per-head temperature; head 0 of each KV head carries a needle on one of the row's keys.
+    fn fillQueries(d: *Data, rng: *Rng, wq: *const [16][head_dim]f32) void {
+        const gqa = d.nq / d.nkv;
+        var row: [head_dim]f32 = undefined;
+        for (0..d.rows) |r| for (0..d.nq) |qh| {
             const hk = qh / gqa;
             const temp: f32 = switch (qh % gqa) {
                 0 => 0.6,
@@ -203,16 +214,13 @@ const Data = struct {
             };
             for (&row, 0..) |*x, i| x.* = temp * wq[qh][i] * rng.normal();
             if (qh % gqa == 0) {
-                const nk = if (o.dense) o.pos0 + r + 1 else @as(usize, @intCast(d.nkr[r]));
-                const slot = rng.below(nk);
-                const pos = if (o.dense or d.spr[r] == 0) slot else @as(usize, @intCast(d.ids[r * idw + slot]));
-                const kv = (pos * nkv + hk) * head_dim;
-                const ksc = d.ks[pos * nkv + hk];
+                const pos = d.keyAt(r, rng.below(d.keysOf(r)), 0) / d.nkv;
+                const kv = (pos * d.nkv + hk) * head_dim;
+                const ksc = d.ks[pos * d.nkv + hk];
                 for (&row, 0..) |*x, i| x.* += 0.35 * @as(f32, @floatFromInt(d.kc[kv + i])) * ksc;
             }
-            for (row, 0..) |x, i| d.q[(r * nq + qh) * head_dim + i] = toBf(x);
+            for (row, 0..) |x, i| d.q[(r * d.nq + qh) * head_dim + i] = toBf(x);
         };
-        return d;
     }
 
     fn deinit(d: Data, gpa: std.mem.Allocator) void {
@@ -721,5 +729,919 @@ test "xpu attn prefill: sparse 64-row tiles (NKR 2048 .. 2051 with IDS; the dens
         const e = try runCase(gpa, &d, &.{ 2, 33 }, true);
         report("sparse-v8x", &d, true, e);
         try t.expect(e.nonfinite == 0 and e.raw_rel <= 1e-5 and e.cos >= 0.99999);
+    }
+}
+
+// ==== WP-K10c: fn_qsa_scores_xmx_int8, fn_qsa_tile8_union and fn_attn_prefill_tile8_int8 ====
+//
+// The same style of CPU mirror (work-group by work-group, the kernels' index math, DPAS tile layouts and SLM layouts,
+// one phase between two barriers at a time, NaN-filled SLM and outputs) for the three kernels of the WP-K10c section of
+// fn_attn_prefill.cl:
+// - fn_qsa_scores_xmx_int8 against fn_qsa_scores_int8 (fn_mixers_fast.cl: lane fma chains of 8 dims, the sub-group
+//   sum, ReLU, heads 0..3 in order, the scale): the same written entries, scores within 2e-3, and the same top-512
+//   blocks of fn_qsa_select on every row. Its IDS order (blocks above the cut ascending, then the cut block, then the
+//   tail) can differ where the 511th and 512th scores are within the score error; the key set does not.
+// - fn_qsa_tile8_union against the set union of the rows' blocks: exact ids, masks and counts, and each row's keys
+//   given back exactly by its mask bit and the causal rule.
+// - fn_attn_prefill_tile8_int8 against the fn_attn_sparse_gqa8_int8 + fn_attn_merge_gate mirror (refGroup): f32 o / l
+//   max_abs_err <= 5e-4, cosine >= 0.99999, no NaN or Inf, write-once grid coverage; AG max_abs_err is reported
+//   against 5e-4, and each AG value past it is held to the rounding-edge bound ulp(o) * sigmoid(gate) + ulp(AG):
+//   an o at a bf16 rounding edge rounds either way in rbf(o), and the gated product rounds again (9.8e-4 to 2e-3
+//   on a few of 2^17 values, as the WP-K9b kernel shows on its TP4 dense case).
+
+const union_slots = ld.attn_union_slots; // UW
+const union_win: usize = 16384; // UWIN
+const vds: usize = 17; // VDS
+const inv_sqrt128: f32 = 0.08838834764831845;
+
+// ---- The indexer scores ----
+
+const ScoreData = struct {
+    rows: usize,
+    pos0: usize,
+    nblk: usize, // complete blocks of the last row
+    nb: usize, // SC row stride (NB)
+    iq: []u16, // [R, 4, 128] bf16
+    pooled: []i8, // [nblk, 128]
+    ps: []f32, // [nblk]
+    ct: []f32, // [128][nblk16] the codes as f32, block-minor (the reference mirror's vectors run over 16 blocks)
+    nblk16: usize,
+
+    fn init(gpa: std.mem.Allocator, pos0: usize, rows: usize, seed: u64) !ScoreData {
+        var rng: Rng = .{ .s = seed };
+        const nblk = (pos0 + rows) / ld.index_ratio;
+        const nblk16 = (nblk + 15) / 16 * 16;
+        var sd: ScoreData = .{
+            .rows = rows,
+            .pos0 = pos0,
+            .nblk = nblk,
+            .nb = nblk + 37,
+            .iq = try gpa.alloc(u16, rows * 512),
+            .pooled = try gpa.alloc(i8, nblk * 128),
+            .ps = try gpa.alloc(f32, nblk),
+            .ct = try gpa.alloc(f32, 128 * nblk16),
+            .nblk16 = nblk16,
+        };
+        var w: [128]f32 = undefined;
+        for (&w) |*x| x.* = rng.uniform(0.5, 1.5);
+        var row: [128]f32 = undefined;
+        for (0..nblk) |b| {
+            for (&row, 0..) |*x, i| x.* = w[i] * rng.normal();
+            sd.ps[b] = quantRow(&row, sd.pooled[b * 128 ..][0..128]);
+        }
+        @memset(sd.ct, 0);
+        for (0..nblk) |b| for (0..128) |i| {
+            sd.ct[i * nblk16 + b] = @floatFromInt(sd.pooled[b * 128 + i]);
+        };
+        const temp = [4]f32{ 0.8, 1.0, 1.3, 0.6 };
+        for (0..rows) |r| for (0..4) |h| for (0..128) |i| {
+            sd.iq[(r * 4 + h) * 128 + i] = toBf(temp[h] * w[i] * rng.normal());
+        };
+        return sd;
+    }
+
+    fn deinit(sd: ScoreData, gpa: std.mem.Allocator) void {
+        gpa.free(sd.iq);
+        gpa.free(sd.pooled);
+        gpa.free(sd.ps);
+        gpa.free(sd.ct);
+    }
+};
+
+/// fn_qsa_scores_int8: lane L of a (row, block) holds dims 8 L .. 8 L + 7 of each head (an fma chain), then the
+/// sub-group sum, ReLU and the head sum. Vector element k is block 16 g + k.
+fn refScores(sd: *const ScoreData, sc: []f32) void {
+    for (0..sd.rows) |r| {
+        const complete = (sd.pos0 + r + 1) / ld.index_ratio;
+        if (complete <= ld.index_top) continue;
+        var g: usize = 0;
+        while (g * 16 < complete) : (g += 1) {
+            var total: V16 = @splat(0);
+            for (0..4) |h| {
+                var lanes: [16]V16 = undefined;
+                for (0..16) |l| {
+                    const q = sd.iq[(r * 4 + h) * 128 + l * 8 ..][0..8];
+                    var part: V16 = sd.ct[(l * 8) * sd.nblk16 + g * 16 ..][0..16].* * @as(V16, @splat(bf(q[0])));
+                    for (1..8) |i| part = @mulAdd(V16, sd.ct[(l * 8 + i) * sd.nblk16 + g * 16 ..][0..16].*, @splat(bf(q[i])), part);
+                    lanes[l] = part;
+                }
+                var w: usize = 8;
+                while (w > 0) : (w /= 2) for (0..w) |i| {
+                    lanes[i] = lanes[i] + lanes[i + w];
+                };
+                total += @max(lanes[0], @as(V16, @splat(0)));
+            }
+            const tot: [16]f32 = total;
+            for (tot, 0..) |x, k| {
+                const b = g * 16 + k;
+                if (b < complete) sc[r * sd.nb + b] = x * (sd.ps[b] * inv_sqrt128);
+            }
+        }
+    }
+}
+
+/// fn_qsa_scores_xmx_int8 over its whole grid ((R + 15) / 16, (complete_max + 255) / 256).
+fn xmxScores(sd: *const ScoreData, sc: []f32) void {
+    const complete_all = (sd.pos0 + sd.rows) / ld.index_ratio;
+    const grid = ops.qsaScoresXmxGrid(sd.rows, complete_all);
+    var qs: [8 * 64 * 16]u16 = undefined;
+    var ks: [8 * 4 * 8 * 16]u32 = undefined;
+    for (0..grid[0]) |gx| for (0..grid[1]) |gy| {
+        const r0 = gx * 16;
+        if (r0 >= sd.rows) continue;
+        const m_rows = @min(16, sd.rows - r0);
+        const complete_max = (sd.pos0 + r0 + m_rows) / 4;
+        const b_lo = gy * 256;
+        if (complete_max <= 512 or b_lo >= complete_max) continue;
+        @memset(&qs, nan_bf);
+        for (0..256) |lid| {
+            const row = lid >> 4;
+            const hd = (lid >> 2) & 3;
+            const dq = (lid & 3) * 32;
+            var v: [32]u16 = @splat(0);
+            if (row < m_rows) v = sd.iq[(r0 + row) * 512 + hd * 128 + dq ..][0..32].*;
+            const pair = row * 4 + hd;
+            const i_0 = dq >> 4;
+            qs[(i_0 * 64 + pair) * 16 ..][0..16].* = v[0..16].*;
+            qs[((i_0 + 1) * 64 + pair) * 16 ..][0..16].* = v[16..32].*;
+        }
+        for (0..4) |st_| {
+            const bt = b_lo + st_ * 64;
+            if (bt >= complete_max) break;
+            @memset(&ks, 0x7FC07FC0);
+            for (0..256) |lid| {
+                const bl = lid >> 2;
+                const qq = lid & 3;
+                const b = bt + bl;
+                var w: [32]i8 = @splat(0);
+                if (b < complete_max) w = sd.pooled[b * 128 + qq * 32 ..][0..32].*;
+                for (0..2) |kk| for (0..8) |p| {
+                    ks[(((2 * qq + kk) * 4 + (bl >> 4)) * 8 + p) * 16 + (bl & 15)] = @as(u32, codeBf(w[kk * 16 + 2 * p])) | (@as(u32, codeBf(w[kk * 16 + 2 * p + 1])) << 16);
+                };
+            }
+            for (0..16) |sg| {
+                const g = sg & 3;
+                const mt = sg >> 2;
+                var c0: Acc = @splat(@splat(0));
+                var c1: Acc = @splat(@splat(0));
+                for (0..8) |i| {
+                    var bw: [8][16]u32 = undefined;
+                    for (0..8) |p| for (0..16) |lane| {
+                        bw[p][lane] = ks[(i * 4 + g) * 128 + p * 16 + lane];
+                    };
+                    const bb = expandB(&bw);
+                    var a0: ATile = undefined;
+                    var a1: ATile = undefined;
+                    for (0..8) |m| for (0..16) |lane| {
+                        a0[m][lane] = qs[(i * 64 + mt * 16) * 16 + m * 16 + lane];
+                        a1[m][lane] = qs[(i * 64 + mt * 16) * 16 + (8 + m) * 16 + lane];
+                    };
+                    dpas(&c0, &a0, &bb);
+                    dpas(&c1, &a1, &bb);
+                }
+                for (0..16) |lane| {
+                    const b = bt + g * 16 + lane;
+                    const scale: f32 = if (b < complete_max) sd.ps[b] * inv_sqrt128 else 0;
+                    for (0..4) |rr| {
+                        const c = if (rr < 2) &c0 else &c1;
+                        const e = 4 * (rr & 1);
+                        var total: f32 = 0;
+                        for (0..4) |hh| total += @max(c[e + hh][lane], 0);
+                        const r = r0 + mt * 4 + rr;
+                        const complete_r = (sd.pos0 + r + 1) / 4;
+                        if (r < sd.rows and complete_r > 512 and b < complete_r) sc[r * sd.nb + b] = total * scale;
+                    }
+                }
+            }
+        }
+    };
+}
+
+fn orderKey(v: f32) u32 {
+    const bits: u32 = @bitCast(v);
+    return if (bits & 0x80000000 != 0) ~bits else bits | 0x80000000;
+}
+
+/// fn_qsa_select of one row: IDS (blocks above the cut ascending, the ties at the cut ascending, the tail), NKR, SPR.
+fn selectRow(gpa: std.mem.Allocator, sc_row: []const f32, end: usize, ids: []i32) !struct { nkr: i32, spr: i32 } {
+    const top = ld.index_top;
+    const complete = end / 4;
+    if (complete <= top) return .{ .nkr = @intCast(end), .spr = 0 };
+    const keys = try gpa.alloc(u32, complete);
+    defer gpa.free(keys);
+    for (keys, 0..) |*k, b| k.* = orderKey(sc_row[b]);
+    const sorted = try gpa.dupe(u32, keys);
+    defer gpa.free(sorted);
+    std.mem.sort(u32, sorted, {}, std.sort.desc(u32));
+    const cut = sorted[top - 1];
+    var high: usize = 0;
+    for (keys) |k| high += @intFromBool(k > cut);
+    var at: usize = 0;
+    var eq: usize = 0;
+    for (keys, 0..) |k, b| {
+        const slot: ?usize = if (k > cut) blk: {
+            at += 1;
+            break :blk at - 1;
+        } else if (k == cut and eq < top - high) blk: {
+            eq += 1;
+            break :blk high + eq - 1;
+        } else null;
+        if (slot) |sl| for (0..4) |j| {
+            ids[sl * 4 + j] = @intCast(b * 4 + j);
+        };
+    }
+    const tail = end - 4 * complete;
+    for (0..tail) |j| ids[top * 4 + j] = @intCast(4 * complete + j);
+    return .{ .nkr = @intCast(top * 4 + tail), .spr = 1 };
+}
+
+test "xpu attn prefill: XMX indexer scores match fn_qsa_scores_int8 (128K, R 17 / 63 / 64, pos0 % 4 = 0..3), same top-512 select" {
+    const gpa = t.allocator;
+    const cases = [_][2]usize{ .{ 131008, 64 }, .{ 2041, 17 }, .{ 2042, 63 }, .{ 2043, 64 }, .{ 2040, 17 }, .{ 50001, 63 } };
+    for (cases, 0..) |c, ci| {
+        const sd = try ScoreData.init(gpa, c[0], c[1], 0x10c_5c0 + ci);
+        defer sd.deinit(gpa);
+        const ref = try gpa.alloc(f32, sd.rows * sd.nb);
+        defer gpa.free(ref);
+        const got = try gpa.alloc(f32, sd.rows * sd.nb);
+        defer gpa.free(got);
+        @memset(ref, nan_f32);
+        @memset(got, nan_f32);
+        refScores(&sd, ref);
+        xmxScores(&sd, got);
+        var written: usize = 0;
+        var max_err: f32 = 0;
+        var max_ref: f32 = 0;
+        for (ref, got) |a, b| {
+            try t.expectEqual(std.math.isNan(a), std.math.isNan(b)); // the same entries written
+            if (std.math.isNan(a)) continue;
+            written += 1;
+            max_err = @max(max_err, @abs(a - b));
+            max_ref = @max(max_ref, @abs(a));
+        }
+        // the select over both score rows
+        const ids_a = try gpa.alloc(i32, idw);
+        defer gpa.free(ids_a);
+        const ids_b = try gpa.alloc(i32, idw);
+        defer gpa.free(ids_b);
+        var sparse_rows: usize = 0;
+        var diff_rows: usize = 0;
+        var swaps: usize = 0;
+        var worst_margin: f32 = 0; // the largest |reference score - reference cut| of a swapped block
+        for (0..sd.rows) |r| {
+            @memset(ids_a, -1);
+            @memset(ids_b, -1);
+            const end = sd.pos0 + r + 1;
+            const row_a = ref[r * sd.nb ..][0..sd.nb];
+            const sa = try selectRow(gpa, row_a, end, ids_a);
+            const sb = try selectRow(gpa, got[r * sd.nb ..][0..sd.nb], end, ids_b);
+            try t.expectEqual(sa.nkr, sb.nkr);
+            try t.expectEqual(sa.spr, sb.spr);
+            sparse_rows += @intCast(sa.spr);
+            if (std.mem.eql(i32, ids_a, ids_b)) continue;
+            // another order (the 512th block goes last) or a swap at the cut: the blocks in one top 512 only, against
+            // the reference's 512th score
+            diff_rows += 1;
+            const complete = end / 4;
+            const sorted = try gpa.dupe(f32, row_a[0..complete]);
+            defer gpa.free(sorted);
+            std.mem.sort(f32, sorted, {}, std.sort.desc(f32));
+            const cut = sorted[ld.index_top - 1];
+            const in_a = try gpa.alloc(u8, complete);
+            defer gpa.free(in_a);
+            @memset(in_a, 0);
+            for (0..ld.index_top) |i| in_a[@intCast(@divTrunc(ids_a[i * 4], 4))] |= 1;
+            for (0..ld.index_top) |i| in_a[@intCast(@divTrunc(ids_b[i * 4], 4))] |= 2;
+            for (in_a, 0..) |x, b| if (x == 1 or x == 2) {
+                swaps += 1;
+                worst_margin = @max(worst_margin, @abs(row_a[b] - cut));
+                std.debug.print("  row {d} block {d} only in {s}: reference {d:.9} xmx {d:.9} reference cut {d:.9}\n", .{ r, b, if (x == 1) "reference" else "xmx", row_a[b], got[r * sd.nb + b], cut });
+            };
+        }
+        std.debug.print("xpu qsa scores xmx pos0={d} R={d} blocks={d}: written={d} max_abs_err={e:.3} (max |score| {d:.3}); sparse rows={d}: top-512 block sets identical on all, IDS order identical on {d}; {d} blocks swapped at the cut (largest margin {e:.3})\n", .{
+            sd.pos0, sd.rows, sd.nblk, written, max_err, max_ref, sparse_rows, sparse_rows - diff_rows, swaps, worst_margin,
+        });
+        try t.expect(written > 0);
+        try t.expect(max_err <= 2e-3);
+        try t.expectEqual(@as(usize, 0), swaps); // the same 512 blocks on every row
+    }
+}
+
+// ---- The 8-row block union ----
+
+const Union = struct {
+    ids: []i32, // [T, UW]
+    mask: []u8, // [T, UW]
+    cnt: []i32, // [T]
+
+    fn init(gpa: std.mem.Allocator, rows: usize) !Union {
+        const tiles = (rows + 7) / 8;
+        const u: Union = .{
+            .ids = try gpa.alloc(i32, tiles * union_slots),
+            .mask = try gpa.alloc(u8, tiles * union_slots),
+            .cnt = try gpa.alloc(i32, tiles),
+        };
+        @memset(u.ids, -7);
+        @memset(u.mask, 0xEE);
+        @memset(u.cnt, -7);
+        return u;
+    }
+
+    fn deinit(u: Union, gpa: std.mem.Allocator) void {
+        gpa.free(u.ids);
+        gpa.free(u.mask);
+        gpa.free(u.cnt);
+    }
+};
+
+/// fn_qsa_tile8_union over its grid ((R + 7) / 8): windows of 16384 blocks, the byte masks, the ordered compaction
+/// (thread lid owns words 16 lid .. 16 lid + 15, sub-group scans, then sub-group totals in order).
+fn unionKernel(d: *const Data, u: *Union) void {
+    const tiles = ops.attnTile8Count(d.rows);
+    var wm: [union_win / 4]u32 = undefined;
+    for (0..tiles) |qt| {
+        const r0 = qt * 8;
+        const nr = @min(8, d.rows - r0);
+        const nb = (d.pos0 + r0 + nr + 3) / 4;
+        var base: usize = 0;
+        var w0: usize = 0;
+        while (w0 < nb) : (w0 += union_win) {
+            @memset(&wm, 0);
+            for (0..nr) |q| {
+                const r = r0 + q;
+                const nbk = (@as(usize, @intCast(d.nkr[r])) + 3) / 4;
+                for (0..nbk) |j| {
+                    const key: i64 = if (d.spr[r] != 0) d.ids[r * idw + 4 * j] else @intCast(4 * j);
+                    const o = @divTrunc(key, 4) - @as(i64, @intCast(w0));
+                    if (o >= 0 and o < union_win) {
+                        const ou: usize = @intCast(o);
+                        wm[ou >> 2] |= @as(u32, 1) << @intCast(((ou & 3) << 3) + q);
+                    }
+                }
+            }
+            var cnt: [256]usize = undefined;
+            var tot: [16]usize = @splat(0);
+            for (0..256) |lid| {
+                cnt[lid] = 0;
+                for (0..16) |i| {
+                    const x = wm[lid * 16 + i];
+                    for (0..4) |k| cnt[lid] += @intFromBool((x >> @intCast(8 * k)) & 0xff != 0);
+                }
+                tot[lid / 16] += cnt[lid];
+            }
+            var all: usize = 0;
+            for (tot) |x| all += x;
+            for (0..256) |lid| {
+                const sg = lid / 16;
+                var at = base;
+                for (0..sg) |s| at += tot[s];
+                for (sg * 16..lid) |l| at += cnt[l]; // the exclusive sub-group scan
+                for (0..16) |i| for (0..4) |k| {
+                    const m: u8 = @truncate(wm[lid * 16 + i] >> @intCast(8 * k));
+                    if (m != 0) {
+                        u.ids[qt * union_slots + at] = @intCast(w0 + (lid * 16 + i) * 4 + k);
+                        u.mask[qt * union_slots + at] = m;
+                        at += 1;
+                    }
+                };
+            }
+            base += all;
+        }
+        u.cnt[qt] = @intCast(base);
+    }
+}
+
+/// The union by sets: ascending blocks of the 8 rows with their row bits; and each row's keys given back exactly by
+/// its bit and the causal rule. Returns the largest union.
+fn checkUnion(gpa: std.mem.Allocator, d: *const Data, u: *const Union) !usize {
+    const tiles = ops.attnTile8Count(d.rows);
+    const nblk = (d.pos0 + d.rows + 3) / 4;
+    const bits = try gpa.alloc(u8, nblk);
+    defer gpa.free(bits);
+    var largest: usize = 0;
+    for (0..tiles) |qt| {
+        @memset(bits, 0);
+        const r0 = qt * 8;
+        const nr = @min(8, d.rows - r0);
+        for (0..nr) |q| for (0..d.keysOf(r0 + q)) |j| {
+            bits[d.keyAt(r0 + q, j, 0) / d.nkv / 4] |= @as(u8, 1) << @intCast(q);
+        };
+        var n: usize = 0;
+        for (bits, 0..) |m, b| if (m != 0) {
+            try t.expectEqual(@as(i32, @intCast(b)), u.ids[qt * union_slots + n]);
+            try t.expectEqual(m, u.mask[qt * union_slots + n]);
+            n += 1;
+        };
+        try t.expectEqual(@as(i32, @intCast(n)), u.cnt[qt]);
+        try t.expect(n <= union_slots);
+        largest = @max(largest, n);
+        // each row: {4 u + i : bit q, 4 u + i <= pos0 + r} is exactly its key set
+        for (0..nr) |q| {
+            const r = r0 + q;
+            const want = try gpa.alloc(usize, d.keysOf(r));
+            defer gpa.free(want);
+            for (want, 0..) |*k, j| k.* = d.keyAt(r, j, 0) / d.nkv;
+            std.mem.sort(usize, want, {}, std.sort.asc(usize));
+            var at: usize = 0;
+            for (0..n) |s| if ((u.mask[qt * union_slots + s] >> @intCast(q)) & 1 != 0) for (0..4) |i| {
+                const key = @as(usize, @intCast(u.ids[qt * union_slots + s])) * 4 + i;
+                if (key > d.pos0 + r) continue;
+                try t.expect(at < want.len);
+                try t.expectEqual(want[at], key);
+                at += 1;
+            };
+            try t.expectEqual(want.len, at);
+        }
+    }
+    return largest;
+}
+
+/// How the rows of one 8-row tile pick their 512 blocks.
+const Pick = enum {
+    overlap, // each row keeps `keep` of a top 512 shared by the tile and picks the rest anew
+    identical, // every row of the tile has the same 512 blocks
+    disjoint, // row q of a tile picks only blocks b with b % 8 == q
+    independent, // every row picks its own 512 blocks
+};
+
+/// The select of `d` (rows past 512 complete blocks are sparse) by `pick`; marks the positions read in `need`.
+fn selectRows(gpa: std.mem.Allocator, d: *Data, rng: *Rng, pick: Pick, keep: f32, need: []bool) !void {
+    const top = ld.index_top;
+    @memset(d.ids, -1);
+    const nblk = (d.pos0 + d.rows) / 4 + 1;
+    const member = try gpa.alloc(bool, nblk);
+    defer gpa.free(member);
+    const pool = try gpa.alloc(u32, nblk);
+    defer gpa.free(pool);
+    var base: [top]u32 = undefined;
+    var base_tile: usize = std.math.maxInt(usize);
+    for (0..d.rows) |r| {
+        const end = d.pos0 + r + 1;
+        const complete = end / 4;
+        if (complete <= top) {
+            d.nkr[r] = @intCast(end);
+            d.spr[r] = 0;
+            for (0..end) |k| need[k] = true;
+            continue;
+        }
+        var sel: [top]u32 = undefined;
+        @memset(member[0..complete], false);
+        switch (pick) {
+            .disjoint => {
+                const q = r % 8;
+                var n: usize = 0;
+                var b = q;
+                while (b < complete) : (b += 8) {
+                    pool[n] = @intCast(b);
+                    n += 1;
+                }
+                std.debug.assert(n >= top);
+                for (0..top) |i| std.mem.swap(u32, &pool[i], &pool[i + rng.below(n - i)]);
+                sel = pool[0..top].*;
+            },
+            .independent, .overlap, .identical => {
+                if (pick == .independent or base_tile != r / 8) {
+                    for (pool[0..complete], 0..) |*b, i| b.* = @intCast(i);
+                    for (0..top) |i| std.mem.swap(u32, &pool[i], &pool[i + rng.below(complete - i)]);
+                    base = pool[0..top].*;
+                    base_tile = r / 8;
+                }
+                const k: f32 = if (pick == .overlap) keep else 1;
+                var open: [top]bool = undefined;
+                for (base, 0..) |b, i| {
+                    open[i] = rng.uniform(0, 1) >= k;
+                    if (!open[i]) {
+                        sel[i] = b;
+                        member[b] = true;
+                    }
+                }
+                for (0..top) |i| if (open[i]) {
+                    var b: u32 = @intCast(rng.below(complete));
+                    while (member[b]) b = @intCast(rng.below(complete));
+                    sel[i] = b;
+                    member[b] = true;
+                };
+            },
+        }
+        // blocks above the cut in block order, then 16 ties at the cut in block order (fn_qsa_select's order)
+        for (0..top) |i| std.mem.swap(u32, &sel[i], &sel[i + rng.below(top - i)]);
+        const ties = 16;
+        std.mem.sort(u32, sel[0 .. top - ties], {}, std.sort.asc(u32));
+        std.mem.sort(u32, sel[top - ties ..], {}, std.sort.asc(u32));
+        const ids = d.ids[r * idw ..][0..idw];
+        for (sel, 0..) |b, i| for (0..4) |j| {
+            ids[i * 4 + j] = @intCast(b * 4 + j);
+            need[b * 4 + j] = true;
+        };
+        const tail = end - 4 * complete;
+        for (0..tail) |j| ids[top * 4 + j] = @intCast(4 * complete + j);
+        d.nkr[r] = @intCast(top * 4 + tail);
+        d.spr[r] = 1;
+    }
+}
+
+/// A sparse launch at `pos0` whose rows pick their blocks by `pick`. K and V hold only the chunk's own rows and the
+/// keys some row reads; every other scale is NaN, so reading a key that no row has shows up as a NaN.
+fn initPicked(gpa: std.mem.Allocator, tp: usize, pos0: usize, rows: usize, pick: Pick, keep: f32, seed: u64) !Data {
+    const shp = try ld.TpShape.forTpShape(tp, .qwen4_35b);
+    const nq = shp.nq;
+    const nkv = shp.nkv;
+    const cap = pos0 + rows;
+    var rng: Rng = .{ .s = seed };
+    var d: Data = .{
+        .nq = nq,
+        .nkv = nkv,
+        .pw = shp.attn_pw,
+        .rows = rows,
+        .pos0 = pos0,
+        .dense = false,
+        .q = try gpa.alloc(u16, rows * nq * head_dim),
+        .p = try gpa.alloc(u16, rows * shp.attn_pw),
+        .kc = try gpa.alloc(i8, cap * nkv * head_dim),
+        .ks = try gpa.alloc(f32, cap * nkv),
+        .vc = try gpa.alloc(i8, cap * nkv * head_dim),
+        .vs = try gpa.alloc(f32, cap * nkv),
+        .ids = try gpa.alloc(i32, rows * idw),
+        .nkr = try gpa.alloc(i32, rows),
+        .spr = try gpa.alloc(i32, rows),
+    };
+    @memset(d.kc, 0);
+    @memset(d.vc, 0);
+    @memset(d.ks, nan_f32);
+    @memset(d.vs, nan_f32);
+    var wk: [2][head_dim]f32 = undefined;
+    var wq: [16][head_dim]f32 = undefined;
+    var vout: [2][2]usize = undefined;
+    for (0..nkv) |h| {
+        for (&wk[h]) |*w| w.* = rng.uniform(0.6, 1.6);
+        vout[h] = .{ rng.below(head_dim), rng.below(head_dim) };
+    }
+    for (0..nq) |h| for (&wq[h]) |*w| {
+        w.* = rng.uniform(0.6, 1.6);
+    };
+    const need = try gpa.alloc(bool, cap);
+    defer gpa.free(need);
+    @memset(need, false);
+    @memset(need[pos0..], true); // fn_attn_prep_int8 wrote the chunk's own rows
+    try selectRows(gpa, &d, &rng, pick, keep, need);
+    for (need, 0..) |n, pos| if (n) d.fillKey(&rng, &wk, &vout, 0.12, pos);
+    for (d.p) |*x| x.* = toBf(1.5 * rng.normal());
+    d.fillQueries(&rng, &wq);
+    return d;
+}
+
+test "xpu attn prefill: fn_qsa_tile8_union gives each 8-row tile its exact block union, row masks and keys" {
+    const gpa = t.allocator;
+    const cases = [_]struct { pos0: usize, rows: usize, pick: Pick, tag: []const u8 }{
+        .{ .pos0 = 126000, .rows = 64, .pick = .overlap, .tag = "overlap 128K (2 windows)" },
+        .{ .pos0 = 9000, .rows = 64, .pick = .identical, .tag = "identical" },
+        .{ .pos0 = 20000, .rows = 64, .pick = .disjoint, .tag = "disjoint (largest union)" },
+        .{ .pos0 = 5003, .rows = 17, .pick = .independent, .tag = "independent R=17" },
+        .{ .pos0 = 16380, .rows = 63, .pick = .independent, .tag = "R=63 at the window edge" },
+        .{ .pos0 = 2020, .rows = 63, .pick = .overlap, .tag = "dense / sparse boundary" },
+        .{ .pos0 = 0, .rows = 17, .pick = .overlap, .tag = "dense rows, pos0 = 0" },
+        .{ .pos0 = 3, .rows = 9, .pick = .overlap, .tag = "dense rows, pos0 = 3" },
+    };
+    for (cases, 0..) |c, ci| {
+        const d = try initPicked(gpa, 2, c.pos0, c.rows, c.pick, 0.85, 0x10c_a0 + ci);
+        defer d.deinit(gpa);
+        var u = try Union.init(gpa, d.rows);
+        defer u.deinit(gpa);
+        unionKernel(&d, &u);
+        const largest = try checkUnion(gpa, &d, &u);
+        std.debug.print("xpu tile8 union {s}: pos0={d} R={d} tiles={d} largest union={d} blocks\n", .{ c.tag, c.pos0, c.rows, u.cnt.len, largest });
+        switch (c.pick) {
+            .identical => try t.expect(largest <= ld.index_top + 3),
+            .disjoint => try t.expect(largest >= 8 * ld.index_top),
+            else => {},
+        }
+    }
+    try t.expectEqual(@as(usize, 4104), union_slots);
+}
+
+// ---- The 8-row x 8-head attention ----
+
+/// fn_attn_prefill_tile8_int8 work-group (gx, hk) of the grid ((R + 7) / 8, NKV). `u` is null for a dense launch.
+fn tile8Group(d: *const Data, u: ?*const Union, gx: usize, hk: usize, ag: []u16, raw: []f32) void {
+    const gqa = d.nq / d.nkv;
+    const tiles = ops.attnTile8Count(d.rows);
+    const qt = tiles - 1 - gx;
+    const r0 = qt * 8;
+    const nr = @min(8, d.rows - r0);
+    const first = d.pos0 + r0;
+    const kmax = first + nr - 1;
+    const ucnt: usize = if (u) |un| @intCast(un.cnt[qt]) else 0;
+    const nt = if (u == null) (kmax + 16) / 16 else (ucnt + 3) / 4;
+    const k_mul: f32 = log2e / 16.0;
+
+    var qa: [16][8]ATile = undefined; // [sg][dim tile i]
+    for (0..16) |sg| for (0..8) |i| for (0..8) |q| for (0..16) |lane| {
+        const h = sg >> 1;
+        qa[sg][i][q][lane] = if (h < gqa and q < nr) d.q[((r0 + q) * d.nq + hk * gqa + h) * head_dim + (sg & 1) * 128 + i * 16 + lane] else 0;
+    };
+    var o: [16][8]Acc = @splat(@splat(@splat(@splat(0))));
+    var m: [16][8]f32 = @splat(@splat(-std.math.inf(f32)));
+    var l: [16][8][16]f32 = @splat(@splat(@splat(0)));
+    var kd: [2][16 * 8 * 16]u32 = @splat(@splat(0x7FC07FC0));
+    var vd: [2][16 * 8 * vds]u32 = @splat(@splat(0x7FC07FC0));
+    var sx: [8 * 2 * 8 * 16]f32 = @splat(nan_f32);
+    var ksc: [2][16]f32 = @splat(@splat(nan_f32));
+    var vsc: [2][16]f32 = @splat(@splat(nan_f32));
+    var kmk: [2][16]u32 = @splat(@splat(0xDEAD));
+
+    const Key = struct { pos: ?usize, mk: u32 };
+    const keyOf = struct {
+        // tile8_key
+        fn f(dd: *const Data, un: ?*const Union, q_t: usize, cnt: usize, tt: usize, k: usize, km: usize, fst: usize, n_r: usize) Key {
+            var pos: ?usize = null;
+            var mm: u32 = 0;
+            if (un) |uu| {
+                const s = 4 * tt + (k >> 2);
+                if (s < cnt) {
+                    pos = @as(usize, @intCast(uu.ids[q_t * union_slots + s])) * 4 + (k & 3);
+                    mm = uu.mask[q_t * union_slots + s];
+                }
+            } else {
+                pos = tt * 16 + k;
+                mm = 0xff;
+            }
+            _ = dd;
+            if (pos) |p| if (p > km) {
+                pos = null;
+            };
+            if (pos) |p| {
+                const qmin: u5 = @intCast(if (p > fst) p - fst else 0);
+                mm &= (@as(u32, 0xff) << qmin) & ((@as(u32, 1) << @intCast(n_r)) - 1);
+            } else mm = 0;
+            return .{ .pos = if (mm != 0) pos else null, .mk = mm };
+        }
+    }.f;
+
+    // TILE8_LOAD + TILE8_STORE of tile `tt` into buffer `b`
+    const Loader = struct {
+        fn run(dd: *const Data, un: ?*const Union, q_t: usize, cnt: usize, tt: usize, km: usize, fst: usize, n_r: usize, h_k: usize, b: usize, kd_: *[2][16 * 8 * 16]u32, vd_: *[2][16 * 8 * vds]u32, ksc_: *[2][16]f32, vsc_: *[2][16]f32, kmk_: *[2][16]u32) void {
+            var kw: [16][16][16]i8 = undefined; // [sg][lane][byte]
+            var vw: [16][16][16]i8 = undefined;
+            for (0..16) |sg| for (0..16) |lane| {
+                const key = keyOf(dd, un, q_t, cnt, tt, lane, km, fst, n_r);
+                kw[sg][lane] = @splat(0);
+                vw[sg][lane] = @splat(0);
+                var s_k: f32 = 0;
+                var s_v: f32 = 0;
+                if (key.pos) |p| {
+                    const kv = p * dd.nkv + h_k;
+                    kw[sg][lane] = dd.kc[kv * head_dim + sg * 16 ..][0..16].*;
+                    vw[sg][lane] = dd.vc[kv * head_dim + sg * 16 ..][0..16].*;
+                    s_k = dd.ks[kv] * (log2e / 16.0);
+                    s_v = dd.vs[kv];
+                }
+                if (sg == 0) {
+                    ksc_[b][lane] = s_k;
+                    kmk_[b][lane] = key.mk;
+                }
+                if (sg == 1) vsc_[b][lane] = s_v;
+            };
+            for (0..16) |sg| for (0..16) |lane| {
+                for (0..8) |p| kd_[b][(sg * 8 + p) * 16 + lane] = @as(u32, codeBf(kw[sg][lane][2 * p])) | (@as(u32, codeBf(kw[sg][lane][2 * p + 1])) << 16);
+                const odd = lane & 1 != 0;
+                const other = vw[sg][lane ^ 1];
+                const lo = if (odd) other else vw[sg][lane];
+                const hi = if (odd) vw[sg][lane] else other;
+                const off_: usize = if (odd) 8 else 0;
+                const row = (sg * 8 + (lane >> 1)) * vds + off_;
+                for (0..8) |e| vd_[b][row + e] = @as(u32, codeBf(lo[off_ + e])) | (@as(u32, codeBf(hi[off_ + e])) << 16);
+            };
+        }
+    };
+    _ = k_mul;
+
+    if (nt > 0) Loader.run(d, u, qt, ucnt, 0, kmax, first, nr, hk, 0, &kd, &vd, &ksc, &vsc, &kmk);
+    for (0..nt) |tile| {
+        const b = tile & 1;
+        // phase A: this half's Q . K^T into sx, the next tile into the other buffer
+        var s: [16]Acc = undefined;
+        for (0..16) |sg| {
+            const h = sg >> 1;
+            const dh = sg & 1;
+            s[sg] = @splat(@splat(0));
+            for (0..8) |i| {
+                var bw: [8][16]u32 = undefined;
+                for (0..8) |p| for (0..16) |lane| {
+                    bw[p][lane] = kd[b][(dh * 8 + i) * 128 + p * 16 + lane];
+                };
+                dpas(&s[sg], &qa[sg][i], &expandB(&bw));
+            }
+            for (0..8) |q| for (0..16) |lane| {
+                sx[((h * 2 + dh) * 8 + q) * 16 + lane] = s[sg][q][lane];
+            };
+        }
+        if (tile + 1 < nt) Loader.run(d, u, qt, ucnt, tile + 1, kmax, first, nr, hk, b ^ 1, &kd, &vd, &ksc, &vsc, &kmk);
+        // barrier; phase B: softmax and P . V
+        for (0..16) |sg| {
+            const h = sg >> 1;
+            const dh = sg & 1;
+            var al: [8]f32 = undefined;
+            var phi: ATile = undefined;
+            var plo: ATile = undefined;
+            for (0..8) |q| {
+                var x: [16]f32 = undefined;
+                for (0..16) |lane| {
+                    const v = (kmk[b][lane] >> @intCast(q)) & 1 != 0;
+                    x[lane] = if (v) (s[sg][q][lane] + sx[((h * 2 + (dh ^ 1)) * 8 + q) * 16 + lane]) * ksc[b][lane] else -std.math.inf(f32);
+                }
+                const mn = @max(m[sg][q], subGroupMax(x));
+                const a: f32 = if (m[sg][q] == -std.math.inf(f32)) 0 else std.math.exp2(m[sg][q] - mn);
+                for (0..16) |lane| {
+                    const v = (kmk[b][lane] >> @intCast(q)) & 1 != 0;
+                    const p: f32 = if (v) std.math.exp2(x[lane] - mn) else 0;
+                    l[sg][q][lane] = @mulAdd(f32, l[sg][q][lane], a, p);
+                    const pv = p * vsc[b][lane];
+                    phi[q][lane] = toBf(pv);
+                    plo[q][lane] = toBf(pv - bf(phi[q][lane]));
+                }
+                m[sg][q] = mn;
+                al[q] = a;
+            }
+            for (0..8) |j| {
+                var bw: [8][16]u32 = undefined;
+                for (0..8) |p| for (0..16) |lane| {
+                    bw[p][lane] = vd[b][(dh * 8 + j) * 8 * vds + p * vds + lane];
+                };
+                const bb = expandB(&bw);
+                for (0..8) |q| o[sg][j][q] = @as(V16, o[sg][j][q]) * @as(V16, @splat(al[q]));
+                dpas(&o[sg][j], &phi, &bb);
+                dpas(&o[sg][j], &plo, &bb);
+            }
+        }
+    }
+    // epilogue: live sub-groups write rows q < nr, dims 128 dh + 16 j + lane of head h
+    for (0..16) |sg| {
+        const h = sg >> 1;
+        if (h >= gqa) continue;
+        const qh = hk * gqa + h;
+        for (0..8) |q| {
+            const lt = subGroupAdd(l[sg][q]);
+            if (q >= nr) continue;
+            const inv: f32 = if (lt > 0) 1.0 / lt else 0;
+            const r = r0 + q;
+            for (0..8) |j| for (0..16) |lane| {
+                const dim = (sg & 1) * 128 + j * 16 + lane;
+                const g = d.p[r * d.pw + qh * 512 + 256 + dim];
+                const at = (r * d.nq + qh) * head_dim + dim;
+                const x = o[sg][j][q][lane];
+                raw[at] = x * inv;
+                ag[at] = toBf(rbf(x * inv) * sigmoid(bf(g)));
+            };
+        }
+    }
+}
+
+/// The (row, query head, dim) outputs of the grid ((R + 7) / 8, NKV) x 16 sub-groups: each written exactly once.
+fn coverage8(gpa: std.mem.Allocator, rows: usize, nq: usize, nkv: usize) !void {
+    const gqa = nq / nkv;
+    const hits = try gpa.alloc(u8, rows * nq * head_dim);
+    defer gpa.free(hits);
+    @memset(hits, 0);
+    const tiles = ops.attnTile8Count(rows);
+    for (0..tiles) |gx| for (0..nkv) |hk| for (0..16) |sg| {
+        const h = sg >> 1;
+        if (h >= gqa) continue;
+        const r0 = (tiles - 1 - gx) * 8;
+        for (0..@min(8, rows - r0)) |q| for (0..8) |j| for (0..16) |lane| {
+            hits[((r0 + q) * nq + hk * gqa + h) * head_dim + (sg & 1) * 128 + j * 16 + lane] += 1;
+        };
+    };
+    for (hits) |x| try t.expectEqual(@as(u8, 1), x);
+}
+
+const Err8 = struct {
+    e: Err,
+    ag_max_rel: f64, // AG error / the largest |AG| of the reference
+    ag_ulps: f64, // the largest error of an AG value more than 5e-4 apart / (ulp(o) * sigmoid(gate) + ulp(AG))
+    ag_over: usize, // AG values more than 5e-4 apart
+
+    /// The kernel arithmetic within 5e-4 (f32 o / l before the bf16 rounding) and cosine >= 0.99999; AG within
+    /// 5e-4 except where o sits at a bf16 rounding edge: there at most one flip of rbf(o) through the gate plus one
+    /// flip of the bf16 AG (and 2e-3).
+    fn within(x: Err8) bool {
+        return x.e.nonfinite == 0 and x.e.raw_max <= 5e-4 and x.e.cos >= 0.99999 and x.ag_ulps <= 1 and x.e.ag_max <= 2e-3;
+    }
+};
+
+/// One bf16 ulp at |x| (normal range; the smallest normal's ulp below it).
+fn bfUlp(x: f32) f64 {
+    const e = @max(std.math.ilogb(@max(@abs(x), std.math.floatMin(f32))), -126);
+    return std.math.ldexp(@as(f64, 1), e - 7);
+}
+
+/// The reference on every row of 8-row tiles `tiles_at` and the tile8 mirror on their work-groups (every KV head).
+fn runCase8(gpa: std.mem.Allocator, d: *const Data, u: ?*const Union, tiles_at: []const usize) !Err8 {
+    const ref = try Outs.init(gpa, d);
+    defer ref.deinit(gpa);
+    const got = try Outs.init(gpa, d);
+    defer got.deinit(gpa);
+    const tiles = ops.attnTile8Count(d.rows);
+    var rows_at: std.ArrayList(usize) = .empty;
+    defer rows_at.deinit(gpa);
+    for (tiles_at) |qt| {
+        for (qt * 8..@min(qt * 8 + 8, d.rows)) |r| try rows_at.append(gpa, r);
+        for (0..d.nkv) |hk| tile8Group(d, u, tiles - 1 - qt, hk, got.ag, got.raw);
+    }
+    for (rows_at.items) |r| for (0..d.nkv) |hk| refGroup(d, r, hk, ref.ag, ref.raw);
+    var e: Err = .{};
+    var dot: f64 = 0;
+    var na: f64 = 0;
+    var nb: f64 = 0;
+    var mag: f64 = 0;
+    var ag_mag: f64 = 0;
+    var ulps: f64 = 0;
+    var over: usize = 0;
+    for (rows_at.items) |r| for (0..d.nq * head_dim) |i| {
+        const at = r * d.nq * head_dim + i;
+        const a = bf(ref.ag[at]);
+        const b = bf(got.ag[at]);
+        if (!std.math.isFinite(b) or !std.math.isFinite(got.raw[at]) or !std.math.isFinite(a)) e.nonfinite += 1;
+        e.n += 1;
+        e.ag_max = @max(e.ag_max, @abs(a - b));
+        if (@abs(a - b) > 5e-4) {
+            // a value past 5e-4: against one rounding flip of rbf(o) through the gate plus one of the bf16 AG
+            const qh = i / head_dim;
+            const sig = sigmoid(bf(d.p[r * d.pw + qh * 512 + 256 + i % head_dim]));
+            const edge = bfUlp(@max(@abs(ref.raw[at]), @abs(got.raw[at]))) * sig + bfUlp(@max(@abs(a), @abs(b)));
+            ulps = @max(ulps, @abs(@as(f64, a) - b) / edge);
+            over += 1;
+        }
+        e.steps = @max(e.steps, steps(ref.ag[at], got.ag[at]));
+        e.raw_max = @max(e.raw_max, @abs(ref.raw[at] - got.raw[at]));
+        mag = @max(mag, @abs(ref.raw[at]));
+        ag_mag = @max(ag_mag, @abs(a));
+        dot += @as(f64, a) * b;
+        na += @as(f64, a) * a;
+        nb += @as(f64, b) * b;
+    };
+    e.cos = if (na > 0 and nb > 0) dot / @sqrt(na * nb) else 1;
+    e.raw_rel = if (mag > 0) e.raw_max / mag else e.raw_max;
+    return .{ .e = e, .ag_max_rel = if (ag_mag > 0) e.ag_max / ag_mag else e.ag_max, .ag_ulps = ulps, .ag_over = over };
+}
+
+fn report8(tag: []const u8, d: *const Data, x: Err8) void {
+    std.debug.print("xpu attn tile8 {s} nq={d} nkv={d} pos0={d} R={d}: AG max_abs_err={e:.3} (rel {e:.3}, {d} values > 5e-4, worst {d:.2} of the rounding-edge bound) cos={d:.9}; o/l f32 max_abs_err={e:.3} rel={e:.3}; nonfinite={d} (n={d})\n", .{
+        tag, d.nq, d.nkv, d.pos0, d.rows, x.e.ag_max, x.ag_max_rel, x.ag_over, x.ag_ulps, x.e.cos, x.e.raw_max, x.e.raw_rel, x.e.nonfinite, x.e.n,
+    });
+}
+
+test "xpu attn prefill: tile8 dispatch rule and full-grid write-once coverage" {
+    try t.expect(!ops.attnTile8(7));
+    try t.expect(ops.attnTile8(8));
+    try t.expectEqual(@as(u32, 8), ops.attnTile8Count(64));
+    try t.expectEqual(@as(u32, 3), ops.attnTile8Count(17));
+    try t.expectEqual(@as(u32, 256), ops.attnTile8Count(2048));
+    try t.expectEqual(@as(usize, 8), ld.attn_tile_rows / ld.attn_tile8_rows);
+    // the XMX scores grid: 16 rows x 256 blocks a work-group
+    try t.expectEqual([2]u32{ 4, 128 }, ops.qsaScoresXmxGrid(64, 32768));
+    try t.expectEqual([2]u32{ 2, 3 }, ops.qsaScoresXmxGrid(17, 513));
+    for ([_][3]usize{ .{ 2048, 16, 2 }, .{ 64, 16, 2 }, .{ 64, 8, 1 }, .{ 17, 16, 2 }, .{ 33, 8, 1 }, .{ 63, 16, 2 }, .{ 1, 16, 2 }, .{ 17, 4, 1 } }) |c| try coverage8(t.allocator, c[0], c[1], c[2]);
+}
+
+test "xpu attn prefill: tile8 dense chunks (pos0 = 0 TP1 / TP2, R = 17 / 33 / 63) match the sparse kernel + merge" {
+    const gpa = t.allocator;
+    const cases = [_]struct { tp: usize, pos0: usize, rows: usize }{
+        .{ .tp = 1, .pos0 = 0, .rows = 64 },
+        .{ .tp = 2, .pos0 = 0, .rows = 64 },
+        .{ .tp = 1, .pos0 = 0, .rows = 17 },
+        .{ .tp = 2, .pos0 = 500, .rows = 33 },
+        .{ .tp = 1, .pos0 = 1988, .rows = 63 }, // the last row has 2051 keys
+    };
+    for (cases, 0..) |c, ci| {
+        const d = try Data.init(gpa, .{ .tp = c.tp, .pos0 = c.pos0, .rows = c.rows, .dense = true, .seed = 0x10c_d0 + ci });
+        defer d.deinit(gpa);
+        try t.expect(ops.attnPrefillDense(c.pos0, c.rows));
+        var all: [8]usize = undefined;
+        const tiles = ops.attnTile8Count(c.rows);
+        for (0..tiles) |i| all[i] = i;
+        const x = try runCase8(gpa, &d, null, all[0..tiles]);
+        report8("dense", &d, x);
+        try t.expect(x.within());
+    }
+}
+
+test "xpu attn prefill: tile8 sparse tiles (128K overlapping unions, the 2020 boundary, R = 63) match the sparse kernel + merge" {
+    const gpa = t.allocator;
+    const cases = [_]struct { tp: usize, pos0: usize, rows: usize, pick: Pick, tiles: []const usize, tag: []const u8 }{
+        .{ .tp = 1, .pos0 = 126000, .rows = 64, .pick = .overlap, .tiles = &.{ 0, 7 }, .tag = "sparse 128K overlap" },
+        .{ .tp = 1, .pos0 = 2020, .rows = 64, .pick = .overlap, .tiles = &.{ 3, 4 }, .tag = "boundary" },
+        .{ .tp = 2, .pos0 = 9001, .rows = 63, .pick = .independent, .tiles = &.{ 0, 7 }, .tag = "sparse R=63" },
+    };
+    for (cases, 0..) |c, ci| {
+        const d = try initPicked(gpa, c.tp, c.pos0, c.rows, c.pick, 0.85, 0x10c_e0 + ci);
+        defer d.deinit(gpa);
+        var u = try Union.init(gpa, d.rows);
+        defer u.deinit(gpa);
+        unionKernel(&d, &u);
+        const largest = try checkUnion(gpa, &d, &u);
+        const x = try runCase8(gpa, &d, &u, c.tiles);
+        report8(c.tag, &d, x);
+        std.debug.print("  largest union {d} blocks\n", .{largest});
+        try t.expect(x.within());
     }
 }

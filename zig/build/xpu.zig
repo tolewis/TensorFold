@@ -5,6 +5,12 @@ const exlr8_build = @import("exlr8.zig");
 const xpu_contract = @import("xpu_contract.zig");
 const xpu_inkling2 = @import("xpu_inkling2.zig");
 
+/// The flashnext images built at 256 GRF; every other flashnext image (decode included) and the Gemma 4 rows images
+/// stay at 128.
+fn grf256(image: []const u8) bool {
+    return std.mem.eql(u8, image, "flashnext_attnprefill");
+}
+
 /// ze.zig as its own module: the Qwen27 runner and the Nemotron runtime share one Level Zero table.
 fn zeModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("zig/src/xpu/ze.zig"), .target = target, .optimize = optimize, .link_libc = true });
@@ -58,7 +64,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         // XPU_GDN_CHUNK=1: the chunked-WY Gated DeltaNet prefill (bf16 DPAS, f32 state), contraction allowed
         .{ "flashnext_gdnchunk", "zig/kernels/xpu/flashnext/fn_gdn_chunk.cl", " -DFN_SHAPE=125 -cl-mad-enable" },
         .{ "flashnext35_gdnchunk", "zig/kernels/xpu/flashnext/fn_gdn_chunk.cl", " -DFN_SHAPE=35 -cl-mad-enable" },
-        // XPU_ATTN_PREFILL=1: the one-pass int8 GQA-8 prefill attention (shape-free), contraction allowed, GRF 128
+        // XPU_ATTN_PREFILL=1: the int8 GQA-8 prefill attention and XMX indexer scores (shape-free), contraction allowed,
+        // GRF 256: the 8-row x 8-head attention holds 64 query rows of accumulators (it spills at 128)
         .{ "flashnext_attnprefill", "zig/kernels/xpu/flashnext/fn_attn_prefill.cl", " -cl-mad-enable" },
         // XPU_L0_GRAPH=1: the device-position (`_dpos`) int8 K/V prep and QSA-select kernels a recorded pass replays,
         // two images like their stock kernels (fn_mixers_fast.cl, fn_ctrl_fast.cl), contraction allowed, GRF 128
@@ -71,7 +78,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     }) |k| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
         c.addFileArg(b.path(k[1]));
-        c.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s} -I zig/kernels/xpu/qwen27", .{ if (std.mem.startsWith(u8, k[0], "rows_") or std.mem.startsWith(u8, k[0], "flashnext") or std.mem.eql(u8, k[0], "tp")) opts_rows else opts, k[2] }), "-output_no_suffix", "-output", k[0], "-out_dir" });
+        c.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s} -I zig/kernels/xpu/qwen27", .{ if (grf256(k[0])) opts else if (std.mem.startsWith(u8, k[0], "rows_") or std.mem.startsWith(u8, k[0], "flashnext") or std.mem.eql(u8, k[0], "tp")) opts_rows else opts, k[2] }), "-output_no_suffix", "-output", k[0], "-out_dir" });
         c.setCwd(b.path("."));
         c.addFileInput(b.path("zig/kernels/xpu/gemma4/attn_rows_g4.cl"));
         for ([_][]const u8{ "flashnext.cl", "fn_dpas.cl", "fn_mixers.cl", "fn_moe_head.cl", "fn_mixers_fast.cl", "fn_q4_fast.cl", "fn_ctrl_fast.cl", "fn_sample.cl", "fn_dflash2.cl", "fn_fuse_fast.cl", "fn_gdn_exact.cl", "fn_prefill_fast.cl", "fn_gdn_chunk.cl", "fn_attn_prefill.cl", "fn_graph_kv.cl" }) |part| c.addFileInput(b.path(b.fmt("zig/kernels/xpu/flashnext/{s}", .{part})));

@@ -349,7 +349,29 @@ pub const RankActs = struct {
     gdn_chunk: ?GdnChunkScratch = null,
     // XPU_L0_GRAPH=1: the stream position a recorded pass's `_dpos` kernels read (one i32 in 64 bytes; Runner.loadGraph)
     d_pos: ?*anyopaque = null,
+    // XPU_ATTN_PREFILL=1 block unions of one 64-row attention tile (see allocAttnPrefill); null when off
+    attn_union: ?AttnUnion = null,
 };
+
+/// Scratch of the XPU_ATTN_PREFILL=1 sparse tiles: fn_qsa_tile8_union writes it, fn_attn_prefill_tile8_int8 reads it.
+/// One slot per 8-row tile of an `attn_tile_rows`-row attention tile.
+pub const AttnUnion = struct {
+    ids: *anyopaque, // [8, 4104] i32 union block ids, ascending
+    mask: *anyopaque, // [8, 4104] u8: bit q = row q of the tile keeps the block
+    cnt: *anyopaque, // [8] i32 union sizes
+
+    pub const tiles = attn_tile_rows / ld.attn_tile8_rows;
+};
+
+/// Allocate the XPU_ATTN_PREFILL=1 union scratch of one rank (165 KiB).
+pub fn allocAttnPrefill(d: *Dev, a: *RankActs) !void {
+    const n = AttnUnion.tiles * ld.attn_union_slots;
+    a.attn_union = .{
+        .ids = try d.allocZero(n * 4),
+        .mask = try d.allocZero(n),
+        .cnt = try d.allocZero(AttnUnion.tiles * 4),
+    };
+}
 
 /// Scratch of the XPU_GDN_CHUNK=1 prefill: fn_gdn_chunk_prep writes it, fn_gdn_chunk_scan reads it (fn_gdn_chunk.cl).
 /// One slot per (chunk c, value head hv), slot ch = c * nv + hv, for up to `chunk_cap` rows.
