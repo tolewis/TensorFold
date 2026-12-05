@@ -30,6 +30,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "gemm128", "zig/kernels/xpu/qwen27/gemm.cl", " -DGSZ=128" },
         .{ "gdn", "zig/kernels/xpu/qwen27/gdn_chunk.cl", "" },
         .{ "drafter", "zig/kernels/xpu/qwen27/drafter.cl", "" },
+        // TP collectives: elementwise and the XPU_TP_SPIN=1 one-work-group spin, GRF 128
         .{ "tp", "zig/kernels/xpu/tp.cl", "" },
         .{ "flashnext", "zig/kernels/xpu/flashnext/flashnext.cl", " -DFN_SHAPE=125 -I zig/kernels/xpu/flashnext" },
         .{ "flashnext35", "zig/kernels/xpu/flashnext/flashnext.cl", " -DFN_SHAPE=35 -I zig/kernels/xpu/flashnext" },
@@ -66,7 +67,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     }) |k| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
         c.addFileArg(b.path(k[1]));
-        c.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s} -I zig/kernels/xpu/qwen27", .{ if (std.mem.startsWith(u8, k[0], "rows_") or std.mem.startsWith(u8, k[0], "flashnext")) opts_rows else opts, k[2] }), "-output_no_suffix", "-output", k[0], "-out_dir" });
+        c.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s} -I zig/kernels/xpu/qwen27", .{ if (std.mem.startsWith(u8, k[0], "rows_") or std.mem.startsWith(u8, k[0], "flashnext") or std.mem.eql(u8, k[0], "tp")) opts_rows else opts, k[2] }), "-output_no_suffix", "-output", k[0], "-out_dir" });
         c.setCwd(b.path("."));
         c.addFileInput(b.path("zig/kernels/xpu/gemma4/attn_rows_g4.cl"));
         for ([_][]const u8{ "flashnext.cl", "fn_dpas.cl", "fn_mixers.cl", "fn_moe_head.cl", "fn_mixers_fast.cl", "fn_q4_fast.cl", "fn_ctrl_fast.cl", "fn_sample.cl", "fn_dflash2.cl", "fn_fuse_fast.cl", "fn_gdn_exact.cl", "fn_prefill_fast.cl", "fn_gdn_chunk.cl", "fn_attn_prefill.cl" }) |part| c.addFileInput(b.path(b.fmt("zig/kernels/xpu/flashnext/{s}", .{part})));

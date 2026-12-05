@@ -255,7 +255,8 @@ pub const Drafter = struct {
 
     /// Loads `dir` (config.json, model.safetensors) onto `d` for a target of `target_layers` layers, `dims` hidden
     /// and `vocab` tokens. Every matrix is quantized to Q4-G32 on the host.
-    pub fn load(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, d: *Dev, dir: []const u8, dims: usize, target_layers: usize, vocab: usize, chunk_cap: usize, tap_mixed: bool) !*Drafter {
+    /// `peer_h` (TP > 1): the residual stream `h`, whose draft rows the other ranks copy over P2P, is uncompressed.
+    pub fn load(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, d: *Dev, dir: []const u8, dims: usize, target_layers: usize, vocab: usize, chunk_cap: usize, tap_mixed: bool, peer_h: bool) !*Drafter {
         const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(cfg_path);
         const text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20));
@@ -362,7 +363,7 @@ pub const Drafter = struct {
         df.ctx_b = try d.allocZero(chunk_cap * hidden * 2);
         df.ctx_kv = try d.allocZero(chunk_cap * 2 * kv_width * 2);
         df.x = try d.allocZero(rows * hidden * 2);
-        df.h = try d.allocZero(rows * hidden * 2);
+        df.h = if (peer_h) try d.allocZeroPeer(rows * hidden * 2) else try d.allocZero(rows * hidden * 2);
         df.h2 = try d.allocZero(rows * hidden * 2);
         df.ao = try d.allocZero(rows * hidden * 2);
         df.o = try d.allocZero(rows * hidden * 2);
@@ -466,11 +467,28 @@ pub const Drafter = struct {
     }
 
     /// Up to `want` (at most block - 1) greedy drafts after `anchor` at position `committed`, with the target's embed
-    /// `ew` and LM head `head`: none when the ring does not end at `committed`.
+    /// `ew` and full-vocabulary LM head `head` (TP=1): none when the ring does not end at `committed`.
     pub fn propose(df: *Drafter, d: *Dev, ss: *SeqState, ew: ld.EmbedW, head: Q4, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
+        if (head.n != df.vocab) return 0;
+        const nd = try df.proposeHidden(d, ss, ew, anchor, committed, @min(want, @min(out.len, probs.len)));
+        if (nd == 0) return 0;
+        try ops.linearBf16(d, head, df.drafts(), df.logits, nd);
+        try df.proposeSelector(d, nd);
+        return df.proposeFinish(d, anchor, nd, out, probs);
+    }
+
+    /// The final-norm hidden rows of drafts 1 .. nd (rows 1 .. nd of `h`, [nd, 2048] bf16).
+    pub fn drafts(df: *const Drafter) *anyopaque {
+        return off(df.h, hidden * 2);
+    }
+
+    /// Queues the drafter's embed and layers for up to `want` (at most block - 1) drafts after `anchor` at `committed`
+    /// and returns the draft count `nd`: the last layer leaves the final-norm rows in `drafts()`. 0 (nothing queued)
+    /// when the ring does not end at `committed`.
+    pub fn proposeHidden(df: *Drafter, d: *Dev, ss: *SeqState, ew: ld.EmbedW, anchor: u32, committed: usize, want: usize) !usize {
         const c = df.cfg;
-        const nd = @min(@min(want, c.block - 1), @min(out.len, probs.len));
-        if (nd == 0 or ss.cur.end != committed or head.n != df.vocab) return 0;
+        const nd = @min(want, c.block - 1);
+        if (nd == 0 or ss.cur.end != committed) return 0;
         // causal: a row sees no later row, so only rows 0 .. nd run
         const rows = if (c.causal) nd + 1 else c.block;
         const k = d.kf_df2.?;
@@ -512,15 +530,23 @@ pub const Drafter = struct {
             try d.launch(k.conv, .{ .x = ri, .y = span }, .{ df.o, df.dyn, lw.m_base, df.h2, @as(i32, 1) });
             try d.launch(k.add_rmsnorm, .{ .x = ri }, .{ df.x, df.h2, next_norm, df.h, eps });
         }
+        return nd;
+    }
 
-        // draft rows 1 .. nd: the target's head, the top 16 of each, the selector's projection and its walk
-        const drafts = off(df.h, hidden * 2);
+    /// Queues the candidate selector's hidden projection of the `nd` draft rows (reads `drafts()` only).
+    pub fn proposeSelector(df: *Drafter, d: *Dev, nd: usize) !void {
+        try ops.linearBf16(d, df.hp, df.drafts(), df.hid, nd);
+    }
+
+    /// With the full-vocabulary logits of the `nd` draft rows in `logits` and the selector's projection queued:
+    /// the top 16 of each row, the selector's walk, and the drafts and their probabilities read back (syncs `d`).
+    pub fn proposeFinish(df: *Drafter, d: *Dev, anchor: u32, nd: usize, out: []u32, probs: []f64) !usize {
+        const c = df.cfg;
+        const k = d.kf_df2.?;
         const ndu: u32 = @intCast(nd);
-        try ops.linearBf16(d, head, drafts, df.logits, nd);
         try d.launch(k.topk_1, .{ .x = topk_groups, .y = ndu }, .{ df.logits, @as(i32, @intCast(df.vocab)), @as(f32, @floatCast(c.out_mult)), @as(f32, @floatCast(c.softcap)), df.pv, df.pi });
         try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.tv, df.ti });
-        try ops.linearBf16(d, df.hp, drafts, df.hid, nd);
-        try d.launch(k.walk, .{ .x = 1 }, .{ df.tv, df.ti, df.hid, df.pcb, df.scb, anchor_i, @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), df.out_id, df.out_p });
+        try d.launch(k.walk, .{ .x = 1 }, .{ df.tv, df.ti, df.hid, df.pcb, df.scb, @as(i32, @intCast(anchor)), @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), df.out_id, df.out_p });
         try d.copy(df.host_id.ptr, df.out_id, nd * 4);
         try d.copy(df.host_p.ptr, df.out_p, nd * 4);
         try d.sync();
@@ -531,6 +557,21 @@ pub const Drafter = struct {
         return nd;
     }
 };
+
+/// TP > 1 drafting: the drafter runs on rank 0, every rank projects the draft rows on its contiguous LM-head slice
+/// of `vocab / tp` rows, and rank 0 gathers the slices into the [nd, vocab] logits. Refuses a vocabulary that does
+/// not split evenly and a block whose draft rows exceed the `max_verify_rows` rows of each rank's shard buffer.
+pub fn tpCheck(vocab: usize, tp: usize, block: usize) !void {
+    if (tp == 0 or vocab % tp != 0) return error.DrafterVocabSplit;
+    if (block < 2 or block - 1 > ld.max_verify_rows or block > max_block) return error.DrafterBlockTooWide;
+}
+
+/// Byte offsets of one gather copy: row `row` of rank `src_rk`'s [rows, vp] bf16 shard into the [rows, vocab] logits.
+pub const ShardCopy = struct { dst: usize, src: usize, len: usize };
+
+pub fn shardCopy(row: usize, src_rk: usize, vocab: usize, vp: usize) ShardCopy {
+    return .{ .dst = (row * vocab + src_rk * vp) * 2, .src = row * vp * 2, .len = vp * 2 };
+}
 
 /// RoPE inverse frequencies of a 128-wide head (HF default rope): 1 / theta^(2i / 128), i < 64.
 pub fn invFreq(theta: f64) [64]f32 {

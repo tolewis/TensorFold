@@ -194,6 +194,8 @@ const valid = [_]Case{
     .{ .name = "XPU_GDN_CHUNK", .raw = "1", .n = 1 },
     .{ .name = "XPU_ATTN_PREFILL", .raw = "0", .n = 0 },
     .{ .name = "XPU_ATTN_PREFILL", .raw = "1", .n = 1 },
+    .{ .name = "XPU_TP_SPIN", .raw = "0", .n = 0 },
+    .{ .name = "XPU_TP_SPIN", .raw = "1", .n = 1 },
     .{ .name = "XPU_GPU_SAMPLE", .raw = "0", .n = 0 },
     .{ .name = "XPU_GPU_SAMPLE", .raw = "1", .n = 1 },
     .{ .name = "XPU_DRAFTER", .raw = "/models/Qwen4-35B-A3B-Dflash2", .n = 0 },
@@ -316,6 +318,15 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
     try t.expectEqual(@as(?u64, null), try e.parse("TF_CUDA_DEVICE", "   "));
     try t.expectEqual(@as(?u64, 0), try e.parse("TF_Q27_COPY_ROWS", "+0"));
+}
+
+test "environment: XPU_TP_SPIN is a 0 or 1 flag, off when unset or blank" {
+    const name = "XPU_TP_SPIN";
+    try t.expect(!try e.value(bool, name, null, false));
+    try t.expect(!try e.value(bool, name, " ", false));
+    try t.expect(!try e.value(bool, name, "0", false));
+    try t.expect(try e.value(bool, name, "1", false));
+    for ([_][]const u8{ "2", "01", "spin", "-1" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
 }
 
 test "environment: a path setting keeps its text exactly, reads blank as unset and refuses control characters" {

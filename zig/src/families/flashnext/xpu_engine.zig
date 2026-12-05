@@ -38,7 +38,7 @@ pub const Options = struct {
     fast_prefill: bool = false,
     /// XPU_GPU_SAMPLE=1: draw sampled rows (top_k 0, top_p 1, min_p 0) with the GPU race (fn_sample.cl), not on the host.
     gpu_sample: bool = false,
-    /// --drafter / XPU_DRAFTER: a DFlash2 drafter folder; it drafts instead of the MTP head (tp 1 only).
+    /// --drafter / XPU_DRAFTER: a DFlash2 drafter folder; it drafts instead of the MTP head (TP 1, 2 or 4).
     drafter: ?[]const u8 = null,
     /// XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM instead of VRAM.
     host_cache: bool = false,
@@ -46,6 +46,8 @@ pub const Options = struct {
     gdn_chunk: bool = false,
     /// XPU_ATTN_PREFILL=1: run the rows > 16 int8 GQA-8 attention on the one-pass prefill kernel (fn_attn_prefill.cl).
     attn_prefill: bool = false,
+    /// XPU_TP_SPIN=1: TP=2 decode and verify AllReduces on the event-free peer-store spin kernel (tp.cl).
+    tp_spin: bool = false,
     /// XPU_DFLASH2_TAP_MODE: true (mixed, default for RadixArk Qwen4-35B-A3B-Dflash2) captures next layer's attention input; false (mean) averages the 4 mHC streams.
     dflash2_tap_mixed: bool = true,
 };
@@ -90,6 +92,10 @@ pub const Engine = struct {
             return err;
         };
         if (o.attn_prefill) runner.loadAttnPrefill() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.tp_spin) runner.loadTpSpin() catch |err| {
             runner.deinit();
             return err;
         };
@@ -154,6 +160,11 @@ pub const Engine = struct {
     /// The rows > 16 int8 attention for the startup banner: "fast" (XPU_ATTN_PREFILL=1 on an int8 cache) or "ref".
     pub fn attnPrefillName(e: *const Engine) []const u8 {
         return if (e.r.devs[0].kf_attnprefill != null) "fast" else "ref";
+    }
+
+    /// The TP AllReduce for the startup banner: "spin" (XPU_TP_SPIN=1 on TP=2) or "events".
+    pub fn tpSpinName(e: *const Engine) []const u8 {
+        return if (e.r.comm.spin_mode) "spin" else "events";
     }
 
     /// The sampler for the startup banner: "gpu" (XPU_GPU_SAMPLE=1) or "host" (stock).
@@ -487,6 +498,7 @@ test {
     _ = @import("xpu_prefill_test.zig");
     _ = @import("xpu_gdn_chunk_test.zig");
     _ = @import("xpu_attn_prefill_test.zig");
+    _ = @import("xpu_k10a_test.zig");
     _ = @import("xpu_sample_test.zig");
 }
 

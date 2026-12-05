@@ -7,6 +7,33 @@ pub const RING_SLOTS = 4;
 pub const MAX_PIPE_STEPS = 256; // 64 layers * 2 collectives = 128 steps per forward; 256 leaves ample headroom
 /// Threshold above which 2-shot P2P ReduceScatter + DMA AllGather replaces 1-shot P2P AllReduce.
 pub const RS_THRESHOLD_BYTES: usize = 512 * 1024;
+/// XPU_TP_SPIN=1: the most floats one tp2_allreduce_f32_spin call reduces (TP_SPIN_MAX_N4 * 4 in tp.cl): 16 rows of
+/// 2048, so every decode and verify call. Bigger calls (prompt chunks) keep the event path.
+pub const SPIN_MAX_F32: usize = 32768;
+/// u32 words of a rank's spin flag buffer: the arrival flag at 0 and the epoch at 16 (separate 64-byte lines).
+pub const SPIN_FLAG_WORDS: usize = 32;
+pub const SPIN_FLAG_AT: usize = 0;
+pub const SPIN_EPOCH_AT: usize = 16;
+
+/// True when an AllReduce of `count_f32` floats runs on the spin kernel: spin mode is on, TP=2, and the call fits.
+pub fn spinEligible(spin_mode: bool, tp: usize, count_f32: usize) bool {
+    return spin_mode and tp == 2 and count_f32 > 0 and count_f32 <= SPIN_MAX_F32 and count_f32 % 4 == 0;
+}
+
+/// The receive slot of epoch `ep` (tp.cl: `ep & 1`).
+pub fn spinSlot(ep: u32) u32 {
+    return ep & 1;
+}
+
+/// The spin loop's exit test in tp.cl: the peer's flag has reached `ep` (wrap-safe signed difference).
+pub fn spinArrived(flag: u32, ep: u32) bool {
+    return @as(i32, @bitCast(flag -% ep)) >= 0;
+}
+
+/// The rank-ordered sum of tp2_allreduce_f32_spin: rank 0 adds peer to its own, rank 1 its own to rank 0's.
+pub fn spinSum(rank: usize, mine: f32, peer: f32) f32 {
+    return if (rank == 0) mine + peer else peer + mine;
+}
 
 pub const Kernels = struct {
     ar2_f16: ze.H,
@@ -29,6 +56,14 @@ pub const TpComm = struct {
     // [step * 2 * MAX_TP + kind * MAX_TP + rank], kind 0 = send ready, kind 1 = rs ready
     events: [MAX_PIPE_STEPS * 2 * MAX_TP]ze.H = @splat(null),
     step: usize = 0,
+    mods: [MAX_TP]ze.H = @splat(null),
+    // XPU_TP_SPIN=1 (enableSpin): peer-store AllReduce with device epoch flags and no Level Zero events
+    spin_mode: bool = false,
+    spin_used: bool = false,
+    spin_k: [MAX_TP]ze.H = @splat(null),
+    recv_buf: [MAX_TP]*anyopaque = undefined, // [2][SPIN_MAX_F32] f32, written by the peer
+    flag_buf: [MAX_TP]*anyopaque = undefined, // [SPIN_FLAG_WORDS] u32, the flag written by the peer
+    spin_err: []u32 = &.{}, // host USM [MAX_TP * 16] u32: rank r's watchdog word at r * 16
 
     pub fn init(gpus: []ze.Gpu, tp_bin: []const u8, max_bytes: usize) !TpComm {
         if (gpus.len != 1 and gpus.len != 2 and gpus.len != 4) return error.InvalidTpDegree;
@@ -41,10 +76,11 @@ pub const TpComm = struct {
         const rs_cap = (c.max_bytes / c.tp + 4095) / 4096 * 4096;
         for (gpus, 0..) |*g, r| {
             for (0..RING_SLOTS) |s| {
-                c.send_buf[r][s] = try g.deviceAlloc(c.max_bytes);
-                c.rs_buf[r][s] = try g.deviceAlloc(rs_cap);
+                c.send_buf[r][s] = try g.deviceAllocUncompressed(c.max_bytes);
+                c.rs_buf[r][s] = try g.deviceAllocUncompressed(rs_cap);
             }
             const m = try g.module(tp_bin);
+            c.mods[r] = m;
             c.k[r] = .{
                 .ar2_f16 = try loadK(g, m, "tp2_allreduce_f16"),
                 .ar4_f16 = try loadK(g, m, "tp4_allreduce_f16"),
@@ -77,6 +113,70 @@ pub const TpComm = struct {
         return k;
     }
 
+    /// XPU_TP_SPIN=1 on TP=2: allocates the uncompressed receive slots and flags of each rank (zeroed, resident on
+    /// both GPUs) and loads tp2_allreduce_f32_spin. Other TP degrees keep the event path (spin_mode stays false).
+    pub fn enableSpin(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H) !void {
+        if (c.tp != 2 or c.spin_mode) return;
+        const recv_bytes = 2 * SPIN_MAX_F32 * 4;
+        const flag_bytes = SPIN_FLAG_WORDS * 4;
+        const err_bytes = MAX_TP * 16 * 4;
+        const err_ptr: [*]u32 = @ptrCast(@alignCast(try gpus[0].hostAlloc(err_bytes)));
+        c.spin_err = err_ptr[0 .. MAX_TP * 16];
+        @memset(c.spin_err, 0);
+        for (gpus, 0..) |*g, r| {
+            c.recv_buf[r] = try g.deviceAllocUncompressed(recv_bytes);
+            c.flag_buf[r] = try g.deviceAllocUncompressed(flag_bytes);
+            c.spin_k[r] = try loadK(g, c.mods[r], "tp2_allreduce_f32_spin");
+        }
+        for (gpus) |*g_dst| {
+            for (0..c.tp) |r_src| {
+                try g_dst.makeResident(c.recv_buf[r_src], recv_bytes);
+                try g_dst.makeResident(c.flag_buf[r_src], flag_bytes);
+            }
+        }
+        // epochs and flags start at 0 on both ranks before the first call (copied from the zeroed host words)
+        comptime std.debug.assert(SPIN_FLAG_WORDS <= MAX_TP * 16);
+        for (gpus, lists, 0..) |*g, l, r| {
+            try ze.check(g.api.zeCommandListAppendMemoryCopy(l, c.flag_buf[r], c.spin_err.ptr, flag_bytes, null, 0, null));
+            try ze.check(g.api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)));
+        }
+        c.spin_mode = true;
+    }
+
+    /// True when a recorded command list can replay this TpComm's decode and verify AllReduces (no host-reset events).
+    pub fn isGraphSafe(c: *const TpComm) bool {
+        return c.tp == 1 or c.spin_mode;
+    }
+
+    fn flagWord(c: *const TpComm, r: usize, at: usize) *anyopaque {
+        return @ptrFromInt(@intFromPtr(c.flag_buf[r]) + at * 4);
+    }
+
+    /// Queues tp2_allreduce_f32_spin on both ranks: no events, the epoch lives on the device.
+    fn spinAllReduceF32(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, src: [MAX_TP]*anyopaque, dst: []const *anyopaque, count_f32: usize) !void {
+        const n4: i32 = @intCast(count_f32 / 4);
+        const slot_n4: i32 = @intCast(SPIN_MAX_F32 / 4);
+        const one: ze.GroupCount = .{ .x = 1 };
+        for (0..2) |r| {
+            const g = &gpus[r];
+            const k = c.spin_k[r];
+            const peer = 1 - r;
+            try g.arg(k, 0, src[r]);
+            try g.arg(k, 1, c.recv_buf[peer]);
+            try g.arg(k, 2, c.recv_buf[r]);
+            try g.arg(k, 3, c.flagWord(peer, SPIN_FLAG_AT));
+            try g.arg(k, 4, c.flagWord(r, SPIN_FLAG_AT));
+            try g.arg(k, 5, c.flagWord(r, SPIN_EPOCH_AT));
+            try g.arg(k, 6, @as(*anyopaque, @ptrCast(&c.spin_err[r * 16])));
+            try g.arg(k, 7, dst[r]);
+            try g.arg(k, 8, n4);
+            try g.arg(k, 9, slot_n4);
+            try g.arg(k, 10, @as(i32, @intCast(r)));
+            try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &one, null, 0, null));
+        }
+        c.spin_used = true;
+    }
+
     /// Rank `r`'s current P2P send buffer so the preceding GEMM can write directly into it without an extra copy.
     pub fn currentSendBuf(c: *const TpComm, r: usize) *anyopaque {
         return c.send_buf[r][c.step % RING_SLOTS];
@@ -101,6 +201,14 @@ pub const TpComm = struct {
                 try ze.check(gpus[0].api.zeEventHostReset(ev));
             }
             c.step = 0;
+        }
+        if (c.spin_used) {
+            c.spin_used = false;
+            for (0..c.tp) |r| if (c.spin_err[r * 16] != 0) {
+                std.log.err("XPU_TP_SPIN: rank {d} waited past the watchdog for its peer; the AllReduce result is invalid", .{r});
+                c.spin_err[r * 16] = 0;
+                return error.TpSpinTimeout;
+            };
         }
     }
 
@@ -211,6 +319,12 @@ pub const TpComm = struct {
         const s = c.step;
         const slot = s % RING_SLOTS;
         c.step += 1;
+
+        if (spinEligible(c.spin_mode, c.tp, count_f32)) {
+            var src: [MAX_TP]*anyopaque = undefined;
+            for (0..c.tp) |r| src[r] = if (src_opt) |so| so[r] else c.send_buf[r][slot];
+            return c.spinAllReduceF32(gpus, lists, src, dst, count_f32);
+        }
 
         var waits: [MAX_TP]ze.H = undefined;
         for (0..c.tp) |r| {

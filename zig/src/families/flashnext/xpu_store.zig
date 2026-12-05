@@ -727,6 +727,19 @@ pub const Dev = struct {
         return d.g.deviceAlloc(sz);
     }
 
+    /// A buffer a peer GPU reads or writes over P2P (TP > 1): uncompressed (ze.Gpu.deviceAllocUncompressed).
+    pub fn allocBufPeer(d: *Dev, bytes: usize) !*anyopaque {
+        const sz = @max(bytes, 64);
+        d.allocated += sz;
+        return d.g.deviceAllocUncompressed(sz);
+    }
+
+    pub fn allocZeroPeer(d: *Dev, bytes: usize) !*anyopaque {
+        const p = try d.allocBufPeer(bytes);
+        try d.zeroBuf(p, bytes);
+        return p;
+    }
+
     pub fn freeBuf(d: *Dev, p: *anyopaque, bytes: usize) void {
         const sz = @max(bytes, 64);
         d.allocated -|= sz;
