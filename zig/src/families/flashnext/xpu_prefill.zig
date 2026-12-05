@@ -1,13 +1,41 @@
-//! Launch geometry of the fast Q4-G32 prefill kernels (`XPU_FAST_PREFILL=1`, zig/kernels/xpu/flashnext/fn_prefill_fast.cl)
-//! for rows > 16. The constants mirror the kernel's work-group macros (RB_WIDE, RB_MOE, PF_KC, QMM_T ... SH_CT).
-//! Each sub-group owns 64 rows (32 for the routed MoE) x 16 columns of one packed weight tile and keeps its sums in
-//! registers over the whole K loop, so a row gets the same bits in a prompt chunk of any size.
+//! Launch geometry of the fast Q4-G32 prefill kernels (`XPU_FAST_PREFILL=1|2`, zig/kernels/xpu/flashnext/fn_prefill_fast.cl,
+//! 256 GRF) for rows > 16. The constants mirror the kernel's work-group macros (RB_WIDE, PF_KC, QMM_T ... SH_CT).
+//! Mode 1 (BF16): each sub-group owns 64 rows x 16 columns of one packed weight tile and keeps its sums in registers
+//! over the whole K loop, so a row gets the same bits in a prompt chunk of any size. Both modes group the routed MoE
+//! in 64-pair expert tiles (fn_moe_compact64) over pair rows gathered once a layer, with BF16 routed down outputs.
+//! Mode 2 (W4A8): every Q4 GEMM quantizes its activation per row and 32-K group to int8 (fn_act_q8_g32) and runs the
+//! int8 DPAS on the centered weight nibbles (W8Layout places the quantized activations).
 //! xpu_prefill_test.zig checks the geometry and mirrors the kernel math on the CPU.
+const std = @import("std");
+
+/// XPU_FAST_PREFILL: 0 stock kernels, 1 fast BF16 kernels, 2 per-group W4A8 int8 kernels (rows > 16).
+pub const Mode = enum(u32) {
+    off = 0,
+    bf16 = 1,
+    w4a8 = 2,
+
+    pub fn fromInt(v: u32) Mode {
+        return switch (v) {
+            1 => .bf16,
+            2 => .w4a8,
+            else => .off,
+        };
+    }
+
+    /// The startup banner name: "ref" (stock), "bf16" or "w4a8".
+    pub fn name(m: Mode) []const u8 {
+        return switch (m) {
+            .off => "ref",
+            .bf16 => "bf16",
+            .w4a8 => "w4a8",
+        };
+    }
+};
 
 /// Rows of one work-group tile of the row-tiled kernels (RB_WIDE = 8 DPAS blocks of 8).
 pub const tile_rows: usize = 64;
-/// Rows of one routed MoE tile (RB_MOE = 4 DPAS blocks of 8): one EXP_GRP entry holds at most 32 pairs.
-pub const moe_rows: usize = 32;
+/// Pairs of one routed MoE tile: one EXP_GRP64 entry of fn_moe_compact64 holds at most 64 pairs (RB_WIDE blocks).
+pub const moe_rows: usize = 64;
 /// K groups staged in SLM per chunk (PF_KC). Every chunk has this many groups (zero rows past the last group).
 pub const chunk_groups: usize = 2;
 /// qmm L2 swizzle: row tiles per band (QMM_SWZ).
@@ -80,10 +108,144 @@ pub fn shUpX(sh_w: usize) u32 {
     return @intCast((sh_w / 16 + sh_up_tiles - 1) / sh_up_tiles);
 }
 
-/// Expert-grouped MoE work-groups along y: the stock bound on fn_moe_compact's 32-pair EXP_GRP entries.
+/// Expert-grouped MoE work-groups along y: a bound on the 64-pair EXP_GRP64 entries of fn_moe_compact64. P pairs over
+/// the experts take sum ceil(c_e / 64) <= (experts with pairs) + P / 64 tiles, and at most P.
 pub fn moeGroups(rows: usize, topk: usize, local_e: usize) u32 {
-    return @intCast(@min(rows * topk, local_e + (rows * topk) / 32));
+    const pairs = rows * @min(topk, local_e);
+    return @intCast(@min(pairs, local_e + pairs / moe_rows));
 }
+
+/// Pair-row work-groups of fn_moe_gather_bf16 / fn_moe_gather_q8 (they skip pairs past N_ACT[1]).
+pub fn moePairs(rows: usize, topk: usize, local_e: usize) u32 {
+    return @intCast(rows * @min(topk, local_e));
+}
+
+/// fn_moe_compact64 EXP_GRP64 entry: expert le << 23 | pairs m (1..64) << 16 | first pair p0.
+pub fn expGrp64(le: usize, m: usize, p0: usize) u32 {
+    return @intCast((le << 23) | (m << 16) | p0);
+}
+
+/// fn_moe_combine_bf16: grid (dims / 256, rows), WG 64.
+pub const wg_combine: u32 = 64;
+pub const wg_compact: u32 = 256;
+pub const wg_gather_bf16: u32 = 64;
+pub const wg_gather_q8: u32 = 128;
+
+// ---- XPU_FAST_PREFILL=2: W4A8 ----
+
+/// fn_act_q8_g32: WG 16, grid (ceil(K / 512), ceil(rows / 8)).
+pub const wg_act_q8: u32 = 16;
+/// fn_qmm_*_w4a8: 2 x 4 sub-groups (128 rows x 128 columns) for rows > 64, 1 x 4 (64 x 128) for 17..64 rows.
+pub const wg_qmm_w8: u32 = 128;
+pub const wg_qmm_w8_64: u32 = 64;
+/// fn_hc_upmix_w4a8, fn_moe_up_w4a8, fn_moe_down_w4a8, fn_moe_sh_up_w4a8: 8 sub-groups.
+pub const wg_w8: u32 = 128;
+
+pub fn actQ8X(k: usize) u32 {
+    return @intCast((k / 32 + 15) / 16);
+}
+
+pub fn actQ8Y(rows: usize) u32 {
+    return @intCast((rows + 7) / 8);
+}
+
+/// Rows of one qmm W4A8 work-group: 128 above 64 rows, else 64 (the _64 kernels).
+pub fn qmmW8Rows(rows: usize) usize {
+    return if (rows > 64) 128 else 64;
+}
+
+pub fn qmmW8X(n: usize) u32 {
+    return @intCast((n + 127) / 128);
+}
+
+pub fn qmmW8Y(rows: usize) u32 {
+    const t = qmmW8Rows(rows);
+    return @intCast((rows + t - 1) / t);
+}
+
+/// fn_hc_upmix_w4a8: 64 columns of D a work-group (hc.up.n = 4 D).
+pub fn hcUpmixW8X(up_n: usize) u32 {
+    return @intCast(up_n / 4 / 64);
+}
+
+/// fn_moe_up_w4a8 / fn_moe_sh_up_w4a8: 128 columns (4 groups of 32) a work-group.
+pub fn moeUpW8X(n: usize) u32 {
+    return @intCast((n + 127) / 128);
+}
+
+/// fn_moe_down_w4a8: 256 columns a work-group.
+pub fn moeDownW8X(dims: usize) u32 {
+    return @intCast(dims / 256);
+}
+
+/// Bytes of one quantized activation of `ms` rows and `k` columns (fn_prefill_fast.cl): XQ [ms][k] int8, XS [k/32][ms]
+/// f32, XB [ceil(k/512)][4][ms][16] bf16. Each part starts 64-byte aligned when ms is a multiple of 64.
+pub const Q8 = struct {
+    ms: usize,
+    k: usize,
+
+    pub fn sOff(q: Q8) usize {
+        return q.ms * q.k;
+    }
+
+    pub fn bOff(q: Q8) usize {
+        return q.sOff() + q.k / 32 * q.ms * 4;
+    }
+
+    pub fn bytes(q: Q8) usize {
+        return q.bOff() + (q.k / 32 + 15) / 16 * 4 * q.ms * 16 * 2;
+    }
+};
+
+fn roundUp(x: usize, m: usize) usize {
+    return (x + m - 1) / m * m;
+}
+
+/// Where XPU_FAST_PREFILL=2 keeps its quantized activations, as byte offsets in one base buffer:
+///   gq: the gathered pair rows of the routed MoE (ms_p rows, K = dims), read by fn_moe_up_w4a8;
+///   aq: the quantized routed SwiGLU (ms_p rows, K = moe_w), written by fn_moe_up_w4a8, read by fn_moe_down_w4a8;
+///   dq: the dense rows (ms_d rows, K up to k_max = wide) of every other W4A8 GEMM.
+/// The base is the rank's moe_down buffer when everything fits next to the BF16 routed outputs (MOE_DOWN, the first
+/// 2 P dims bytes, which only gq overlaps: gq is dead before fn_moe_down_w4a8 writes them), else its own buffer.
+/// ms_p covers the 64 rows a pair tile reads from any first pair below P; ms_d the 64-row tiles of chunk_cap rows.
+pub const W8Layout = struct {
+    ms_p: usize,
+    ms_d: usize,
+    k_max: usize,
+    gq: Q8,
+    aq: Q8,
+    dq: Q8,
+    gq_off: usize,
+    aq_off: usize,
+    dq_off: usize,
+    total: usize,
+    /// true: the base is the moe_down buffer; false: a buffer of `total` bytes.
+    shared: bool,
+
+    pub fn init(dims: usize, moe_w: usize, wide: usize, topk: usize, chunk_cap: usize, moe_down_bytes: usize) W8Layout {
+        const pairs = chunk_cap * topk;
+        const ms_p = roundUp(pairs, 64) + 64;
+        const ms_d = roundUp(chunk_cap, 64);
+        const gq: Q8 = .{ .ms = ms_p, .k = dims };
+        const aq: Q8 = .{ .ms = ms_p, .k = moe_w };
+        const dq: Q8 = .{ .ms = ms_d, .k = wide };
+        const md = pairs * dims * 2; // BF16 MOE_DOWN
+        const aq_sh = roundUp(@max(md, gq.bytes()), 64);
+        const dq_sh = aq_sh + aq.bytes();
+        const total_sh = dq_sh + dq.bytes();
+        if (total_sh <= moe_down_bytes) {
+            return .{ .ms_p = ms_p, .ms_d = ms_d, .k_max = wide, .gq = gq, .aq = aq, .dq = dq, .gq_off = 0, .aq_off = aq_sh, .dq_off = dq_sh, .total = total_sh, .shared = true };
+        }
+        const aq_own = gq.bytes();
+        const dq_own = aq_own + aq.bytes();
+        return .{ .ms_p = ms_p, .ms_d = ms_d, .k_max = wide, .gq = gq, .aq = aq, .dq = dq, .gq_off = 0, .aq_off = aq_own, .dq_off = dq_own, .total = dq_own + dq.bytes(), .shared = false };
+    }
+
+    /// Whether a W4A8 GEMM of `rows` x `k` fits the dense scratch (else the BF16 fast kernel runs).
+    pub fn denseFits(l: W8Layout, rows: usize, k: usize) bool {
+        return rows <= l.ms_d and k <= l.k_max and k >= 64 and k % 32 == 0;
+    }
+};
 
 pub const Kernel = enum { qmm, hc_down, hc_upmix, moe_up, moe_down, sh_up };
 
@@ -107,13 +269,12 @@ pub fn subGroups(kernel: Kernel, low: usize) usize {
     };
 }
 
-/// SLM bytes of one work-group (ocloc slm_size): two BF16 A chunks of tileRows rows, two f32 row-sum chunks of 64
-/// rows, and for the routed gate/up its 32 gathered row ids. The epilogue exchanges reuse the A chunks.
+/// SLM bytes of one BF16 work-group (ocloc slm_size): two BF16 A chunks of tileRows rows and two f32 row-sum chunks
+/// of 64 rows. The epilogue exchanges reuse the A chunks. The W4A8 GEMMs use no SLM.
 pub fn slmBytes(kernel: Kernel) usize {
     const a_chunks = 2 * chunk_groups * 32 * tileRows(kernel) * 2;
     const xs_chunks = 2 * chunk_groups * tile_rows * 4;
-    const ids: usize = if (kernel == .moe_up) moe_rows * 4 else 0;
-    return a_chunks + xs_chunks + ids;
+    return a_chunks + xs_chunks;
 }
 
 /// SLM bytes of an epilogue exchange, which must fit the A chunks it reuses: hc_upmix streams 1..3 hand BF16 terms

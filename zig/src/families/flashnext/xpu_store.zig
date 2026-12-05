@@ -369,8 +369,9 @@ pub const GdnExactKernels = struct {
     ratio: usize,
 };
 
-/// XPU_FAST_PREFILL=1 rows > 16 Q4-G32 GEMMs from `fn_prefill_fast.cl` (image flashnext_prefillfast /
-/// flashnext35_prefillfast): the generic linear, hyper-connection down and up-mix, routed and shared MoE projections.
+/// XPU_FAST_PREFILL=1|2 rows > 16 Q4-G32 GEMMs from `fn_prefill_fast.cl` (image flashnext_prefillfast /
+/// flashnext35_prefillfast, 256 GRF): the generic linear, hyper-connection down and up-mix, routed and shared MoE
+/// projections, and the 64-pair MoE plumbing (compaction, pair-row gather, BF16 routed-output combine).
 pub const PrefillFastKernels = struct {
     qmm_bf16: ze.H,
     qmm_f32: ze.H,
@@ -379,8 +380,33 @@ pub const PrefillFastKernels = struct {
     moe_up: ze.H,
     moe_down: ze.H,
     sh_up: ze.H,
+    moe_compact64: ze.H,
+    moe_gather_bf16: ze.H,
+    moe_combine_bf16: ze.H,
     /// hc_down column tiles per work-group the image was compiled for (HCD_T): 6 for 35B, 7 for 125B.
     hcd_tiles: usize,
+    /// XPU_FAST_PREFILL=2: the W4A8 kernels and their scratch (Runner.loadPrefillFast sets the scratch); null for 1.
+    w8: ?PrefillW8 = null,
+};
+
+/// XPU_FAST_PREFILL=2 per-group-32 W4A8 kernels of `fn_prefill_fast.cl` and where their quantized activations live.
+pub const PrefillW8 = struct {
+    act_q8: ze.H,
+    gather_q8: ze.H,
+    qmm_bf16: ze.H,
+    qmm_f32: ze.H,
+    qmm_bf16_64: ze.H,
+    qmm_f32_64: ze.H,
+    hc_down: ze.H,
+    hc_upmix: ze.H,
+    moe_up: ze.H,
+    moe_down: ze.H,
+    sh_up: ze.H,
+    /// The base buffer of `layout` (the rank's moe_down buffer when layout.shared, else `own`).
+    base: ?*anyopaque = null,
+    /// The buffer this rank allocated for the scratch when it does not fit in moe_down (layout.total bytes).
+    own: ?*anyopaque = null,
+    layout: @import("xpu_prefill.zig").W8Layout = undefined,
 };
 
 /// XPU_GDN_CHUNK=1 chunked-WY Gated DeltaNet prefill from `fn_gdn_chunk.cl` (image flashnext_gdnchunk /
@@ -395,8 +421,10 @@ pub const gdn_chunk_rows: usize = 64;
 /// Work-group sizes of fn_gdn_chunk_prep and fn_gdn_chunk_scan (8 sub-groups each).
 pub const gdn_chunk_wg_prep: u32 = 128;
 pub const gdn_chunk_wg_scan: u32 = 128;
-/// fn_gdn_chunk_scan work-groups per value head: 16 V columns each.
-pub const gdn_chunk_vtiles: u32 = 8;
+/// fn_gdn_chunk_scan V columns per work-group (SCAN_VC: two halves of 16 that share the A operands).
+pub const gdn_chunk_vcols: u32 = 32;
+/// fn_gdn_chunk_scan work-groups per value head.
+pub const gdn_chunk_vtiles: u32 = 128 / gdn_chunk_vcols;
 
 /// The chunk count of a `rows`-row prefill (the grid x of fn_gdn_chunk_prep).
 pub fn gdnChunkCount(rows: usize) usize {
@@ -485,7 +513,7 @@ pub const Dev = struct {
     kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
     kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
-    kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1): Q4 projections on rows > 16
+    kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1|2): Q4 projections on rows > 16
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
     kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention + XMX scores
     prof: Prof = .{},
@@ -623,8 +651,9 @@ pub const Dev = struct {
         };
     }
 
-    /// Load the XPU_FAST_PREFILL=1 image for `variant` into `d.kf_prefill`.
-    pub fn loadPrefillFast(d: *Dev, variant: Variant) !void {
+    /// Load the XPU_FAST_PREFILL=1|2 image for `variant` into `d.kf_prefill` (mode 2 also its W4A8 kernels; the
+    /// W4A8 scratch is Runner.loadPrefillFast's).
+    pub fn loadPrefillFast(d: *Dev, variant: Variant, mode: @import("xpu_prefill.zig").Mode) !void {
         const pf = @import("xpu_prefill.zig");
         const is35 = variant == .qwen4_35b;
         const ms = if (is35) ModelShape.qwen4_35b else ModelShape.fn125b;
@@ -637,7 +666,24 @@ pub const Dev = struct {
             .moe_up = try d.loadK(m, "fn_moe_up_dpas_fast", pf.wg_moe_up),
             .moe_down = try d.loadK(m, "fn_moe_down_dpas_fast", pf.wg_moe_down),
             .sh_up = try d.loadK(m, "fn_moe_sh_up_dpas_fast", pf.wg_sh_up),
+            .moe_compact64 = try d.loadK(m, "fn_moe_compact64", pf.wg_compact),
+            .moe_gather_bf16 = try d.loadK(m, "fn_moe_gather_bf16", pf.wg_gather_bf16),
+            .moe_combine_bf16 = try d.loadK(m, "fn_moe_combine_bf16", pf.wg_combine),
             .hcd_tiles = pf.hcDownTilesPerWg(ms.low),
+        };
+        if (mode != .w4a8) return;
+        d.kf_prefill.?.w8 = .{
+            .act_q8 = try d.loadK(m, "fn_act_q8_g32", pf.wg_act_q8),
+            .gather_q8 = try d.loadK(m, "fn_moe_gather_q8", pf.wg_gather_q8),
+            .qmm_bf16 = try d.loadK(m, "fn_qmm_bf16_w4a8", pf.wg_qmm_w8),
+            .qmm_f32 = try d.loadK(m, "fn_qmm_f32_w4a8", pf.wg_qmm_w8),
+            .qmm_bf16_64 = try d.loadK(m, "fn_qmm_bf16_w4a8_64", pf.wg_qmm_w8_64),
+            .qmm_f32_64 = try d.loadK(m, "fn_qmm_f32_w4a8_64", pf.wg_qmm_w8_64),
+            .hc_down = try d.loadK(m, "fn_hc_down_w4a8", pf.wgHcDown(ms.low)),
+            .hc_upmix = try d.loadK(m, "fn_hc_upmix_w4a8", pf.wg_w8),
+            .moe_up = try d.loadK(m, "fn_moe_up_w4a8", pf.wg_w8),
+            .moe_down = try d.loadK(m, "fn_moe_down_w4a8", pf.wg_w8),
+            .sh_up = try d.loadK(m, "fn_moe_sh_up_w4a8", pf.wg_w8),
         };
     }
 

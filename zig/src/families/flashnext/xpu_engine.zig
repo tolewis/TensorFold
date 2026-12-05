@@ -34,8 +34,9 @@ pub const Options = struct {
     fast_ctrl: bool = false,
     /// XPU_FUSE_STEP=1: run the fused GDN step (fn_gdn_exact.cl) and the fused MoE step (fn_fuse_fast.cl) on 1..16 rows.
     fuse_step: bool = false,
-    /// XPU_FAST_PREFILL=1: run the rows > 16 Q4 projections on the fast prefill image (fn_prefill_fast.cl).
-    fast_prefill: bool = false,
+    /// XPU_FAST_PREFILL: 0 stock, 1 the rows > 16 Q4 projections on the fast BF16 prefill kernels, 2 on the per-group
+    /// W4A8 int8 kernels (fn_prefill_fast.cl; xpu_prefill.zig Mode).
+    fast_prefill: u32 = 0,
     /// XPU_GPU_SAMPLE=1: draw sampled rows (top_k 0, top_p 1, min_p 0) with the GPU race (fn_sample.cl), not on the host.
     gpu_sample: bool = false,
     /// --drafter / XPU_DRAFTER: a DFlash2 drafter folder; it drafts instead of the MTP head (TP 1, 2 or 4).
@@ -86,7 +87,7 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
-        if (o.fast_prefill) runner.loadPrefillFast() catch |err| {
+        runner.loadPrefillFast(.fromInt(o.fast_prefill)) catch |err| {
             runner.deinit();
             return err;
         };
@@ -149,9 +150,10 @@ pub const Engine = struct {
         return if (e.r.devs[0].kf_ctrl != null) "fast" else "ref";
     }
 
-    /// The rows > 16 Q4 kernel set for the startup banner: "fast" (XPU_FAST_PREFILL=1) or "ref" (stock).
+    /// The rows > 16 Q4 kernel set for the startup banner: "bf16" (XPU_FAST_PREFILL=1), "w4a8" (2) or "ref" (stock).
     pub fn prefillName(e: *const Engine) []const u8 {
-        return if (e.r.devs[0].kf_prefill != null) "fast" else "ref";
+        const kp = e.r.devs[0].kf_prefill orelse return "ref";
+        return if (kp.w8 != null) "w4a8" else "bf16";
     }
 
     /// The step fusion for the startup banner: "on" (XPU_FUSE_STEP=1) or "off" (stock launches).
