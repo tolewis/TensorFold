@@ -148,6 +148,30 @@ pub const TpComm = struct {
         return c.tp == 1 or c.spin_mode;
     }
 
+    /// True when a recorded regular command list can safely execute `count_f32`-wide collectives without L0 events.
+    pub fn isGraphSafeFor(c: *const TpComm, count_f32: usize) bool {
+        return c.tp == 1 or spinEligible(c.spin_mode, c.tp, count_f32);
+    }
+
+    /// Zero-byte event-free cross-GPU release/acquire barrier (reuses tp2_allreduce_f32_spin with n4=0) so recorded
+    /// TP=2 command lists synchronize before rank 0 P2P-gathers shard_logits, with zero L0 events or host resets.
+    pub fn barrierSpin(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H) !void {
+        if (!c.spin_mode or c.tp != 2) return error.ZeFailed;
+        var dummy: [MAX_TP]*anyopaque = undefined;
+        for (0..2) |r| dummy[r] = c.send_buf[r][0];
+        try c.spinAllReduceF32(gpus, lists, dummy, dummy[0..2], 0);
+    }
+
+    /// Checks and clears the spin watchdog error words after a regular-queue replay completes.
+    pub fn checkSpinErr(c: *TpComm) !void {
+        if (!c.spin_mode) return;
+        for (0..c.tp) |r| if (c.spin_err[r * 16] != 0) {
+            std.log.err("XPU_TP_SPIN: rank {d} waited past the watchdog for its peer; the AllReduce result is invalid", .{r});
+            c.spin_err[r * 16] = 0;
+            return error.TpSpinTimeout;
+        };
+    }
+
     fn flagWord(c: *const TpComm, r: usize, at: usize) *anyopaque {
         return @ptrFromInt(@intFromPtr(c.flag_buf[r]) + at * 4);
     }
