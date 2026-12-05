@@ -390,14 +390,25 @@ pub fn gdnChunkCount(rows: usize) usize {
     return (rows + gdn_chunk_rows - 1) / gdn_chunk_rows;
 }
 
-/// XPU_ATTN_PREFILL=1 one-pass GQA-8 prefill attention over the int8 K/V cache from `fn_attn_prefill.cl` (image
-/// flashnext_attnprefill, shape-free): replaces fn_attn_sparse_gqa8_int8 + fn_attn_merge_gate on rows > 16.
+/// XPU_ATTN_PREFILL=1 prefill attention over the int8 K/V cache from `fn_attn_prefill.cl` (image
+/// flashnext_attnprefill, shape-free, 256 GRF): replaces fn_qsa_scores_int8 and fn_attn_sparse_gqa8_int8 +
+/// fn_attn_merge_gate on rows > 16.
 pub const AttnPrefillKernels = struct {
-    gqa8: ze.H,
+    gqa8: ze.H, // fn_attn_prefill_gqa8_int8: one row a work-group (tiles of fewer than 8 rows)
+    scores: ze.H, // fn_qsa_scores_xmx_int8: the indexer scores on bf16 DPAS
+    union8: ze.H, // fn_qsa_tile8_union: the selected blocks of 8 rows as one ordered list with row masks
+    tile8: ze.H, // fn_attn_prefill_tile8_int8: 8 rows x 8 query heads a work-group
 };
 
-/// Work-group size of fn_attn_prefill_gqa8_int8: 16 sub-groups of 16 head dims.
+/// Work-group size of every fn_attn_prefill.cl kernel: 16 sub-groups.
 pub const attn_prefill_wg: u32 = 256;
+/// Rows of one fn_attn_prefill_tile8_int8 / fn_qsa_tile8_union work-group (the M = 8 of its DPAS).
+pub const attn_tile8_rows: usize = 8;
+/// Block slots of one 8-row union (UW in fn_attn_prefill.cl): 8 rows x (512 selected blocks and the open block).
+pub const attn_union_slots: usize = 8 * (index_top + 1); // 4104
+/// Rows and blocks of one fn_qsa_scores_xmx_int8 work-group.
+pub const qsa_xmx_rows: usize = 16;
+pub const qsa_xmx_blocks: usize = 256;
 /// The most keys a dense row can have: 512 complete blocks of 4 keys and a 3-key tail (fn_qsa_select). A chunk whose
 /// last row has at most this many keys runs as one dense launch, without the select.
 pub const attn_dense_keys: usize = index_top * index_ratio + index_ratio - 1; // 2051
@@ -453,7 +464,7 @@ pub const Dev = struct {
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
     kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1): Q4 projections on rows > 16
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
-    kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention
+    kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention + XMX scores
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
@@ -615,10 +626,15 @@ pub const Dev = struct {
         };
     }
 
-    /// Load the XPU_ATTN_PREFILL=1 image (`fn_attn_prefill.cl`, both shapes) into `d.kf_attnprefill`.
+    /// Load the XPU_ATTN_PREFILL=1 image (`fn_attn_prefill.cl`, both shapes, 4 kernels) into `d.kf_attnprefill`.
     pub fn loadAttnPrefill(d: *Dev) !void {
         const m = try d.g.module(&kbin.flashnext_attnprefill);
-        d.kf_attnprefill = .{ .gqa8 = try d.loadK(m, "fn_attn_prefill_gqa8_int8", attn_prefill_wg) };
+        d.kf_attnprefill = .{
+            .gqa8 = try d.loadK(m, "fn_attn_prefill_gqa8_int8", attn_prefill_wg),
+            .scores = try d.loadK(m, "fn_qsa_scores_xmx_int8", attn_prefill_wg),
+            .union8 = try d.loadK(m, "fn_qsa_tile8_union", attn_prefill_wg),
+            .tile8 = try d.loadK(m, "fn_attn_prefill_tile8_int8", attn_prefill_wg),
+        };
     }
 
     /// Load the XPU_GPU_SAMPLE=1 race sampler image (`fn_sample.cl`, both shapes) into `d.kf_sample`.

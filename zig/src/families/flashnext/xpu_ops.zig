@@ -222,9 +222,11 @@ pub fn useGqa8(nq: usize, nkv: usize) bool {
     return nkv > 0 and nq % nkv == 0 and nq / nkv <= 8;
 }
 
-/// XPU_ATTN_PREFILL=1: fn_attn_prefill_gqa8_int8 (fn_attn_prefill.cl) replaces fn_attn_sparse_gqa8_int8 +
-/// fn_attn_merge_gate for more than 16 rows on the int8 cache when the image is loaded and the shard has 8 query heads a
-/// KV head (Qwen4-35B-A3B at TP 1 and 2). Everything else stays on the stock kernels.
+/// XPU_ATTN_PREFILL=1: the fn_attn_prefill.cl kernels replace fn_qsa_scores_int8 (fn_qsa_scores_xmx_int8) and
+/// fn_attn_sparse_gqa8_int8 + fn_attn_merge_gate (fn_attn_prefill_tile8_int8 after fn_qsa_tile8_union, or
+/// fn_attn_prefill_gqa8_int8 on a tile of fewer than 8 rows) for more than 16 rows on the int8 cache when the image is
+/// loaded and the shard has 8 query heads a KV head (Qwen4-35B-A3B at TP 1 and 2). Everything else stays on the stock
+/// kernels.
 pub fn attnPrefill(d: *const Dev, kv_int8: bool, nq: usize, nkv: usize, rows: usize) ?ld.AttnPrefillKernels {
     const k = d.kf_attnprefill orelse return null;
     if (!kv_int8 or !attnPrefillShape(nq, nkv) or !attnPrefillRows(rows)) return null;
@@ -239,6 +241,21 @@ pub fn attnPrefillShape(nq: usize, nkv: usize) bool {
 /// The prefill kernel's row counts: prompt chunks of more than 16 rows (verify windows keep the stock kernels).
 pub fn attnPrefillRows(rows: usize) bool {
     return rows > max_verify_rows;
+}
+
+/// fn_attn_prefill_tile8_int8 takes a tile of at least 8 rows; fewer rows run on fn_attn_prefill_gqa8_int8.
+pub fn attnTile8(rows: usize) bool {
+    return rows >= ld.attn_tile8_rows;
+}
+
+/// The 8-row tiles of `rows` rows (the grid x of fn_qsa_tile8_union and fn_attn_prefill_tile8_int8).
+pub fn attnTile8Count(rows: usize) u32 {
+    return @intCast((rows + ld.attn_tile8_rows - 1) / ld.attn_tile8_rows);
+}
+
+/// The grid of fn_qsa_scores_xmx_int8 over `rows` rows whose last row completes `complete_max` blocks.
+pub fn qsaScoresXmxGrid(rows: usize, complete_max: usize) [2]u32 {
+    return .{ @intCast((rows + ld.qsa_xmx_rows - 1) / ld.qsa_xmx_rows), @intCast((complete_max + ld.qsa_xmx_blocks - 1) / ld.qsa_xmx_blocks) };
 }
 
 /// A chunk at `pos0` whose last row has at most 2051 keys: every row is dense (fn_qsa_select would keep all its keys),
@@ -338,12 +355,26 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
 
     if (r.kv_int8) {
         if (complete_max > ld.index_top) {
-            try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
-                t.iq, kv.pooled, kv.pooled_s.?, pos0_i, t.sc, nb_max, rows_i,
-            });
+            const sargs = .{ t.iq, kv.pooled, kv.pooled_s.?, pos0_i, t.sc, nb_max, rows_i };
+            if (t.prefill) |kp| {
+                const g = qsaScoresXmxGrid(t.rows, complete_max);
+                try d.launch(kp.scores, .{ .x = g[0], .y = g[1] }, sargs);
+            } else {
+                try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, sargs);
+            }
         }
         try qsaSelect(d, &r.acts[rk], t.sc, t.pos0, t.rows, t.ids, t.nkr, t.spr, nb_max);
         if (t.prefill) |kp| {
+            if (attnTile8(t.rows)) {
+                // the 8-row block unions, then each key read once for the 8 rows x 8 query heads of a work-group
+                const u = r.acts[rk].attn_union.?;
+                const tiles = attnTile8Count(t.rows);
+                try d.launch(kp.union8, .{ .x = tiles }, .{ t.ids, t.nkr, t.spr, pos0_i, rows_i, u.ids, u.mask, u.cnt });
+                try d.launch(kp.tile8, .{ .x = tiles, .y = @intCast(shp.nkv) }, .{
+                    t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, u.ids, u.mask, u.cnt, t.p, t.ag, pos0_i, @as(i32, 0), rows_i, nq_i, nkv_i, pw_i,
+                });
+                return;
+            }
             try d.launch(kp.gqa8, .{ .x = @intCast(t.rows), .y = @intCast(shp.nkv) }, .{
                 t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, t.ids, t.nkr, t.spr, t.p, t.ag, pos0_i, @as(i32, 0), nq_i, nkv_i, pw_i,
             });
@@ -387,13 +418,16 @@ pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usiz
 
     const prefill = attnPrefill(d, r.kv_int8, shp.nq, shp.nkv, rows);
     if (prefill) |kp| if (attnPrefillDense(pos0, rows)) {
-        // one launch over the whole chunk: every row attends to keys 0 .. pos0 + r (IDS, NKR and SPR are not read)
+        // one launch over the whole chunk, 8 rows a work-group: every row attends to keys 0 .. pos0 + r (the union
+        // scratch is not read)
         const pos0_i: i32 = @intCast(pos0);
+        const rows_i: i32 = @intCast(rows);
         const nq_i: i32 = @intCast(shp.nq);
         const nkv_i: i32 = @intCast(shp.nkv);
         const pw_i: i32 = @intCast(shp.attn_pw);
-        try d.launch(kp.gqa8, .{ .x = @intCast(rows), .y = @intCast(shp.nkv) }, .{
-            a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, a.qsa_ids, a.qsa_nkr, a.qsa_spr, a.proj, a.agated, pos0_i, @as(i32, 1), nq_i, nkv_i, pw_i,
+        const u = a.attn_union.?;
+        try d.launch(kp.tile8, .{ .x = attnTile8Count(rows), .y = @intCast(shp.nkv) }, .{
+            a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, u.ids, u.mask, u.cnt, a.proj, a.agated, pos0_i, @as(i32, 1), rows_i, nq_i, nkv_i, pw_i,
         });
         try linearF32(d, lw.out, a.agated, out_f32, rows);
         return;

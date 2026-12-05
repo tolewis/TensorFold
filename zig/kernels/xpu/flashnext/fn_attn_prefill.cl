@@ -1,9 +1,10 @@
 // Qwen4-35B-A3B / Qwen3.8 Flash Next one-pass GQA-8 prefill attention over the int8 K/V cache on Intel Xe2
-// (XPU_ATTN_PREFILL=1). Its own image (flashnext_attnprefill; -cl-mad-enable, 128 GRF). Every shape is a kernel
+// (XPU_ATTN_PREFILL=1). Its own image (flashnext_attnprefill; -cl-mad-enable, 256 GRF). Every shape is a kernel
 // argument (NQ, NKV, PW), so one image serves every model and TP shard whose query heads per KV head fit in 8.
 //
-// fn_attn_prefill_gqa8_int8 replaces fn_attn_sparse_gqa8_int8 + fn_attn_merge_gate (fn_mixers_fast.cl) for prompt
-// chunks of more than 16 rows. fn_mixers_fast.cl stays the reference. Same buffers and the same math:
+// fn_attn_prefill_gqa8_int8 replaces fn_attn_sparse_gqa8_int8 + fn_attn_merge_gate (fn_mixers_fast.cl) on tiles of
+// fewer than 8 rows; fn_attn_prefill_tile8_int8 (the WP-K10c section at the end) on every other tile and on dense
+// chunks. fn_mixers_fast.cl stays the reference. Same buffers and the same math:
 //   KC, VC [cap, NKV, 256] int8 codes, KS, VS [cap, NKV] f32 scales (value = code * scale)
 //   Q [R, NQ, 256] bf16, P [R, PW] bf16 (gate of head qh, dim d at P[r * PW + qh * 512 + 256 + d])
 //   IDS [R, 2052] i32, NKR [R] i32, SPR [R] i32 (fn_qsa_select or the XPU_FAST_CTRL select)
@@ -191,5 +192,338 @@ KERNEL(256) void fn_attn_prefill_gqa8_int8(global const ushort *Q, global const 
     ushort16 y;
     UNROLL for (int i = 0; i < 16; i++) y[i] = to_bf(rbf(o[i] * inv) * tf_sigmoid(bf(g[i])));
     vstore16(y, 0, AG + ((long)r * NQ + qh) * 256 + d0);
+  }
+}
+
+// ---- WP-K10c: XMX indexer scores, the 8-row block union and the 8-row x 8-head attention ----
+//
+// fn_qsa_scores_xmx_int8 replaces fn_qsa_scores_int8 (fn_mixers_fast.cl, the reference) on the prefill path. Same
+// arguments, same writes: SC[r][b] = sum_h relu(q_h . code_b) * (PSC[b] / sqrt(128)), h = 0 .. 3 in order, for each
+// row r < R with more than 512 complete blocks and each block b below its complete count. Other entries stay as they
+// are. IQ [R, 4, 128] bf16, POOLED [nblk, 128] int8 codes, PSC [nblk] f32 scales (PS of the reference). The dots run on bf16 DPAS: the code
+// of a pooled key is exact in bf16, and one 128-dim B tile (16 blocks) serves the 4 heads of 16 rows, the M = 8 rows
+// of an A tile being 2 rows x 4 heads. A work-group holds 16 rows of IQ in SLM (16 KiB) and runs 4 sub-tiles of 64
+// blocks, each dequantized once into SLM (16 KiB). Sub-group s: blocks 16 (s & 3) .. + 15 of the sub-tile, rows
+// 4 (s >> 2) .. + 3 (two A tiles). Grid: ((R + 15) / 16, (complete_max + 255) / 256), WG = 256. SLM 32 KiB.
+//
+// fn_qsa_tile8_union: the block union of 8 consecutive rows (one tile). Row r keeps the blocks key / 4 of its keys
+// (IDS[r][4 j] / 4 when SPR[r], else 4 j / 4, for 4 j < NKR[r]): 512 selected blocks and the open block of its 0 .. 3
+// tail keys, or every block of a dense row. U_IDS[t][..] lists the union in ascending block order, U_MASK[t][..] has
+// bit q set when row 8 t + q keeps the block, U_CNT[t] is the count (<= 8 x 513 = UW). The union of a row's blocks
+// with the causal rule key <= pos0 + r is exactly its key set. A window of 16384 blocks is a byte mask in SLM (16 KiB):
+// local atomic_or per (row, block), then an ordered compaction (thread i owns blocks 64 i .. 64 i + 63).
+// Grid: ((R + 7) / 8), WG = 256.
+//
+// fn_attn_prefill_tile8_int8: the one-pass attention of 8 rows x the GQA = 8 query heads of KV head hk (64 query
+// vectors), each key tile read from memory once for all of them. `dense` != 0: row r has keys 0 .. pos0 + r (U_* are
+// not read). Else the keys of tile t are the blocks of its union, key 4 u + i visible to row q when bit q of U_MASK and
+// key <= pos0 + r. Rows past R see no key and are not written. Same math as fn_attn_prefill_gqa8_int8 (log2 units,
+// KS * log2(e) / 16, pv = p * VS as hi + lo bf16, rbf(o / l) * sigmoid(gate)). Sub-group s = (head h = s >> 1, half
+// dh = s & 1): A tiles of Q are its 8 rows (M) x 16 dims; it owns dims 128 dh .. 128 dh + 127 of head h. A tile of 16
+// keys (lane n holds key n):
+//   1. Load: sub-group s reads dims 16 s .. 16 s + 15 of key `lane` (K and V, 16 bytes each) one tile ahead and
+//      stores them as bf16 in SLM: K as B tiles [dim tile][dword][key], V^T as B tiles [dim tile][key pair][dim]
+//      (stride 17: lanes write distinct banks). Two buffers: one barrier pair a tile.
+//   2. S_dh[8 rows][16 keys] = Q . K^T over the sub-group's 128 dims: 8 DPAS. The two halves meet in SLM; each
+//      sub-group adds them (the same sum in both), masks, scales and runs the online softmax of its head (m uniform,
+//      l a lane partial, both in registers).
+//   3. P (8 rows x 16 keys) is already the A tile layout of P . V: pv = p * VS as hi and lo bf16, O[8 rows][16 dims]
+//      += 2 DPAS per 16 dims, 8 dim tiles: 16 DPAS, accumulators 8 x float8.
+// Grid: ((R + 7) / 8, NKV), WG = 256. Work-group x runs tile T - 1 - x (the longest causal rows first). SLM 41.6 KiB.
+
+#define UW 4104    // union slots of a tile: 8 rows x (512 blocks and the open block)
+#define UWIN 16384 // blocks of one union window (a byte each in SLM)
+#define VDS 17     // dwords of one (dim tile, key pair) row of the V^T tile: 16 dims and a pad
+
+// 8 dwords of one B tile from a 16-byte int8 row: dword p holds codes 2p (low half) and 2p + 1.
+INLINE uint8 i8_pairs(uint4 w) { return as_uint8(k_tile(w)); }
+
+// Grid: ((R + 15) / 16, (complete_max + 255) / 256), WG = 256. See the head of this section.
+KERNEL(256) void fn_qsa_scores_xmx_int8(global const ushort *IQ, global const char *POOLED, global const float *PSC,
+                                        int pos0, global float *SC, int NB, int R) {
+  local ushort qs[8 * 64 * 16];  // [k-step][row * 4 + head][16 dims] bf16: A tiles of 8 (row, head) pairs
+  local uint ks[8 * 4 * 8 * 16]; // [k-step][block group][dword][block]: B tiles of 16 blocks
+  const int r0 = get_group_id(0) * 16, lid = get_local_id(0);
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  if (r0 >= R) return;
+  const int m_rows = min(16, R - r0);
+  const int complete_max = (pos0 + r0 + m_rows) / 4;
+  const int b_lo = get_group_id(1) * 256;
+  if (complete_max <= 512 || b_lo >= complete_max) return;
+  {
+    // thread: row lid >> 4, head (lid >> 2) & 3, dims 32 (lid & 3) .. + 31 (k-steps 2 (lid & 3) and + 1)
+    const int row = lid >> 4, hd = (lid >> 2) & 3, dq = (lid & 3) * 32;
+    uint16 v = (uint16)(0);
+    if (row < m_rows) v = vload16(0, (global const uint *)(IQ + ((long)(r0 + row) * 512 + hd * 128 + dq)));
+    local uint *dst = (local uint *)qs;
+    const int pair = row * 4 + hd, i0 = dq >> 4;
+    vstore8(v.lo, 0, dst + (i0 * 64 + pair) * 8);
+    vstore8(v.hi, 0, dst + ((i0 + 1) * 64 + pair) * 8);
+  }
+  const int g = sg & 3, mt = sg >> 2;
+  for (int st = 0; st < 4; st++) {
+    const int bt = b_lo + st * 64;
+    if (bt >= complete_max) break;
+    barrier(CLK_LOCAL_MEM_FENCE); // IQ staged (first sub-tile), the last sub-tile's B tiles read
+    {
+      // thread: block lid >> 2 of the sub-tile, dims 32 (lid & 3) .. + 31
+      const int bl = lid >> 2, qq = lid & 3, b = bt + bl;
+      uint8 w = (uint8)(0);
+      if (b < complete_max) w = vload8(0, (global const uint *)(POOLED + (long)b * 128 + qq * 32));
+      const uint8 p0 = i8_pairs(w.lo), p1 = i8_pairs(w.hi);
+      local uint *k0 = ks + ((2 * qq) * 4 + (bl >> 4)) * 128 + (bl & 15);
+      local uint *k1 = ks + ((2 * qq + 1) * 4 + (bl >> 4)) * 128 + (bl & 15);
+      UNROLL for (int p = 0; p < 8; p++) {
+        k0[p * 16] = p0[p];
+        k1[p * 16] = p1[p];
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float8 c0 = (float8)(0.0f), c1 = (float8)(0.0f);
+    UNROLL for (int i = 0; i < 8; i++) {
+      local const uint *kb = ks + (i * 4 + g) * 128 + lane;
+      uint8 bw;
+      UNROLL for (int p = 0; p < 8; p++) bw[p] = kb[p * 16];
+      local const ushort *qa = qs + (i * 64 + mt * 16) * 16 + lane;
+      ushort8 a0, a1;
+      UNROLL for (int m = 0; m < 8; m++) {
+        a0[m] = qa[m * 16];
+        a1[m] = qa[(8 + m) * 16];
+      }
+      c0 = DPAS(a0, bw, c0);
+      c1 = DPAS(a1, bw, c1);
+    }
+    const int b = bt + g * 16 + lane;
+    const float scale = b < complete_max ? PSC[b] * 0.08838834764831845f : 0.0f; // 1 / sqrt(128)
+    UNROLL for (int rr = 0; rr < 4; rr++) {
+      const float8 c = rr < 2 ? c0 : c1;
+      const int e = 4 * (rr & 1);
+      float total = 0.0f;
+      total += fmax(c[e], 0.0f);
+      total += fmax(c[e + 1], 0.0f);
+      total += fmax(c[e + 2], 0.0f);
+      total += fmax(c[e + 3], 0.0f);
+      const int r = r0 + mt * 4 + rr;
+      const int complete_r = (pos0 + r + 1) / 4;
+      if (r < R && complete_r > 512 && b < complete_r) SC[(long)r * NB + b] = total * scale;
+    }
+  }
+}
+
+// Grid: ((R + 7) / 8), WG = 256. See the head of this section.
+KERNEL(256) void fn_qsa_tile8_union(global const int *IDS, global const int *NKR, global const int *SPR, int pos0, int R,
+                                    global int *U_IDS, global uchar *U_MASK, global int *U_CNT) {
+  local uint wm[UWIN / 4]; // byte k of word i: the rows that keep block w0 + 4 i + k
+  local int tot[16];
+  const int qt = get_group_id(0), lid = get_local_id(0);
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int r0 = qt * 8, nr = min(8, R - r0);
+  const int nb = (pos0 + r0 + nr + 3) / 4; // blocks 0 .. nb - 1 hold every key of the tile
+  global int *uid = U_IDS + (long)qt * UW;
+  global uchar *umk = U_MASK + (long)qt * UW;
+  int base = 0;
+  for (int w0 = 0; w0 < nb; w0 += UWIN) {
+    for (int i = lid; i < UWIN / 4; i += 256) wm[i] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int q = 0; q < nr; q++) {
+      const int r = r0 + q, sparse = SPR[r], nbk = (NKR[r] + 3) / 4;
+      for (int j = lid; j < nbk; j += 256) {
+        const int o = (sparse ? IDS[(long)r * IDW + 4 * j] : 4 * j) / 4 - w0;
+        if (o >= 0 && o < UWIN) atomic_or(&wm[o >> 2], 1u << (((o & 3) << 3) + q));
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint w[16];
+    int cnt = 0;
+    UNROLL for (int i = 0; i < 16; i++) {
+      w[i] = wm[lid * 16 + i];
+      cnt += ((w[i] & 0xffu) != 0) + ((w[i] & 0xff00u) != 0) + ((w[i] & 0xff0000u) != 0) + ((w[i] >> 24) != 0);
+    }
+    const int pre = sub_group_scan_exclusive_add(cnt);
+    if (lane == 15) tot[sg] = pre + cnt;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int at = base + pre, all = 0;
+    for (int s = 0; s < 16; s++) {
+      const int x = tot[s];
+      if (s < sg) at += x;
+      all += x;
+    }
+    UNROLL for (int i = 0; i < 16; i++) {
+      UNROLL for (int k = 0; k < 4; k++) {
+        const uint m = (w[i] >> (8 * k)) & 0xffu;
+        if (m != 0) {
+          uid[at] = w0 + (lid * 16 + i) * 4 + k;
+          umk[at] = (uchar)m;
+          at++;
+        }
+      }
+    }
+    base += all;
+    barrier(CLK_LOCAL_MEM_FENCE); // tot and wm are reused by the next window
+  }
+  if (lid == 0) U_CNT[qt] = base;
+}
+
+// The cache position of key k (0 .. 15) of tile t, or -1 past the tile's keys or when no row sees it; *mk = the rows
+// (bit q) that see it.
+INLINE int tile8_key(int dense, global const int *uid, global const uchar *umk, int ucnt, int t, int k, int kmax,
+                     int first, int nr, uint *mk) {
+  int pos = -1;
+  uint m = 0u;
+  if (dense) {
+    pos = t * 16 + k;
+    m = 0xffu;
+  } else {
+    const int u = 4 * t + (k >> 2);
+    if (u < ucnt) {
+      pos = uid[u] * 4 + (k & 3);
+      m = umk[u];
+    }
+  }
+  if (pos > kmax) pos = -1;
+  // causal: row q sees pos when pos <= first + q (first = pos0 + 8 t of the tile's first row)
+  const int qmin = max(pos - first, 0);
+  m = pos < 0 ? 0u : (m & (0xffu << qmin) & ((1u << nr) - 1u));
+  *mk = m;
+  return m != 0u ? pos : -1; // a key that no row sees is not read: zero codes and scales
+}
+
+// Grid: ((R + 7) / 8, NKV), WG = 256. See the head of this section.
+KERNEL(256) void fn_attn_prefill_tile8_int8(global const ushort *Q, global const char *KC, global const float *KS,
+                                            global const char *VC, global const float *VS, global const int *U_IDS,
+                                            global const uchar *U_MASK, global const int *U_CNT,
+                                            global const ushort *P, global ushort *AG, int pos0, int dense, int R,
+                                            int NQ, int NKV, int PW) {
+  local uint kd[2][16 * 8 * 16];  // [buffer][dim tile][dword][key]: B tiles of Q . K^T
+  local uint vd[2][16 * 8 * VDS]; // [buffer][dim tile][key pair][dim]: B tiles of P . V
+  local float sx[8 * 2 * 8 * 16]; // [head][half][row][key]: the two halves of Q . K^T
+  local float ksc[2][16], vsc[2][16];
+  local uint kmk[2][16];
+  const int qt = get_num_groups(0) - 1 - get_group_id(0), hk = get_group_id(1);
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int GQA = NQ / NKV;
+  const int r0 = qt * 8, nr = min(8, R - r0);
+  const int first = pos0 + r0, kmax = first + nr - 1; // the tile's first row and the last key any row sees
+  const int h = sg >> 1, dh = sg & 1, qh = hk * GQA + h;
+  const bool live = h < GQA;
+  global const int *uid = U_IDS + (long)qt * UW;
+  global const uchar *umk = U_MASK + (long)qt * UW;
+  const int ucnt = dense ? 0 : U_CNT[qt];
+  const int nt = dense ? (kmax + 16) / 16 : (ucnt + 3) / 4;
+
+  // A tiles of Q: tile i is dims 128 dh + 16 i .., row q of the tile in element q
+  ushort8 qa[8];
+  UNROLL for (int i = 0; i < 8; i++) {
+    UNROLL for (int q = 0; q < 8; q++) {
+      qa[i][q] = (live && q < nr) ? Q[((long)(r0 + q) * NQ + qh) * 256 + dh * 128 + i * 16 + lane] : (ushort)0;
+    }
+  }
+
+  // this lane's key of the next tile: dims 16 sg .. 16 sg + 15 of K and V, the scales and the row mask
+  uint4 kw = (uint4)(0), vw = (uint4)(0);
+  float s_k = 0.0f, s_v = 0.0f;
+  uint mk = 0u;
+#define TILE8_LOAD(T)                                                                                                  \
+  {                                                                                                                    \
+    const int pos = tile8_key(dense, uid, umk, ucnt, (T), lane, kmax, first, nr, &mk);                                  \
+    kw = (uint4)(0), vw = (uint4)(0), s_k = 0.0f, s_v = 0.0f;                                                          \
+    if (pos >= 0) {                                                                                                    \
+      const long kv = (long)pos * NKV + hk;                                                                            \
+      kw = *(global const uint4 *)(KC + kv * 256 + sg * 16);                                                           \
+      vw = *(global const uint4 *)(VC + kv * 256 + sg * 16);                                                           \
+      if (sg == 0) s_k = KS[kv] * (LOG2E / 16.0f);                                                                     \
+      if (sg == 1) s_v = VS[kv];                                                                                       \
+    }                                                                                                                  \
+  }
+  // store the loaded key into buffer B: K pairs of dims, V^T pairs of keys (even lane: low halves, odd: high halves)
+#define TILE8_STORE(B)                                                                                                 \
+  {                                                                                                                    \
+    const uint8 kp = i8_pairs(kw);                                                                                     \
+    UNROLL for (int p = 0; p < 8; p++) kd[B][(sg * 8 + p) * 16 + lane] = kp[p];                                        \
+    const uint4 other = (uint4)(intel_sub_group_shuffle_xor(vw.s0, 1), intel_sub_group_shuffle_xor(vw.s1, 1),         \
+                                intel_sub_group_shuffle_xor(vw.s2, 1), intel_sub_group_shuffle_xor(vw.s3, 1));         \
+    const bool odd = (lane & 1) != 0;                                                                                  \
+    const uint4 lo = odd ? other : vw, hi = odd ? vw : other;                                                          \
+    const uint2 lw = odd ? lo.s23 : lo.s01, hw = odd ? hi.s23 : hi.s01;                                                \
+    local uint *vrow = vd[B] + (sg * 8 + (lane >> 1)) * VDS + (odd ? 8 : 0);                                           \
+    UNROLL for (int e = 0; e < 8; e++) {                                                                               \
+      const uint a = e < 4 ? lw.s0 : lw.s1, c = e < 4 ? hw.s0 : hw.s1;                                                 \
+      vrow[e] = (uint)i8bf(a, e & 3) | ((uint)i8bf(c, e & 3) << 16);                                                   \
+    }                                                                                                                  \
+    if (sg == 0) {                                                                                                     \
+      ksc[B][lane] = s_k;                                                                                              \
+      kmk[B][lane] = mk;                                                                                               \
+    }                                                                                                                  \
+    if (sg == 1) vsc[B][lane] = s_v;                                                                                   \
+  }
+
+  float8 o[8];
+  UNROLL for (int j = 0; j < 8; j++) o[j] = (float8)(0.0f);
+  float8 m = (float8)(-INFINITY), l = (float8)(0.0f); // m: row maxima (uniform); l: lane partial sums
+  if (nt > 0) {
+    TILE8_LOAD(0);
+    TILE8_STORE(0);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int t = 0; t < nt; t++) {
+    const int b = t & 1;
+    if (t + 1 < nt) TILE8_LOAD(t + 1);
+    // 2. this half's Q . K^T
+    float8 s = (float8)(0.0f);
+    UNROLL for (int i = 0; i < 8; i++) {
+      local const uint *kb = kd[b] + (dh * 8 + i) * 128 + lane;
+      uint8 bw;
+      UNROLL for (int p = 0; p < 8; p++) bw[p] = kb[p * 16];
+      s = DPAS(qa[i], bw, s);
+    }
+    local float *mine = sx + ((h * 2 + dh) * 8) * 16 + lane;
+    UNROLL for (int q = 0; q < 8; q++) mine[q * 16] = s[q];
+    if (t + 1 < nt) {
+      if (b == 0) TILE8_STORE(1) else TILE8_STORE(0);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    local const float *their = sx + ((h * 2 + (dh ^ 1)) * 8) * 16 + lane;
+    const float ks_l = ksc[b][lane], vs_l = vsc[b][lane];
+    const uint mk_l = kmk[b][lane];
+    float8 al;
+    ushort8 phi, plo;
+    UNROLL for (int q = 0; q < 8; q++) {
+      const bool v = ((mk_l >> q) & 1u) != 0;
+      const float x = v ? (s[q] + their[q * 16]) * ks_l : -INFINITY;
+      const float mn = fmax(m[q], sub_group_reduce_max(x));
+      const float a = m[q] == -INFINITY ? 0.0f : native_exp2(m[q] - mn);
+      const float p = v ? native_exp2(x - mn) : 0.0f;
+      l[q] = fma(l[q], a, p);
+      m[q] = mn;
+      al[q] = a;
+      const float pv = p * vs_l;
+      const ushort hi = to_bf(pv);
+      phi[q] = hi;
+      plo[q] = to_bf(pv - bf(hi));
+    }
+    // 3. O += P . V over this half's 8 dim tiles, rows rescaled first
+    UNROLL for (int j = 0; j < 8; j++) {
+      local const uint *vb = vd[b] + (dh * 8 + j) * 8 * VDS + lane;
+      uint8 bw;
+      UNROLL for (int p = 0; p < 8; p++) bw[p] = vb[p * VDS];
+      o[j] *= al;
+      o[j] = DPAS(phi, bw, o[j]);
+      o[j] = DPAS(plo, bw, o[j]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+#undef TILE8_LOAD
+#undef TILE8_STORE
+
+  if (!live) return;
+  UNROLL for (int q = 0; q < 8; q++) {
+    const float lt = sub_group_reduce_add(l[q]);
+    if (q < nr) {
+      const float inv = lt > 0.0f ? (1.0f / lt) : 0.0f;
+      const long r = r0 + q;
+      global const ushort *gate = P + r * PW + qh * 512 + 256 + dh * 128 + lane;
+      global ushort *out = AG + (r * NQ + qh) * 256 + dh * 128 + lane;
+      UNROLL for (int j = 0; j < 8; j++) out[j * 16] = to_bf(rbf(o[j][q] * inv) * tf_sigmoid(bf(gate[j * 16])));
+    }
   }
 }
