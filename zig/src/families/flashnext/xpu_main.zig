@@ -31,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
     const gdn_chunk: bool = try env.read(bool, "XPU_GDN_CHUNK", false);
     const attn_prefill: bool = try env.read(bool, "XPU_ATTN_PREFILL", false);
     const tp_spin: bool = try env.read(bool, "XPU_TP_SPIN", false);
+    const l0_graph: bool = try env.read(bool, "XPU_L0_GRAPH", false);
     const drafter: ?[]const u8 = try env.path("XPU_DRAFTER", @import("sys").getenv("XPU_DRAFTER"));
     const tap_mixed = (try env.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
     var bench_lens: std.ArrayList(usize) = .empty;
@@ -63,6 +64,7 @@ pub fn main(init: std.process.Init) !void {
         .gdn_chunk = gdn_chunk,
         .attn_prefill = attn_prefill,
         .tp_spin = tp_spin,
+        .l0_graph = l0_graph,
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,
     });
@@ -70,8 +72,8 @@ pub fn main(init: std.process.Init) !void {
     e.r.ngram.waitWarm();
 
     std.debug.print(
-        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, cache={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
-        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.prefillName(), e.ctrlName(), e.fuseName(), e.gdnChunkName(), e.attnPrefillName(), e.tpSpinName(), e.cacheName(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
+        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, l0_graph={s}, cache={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
+        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.prefillName(), e.ctrlName(), e.fuseName(), e.gdnChunkName(), e.attnPrefillName(), e.tpSpinName(), e.l0GraphName(), e.cacheName(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
     );
 
     if (bench_lens.items.len > 0) {

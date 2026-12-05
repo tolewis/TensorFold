@@ -326,6 +326,19 @@ pub const CtrlFastKernels = struct {
     qsa_emit: ze.H,
 };
 
+/// XPU_L0_GRAPH=1: the device-position (`_dpos`) copies of the int8 K/V prep and QSA-select kernels (fn_graph_kv.cl,
+/// images flashnext_graphkv and flashnext_graphctrl, both shapes). Each reads pos0 from a device int, so a recorded pass
+/// replays at any position.
+pub const GraphKvKernels = struct {
+    attn_prep: ze.H,
+    qsa_pool: ze.H,
+    qsa_scores: ze.H,
+    qsa_hist: ze.H,
+    qsa_collect: ze.H,
+    qsa_refine: ze.H,
+    qsa_emit: ze.H,
+};
+
 /// XPU_FUSE_STEP=1 fused MoE step kernels from `fn_fuse_fast.cl` (image flashnext_fusefast / flashnext35_fusefast):
 /// router top-k + compaction, routed + shared up, and routed down + shared down + combine, 1 row and 2..16 rows.
 pub const FuseKernels = struct {
@@ -435,7 +448,17 @@ pub const qsa_bins: usize = 2048;
 
 pub const Dev = struct {
     g: ze.Gpu,
+    /// Where launches and copies append: the immediate list, or a regular list while XPU_L0_GRAPH=1 records a pass.
     list: ze.H,
+    /// The rank's immediate list (`initFromGpu`).
+    imm_list: ze.H = null,
+    /// Work appended to `imm_list` since its last host wait: a graph replay runs on another queue, so it drains first.
+    imm_dirty: bool = false,
+    /// While recording: the device int the `_dpos` kernels read pos0 from, and the pass's KV bucket (xpu_graph.zig).
+    graph_dpos: ?*anyopaque = null,
+    graph_bucket: u8 = 0,
+    kf_graph: ?GraphKvKernels = null, // set by loadGraphKv (XPU_L0_GRAPH=1)
+    reg_queue: ze.H = null, // the in-order regular queue a recorded pass replays on (XPU_L0_GRAPH=1)
     k: Kernels,
     kv_int8: bool = false,
     kf_kv: ?KvFastKernels = null, // set when `kv_int8`
@@ -459,6 +482,7 @@ pub const Dev = struct {
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
         var d: Dev = .{ .g = g, .list = null, .k = undefined, .kv_int8 = kv_int8 };
         d.list = try d.g.immediate(0, 0);
+        d.imm_list = d.list;
         if (try @import("sys").environment.read(bool, "XPU_PROFILE", false)) {
             d.prof.events = try d.g.events(4096);
             d.prof.on = true;
@@ -621,6 +645,33 @@ pub const Dev = struct {
         d.kf_attnprefill = .{ .gqa8 = try d.loadK(m, "fn_attn_prefill_gqa8_int8", attn_prefill_wg) };
     }
 
+    /// Load the XPU_L0_GRAPH=1 images (`fn_graph_kv.cl`, both shapes) into `d.kf_graph` and make the rank's regular
+    /// queue. Kernel group sizes match the stock kernels.
+    pub fn loadGraphKv(d: *Dev) !void {
+        const kv = try d.g.module(&kbin.flashnext_graphkv);
+        const ctrl = try d.g.module(&kbin.flashnext_graphctrl);
+        d.kf_graph = .{
+            .attn_prep = try d.loadK(kv, "fn_attn_prep_int8_dpos", 256),
+            .qsa_pool = try d.loadK(kv, "fn_qsa_pool_int8_dpos", 128),
+            .qsa_scores = try d.loadK(kv, "fn_qsa_scores_int8_dpos", 256),
+            .qsa_hist = try d.loadK(ctrl, "fn_qsa_fast_hist_dpos", 256),
+            .qsa_collect = try d.loadK(ctrl, "fn_qsa_fast_collect_dpos", 256),
+            .qsa_refine = try d.loadK(ctrl, "fn_qsa_fast_refine_dpos", 256),
+            .qsa_emit = try d.loadK(ctrl, "fn_qsa_fast_emit_dpos", 256),
+        };
+        d.reg_queue = try d.g.regularQueue(0, 0);
+    }
+
+    /// Notes an append: work on the immediate list makes it dirty until the next host wait.
+    pub fn appended(d: *Dev) void {
+        if (d.list == d.imm_list) d.imm_dirty = true;
+    }
+
+    /// True while `d.list` is a regular list that a pass records into (no host wait is possible then).
+    pub fn recording(d: *const Dev) bool {
+        return d.list != d.imm_list;
+    }
+
     /// Load the XPU_GPU_SAMPLE=1 race sampler image (`fn_sample.cl`, both shapes) into `d.kf_sample`.
     pub fn loadSample(d: *Dev) !void {
         const m = try d.g.module(&kbin.flashnext_sample);
@@ -664,7 +715,10 @@ pub const Dev = struct {
     }
 
     pub fn sync(d: *Dev) !void {
+        // a regular list has no host wait: a recorded pass may not sync mid-pass
+        if (d.recording()) return error.SyncWhileRecording;
         try ze.check(d.g.api.zeCommandListHostSynchronize(d.list, std.math.maxInt(u64)));
+        d.imm_dirty = false;
         if (d.prof.on) {
             for (d.prof.events[0..d.prof.used], d.prof.kernel[0..d.prof.used]) |ev, k| {
                 const t = try d.g.seconds(ev);
@@ -784,6 +838,7 @@ pub const Dev = struct {
             const p: *anyopaque = @ptrFromInt(@intFromPtr(dst) + done);
             const s_ptr: *const anyopaque = @ptrCast(d.staging.ptr + d.staging_used);
             try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, p, s_ptr, n, null, 0, null));
+            d.appended();
             d.staging_used = std.mem.alignForward(usize, d.staging_used + n, 64);
             done += n;
         }
@@ -813,6 +868,7 @@ pub const Dev = struct {
             const n = @min(z, bytes - done);
             const p: *anyopaque = @ptrFromInt(@intFromPtr(dst) + done);
             try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, p, d.staging.ptr, n, null, 0, null));
+            d.appended();
             done += n;
         }
         try d.sync();
@@ -827,6 +883,7 @@ pub const Dev = struct {
     pub fn copy(d: *Dev, dst: *anyopaque, src: *const anyopaque, bytes: usize) !void {
         if (bytes == 0) return;
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dst, src, bytes, null, 0, null));
+        d.appended();
     }
 
     pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
@@ -839,6 +896,7 @@ pub const Dev = struct {
             d.prof.used += 1;
         }
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, ev, 0, null));
+        d.appended();
     }
 };
 
@@ -870,6 +928,7 @@ pub fn copyFromHost(d: *Dev, dst_dev: *anyopaque, src_host_bytes: []const u8) !v
         const dst = off(dst_dev, done);
         const s_ptr: *const anyopaque = @ptrCast(staging.ptr + d.snap_staging_used);
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dst, s_ptr, n, null, 0, null));
+        d.appended();
         d.snap_staging_used = std.mem.alignForward(usize, d.snap_staging_used + n, 64);
         done += n;
         if (d.snap_staging_used + 64 >= staging.len) {
@@ -923,6 +982,7 @@ pub const SaveBatch = struct {
                 const chunk_n = @min(self.staging.len, n - done);
                 const src = off(src_dev, done);
                 try ze.check(self.d.g.api.zeCommandListAppendMemoryCopy(self.d.list, self.staging.ptr, src, chunk_n, null, 0, null));
+                self.d.appended();
                 try self.d.sync();
                 @memcpy(dst[done .. done + chunk_n], self.staging[0..chunk_n]);
                 done += chunk_n;
@@ -932,6 +992,7 @@ pub const SaveBatch = struct {
         if (self.pending_n >= self.pending.len or self.used + n > self.staging.len) try self.flush();
         const off_at = self.used;
         try ze.check(self.d.g.api.zeCommandListAppendMemoryCopy(self.d.list, self.staging.ptr + off_at, src_dev, n, null, 0, null));
+        self.d.appended();
         self.pending[self.pending_n] = .{ .dst = dst, .off = off_at, .len = n };
         self.pending_n += 1;
         self.used = std.mem.alignForward(usize, self.used + n, 64);

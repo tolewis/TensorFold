@@ -13,6 +13,7 @@ pub const Api = struct {
     zeCommandQueueCreate: *const fn (H, H, *const QueueDesc, *H) callconv(.c) u32,
     zeCommandQueueExecuteCommandLists: *const fn (H, u32, [*]H, H) callconv(.c) u32,
     zeCommandQueueSynchronize: *const fn (H, u64) callconv(.c) u32,
+    zeCommandQueueDestroy: *const fn (H) callconv(.c) u32,
     zeCommandListCreate: *const fn (H, H, *const ListDesc, *H) callconv(.c) u32,
     zeCommandListCreateImmediate: *const fn (H, H, *const QueueDesc, *H) callconv(.c) u32,
     zeCommandListClose: *const fn (H) callconv(.c) u32,
@@ -241,12 +242,16 @@ pub const Gpu = struct {
     shared_ctx: bool = false, // true on non-owning peers opened by openPeers; closePeers releases the group
     owned: Owned = .{}, // what close() gives back
 
-    /// Every allocation, kernel, module, list and event made through this Gpu, destroyed by close().
+    /// Every allocation, kernel, module, list, queue and event made through this Gpu, destroyed by close().
+    /// `lists` holds immediate lists only (zeCommandListHostSynchronize drains them). Regular lists (`reg_lists`)
+    /// run on the regular queues (`queues`): close drains the queues, then destroys both.
     const Owned = struct {
         mems: std.AutoHashMapUnmanaged(usize, void) = .empty,
         kernels: std.ArrayList(H) = .empty,
         modules: std.ArrayList(H) = .empty,
         lists: std.ArrayList(H) = .empty,
+        reg_lists: std.ArrayList(H) = .empty,
+        queues: std.ArrayList(H) = .empty,
         events: std.ArrayList(H) = .empty,
         pools: std.ArrayList(H) = .empty,
     };
@@ -280,7 +285,7 @@ pub const Gpu = struct {
     /// Drains all peer command lists first, then frees resources across the group and closes the shared context.
     pub fn closePeers(gpus: []Gpu) void {
         if (gpus.len == 0) return;
-        for (gpus) |*g| for (g.owned.lists.items) |l| if (g.api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)) != 0) {
+        for (gpus) |*g| if (!drain(&g.api, &g.owned)) {
             std.log.warn("XPU: a command list did not drain at closePeers; memory and context stay until the process ends", .{});
             return;
         };
@@ -297,20 +302,30 @@ pub const Gpu = struct {
         return releasePeer(api, context, o, true);
     }
 
+    /// Waits for every immediate list (zeCommandListHostSynchronize) and every regular queue (zeCommandQueueSynchronize;
+    /// a regular list has no host wait of its own). False when one does not drain.
+    fn drain(api: *const Api, o: *const Owned) bool {
+        for (o.lists.items) |l| if (api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)) != 0) return false;
+        for (o.queues.items) |q| if (api.zeCommandQueueSynchronize(q, std.math.maxInt(u64)) != 0) return false;
+        return true;
+    }
+
     fn releasePeer(api: *const Api, context: H, o: *Owned, destroy_ctx: bool) bool {
-        for (o.lists.items) |l| if (api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)) != 0) {
+        if (!drain(api, o)) {
             std.log.warn("XPU: a command list did not drain at close; its memory and context stay until the process ends", .{});
             return false;
-        };
+        }
         for (o.events.items) |e| _ = api.zeEventDestroy(e);
         for (o.pools.items) |p| _ = api.zeEventPoolDestroy(p);
         for (o.kernels.items) |k| _ = api.zeKernelDestroy(k);
         for (o.modules.items) |m| _ = api.zeModuleDestroy(m);
         for (o.lists.items) |l| _ = api.zeCommandListDestroy(l);
+        for (o.reg_lists.items) |l| _ = api.zeCommandListDestroy(l);
+        for (o.queues.items) |q| _ = api.zeCommandQueueDestroy(q);
         var it = o.mems.keyIterator();
         while (it.next()) |p| _ = api.zeMemFree(context, @ptrFromInt(p.*));
         o.mems.deinit(own_alloc);
-        inline for (.{ &o.kernels, &o.modules, &o.lists, &o.events, &o.pools }) |l| l.deinit(own_alloc);
+        inline for (.{ &o.kernels, &o.modules, &o.lists, &o.reg_lists, &o.queues, &o.events, &o.pools }) |l| l.deinit(own_alloc);
         if (destroy_ctx) _ = api.zeContextDestroy(context);
         return true;
     }
@@ -500,6 +515,49 @@ pub const Gpu = struct {
         return keep(&g.owned.lists, l, g.api.zeCommandListDestroy);
     }
 
+    /// In-order asynchronous regular command queue on queue group `ordinal`: it runs closed regular lists (`execList`).
+    pub fn regularQueue(g: *Gpu, ordinal: u32, priority: u32) Error!H {
+        var q: H = null;
+        try check(g.api.zeCommandQueueCreate(g.context, g.device, &.{ .ordinal = ordinal, .flags = queue_in_order, .mode = 2, .priority = priority }, &q));
+        return keep(&g.owned.queues, q, g.api.zeCommandQueueDestroy);
+    }
+
+    /// In-order regular command list for queue group `ordinal`: record, `closeList`, then `execList` as often as needed.
+    /// Kernel arguments and group counts are copied when a launch is appended, so a replay repeats the recorded ones.
+    pub fn regularList(g: *Gpu, ordinal: u32) Error!H {
+        var l: H = null;
+        try check(g.api.zeCommandListCreate(g.context, g.device, &.{ .ordinal = ordinal, .flags = list_in_order }, &l));
+        return keep(&g.owned.reg_lists, l, g.api.zeCommandListDestroy);
+    }
+
+    pub fn closeList(g: *Gpu, l: H) Error!void {
+        try check(g.api.zeCommandListClose(l));
+    }
+
+    pub fn resetList(g: *Gpu, l: H) Error!void {
+        try check(g.api.zeCommandListReset(l));
+    }
+
+    /// Destroys regular list `l`. The caller makes sure its queue is idle (`syncQueue`) first.
+    pub fn destroyList(g: *Gpu, l: H) void {
+        for (g.owned.reg_lists.items, 0..) |x, i| if (x == l) {
+            _ = g.owned.reg_lists.swapRemove(i);
+            break;
+        };
+        _ = g.api.zeCommandListDestroy(l);
+    }
+
+    /// Submits closed regular list `l` to queue `q` (one Level Zero call).
+    pub fn execList(g: *Gpu, q: H, l: H) Error!void {
+        var one = [1]H{l};
+        try check(g.api.zeCommandQueueExecuteCommandLists(q, 1, &one, null));
+    }
+
+    /// Waits until queue `q` has run everything submitted to it.
+    pub fn syncQueue(g: *Gpu, q: H) Error!void {
+        try check(g.api.zeCommandQueueSynchronize(q, std.math.maxInt(u64)));
+    }
+
     pub fn module(g: *Gpu, bin: []const u8) Error!H {
         var m: H = null;
         try check(g.api.zeModuleCreate(g.context, g.device, &.{ .inputSize = bin.len, .pInputModule = bin.ptr }, &m, null));
@@ -600,6 +658,115 @@ test "the compression hint chains as ze_memory_compression_hints_ext_desc_t" {
     const desc: DeviceAllocDesc = .{ .pNext = &hint };
     try std.testing.expectEqual(@as(u32, 0x15), desc.stype);
     try std.testing.expect(desc.pNext == @as(?*const anyopaque, &hint));
+}
+
+test "close drains the regular queues after the immediate lists, then destroys regular lists and queues" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+    const Fake = struct {
+        var calls: [16]u8 = undefined;
+        var n: usize = 0;
+        var queue_stuck = true;
+        fn note(c: u8) void {
+            calls[n] = c;
+            n += 1;
+        }
+        fn listSync(_: H, _: u64) callconv(.c) u32 {
+            note('s');
+            return 0;
+        }
+        fn queueSync(_: H, _: u64) callconv(.c) u32 {
+            note('q');
+            return @intFromBool(queue_stuck);
+        }
+        fn listDestroy(_: H) callconv(.c) u32 {
+            note('l');
+            return 0;
+        }
+        fn queueDestroy(_: H) callconv(.c) u32 {
+            note('Q');
+            return 0;
+        }
+        fn destroy(_: H) callconv(.c) u32 {
+            note('d');
+            return 0;
+        }
+        fn free(_: H, _: ?*anyopaque) callconv(.c) u32 {
+            note('f');
+            return 0;
+        }
+    };
+    var api: Api = undefined;
+    api.zeCommandListHostSynchronize = Fake.listSync;
+    api.zeCommandQueueSynchronize = Fake.queueSync;
+    api.zeCommandListDestroy = Fake.listDestroy;
+    api.zeCommandQueueDestroy = Fake.queueDestroy;
+    inline for (.{ "zeEventDestroy", "zeEventPoolDestroy", "zeKernelDestroy", "zeModuleDestroy", "zeContextDestroy" }) |f| @field(api, f) = Fake.destroy;
+    api.zeMemFree = Fake.free;
+    var o: Gpu.Owned = .{};
+    try o.lists.append(Gpu.own_alloc, @ptrFromInt(0x10));
+    try o.reg_lists.append(Gpu.own_alloc, @ptrFromInt(0x40));
+    try o.queues.append(Gpu.own_alloc, @ptrFromInt(0x50));
+    // a replay that never completes: the queue wait fails and nothing is destroyed
+    try std.testing.expect(!Gpu.release(&api, null, &o));
+    try std.testing.expectEqualStrings("sq", Fake.calls[0..Fake.n]);
+    Fake.n = 0;
+    Fake.queue_stuck = false;
+    try std.testing.expect(Gpu.release(&api, null, &o));
+    // immediate list, then queue drained; immediate list, regular list, queue destroyed; then the context
+    try std.testing.expectEqualStrings("sqllQd", Fake.calls[0..Fake.n]);
+}
+
+test "regular queues and lists are in order, tracked for close, and a destroyed list leaves the tracking" {
+    const Fake = struct {
+        var queue_desc: QueueDesc = .{};
+        var list_desc: ListDesc = .{};
+        var executed: H = null;
+        var destroyed: usize = 0;
+        fn queueCreate(_: H, _: H, d: *const QueueDesc, q: *H) callconv(.c) u32 {
+            queue_desc = d.*;
+            q.* = @ptrFromInt(0x50);
+            return 0;
+        }
+        fn listCreate(_: H, _: H, d: *const ListDesc, l: *H) callconv(.c) u32 {
+            list_desc = d.*;
+            l.* = @ptrFromInt(0x40);
+            return 0;
+        }
+        fn exec(_: H, n: u32, ls: [*]H, fence: H) callconv(.c) u32 {
+            if (n != 1 or fence != null) return 1;
+            executed = ls[0];
+            return 0;
+        }
+        fn listDestroy(_: H) callconv(.c) u32 {
+            destroyed += 1;
+            return 0;
+        }
+    };
+    var g: Gpu = undefined;
+    g.owned = .{};
+    g.context = null;
+    g.device = null;
+    g.api.zeCommandQueueCreate = Fake.queueCreate;
+    g.api.zeCommandListCreate = Fake.listCreate;
+    g.api.zeCommandQueueExecuteCommandLists = Fake.exec;
+    g.api.zeCommandListDestroy = Fake.listDestroy;
+    const q = try g.regularQueue(0, 0);
+    try std.testing.expectEqual(queue_in_order, Fake.queue_desc.flags);
+    try std.testing.expectEqual(@as(u32, 2), Fake.queue_desc.mode); // asynchronous
+    const l = try g.regularList(0);
+    try std.testing.expectEqual(list_in_order, Fake.list_desc.flags);
+    try std.testing.expectEqual(@as(usize, 1), g.owned.queues.items.len);
+    try std.testing.expectEqual(@as(usize, 1), g.owned.reg_lists.items.len);
+    try std.testing.expectEqual(@as(usize, 0), g.owned.lists.items.len); // no host wait on a regular list
+    try g.execList(q, l);
+    try std.testing.expectEqual(l, Fake.executed);
+    g.destroyList(l);
+    try std.testing.expectEqual(@as(usize, 1), Fake.destroyed);
+    try std.testing.expectEqual(@as(usize, 0), g.owned.reg_lists.items.len);
+    g.owned.queues.deinit(Gpu.own_alloc);
+    g.owned.reg_lists.deinit(Gpu.own_alloc);
 }
 
 test "a device lost result ends the process through on_lost, other failures only return ZeFailed" {
