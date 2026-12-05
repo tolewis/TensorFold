@@ -136,7 +136,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const fast_q4: bool = try settings.read(bool, "XPU_FAST_Q4", false);
     const fast_ctrl: bool = try settings.read(bool, "XPU_FAST_CTRL", false);
     const fuse_step: bool = try settings.read(bool, "XPU_FUSE_STEP", false);
-    const fast_prefill: bool = try settings.read(bool, "XPU_FAST_PREFILL", false);
+    const fast_prefill: u32 = try settings.read(u32, "XPU_FAST_PREFILL", 0);
     const gdn_chunk: bool = try settings.read(bool, "XPU_GDN_CHUNK", false);
     const attn_prefill: bool = try settings.read(bool, "XPU_ATTN_PREFILL", false);
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);

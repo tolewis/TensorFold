@@ -419,6 +419,21 @@ pub fn allocGdnChunk(d: *Dev, a: *RankActs, nv: usize, chunk_cap: usize) !void {
     a.gdn_chunk = .{ .wt = wt, .ut = ut, .qkt = qkt, .dv = dv, .bytes = b };
 }
 
+/// Bytes of the moe_down buffer of one rank: f32 [chunk_cap * topk, dims] (stock routed outputs). XPU_FAST_PREFILL=1
+/// keeps its gathered BF16 pair rows and BF16 routed outputs there, XPU_FAST_PREFILL=2 its W4A8 scratch when it fits.
+pub fn moeDownBytes(ms: ld.ModelShape, chunk_cap: usize) usize {
+    return chunk_cap * ms.topk * ms.dims * 4;
+}
+
+/// Free the XPU_FAST_PREFILL=2 scratch buffer of one rank (after a sync); a no-op when it shares moe_down or is off.
+pub fn freePrefillW8(d: *Dev) void {
+    if (d.kf_prefill) |*kp| if (kp.w8) |*w8| {
+        if (w8.own) |p| d.freeBuf(p, w8.layout.total);
+        w8.own = null;
+        w8.base = null;
+    };
+}
+
 /// Free the XPU_GDN_CHUNK=1 scratch of one rank (after a sync); a no-op when it is off.
 pub fn freeGdnChunk(d: *Dev, a: *RankActs) void {
     const sc = a.gdn_chunk orelse return;
@@ -529,7 +544,7 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .n_act = try d.allocZero(16),
         .row_list = try d.allocZero(chunk_cap * shp.ms.slots * 4),
         .moe_act = try d.allocZero(chunk_cap * shp.ms.topk * shp.ms.moe_w * 2),
-        .moe_down = try d.allocZero(chunk_cap * shp.ms.topk * shp.ms.dims * 4),
+        .moe_down = try d.allocZero(moeDownBytes(shp.ms, chunk_cap)),
         .sh_act = try d.allocZero(chunk_cap * @max(shp.sh_w, 16) * 2),
         .sh_out = try d.allocZero(chunk_cap * shp.ms.dims * 4),
         // TP > 1: rank 0 reads every rank's shard over P2P, so the shards are uncompressed

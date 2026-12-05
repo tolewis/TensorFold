@@ -1,5 +1,5 @@
 // Qwen3.8 Flash Next / Qwen4-35B chunked-WY Gated DeltaNet prefill for Intel Xe2 (XPU_GDN_CHUNK=1).
-// Its own image (flashnext_gdnchunk -DFN_SHAPE=125, flashnext35_gdnchunk -DFN_SHAPE=35; -cl-mad-enable, 128 GRF).
+// Its own image (flashnext_gdnchunk -DFN_SHAPE=125, flashnext35_gdnchunk -DFN_SHAPE=35; -cl-mad-enable, 256 GRF).
 // The kernels take NK and NV as arguments, so one image serves every TP shard of its shape.
 //
 // It replaces fn_gdn_rows (fn_mixers.cl) for rows >= 64. fn_mixers.cl stays the reference. In row-vector form, with
@@ -12,7 +12,7 @@
 //   W = T diag(beta gamma) K, U = T diag(beta) V, QKc[i][j] = D[i][j] (q_i . k_j) for j <= i,
 //   Delta = U - W H, Y = rbf((gamma . Q) H + QKc Delta), H' = gamma_63 H + (D[63][.] . K)^T Delta.
 // fn_gdn_chunk_prep builds W, U, QKc, gamma and D[63][.] for every (chunk, value head) at once. fn_gdn_chunk_scan
-// walks the chunks in order; each work-group keeps 16 V columns of H in f32 registers across all chunks.
+// walks the chunks in order; each work-group keeps 32 V columns of H in f32 registers across all chunks.
 //
 // Precision: H, Delta, Y and the decays stay f32. Every DPAS operand, H included, is split into bf16 hi = bf16(x) and
 // lo = bf16(x - hi) (about 16 bits), and each product takes three DPAS: ah * bl, al * bh, then ah * bh (al * bl is
@@ -328,26 +328,33 @@ INLINE void pack_h(const float8 h0, const float8 h1, local uint *dst) {
 // A B tile from SLM: dword p of the lane at src[p * 16 + lane].
 INLINE uint8 read_b(const local uint *src) { return intel_sub_group_block_read8(src); }
 
-// Grid: (8, NV), WG = 128 (8 sub-groups). Work-group (vt, hv): V columns 16 vt .. 16 vt + 15 of value head hv, every
-// chunk in order. Sub-group sg owns rows 16 sg .. 16 sg + 15 of H (f32 registers), rows 8 sg .. 8 sg + 7 of Delta
-// and Y. H reaches the other sub-groups as split B tiles in SLM (hi and lo, 8 KiB) and Delta as split B tiles (4 KiB).
+// Grid: (4, NV), WG = 128 (8 sub-groups). Work-group (vt, hv): V columns 32 vt .. 32 vt + 31 of value head hv (two
+// halves of 16 columns, u = 0, 1), every chunk in order. Sub-group sg owns rows 16 sg .. 16 sg + 15 of H for both
+// halves (f32 registers), rows 8 sg .. 8 sg + 7 of Delta and Y. Each A operand (W, gamma . Q, QKc, D[63][.] . K)
+// loads and splits once for both halves; every column gets the same math as with 16 columns a work-group. H reaches
+// the other sub-groups as split B tiles in SLM (hi and lo, 16 KiB) and Delta as split B tiles (8 KiB).
 // Each chunk: 1. W H and (gamma . Q) H from the H tiles, Delta to SLM; barrier; 2. Y += QKc Delta, the new H into the
 // H tiles (no sub-group reads them after the first barrier); barrier. state_in and state_out are [NV, 128 V, 128 K]
 // f32 like fn_gdn_rows and may alias. ys_out [rows, NV, 128].
+#define SCAN_VC 32 // V columns of a work-group
 KERNEL(128) void fn_gdn_chunk_scan(global const float *qn, global const float *kn, global const ushort *WT,
                                    global const float *UT, global const ushort *QKT, global const float *DV,
                                    global const float *state_in, global float *state_out, int rows,
                                    global float *ys_out, int NK, int NV) {
-  local uint hb[8 * 256]; // [K tile][hi, lo][p * 16 + lane]
-  local uint db[4 * 256]; // [j tile][hi, lo][p * 16 + lane]
+  local uint hb[2 * 8 * 256]; // [half][K tile][hi, lo][p * 16 + lane]
+  local uint db[2 * 4 * 256]; // [half][j tile][hi, lo][p * 16 + lane]
   const int vt = get_group_id(0), hv = get_group_id(1);
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
-  const int hk = hv / (NV / NK), v0 = vt * 16;
+  const int hk = hv / (NV / NK), v0 = vt * SCAN_VC;
   const long qs = (long)NK * DK;
-  // H[k][v] = state[hv][v][k]: the lane's V row v0 + lane, K columns 16 sg .. 16 sg + 15
+  // H[k][v] = state[hv][v][k]: the lane's V rows v0 + 16 u + lane, K columns 16 sg .. 16 sg + 15
   const long sat = (long)hv * DK * DK + (long)(v0 + lane) * DK + sg * 16;
-  float8 h0 = vload8(0, state_in + sat), h1 = vload8(0, state_in + sat + 8);
-  pack_h(h0, h1, hb + sg * 256);
+  float8 h0[2], h1[2];
+  UNROLL for (int u = 0; u < 2; u++) {
+    h0[u] = vload8(0, state_in + sat + u * 16 * DK);
+    h1[u] = vload8(0, state_in + sat + u * 16 * DK + 8);
+    pack_h(h0[u], h1[u], hb + (u * 8 + sg) * 256);
+  }
   barrier(CLK_LOCAL_MEM_FENCE);
 
   const int nc = (rows + CK - 1) / CK;
@@ -359,31 +366,35 @@ KERNEL(128) void fn_gdn_chunk_scan(global const float *qn, global const float *k
     global const float *dv = DV + ch * DV_CH;
 
     // 1. Delta rows 8 sg + r = U - W H and the first part of Y, (gamma . Q) H, from the same H tiles.
-    float8 acc = 0.0f, y = 0.0f;
+    float8 acc[2] = {0.0f, 0.0f}, y[2] = {0.0f, 0.0f};
     {
       const float8 gq = vload8(0, dv + sg * 8); // gamma of rows 8 sg .. 8 sg + 7
       const global ushort *wt = WT + ch * WT_CH + sg * 8 * 256;
       __attribute__((opencl_unroll_hint(2))) for (int kc = 0; kc < 8; kc++) {
-        const uint8 bh = read_b(hb + kc * 256), bl = read_b(hb + kc * 256 + 128);
         const ushort8 wh = intel_sub_group_block_read_us8(wt + kc * 256);
         const ushort8 wl = intel_sub_group_block_read_us8(wt + kc * 256 + 128);
-        acc = DPAS3(wh, wl, bh, bl, acc);
         ushort8 ah, al; // rows past m load row m - 1: their Y rows are not stored
         UNROLL for (int r = 0; r < 8; r++) {
           const float x = gq[r] * ld16(qh + min(sg * 8 + r, m - 1) * qs + kc * 16);
           ah[r] = to_bf(x);
           al[r] = lo_bf(x, ah[r]);
         }
-        y = DPAS3(ah, al, bh, bl, y);
+        UNROLL for (int u = 0; u < 2; u++) {
+          const uint8 bh = read_b(hb + (u * 8 + kc) * 256), bl = read_b(hb + (u * 8 + kc) * 256 + 128);
+          acc[u] = DPAS3(wh, wl, bh, bl, acc[u]);
+          y[u] = DPAS3(ah, al, bh, bl, y[u]);
+        }
       }
     }
-    {
+    UNROLL for (int u = 0; u < 2; u++) {
       float8 dl;
-      UNROLL for (int r = 0; r < 8; r++) dl[r] = ld16(UT + ch * UT_CH + (long)(sg * 8 + r) * DK + v0) - acc[r];
+      UNROLL for (int r = 0; r < 8; r++)
+        dl[r] = ld16(UT + ch * UT_CH + (long)(sg * 8 + r) * DK + v0 + u * 16) - acc[u][r];
       // rows 8 sg .. 8 sg + 7 are pairs (sg & 1) * 4 .. + 3 of j tile sg / 2
+      local uint *d = db + (u * 4 + (sg >> 1)) * 256;
       UNROLL for (int p = 0; p < 4; p++) {
-        db[(sg >> 1) * 256 + ((sg & 1) * 4 + p) * 16 + lane] = hi2(dl[2 * p], dl[2 * p + 1]);
-        db[(sg >> 1) * 256 + 128 + ((sg & 1) * 4 + p) * 16 + lane] = lo2(dl[2 * p], dl[2 * p + 1]);
+        d[((sg & 1) * 4 + p) * 16 + lane] = hi2(dl[2 * p], dl[2 * p + 1]);
+        d[128 + ((sg & 1) * 4 + p) * 16 + lane] = lo2(dl[2 * p], dl[2 * p + 1]);
       }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -392,17 +403,26 @@ KERNEL(128) void fn_gdn_chunk_scan(global const float *qn, global const float *k
     for (int jj = 0; jj <= sg / 2; jj++) {
       const global ushort *qt = QKT + ch * QKT_CH + (sg * 4 + jj) * 256;
       const ushort8 ah = intel_sub_group_block_read_us8(qt), al = intel_sub_group_block_read_us8(qt + 128);
-      y = DPAS3(ah, al, read_b(db + jj * 256), read_b(db + jj * 256 + 128), y);
+      UNROLL for (int u = 0; u < 2; u++) {
+        const local uint *d = db + (u * 4 + jj) * 256;
+        y[u] = DPAS3(ah, al, read_b(d), read_b(d + 128), y[u]);
+      }
     }
     UNROLL for (int r = 0; r < 8; r++) {
       const int i = sg * 8 + r;
-      if (i < m) st16(ys_out + ((long)(r0 + i) * NV + hv) * DK + v0, rbf(y[r]));
+      if (i < m) {
+        UNROLL for (int u = 0; u < 2; u++) st16(ys_out + ((long)(r0 + i) * NV + hv) * DK + v0 + u * 16, rbf(y[u][r]));
+      }
     }
 
-    // 3. H rows 16 sg + 8 u + r = gamma_63 H + (D[63][.] . K)^T Delta: A[r][lane] = D[63][j] K[j][16 sg + 8 u + r]
+    // 3. H rows 16 sg + 8 w + r = gamma_63 H + (D[63][.] . K)^T Delta: A[r][lane] = D[63][j] K[j][16 sg + 8 w + r]
     // (D[63][j] = 0 for j >= m, where row m - 1 is loaded).
     const float gc = dv[CK - 1];
-    float8 hn0 = h0 * gc, hn1 = h1 * gc;
+    float8 hn0[2], hn1[2];
+    UNROLL for (int u = 0; u < 2; u++) {
+      hn0[u] = h0[u] * gc;
+      hn1[u] = h1[u] * gc;
+    }
     for (int jj = 0; jj < 4; jj++) {
       const int j = jj * 16 + lane;
       const float de = dv[CK + j];
@@ -415,15 +435,22 @@ KERNEL(128) void fn_gdn_chunk_scan(global const float *qn, global const float *k
         a1h[r] = to_bf(x1);
         a1l[r] = lo_bf(x1, a1h[r]);
       }
-      const uint8 bh = read_b(db + jj * 256), bl = read_b(db + jj * 256 + 128);
-      hn0 = DPAS3(a0h, a0l, bh, bl, hn0);
-      hn1 = DPAS3(a1h, a1l, bh, bl, hn1);
+      UNROLL for (int u = 0; u < 2; u++) {
+        const local uint *d = db + (u * 4 + jj) * 256;
+        const uint8 bh = read_b(d), bl = read_b(d + 128);
+        hn0[u] = DPAS3(a0h, a0l, bh, bl, hn0[u]);
+        hn1[u] = DPAS3(a1h, a1l, bh, bl, hn1[u]);
+      }
     }
-    h0 = hn0;
-    h1 = hn1;
-    pack_h(h0, h1, hb + sg * 256);
+    UNROLL for (int u = 0; u < 2; u++) {
+      h0[u] = hn0[u];
+      h1[u] = hn1[u];
+      pack_h(h0[u], h1[u], hb + (u * 8 + sg) * 256);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  vstore8(h0, 0, state_out + sat);
-  vstore8(h1, 0, state_out + sat + 8);
+  UNROLL for (int u = 0; u < 2; u++) {
+    vstore8(h0[u], 0, state_out + sat + u * 16 * DK);
+    vstore8(h1[u], 0, state_out + sat + u * 16 * DK + 8);
+  }
 }

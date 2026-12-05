@@ -63,6 +63,7 @@ pub fn linearBf16(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !vo
     } else if (rows <= 16) {
         try d.launch(d.k.qmv16_bf16, .{ .x = gx_small, .y = 1 }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     } else if (d.kf_prefill) |kp| {
+        if (kp.w8) |w8| if (w8.layout.denseFits(rows, q.k)) return linearW8(d, w8, q, x, y, rows, false);
         try d.launch(kp.qmm_bf16, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     } else {
         try d.launch(d.k.qmm_bf16, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
@@ -93,10 +94,35 @@ pub fn linearF32(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !voi
     } else if (rows <= 16) {
         try d.launch(d.k.qmv16_f32, .{ .x = gx_small, .y = 1 }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     } else if (d.kf_prefill) |kp| {
+        if (kp.w8) |w8| if (w8.layout.denseFits(rows, q.k)) return linearW8(d, w8, q, x, y, rows, true);
         try d.launch(kp.qmm_f32, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     } else {
         try d.launch(d.k.qmm_f32, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
     }
+}
+
+/// One quantized activation of the XPU_FAST_PREFILL=2 scratch (pf.Q8 at byte `at` of the base buffer).
+const Q8Ptrs = struct { q: *anyopaque, s: *anyopaque, b: *anyopaque, ms: i32 };
+
+fn q8Ptrs(base: *anyopaque, at: usize, q: pf.Q8) Q8Ptrs {
+    return .{ .q = off(base, at), .s = off(base, at + q.sOff()), .b = off(base, at + q.bOff()), .ms = @intCast(q.ms) };
+}
+
+/// XPU_FAST_PREFILL=2: fn_act_q8_g32 of `rows` x `k` BF16 rows at `x` into the dense scratch (pf.W8Layout.dq).
+fn quantDense(d: *Dev, w8: ld.PrefillW8, x: *anyopaque, rows: usize, k: usize) !Q8Ptrs {
+    const p = q8Ptrs(w8.base.?, w8.layout.dq_off, .{ .ms = w8.layout.ms_d, .k = k });
+    try d.launch(w8.act_q8, .{ .x = pf.actQ8X(k), .y = pf.actQ8Y(rows) }, .{ x, p.q, p.s, p.b, @as(i32, @intCast(rows)), @as(i32, @intCast(k)), p.ms });
+    return p;
+}
+
+/// XPU_FAST_PREFILL=2 linear for rows > 16: quantize X, then the W4A8 GEMM (128-row tiles above 64 rows).
+fn linearW8(d: *Dev, w8: ld.PrefillW8, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !void {
+    const p = try quantDense(d, w8, x, rows, q.k);
+    const big = rows > 64;
+    const kern = if (f32_out) (if (big) w8.qmm_f32 else w8.qmm_f32_64) else (if (big) w8.qmm_bf16 else w8.qmm_bf16_64);
+    try d.launch(kern, .{ .x = pf.qmmW8X(q.n), .y = pf.qmmW8Y(rows) }, .{
+        q.w.?, q.s.?, q.b.?, p.q, p.s, p.b, p.ms, @as(i32, @intCast(q.k)), @as(i32, @intCast(q.n)), @as(i32, @intCast(rows)), y,
+    });
 }
 
 pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *anyopaque, inj_in: *anyopaque, has_br: i32, rows: usize) !void {
@@ -124,6 +150,17 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
             a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed,
         });
     } else if (d.kf_prefill) |kp| {
+        if (kp.w8) |w8| if (w8.layout.denseFits(rows, hc.down.k)) {
+            const xn = try quantDense(d, w8, a.norm, rows, hc.down.k);
+            try d.launch(w8.hc_down, .{ .x = pf.hcDownX(hc.n_down, kp.hcd_tiles), .y = pf.rowTiles(rows) }, .{
+                xn.q, xn.s, xn.b, xn.ms, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj,
+            });
+            const xa = try quantDense(d, w8, a.act, rows, hc.up.k);
+            try d.launch(w8.hc_upmix, .{ .x = pf.hcUpmixW8X(hc.up.n), .y = pf.rowTiles(rows) }, .{
+                xa.q, xa.s, xa.b, xa.ms, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed, r_i,
+            });
+            return;
+        };
         try d.launch(kp.hc_down, .{ .x = pf.hcDownX(hc.n_down, kp.hcd_tiles), .y = pf.rowTiles(rows) }, .{
             a.norm, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj,
         });
@@ -560,6 +597,10 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         }
     } else {
         try d.launch(if (kf_ctrl) |f| f.route_topk else d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
+        if (rows > 16) if (d.kf_prefill) |kp| {
+            try d.launch(kp.moe_compact64, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
+            return moePrefill(d, a, lw, shp, kp, rows, out_f32);
+        };
         const compact = if (kf_ctrl != null and rows <= 16) kf_ctrl.?.moe_compact else d.k.moe_compact;
         try d.launch(compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
     }
@@ -602,14 +643,6 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         try d.launch(d.k.moe_down_1, .{ .x = @intCast(shp.ms.dims / 16), .y = max_p }, .{
             a.moe_act, a.active, a.n_act, lw.routed_down.w.?, lw.routed_down.s.?, lw.routed_down.b.?, a.moe_down,
         });
-    } else if (d.kf_prefill) |kp| {
-        const groups = pf.moeGroups(rows, shp.ms.topk, shp.local_e);
-        try d.launch(kp.moe_up, .{ .x = pf.moeUpX(shp.ms.moe_w), .y = groups }, .{
-            a.mixed, a.active, a.exp_grp, a.n_act, lw.routed_gate.w.?, lw.routed_gate.s.?, lw.routed_gate.b.?, lw.routed_up.w.?, lw.routed_up.s.?, lw.routed_up.b.?, a.moe_act,
-        });
-        try d.launch(kp.moe_down, .{ .x = pf.moeDownX(shp.ms.dims), .y = groups }, .{
-            a.moe_act, a.exp_grp, a.n_act, lw.routed_down.w.?, lw.routed_down.s.?, lw.routed_down.b.?, a.moe_down,
-        });
     } else {
         const max_grp: u32 = @intCast(@min(rows * shp.ms.topk, shp.local_e + (rows * shp.ms.topk) / 32));
         try d.launch(d.k.moe_up_dpas, .{ .x = @intCast(shp.ms.moe_w / 64), .y = max_grp }, .{
@@ -634,8 +667,6 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
             try d.launch(d.k.moe_sh_up_1, .{ .x = @intCast(shp.sh_w / 16), .y = @intCast(rows) }, .{
                 a.mixed, lw.shared_gate.w.?, lw.shared_gate.s.?, lw.shared_gate.b.?, lw.shared_up.w.?, lw.shared_up.s.?, lw.shared_up.b.?, a.sh_act, sh_w_i,
             });
-        } else if (d.kf_prefill) |kp| {
-            try d.launch(kp.sh_up, .{ .x = pf.shUpX(shp.sh_w), .y = pf.rowTiles(rows) }, sh_args ++ .{r_i});
         } else {
             try d.launch(d.k.moe_sh_up_dpas, .{ .x = @intCast((shp.sh_w + 31) / 32), .y = @intCast((rows + 31) / 32) }, .{
                 a.mixed, lw.shared_gate.w.?, lw.shared_gate.s.?, lw.shared_gate.b.?, lw.shared_up.w.?, lw.shared_up.s.?, lw.shared_up.b.?, a.sh_act, sh_w_i, r_i,
@@ -646,6 +677,56 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
 
     try d.launch(if (kf_ctrl) |f| f.moe_combine else d.k.moe_combine, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
         a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(shp.sh_w > 0)), r_i,
+    });
+}
+
+/// XPU_FAST_PREFILL=1|2 MoE for rows > 16 after fn_moe_compact64: the pair rows gathered once (BF16 rows, or their
+/// int8 quantization for mode 2), routed gate + up + SwiGLU and routed down on 64-pair expert tiles (BF16 routed
+/// outputs in moe_down), the shared expert on the row tiles, then the f32 combine. Mode 2 quantizes `mixed` once for
+/// the gather and the shared gate + up; the routed SwiGLU leaves fn_moe_up_w4a8 already quantized.
+fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.PrefillFastKernels, rows: usize, out_f32: *anyopaque) !void {
+    const r_i: i32 = @intCast(rows);
+    const sh_w_i: i32 = @intCast(shp.sh_w);
+    const gate = lw.routed_gate;
+    const up = lw.routed_up;
+    const down = lw.routed_down;
+    const sg = lw.shared_gate;
+    const su = lw.shared_up;
+    const groups = pf.moeGroups(rows, shp.ms.topk, shp.local_e);
+    const pairs = pf.moePairs(rows, shp.ms.topk, shp.local_e);
+    const has_sh = shp.sh_w > 0;
+    const w8: ?ld.PrefillW8 = if (kp.w8) |w| (if (w.layout.denseFits(rows, shp.ms.dims)) w else null) else null;
+    if (w8) |w| {
+        const l = w.layout;
+        const x = try quantDense(d, w, a.mixed, rows, shp.ms.dims);
+        const gq = q8Ptrs(w.base.?, l.gq_off, l.gq);
+        const aq = q8Ptrs(w.base.?, l.aq_off, l.aq);
+        try d.launch(w.gather_q8, .{ .x = pairs }, .{ x.q, x.s, x.b, x.ms, a.active, a.n_act, gq.q, gq.s, gq.b, gq.ms });
+        try d.launch(w.moe_up, .{ .x = pf.moeUpW8X(shp.ms.moe_w), .y = groups }, .{
+            gq.q, gq.s, gq.b, gq.ms, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, aq.q, aq.s, aq.b,
+        });
+        try d.launch(w.moe_down, .{ .x = pf.moeDownW8X(shp.ms.dims), .y = groups }, .{
+            aq.q, aq.s, aq.b, aq.ms, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+        });
+        if (has_sh) try d.launch(w.sh_up, .{ .x = pf.moeUpW8X(shp.sh_w), .y = pf.rowTiles(rows) }, .{
+            x.q, x.s, x.b, x.ms, sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, sh_w_i, r_i,
+        });
+    } else {
+        // the gathered BF16 pair rows sit in moe_down until fn_moe_down_dpas_fast overwrites them with its outputs
+        try d.launch(kp.moe_gather_bf16, .{ .x = pairs }, .{ a.mixed, a.active, a.n_act, a.moe_down });
+        try d.launch(kp.moe_up, .{ .x = pf.moeUpX(shp.ms.moe_w), .y = groups }, .{
+            a.moe_down, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
+        });
+        try d.launch(kp.moe_down, .{ .x = pf.moeDownX(shp.ms.dims), .y = groups }, .{
+            a.moe_act, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+        });
+        if (has_sh) try d.launch(kp.sh_up, .{ .x = pf.shUpX(shp.sh_w), .y = pf.rowTiles(rows) }, .{
+            a.mixed, sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, sh_w_i, r_i,
+        });
+    }
+    if (has_sh) try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
+    try d.launch(kp.moe_combine_bf16, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
+        a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(has_sh)), r_i,
     });
 }
 
