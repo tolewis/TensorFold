@@ -10,6 +10,15 @@ fn zeModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     return b.createModule(.{ .root_source_file = b.path("zig/src/xpu/ze.zig"), .target = target, .optimize = optimize, .link_libc = true });
 }
 
+/// The images built at 128 GRF a thread (`-cl-intel-128-GRF-per-thread`): the Gemma 4 prompt rows and every Flash
+/// Next image except the rows > 16 prefill GEMMs (`*_prefillfast`) and the chunked-WY GDN prefill (`*_gdnchunk`),
+/// which keep 256 GRF for their 64-row register tiles. The decode images stay at 128 GRF.
+pub fn rowsGrf(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "rows_")) return true;
+    if (!std.mem.startsWith(u8, name, "flashnext")) return false;
+    return !std.mem.endsWith(u8, name, "_prefillfast") and !std.mem.endsWith(u8, name, "_gdnchunk");
+}
+
 pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, build_options: *std.Build.Step.Options) void {
     const ocloc = b.option([]const u8, "ocloc", "Intel offline compiler") orelse "ocloc";
     const device = b.option([]const u8, "xpu-device", "ocloc device for the XPU kernels") orelse "bmg";
@@ -51,10 +60,10 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "flashnext35_fusefast", "zig/kernels/xpu/flashnext/fn_fuse_fast.cl", " -DFN_SHAPE=35 -cl-mad-enable" },
         .{ "flashnext_gdnexact", "zig/kernels/xpu/flashnext/fn_gdn_exact.cl", " -DFN_SHAPE=125" },
         .{ "flashnext35_gdnexact", "zig/kernels/xpu/flashnext/fn_gdn_exact.cl", " -DFN_SHAPE=35" },
-        // XPU_FAST_PREFILL=1: the rows > 16 Q4-G32 prefill GEMMs (explicit fma, like flashnext_q4fast)
+        // XPU_FAST_PREFILL=1|2: the rows > 16 Q4-G32 prefill GEMMs (explicit fma, like flashnext_q4fast), GRF 256
         .{ "flashnext_prefillfast", "zig/kernels/xpu/flashnext/fn_prefill_fast.cl", " -DFN_SHAPE=125 -cl-mad-enable" },
         .{ "flashnext35_prefillfast", "zig/kernels/xpu/flashnext/fn_prefill_fast.cl", " -DFN_SHAPE=35 -cl-mad-enable" },
-        // XPU_GDN_CHUNK=1: the chunked-WY Gated DeltaNet prefill (bf16 DPAS, f32 state), contraction allowed
+        // XPU_GDN_CHUNK=1: the chunked-WY Gated DeltaNet prefill (bf16 DPAS, f32 state), contraction allowed, GRF 256
         .{ "flashnext_gdnchunk", "zig/kernels/xpu/flashnext/fn_gdn_chunk.cl", " -DFN_SHAPE=125 -cl-mad-enable" },
         .{ "flashnext35_gdnchunk", "zig/kernels/xpu/flashnext/fn_gdn_chunk.cl", " -DFN_SHAPE=35 -cl-mad-enable" },
         // XPU_ATTN_PREFILL=1: the one-pass int8 GQA-8 prefill attention (shape-free), contraction allowed, GRF 128
@@ -66,7 +75,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     }) |k| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
         c.addFileArg(b.path(k[1]));
-        c.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s} -I zig/kernels/xpu/qwen27", .{ if (std.mem.startsWith(u8, k[0], "rows_") or std.mem.startsWith(u8, k[0], "flashnext")) opts_rows else opts, k[2] }), "-output_no_suffix", "-output", k[0], "-out_dir" });
+        c.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s} -I zig/kernels/xpu/qwen27", .{ if (rowsGrf(k[0])) opts_rows else opts, k[2] }), "-output_no_suffix", "-output", k[0], "-out_dir" });
         c.setCwd(b.path("."));
         c.addFileInput(b.path("zig/kernels/xpu/gemma4/attn_rows_g4.cl"));
         for ([_][]const u8{ "flashnext.cl", "fn_dpas.cl", "fn_mixers.cl", "fn_moe_head.cl", "fn_mixers_fast.cl", "fn_q4_fast.cl", "fn_ctrl_fast.cl", "fn_sample.cl", "fn_dflash2.cl", "fn_fuse_fast.cl", "fn_gdn_exact.cl", "fn_prefill_fast.cl", "fn_gdn_chunk.cl", "fn_attn_prefill.cl" }) |part| c.addFileInput(b.path(b.fmt("zig/kernels/xpu/flashnext/{s}", .{part})));

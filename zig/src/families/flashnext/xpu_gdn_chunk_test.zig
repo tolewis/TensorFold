@@ -13,7 +13,9 @@
 //! (0.67, 1), a non-zero state) and edge rows (g = 0 mid-chunk, g = 1e-35, whole chunks of g = 1, beta = 0, beta = 1).
 //! Acceptance: R = 32 .. 512 within WP-K8b (ys max_abs_err <= 2e-3, median and p99 <= 5e-4, cosine >= 0.99999; state
 //! max_abs_err <= 2e-3, rel_l2_err <= 1e-3; no NaN or Inf). R = 2048 and R = 8192 (128 chunks) also meet WP-K9c: ys
-//! p99 = 0, f32 before rbf <= 5e-6, cosine >= 0.9999999.
+//! p99 = 0, f32 before rbf <= 5e-6, cosine >= 0.9999999, state rel_l2_err <= 1e-5. The scan mirror runs the 32-column
+//! work-groups of WP-K10d as two 16-column halves (the halves share the A operands only). DPAS2 on the products
+//! without H misses these bounds (the last test), so every product keeps DPAS3.
 const std = @import("std");
 const t = std.testing;
 const ld = @import("xpu_load.zig");
@@ -241,6 +243,17 @@ fn dpas3(acc: *Acc, ah: *const ATile, al: *const ATile, bh: *const BRows, bl: *c
     dpas(acc, ah, bh);
 }
 
+/// The products without H (prep K K^T, Q K^T, W and U; scan QKc Delta and (D . K)^T Delta): DPAS3 as in the kernels,
+/// or, for the DPAS2 check, without one cross term.
+const NonH = enum { dpas3, no_a_lo, no_b_lo };
+var non_h: NonH = .dpas3;
+
+fn dpasNonH(acc: *Acc, ah: *const ATile, al: *const ATile, bh: *const BRows, bl: *const BRows) void {
+    if (non_h != .no_b_lo) dpas(acc, ah, bl);
+    if (non_h != .no_a_lo) dpas(acc, al, bh);
+    dpas(acc, ah, bh);
+}
+
 fn loBf(x: f32, hi: u16) u16 {
     return toBf(x - bf(hi));
 }
@@ -428,8 +441,8 @@ fn prepGroup(d: *const Data, sc: Scratch, c: usize, hv: usize) void {
                 }
                 const bhx = expandB(&bh);
                 const blx = expandB(&bl);
-                dpas3(&kk, &akh, &akl, &bhx, &blx);
-                dpas3(&qk, &aqh, &aql, &bhx, &blx);
+                dpasNonH(&kk, &akh, &akl, &bhx, &blx);
+                dpasNonH(&qk, &aqh, &aql, &bhx, &blx);
             }
             var oh: ATile = undefined;
             var ol: ATile = undefined;
@@ -516,7 +529,7 @@ fn prepGroup(d: *const Data, sc: Scratch, c: usize, hv: usize) void {
                             bh[pp][lane] = hi2(x0, x1);
                             bl[pp][lane] = lo2(x0, x1);
                         };
-                        dpas3(&acc[u], &ah, &al, &expandB(&bh), &expandB(&bl));
+                        dpasNonH(&acc[u], &ah, &al, &expandB(&bh), &expandB(&bl));
                     }
                 }
                 for (0..4) |u| {
@@ -553,13 +566,19 @@ fn packH(h: *const [2]Acc, dst: *[256]u32) void {
     };
 }
 
-/// Mirror of fn_gdn_chunk_scan, work-group (vt, hv): sub-groups sg = 0 .. 7, H rows 16 sg + 8 u + r in h[sg][u][r].
-/// `raw` gets the f32 readout before its bf16 rounding.
+/// Mirror of fn_gdn_chunk_scan, work-group (vt, hv): ld.gdn_chunk_vcols V columns as halves of 16. The halves share
+/// every A operand and have their own H and Delta tiles (hb + 8 u tiles, db + 4 u tiles), so each half is the 16-column
+/// scan of its columns.
 fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys: []f32, raw: []f32) void {
+    for (0..ld.gdn_chunk_vcols / 16) |u| scanHalf(d, sc, vt * ld.gdn_chunk_vcols + u * 16, hv, s_out, ys, raw);
+}
+
+/// One 16-column half of a scan work-group (V columns v0 .. v0 + 15): sub-groups sg = 0 .. 7, H rows 16 sg + 8 w + r
+/// in h[sg][w][r]. `raw` gets the f32 readout before its bf16 rounding.
+fn scanHalf(d: *const Data, sc: Scratch, v0: usize, hv: usize, s_out: []f32, ys: []f32, raw: []f32) void {
     const nk = d.nk;
     const nv = d.nv;
     const hk = hv / (nv / nk);
-    const v0 = vt * 16;
     const qs = nk * dk;
     var hb: [8 * 256]u32 = @splat(0xFFFF_FFFF);
     var db: [4 * 256]u32 = @splat(0xFFFF_FFFF);
@@ -620,7 +639,7 @@ fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys
             // 2. Y += QKc Delta, rows 8 sg + r
             for (0..sg / 2 + 1) |jj| {
                 const qt = sc.qkt[ch * qkt_ch + (sg * 4 + jj) * 256 ..];
-                dpas3(&y[sg], &readA(qt[0..128]), &readA(qt[128..256]), &dx[jj][0], &dx[jj][1]);
+                dpasNonH(&y[sg], &readA(qt[0..128]), &readA(qt[128..256]), &dx[jj][0], &dx[jj][1]);
             }
             for (0..8) |r| for (0..16) |lane| {
                 const i = sg * 8 + r;
@@ -653,8 +672,8 @@ fn scanGroup(d: *const Data, sc: Scratch, vt: usize, hv: usize, s_out: []f32, ys
                         a1l[r][lane] = loBf(x1, a1h[r][lane]);
                     }
                 }
-                dpas3(&hn[0], &a0h, &a0l, &dx[jj][0], &dx[jj][1]);
-                dpas3(&hn[1], &a1h, &a1l, &dx[jj][0], &dx[jj][1]);
+                dpasNonH(&hn[0], &a0h, &a0l, &dx[jj][0], &dx[jj][1]);
+                dpasNonH(&hn[1], &a1h, &a1l, &dx[jj][0], &dx[jj][1]);
             }
             h[sg] = hn;
             packH(&h[sg], hb[sg * 256 ..][0..256]);
@@ -710,9 +729,10 @@ const Err = struct {
         return e.nonfinite == 0 and e.ys_max <= 2e-3 and e.ys_median <= 5e-4 and e.ys_p99 <= 5e-4 and e.ys_cos >= 0.99999 and e.st_max <= 2e-3 and e.st_rel_l2 <= 1e-3;
     }
 
-    /// WP-K9c (2-pass split H): ys p99 = 0, f32 before rbf <= 5e-6, cosine >= 0.9999999, and `within`.
+    /// WP-K9c (2-pass split H): ys p99 = 0, f32 before rbf <= 5e-6, cosine >= 0.9999999, state rel_l2_err <= 1e-5
+    /// (WP-K10d), and `within`.
     fn exact(e: Err) bool {
-        return e.within() and e.ys_p99 == 0.0 and e.raw_max <= 5e-6 and e.ys_cos >= 0.9999999;
+        return e.within() and e.ys_p99 == 0.0 and e.raw_max <= 5e-6 and e.ys_cos >= 0.9999999 and e.st_rel_l2 <= 1e-5;
     }
 };
 
@@ -816,6 +836,9 @@ test "xpu gdn chunk: scratch bytes, chunk count and the 64-row switch" {
     try t.expectEqual(@as(usize, 64 * 128), ut_ch);
     try t.expectEqual(@as(usize, 8 * 4 * 256), qkt_ch);
     try t.expectEqual(@as(usize, 128), dv_ch);
+    // fn_gdn_chunk_scan: 32 V columns (two halves of 16) a work-group, 4 work-groups a value head
+    try t.expectEqual(@as(u32, 32), ld.gdn_chunk_vcols);
+    try t.expectEqual(@as(u32, 4), ld.gdn_chunk_vtiles);
     // 35B TP1 at the 2048-row cap: 32 chunks x 32 value heads x 80.5 KiB
     const b35 = st.GdnChunkScratch.bytesFor(32, 2048);
     try t.expectEqual(@as(usize, 32 << 20), b35.wt);
@@ -857,15 +880,31 @@ test "xpu gdn chunk: R = 2048, 2-pass split H: ys p99 = 0, f32 before rbf <= 5e-
     };
 }
 
-test "xpu gdn chunk: R = 8192 (128 chunks), 2-pass split H: ys p99 = 0, f32 before rbf <= 5e-6, cos >= 0.9999999 (35B)" {
+test "xpu gdn chunk: R = 8192 (128 chunks), 2-pass split H: ys p99 = 0, f32 before rbf <= 5e-6, cos >= 0.9999999 (35B, 125B)" {
     const gpa = t.allocator;
-    const c = cases[0];
-    for ([_]Kind{ .realistic, .edge }) |kind| {
-        const d = try Data.init(gpa, c.nk, c.nv, 8192, kind, 0x8192_9c + @as(u64, @backingInt(kind)));
+    for (cases[0..2], 0..) |c, ci| for ([_]Kind{ .realistic, .edge }) |kind| {
+        const d = try Data.init(gpa, c.nk, c.nv, 8192, kind, 0x8192_9c + ci * 2 + @as(u64, @backingInt(kind)));
         defer d.deinit(gpa);
-        const heads = c.heads[1..3];
+        // 35B: both heads of one key head; 125B: one head
+        const heads = if (ci == 0) c.heads[1..3] else c.heads[2..3];
         const e = try runCase(gpa, &d, heads);
         report("R8192", .{ .nk = c.nk, .nv = c.nv, .heads = heads }, 8192, kind, e);
         try t.expect(e.exact());
+    };
+}
+
+test "xpu gdn chunk: DPAS2 on the products without H misses the R = 2048 bounds, so they keep DPAS3 (35B, 125B)" {
+    const gpa = t.allocator;
+    defer non_h = .dpas3;
+    for ([_]NonH{ .no_a_lo, .no_b_lo }) |mode| {
+        non_h = mode;
+        for (cases[0..2], 0..) |c, ci| {
+            const d = try Data.init(gpa, c.nk, c.nv, 2048, .realistic, 0x2048_8b + ci * 2);
+            defer d.deinit(gpa);
+            const heads = c.heads[0..1];
+            const e = try runCase(gpa, &d, heads);
+            report(@tagName(mode), .{ .nk = c.nk, .nv = c.nv, .heads = heads }, 2048, .realistic, e);
+            try t.expect(!e.exact());
+        }
     }
 }
