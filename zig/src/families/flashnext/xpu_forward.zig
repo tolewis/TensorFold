@@ -172,6 +172,7 @@ pub const Runner = struct {
         r.syncAll() catch {};
         r.graphs.deinit(r.graphDropper()); // regular lists before the context goes
         for (0..r.tp) |rk| st.freeGdnChunk(&r.devs[rk], &r.acts[rk]);
+        for (0..r.tp) |rk| st.freeDdTree(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| st.freePrefillW8(&r.devs[rk]);
         for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
@@ -847,6 +848,7 @@ pub const Runner = struct {
 
         const meta = try ddtree.finalizeMetaI32(parents);
         r.last_tree_meta = meta;
+        s.win_tree_meta = meta;
         const pos0 = s.pos;
         const rows = ids.len;
 
@@ -1096,7 +1098,7 @@ pub const Runner = struct {
         const pos0 = s.win_pos0;
         const pos0_i: i32 = @intCast(pos0);
         var path_packed: u64 = 0;
-        var is_first_chain = (k == @as(usize, r.last_tree_meta.first_leaf) + 1);
+        var is_first_chain = (s.win_rows == s.win_tree_meta.n_nodes and k == @as(usize, s.win_tree_meta.first_leaf) + 1);
         for (path, 0..) |p, i| {
             if (p >= s.win_rows) return error.CannotRewind;
             path_packed |= (@as(u64, p) & 0xFF) << @intCast(i * 8);

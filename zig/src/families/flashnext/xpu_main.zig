@@ -281,6 +281,35 @@ fn runVerifyTest(e: *Engine, prompt: []const u32, serial: []const u32) !void {
         std.debug.print("verify test ({s} drafts): {d} rounds, equal to serial: {}\n", .{ if (perfect) "perfect" else "wrong", rounds, same });
         if (!same) return error.VerifyMismatch;
     }
+    if (e.ddtreeOn()) {
+        // Branching tree verify test: 0 -> 1 -> 2 -> 3 (wrong), 2 -> 4 -> 5 (wrong), 0 -> 6 -> 7 (serial)
+        try e.reset();
+        try prefillPlain(e, prompt);
+        var got: std.ArrayList(u32) = .empty;
+        defer got.deinit(gpa);
+        try got.append(gpa, try e.argmax());
+        var rounds: usize = 0;
+        const parents = [_]i32{ -1, 0, 1, 2, 2, 4, 0, 6 };
+        while (got.items.len < serial.len) {
+            var block: [8]u32 = @splat(0);
+            block[0] = got.items[got.items.len - 1];
+            const at1 = got.items.len;
+            if (at1 < serial.len) block[6] = serial[at1];
+            if (at1 + 1 < serial.len) block[7] = serial[at1 + 1];
+            try e.verifyTree(&block, &parents);
+            var g: [8]i32 = undefined;
+            try e.rowTokens(&g);
+            var picks: [8]u32 = undefined;
+            for (0..8) |i| picks[i] = @intCast(g[i]);
+            const acc = ddtree.treeAccept(&e.r.cur.win_tree_meta, &block, &picks, serial.len - got.items.len, &.{});
+            try e.keepPath(acc.path[0..acc.keep]);
+            for (0..acc.keep) |k| try got.append(gpa, acc.emit[k]);
+            rounds += 1;
+        }
+        const same = std.mem.eql(u32, got.items[0..serial.len], serial);
+        std.debug.print("verify test (ddtree branch): {d} rounds, equal to serial: {}\n", .{ rounds, same });
+        if (!same) return error.VerifyMismatch;
+    }
 }
 
 fn runMtpBench(e: *Engine, prompt: []const u32, serial: []const u32) !void {
@@ -354,7 +383,7 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
             try e.rowTokens(g[0..win_len]);
             var picks: [ddtree.max_nodes]u32 = undefined;
             for (0..win_len) |i| picks[i] = @intCast(g[i]);
-            const acc_res = ddtree.treeAccept(&e.r.last_tree_meta, win[0..win_len], picks[0..win_len], serial.len - got.items.len + 1, &.{});
+            const acc_res = ddtree.treeAccept(&e.r.cur.win_tree_meta, win[0..win_len], picks[0..win_len], serial.len - got.items.len, &.{});
             try e.keepPath(acc_res.path[0..acc_res.keep]);
             for (0..acc_res.keep) |k| {
                 prev_kept[k] = acc_res.emit[k];

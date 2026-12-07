@@ -216,9 +216,33 @@ KERNEL(256) void fn_attn_prep_int8_tree_dpos(global const ushort *P, global cons
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// 4. Ancestor-masked int8 sparse attention (GQA <= 8 and GQA > 8).
-static inline long key_at(global const int *IDS, int sparse, int r, int j) {
-  return sparse ? (long)IDS[(long)r * 2052 + j] : (long)j;
+// 4. Ancestor-masked int8 sparse attention (GQA <= 8 and GQA > 8) + QSA unpooled-block mask & NKR fixup.
+static inline long key_at_tree(global const int *IDS, int sparse, int r, int j, int pos0) {
+  if (!sparse) return (long)j;
+  return j < 2048 ? (long)IDS[(long)r * 2052 + j] : (long)(pos0 & ~3) + (long)(j - 2048);
+}
+
+// Mask out unpooled partial/tree blocks b in [pos0/4 .. (pos0 + R)/4] from QSA top-512 competition.
+// Grid: (R), WG = 16.
+KERNEL(16) void fn_tree_qsa_mask_scores(global float *SC, global const int *DPOS, int nb_max, int R) {
+  const int r = get_group_id(0);
+  const int lid = get_local_id(0);
+  if (r >= R) return;
+  const int pos0 = DPOS[0];
+  const int b0 = pos0 / 4;
+  const int b1 = (pos0 + R) / 4;
+  const int b = b0 + lid;
+  if (b <= b1 && b < nb_max) SC[(long)r * nb_max + b] = -INFINITY;
+}
+
+// Extend NKR[r] for sparse rows so the tail covers [pos0 & ~3, pos0 + r + 1) without overflowing IDS[r, 2052].
+// Grid: (1), WG = 16.
+KERNEL(16) void fn_tree_qsa_fix_nkr(global int *NKR, global const int *SPR, global const int *DPOS, int R) {
+  const int r = get_local_id(0);
+  if (r < R && SPR[r] != 0) {
+    const int pos0 = DPOS[0];
+    NKR[r] = 2048 + (pos0 + r + 1 - (pos0 & ~3));
+  }
 }
 
 static inline void load_q16(global const ushort *Q, long head_row, int lane, float q[16]) {
@@ -292,7 +316,7 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
   float nks = 0.0f, nvs = 0.0f;
   uchar nvis = 0;
   if (j0 + k_idx < j1) {
-    const long kpos = key_at(IDS, sparse, r, j0 + k_idx);
+    const long kpos = key_at_tree(IDS, sparse, r, j0 + k_idx, pos0);
     nvis = (kpos < pos0) ? 1 : (uchar)((anc_mask >> (int)(kpos - pos0)) & 1u);
     const long kv = kpos * NKV + hk;
     nk = *(global const uint4 *)(KC + kv * 256 + c * 16);
@@ -313,7 +337,7 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (jb + CHUNK + k_idx < j1) {
-      const long kpos = key_at(IDS, sparse, r, jb + CHUNK + k_idx);
+      const long kpos = key_at_tree(IDS, sparse, r, jb + CHUNK + k_idx, pos0);
       nvis = (kpos < pos0) ? 1 : (uchar)((anc_mask >> (int)(kpos - pos0)) & 1u);
       const long kv = kpos * NKV + hk;
       nk = *(global const uint4 *)(KC + kv * 256 + c * 16);
@@ -381,7 +405,7 @@ KERNEL(16) void fn_attn_sparse_int8_tree_dpos(global const ushort *Q, global con
       s[t] = -INFINITY;
       vis[t] = 0;
       if (t < bk) {
-        const long kpos = key_at(IDS, sparse, r, jb + t);
+        const long kpos = key_at_tree(IDS, sparse, r, jb + t, pos0);
         const uchar v = (kpos < pos0) ? 1 : (uchar)((anc_mask >> (int)(kpos - pos0)) & 1u);
         vis[t] = v;
         if (v) {

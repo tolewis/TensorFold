@@ -5,6 +5,7 @@ const ld = @import("xpu_load.zig");
 const store = @import("xpu_store.zig");
 const fwd = @import("xpu_forward.zig");
 const dflash2 = @import("xpu_dflash2.zig");
+const ddtree = @import("xpu_ddtree.zig");
 const Runner = fwd.Runner;
 const linear_n = ld.linear_n;
 const attn_n = ld.attn_n;
@@ -214,6 +215,7 @@ pub const Seq = struct {
     win_open: bool = false,
     win_pos0: u32 = 0,
     win_rows: u32 = 0,
+    win_tree_meta: ddtree.TreeMeta = .{},
     win_history: [2]i64 = .{ 0, 0 },
     win_ids: [max_verify_rows]u32 = @splat(0),
     // --drafter: the DFlash2 context ring, the open window's taps and the ring's cursors
@@ -363,6 +365,7 @@ pub const DdTreeScratch = struct {
     d_tree: *anyopaque,
     tree_gdn_state: *anyopaque,
     tree_scores: *anyopaque,
+    gdn_bytes: usize,
 };
 
 /// Allocate the XPU_DDTREE=1 scratch of one rank.
@@ -373,7 +376,17 @@ pub fn allocDdTree(d: *Dev, a: *RankActs, nv: usize) !void {
         .d_tree = try d.allocZero(128),
         .tree_gdn_state = try d.allocZero(gdn_bytes),
         .tree_scores = try d.allocZero(scores_bytes),
+        .gdn_bytes = gdn_bytes,
     };
+}
+
+/// Free the XPU_DDTREE=1 scratch of one rank.
+pub fn freeDdTree(d: *Dev, a: *RankActs) void {
+    const dt = a.ddtree orelse return;
+    d.freeBuf(dt.d_tree, 128);
+    d.freeBuf(dt.tree_gdn_state, dt.gdn_bytes);
+    d.freeBuf(dt.tree_scores, 7 * 16 * 16 * @sizeOf(f32));
+    a.ddtree = null;
 }
 
 /// Scratch of the XPU_ATTN_PREFILL=1 sparse tiles: fn_qsa_tile8_union writes it, fn_attn_prefill_tile8_int8 reads it.

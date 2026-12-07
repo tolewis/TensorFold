@@ -284,3 +284,58 @@ test "ddtree: host mirror of fn_tree_compact_kv_int8 + ancestor mask matches ser
     }
     try std.testing.expectEqualSlices(i8, &.{ 50, 51, 52, 54, 55 }, kv[pos0 .. pos0 + path.len]);
 }
+
+test "ddtree: QSA sparse tree key_at_tree + mask_scores + fix_nkr at pos0=2048 and pos0=8192" {
+    const parents = [_]i8{ -1, 0, 1, 2, 2, 4, 0, 6 };
+    const meta = try ddtree.finalizeMeta(&parents);
+    const rows: usize = 8;
+
+    for ([_]usize{ 2048, 8192 }) |pos0| {
+        const b0 = pos0 / 4; // 512 or 2048
+        const b1 = (pos0 + rows) / 4; // 514 or 2050
+        const nb_max = b1 + 4;
+        const tail_start = pos0 & ~@as(usize, 3);
+
+        // Mirror fn_tree_qsa_mask_scores: blocks [b0..b1] get -inf, committed blocks [0..b0-1] get finite scores
+        var sc = try std.testing.allocator.alloc(f32, rows * nb_max);
+        defer std.testing.allocator.free(sc);
+        for (0..rows) |r| {
+            for (0..nb_max) |b| sc[r * nb_max + b] = if (b < b0) @floatFromInt(b) else 1e9; // poisoned unpooled blocks
+            for (b0..@min(b1 + 1, nb_max)) |b| sc[r * nb_max + b] = -std.math.inf(f32);
+        }
+
+        // For each row r, top-512 blocks from [0..(pos0+r+1)/4) must all be < b0
+        for (0..rows) |r| {
+            const complete = (pos0 + r + 1) / 4;
+            const sparse = complete > 512;
+            const nkr: usize = if (sparse) 2048 + (pos0 + r + 1 - tail_start) else pos0 + r + 1;
+            if (sparse) {
+                try std.testing.expectEqual(@as(usize, 2048 + r + 1), nkr);
+                // Top-512 selected keys are [0..2048), all strictly < tail_start (no unpooled block b >= b0)
+                // Tail keys [2048..nkr) map to tail_start + (j - 2048) = pos0 .. pos0 + r
+                var seen_anc: u8 = 0;
+                for (2048..nkr) |j| {
+                    const kpos = tail_start + (j - 2048);
+                    try std.testing.expect(kpos >= pos0 and kpos <= pos0 + r);
+                    const k: u3 = @intCast(kpos - pos0);
+                    const vis = ((meta.anc_mask[r] >> k) & 1) != 0;
+                    if (vis) {
+                        // Zero duplicate ancestors
+                        try std.testing.expectEqual(@as(u8, 0), (seen_anc >> k) & 1);
+                        seen_anc |= @as(u8, 1) << k;
+                    }
+                }
+                // Every ancestor in [pos0, pos0 + r] was attended
+                try std.testing.expectEqual(meta.anc_mask[r], seen_anc);
+            } else {
+                // Dense row (e.g. pos0 = 2048, r < 3 -> complete == 512 <= 512)
+                var seen_anc: u8 = 0;
+                for (pos0..nkr) |kpos| {
+                    const k: u3 = @intCast(kpos - pos0);
+                    if (((meta.anc_mask[r] >> k) & 1) != 0) seen_anc |= @as(u8, 1) << k;
+                }
+                try std.testing.expectEqual(meta.anc_mask[r], seen_anc);
+            }
+        }
+    }
+}

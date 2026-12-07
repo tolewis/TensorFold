@@ -843,10 +843,11 @@ pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: 
         a.iq, kv.ikc, eps, pw_i, nq_i, nkv_i,
     });
 
+    const max_keys = @min(pos0 + rows, 2048 + 3 + rows);
     const ns: usize = if (d.graph_dpos != null)
-        graph.slices
+        @max(graph.slices, (2048 + 3 + rows + 31) / 32)
     else
-        (@min(pos0 + rows, ld.attn_dense_keys) + 31) / 32;
+        (max_keys + 31) / 32;
     const ns_i: i32 = @intCast(ns);
 
     if (d.graph_dpos != null) {
@@ -857,19 +858,26 @@ pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: 
             try d.launch(kg.qsa_scores, .{ .x = @intCast((rows + 15) / 16), .y = graph.scoreColumns(d.graph_bucket, @intCast(nb_max)) }, .{
                 a.iq, kv.pooled, kv.pooled_s.?, dpos, a.qsa_sc, nb_max, rows_i,
             });
+            try d.launch(kd.qsa_mask_scores, .{ .x = r_u }, .{ a.qsa_sc, dpos, nb_max, rows_i });
             try d.launch(kg.qsa_hist, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.hist, nb_max });
             try d.launch(kg.qsa_collect, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.hist, qf.cand, qf.cnt, qf.win, nb_max });
             try d.launch(kg.qsa_refine, .{ .x = r_u }, .{ dpos, qf.hist, qf.cand, qf.cnt, qf.win, qf.meta, qf.offs, nb_max });
         }
         try d.launch(kg.qsa_emit, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.meta, qf.offs, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max });
+        try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, rows_i });
     } else {
         const complete_max = pos0 / ld.index_ratio;
-        if (complete_max > ld.index_top) {
-            try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
-                a.iq, kv.pooled, kv.pooled_s.?, @as(i32, @intCast(pos0)), a.qsa_sc, nb_max, rows_i,
-            });
+        const need_sparse = (pos0 + rows) / ld.index_ratio > ld.index_top;
+        if (need_sparse) {
+            if (complete_max > 0) {
+                try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
+                    a.iq, kv.pooled, kv.pooled_s.?, @as(i32, @intCast(pos0)), a.qsa_sc, nb_max, rows_i,
+                });
+            }
+            try d.launch(kd.qsa_mask_scores, .{ .x = r_u }, .{ a.qsa_sc, dpos, nb_max, rows_i });
         }
         try qsaSelect(d, a, a.qsa_sc, pos0, rows, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max);
+        try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, rows_i });
     }
 
     const args = .{ a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, a.qsa_ids, a.qsa_nkr, a.qsa_spr, dpos, dt.d_tree, a.pm, a.pl, a.po, ns_i, nq_i, nkv_i };
