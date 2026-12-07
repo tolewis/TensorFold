@@ -156,14 +156,15 @@ test "dflash2 tp: the drafter's stream and snapshot bytes are one rank-0 ring on
 // ---- XPU_TP_SPIN=1 ----
 
 test "tp spin: eligibility, slot and wrap-safe arrival match tp.cl" {
-    try t.expectEqual(@as(usize, 16 * 2048), tp_mod.SPIN_MAX_F32);
+    try t.expectEqual(@as(usize, 16 * 2560), tp_mod.SPIN_MAX_F32);
     for ([_]usize{ 1, 8, 16 }) |rows| {
         try t.expect(tp_mod.spinEligible(true, 2, rows * 2048));
+        try t.expect(tp_mod.spinEligible(true, 2, rows * 2560));
         try t.expect(!tp_mod.spinEligible(false, 2, rows * 2048));
         try t.expect(!tp_mod.spinEligible(true, 4, rows * 2048));
         try t.expect(!tp_mod.spinEligible(true, 1, rows * 2048));
     }
-    try t.expect(!tp_mod.spinEligible(true, 2, 17 * 2048)); // a prompt chunk keeps the event path
+    try t.expect(!tp_mod.spinEligible(true, 2, 17 * 2560)); // a prompt chunk keeps the event path
     try t.expect(!tp_mod.spinEligible(true, 2, 0));
     try t.expect(!tp_mod.spinEligible(true, 2, 6));
     try t.expectEqual(@as(u32, 1), tp_mod.spinSlot(1));
