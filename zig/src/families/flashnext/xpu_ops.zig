@@ -3,6 +3,7 @@ const std = @import("std");
 const ld = @import("xpu_load.zig");
 const st = @import("xpu_state.zig");
 const fwd = @import("xpu_forward.zig");
+const ple = @import("xpu_ple.zig");
 const q4f = @import("xpu_q4fast.zig");
 const pf = @import("xpu_prefill.zig");
 const graph = @import("xpu_graph.zig");
@@ -1035,18 +1036,33 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
         }
     }
 
-    // Gather Layer 1 PLE rows per stream on CPU while GPUs execute Layer 0!
+    // Gather Layer 1 PLE rows per stream (GPU VRAM when XPU_PLE_VRAM=1, else CPU while GPUs run Layer 0)
     {
-        var row0: usize = 0;
-        for (seqs, wins) |sq, w| {
-            try r.ngram.rows(&sq.history, w, r.host_ple[row0 * r.shp.ms.dims ..][0 .. w.len * r.shp.ms.dims]);
-            row0 += w.len;
+        if (r.ple_vram_on) {
+            const heads = r.ngram.hash.heads;
+            var row0: usize = 0;
+            for (seqs, wins) |sq, w| {
+                for (w) |tok| {
+                    try ple.lastIds(r.ngram.hash, &sq.history, @intCast(tok), r.host_ple_ids[row0 * heads ..][0..heads]);
+                    for (0..sq.history.len - 1) |hi| sq.history[hi] = sq.history[hi + 1];
+                    sq.history[sq.history.len - 1] = @intCast(tok);
+                    row0 += 1;
+                }
+            }
+            for (0..r.tp) |rk| try r.devs[rk].copy(r.acts[rk].d_ple_ids.?, r.host_ple_ids.ptr, total * heads * 8);
+            try fwd.ple_vram.gatherIds(r.devs[0..r.tp], r.gpus[0..r.tp], r.lists[0..r.tp], r.acts[0..r.tp], r.ple_vram_tables[0..r.tp], &r.comm, heads, r.shp.ms.dims, total);
+        } else {
+            var row0: usize = 0;
+            for (seqs, wins) |sq, w| {
+                try r.ngram.rows(&sq.history, w, r.host_ple[row0 * r.shp.ms.dims ..][0 .. w.len * r.shp.ms.dims]);
+                row0 += w.len;
+            }
+            for (0..r.tp) |rk| try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, total * r.shp.ms.dims * 2);
         }
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
             const lw1 = &r.weights[rk].layers[1];
-            try d.copy(a.ple_emb, r.host_ple.ptr, total * r.shp.ms.dims * 2);
             try linearBf16(d, lw1.ple_key, a.ple_emb, a.ple_keys, total);
             try linearBf16(d, lw1.ple_val, a.ple_emb, a.ple_vals, total);
             try d.launch(d.k.ple_gate, .{ .x = @intCast(total) }, .{

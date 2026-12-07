@@ -398,6 +398,57 @@ pub const TpComm = struct {
         }
     }
 
+    /// Queues an asynchronous cross-GPU deterministic BF16 AllReduce (used by XPU_PLE_VRAM=1 for rows > 16).
+    pub fn allReduceBf16(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, src_opt: ?[]const *anyopaque, dst: []const *anyopaque, count_bf16: usize) !void {
+        if (c.tp == 1) {
+            if (src_opt) |src| if (src[0] != dst[0]) {
+                try ze.check(gpus[0].api.zeCommandListAppendMemoryCopy(lists[0], dst[0], src[0], count_bf16 * 2, null, 0, null));
+            };
+            return;
+        }
+        if (c.step >= MAX_PIPE_STEPS) try c.syncAll(gpus, lists);
+        const bytes = count_bf16 * 2;
+        if (bytes > c.max_bytes or count_bf16 % 4 != 0) return error.InvalidAllReduceSize;
+
+        const s = c.step;
+        const slot = s % RING_SLOTS;
+        c.step += 1;
+
+        var waits: [MAX_TP]ze.H = undefined;
+        for (0..c.tp) |r| {
+            const sb = c.send_buf[r][slot];
+            if (src_opt) |src| if (src[r] != sb) {
+                try ze.check(gpus[r].api.zeCommandListAppendMemoryCopy(lists[r], sb, src[r], bytes, null, 0, null));
+            };
+            const ev = c.readyEv(s, r);
+            try ze.check(gpus[r].api.zeCommandListAppendSignalEvent(lists[r], ev));
+            waits[r] = ev;
+        }
+
+        const n4: u32 = @intCast(count_bf16 / 4);
+        const groups: ze.GroupCount = .{ .x = (n4 + 255) / 256 };
+        for (0..c.tp) |r| {
+            const g = &gpus[r];
+            if (c.tp == 2) {
+                const k = c.k[r].ar2_bf16;
+                try g.arg(k, 0, c.send_buf[0][slot]);
+                try g.arg(k, 1, c.send_buf[1][slot]);
+                try g.arg(k, 2, dst[r]);
+                try g.arg(k, 3, @as(i32, @intCast(n4)));
+                try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &groups, null, 2, &waits));
+            } else {
+                const k = c.k[r].ar4_bf16;
+                try g.arg(k, 0, c.send_buf[0][slot]);
+                try g.arg(k, 1, c.send_buf[1][slot]);
+                try g.arg(k, 2, c.send_buf[2][slot]);
+                try g.arg(k, 3, c.send_buf[3][slot]);
+                try g.arg(k, 4, dst[r]);
+                try g.arg(k, 5, @as(i32, @intCast(n4)));
+                try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &groups, null, 4, &waits));
+            }
+        }
+    }
+
     /// Queues an asynchronous cross-GPU deterministic FP32 AllReduce (used by FlashNext / FP32 partials).
     pub fn allReduceF32(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, src_opt: ?[]const *anyopaque, dst: []const *anyopaque, count_f32: usize) !void {
         if (c.tp == 1) {

@@ -391,6 +391,18 @@ pub const Ngram = struct {
         g.files.deinit(g.gpa);
     }
 
+    /// Release host mmap files after shards are uploaded to GPU VRAM (keeps `hash`, `scale`, `pool`).
+    pub fn releaseHostMmap(g: *Ngram) void {
+        g.waitWarm();
+        for (g.files.items) |*o| o.close();
+        g.files.clearRetainingCapacity();
+        for (0..g.hash.shards) |s| {
+            g.w[s] = &.{};
+            g.s[s] = &.{};
+            g.b[s] = &.{};
+        }
+    }
+
     pub fn width(g: *const Ngram) usize {
         return g.hash.heads * g.hash.dh;
     }
