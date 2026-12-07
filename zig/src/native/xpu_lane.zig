@@ -53,11 +53,13 @@ pub fn Xpu(comptime S: type) type {
         /// The family's engine has drafted rounds (Nemotron: verifyRows, keepRows, draftKept, draftFirst).
         const has_head = @hasDecl(S.Engine, "verifyRows");
         const has_probs = @hasDecl(S.Engine, "draftFirstProbs");
+        const has_ddtree = @hasDecl(S.Engine, "ddtreeOn");
         const has_solo = @hasDecl(S, "soloRows");
         /// A stream's sequence, its held drafts, its last window's unkept rows and where that window started.
         pub const Lane = struct {
             seq: *Seq,
             held: [max_rows]u32 = undefined,
+            parents: [max_rows]i32 = @splat(-1),
             probs: [max_rows]f64 = @splat(0),
             held_n: usize = 0,
             pending: ?u32 = null,
@@ -170,6 +172,7 @@ pub fn Xpu(comptime S: type) type {
                 .draft_slack = if (fixed_block and has_probs) max_drafts else 0,
                 .root_copies = self.root_copies,
                 .copy_match = if (self.root_copies) self.copy_match else 8,
+                .head_trees = self.ddtreeOn(),
             };
         }
 
@@ -405,12 +408,15 @@ pub fn Xpu(comptime S: type) type {
             if (comptime @hasDecl(S.Engine, "verifyMulti")) if (windows.len > 1) return self.verifyShared(windows, out);
             const e = self.e;
             for (windows, out) |w, *o| {
-                if (w.parents != null) return error.TreesNotBuilt;
+                const is_tree = w.parents != null;
+                if (is_tree and !self.ddtreeOn()) return error.TreesNotBuilt;
                 const rows = w.rows();
                 if (rows > max_rows) return error.WindowTooWide;
                 const l = try self.bound(w.stream);
                 try self.settle(l, null);
-                for (w.positions, 0..) |p, r| if (p != e.m.pos + 1 + r) return error.PositionMismatch;
+                if (!is_tree) {
+                    for (w.positions, 0..) |p, r| if (p != e.m.pos + 1 + r) return error.PositionMismatch;
+                }
                 var ids: [max_rows]u32 = undefined;
                 ids[0] = w.pending;
                 if (w.held > 0) {
@@ -423,7 +429,11 @@ pub fn Xpu(comptime S: type) type {
                     o.sampled[0] = try self.stepOne(w.pending, w.stream.sampling, w.positions[0]);
                     continue;
                 }
-                try e.verifyRows(ids[0..rows]);
+                if (is_tree) {
+                    if (comptime has_ddtree) try e.verifyTree(ids[0..rows], w.parents.?) else return error.TreesNotBuilt;
+                } else {
+                    try e.verifyRows(ids[0..rows]);
+                }
                 try self.drawRows(0, rows, w.stream.sampling, w.positions, o.sampled);
                 @memcpy(o.drafts, ids[1..rows]);
                 l.pending = @intCast(rows);
@@ -477,7 +487,11 @@ pub fn Xpu(comptime S: type) type {
             }
         }
 
-        /// One-row rounds were fed in place; drafted windows keep their path's rows (a chain prefix).
+        fn ddtreeOn(self: *const Self) bool {
+            return if (comptime has_ddtree) self.e.ddtreeOn() else false;
+        }
+
+        /// One-row rounds were fed in place; drafted windows keep their path's rows (chain prefix or DDTree path).
         fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
             const self = of(ptr);
             for (windows, paths) |w, path| {
@@ -486,6 +500,16 @@ pub fn Xpu(comptime S: type) type {
                     continue;
                 }
                 if (path.len == 0) return error.EmptyPath;
+                if (comptime has_ddtree) {
+                    if (self.e.ddtreeOn()) {
+                        const l = try self.bound(w.stream);
+                        if (l.pending != null) {
+                            try self.e.keepPath(path);
+                            l.pending = null;
+                        }
+                        continue;
+                    }
+                }
                 for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
                 if (comptime has_head) try self.settle(try self.bound(w.stream), path.len);
             }
@@ -498,6 +522,27 @@ pub fn Xpu(comptime S: type) type {
             if (!self.drafting()) return error.NoDraftHead;
             for (requests) |r| {
                 const l = try self.bound(r.stream);
+                if (comptime has_ddtree) {
+                    if (self.e.ddtreeOn()) {
+                        if (l.pending != null) {
+                            if (r.rows) |path| try self.e.keepPath(path) else try self.e.keepRows(1);
+                            l.pending = null;
+                        }
+                        if (r.position != self.e.m.pos + 1) return error.PositionMismatch;
+                        const depth = @min(r.depth, max_rows - 1);
+                        if (r.rows) |path| {
+                            l.held_n = try self.e.draftKeptTree(r.follow[0..path.len], l.start, depth, &l.held, &l.parents, &l.probs);
+                        } else {
+                            const first = r.first orelse return error.NoFirstToken;
+                            const t = switch (first) {
+                                .handle => |h| self.drawn[h % ring],
+                                .value => |v| v,
+                            };
+                            l.held_n = try self.e.draftFirstTree(t, depth, &l.held, &l.parents, &l.probs);
+                        }
+                        continue;
+                    }
+                }
                 try self.settle(l, if (r.rows) |path| path.len else null);
                 if (r.position != self.e.m.pos + 1) return error.PositionMismatch;
                 const depth = @min(r.depth, max_rows - 1);
@@ -525,6 +570,13 @@ pub fn Xpu(comptime S: type) type {
             if (comptime !(has_head and has_probs)) unreachable;
             const self = of(ptr);
             const l = self.lane_of.getPtr(s) orelse return error.UnknownStream;
+            if (self.ddtreeOn()) {
+                return .{
+                    .count = @intCast(l.held_n),
+                    .tokens = try gpa.dupe(u32, l.held[0..l.held_n]),
+                    .parents = try gpa.dupe(i32, l.parents[0..l.held_n]),
+                };
+            }
             return .{ .count = @intCast(l.held_n), .tokens = try gpa.dupe(u32, l.held[0..l.held_n]) };
         }
 

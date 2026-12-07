@@ -9,6 +9,7 @@ pub const st = @import("xpu_state.zig");
 pub const ops = @import("xpu_ops.zig");
 pub const dflash2 = @import("xpu_dflash2.zig");
 pub const graph = @import("xpu_graph.zig");
+const ddtree = @import("xpu_ddtree.zig");
 const pf = @import("xpu_prefill.zig");
 pub const RankSeq = st.RankSeq;
 pub const Seq = st.Seq;
@@ -74,6 +75,12 @@ pub const Runner = struct {
     l0_graph: bool = false,
     graphs: graph.GraphCache = .{},
     host_pos: []i32 = &.{}, // [1] the pass's pos0, copied to acts[rk].d_pos first in a recorded pass
+    // XPU_DDTREE=1: 7-node best-first tree speculative verification
+    ddtree_on: bool = false,
+    ddtree_temp: f32 = 1.0,
+    ddtree_cut: f32 = 0.0,
+    host_tree: []ddtree.TreeMeta = &.{}, // [1] pinned TreeMeta, copied to acts[rk].ddtree.d_tree
+    last_tree_meta: ddtree.TreeMeta = .{},
     // Sequence binding
     own: Seq = undefined,
     cur: *Seq = undefined,
@@ -166,6 +173,7 @@ pub const Runner = struct {
         r.syncAll() catch {};
         r.graphs.deinit(r.graphDropper()); // regular lists before the context goes
         for (0..r.tp) |rk| st.freeGdnChunk(&r.devs[rk], &r.acts[rk]);
+        for (0..r.tp) |rk| st.freeDdTree(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| st.freePrefillW8(&r.devs[rk]);
         for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
@@ -245,12 +253,35 @@ pub const Runner = struct {
         if (!r.kv_int8 or !r.fast_ctrl or r.devs[0].kf_ctrl == null) return;
         for (0..r.tp) |rk| {
             try r.devs[rk].loadGraphKv();
-            r.acts[rk].d_pos = try r.devs[rk].allocZero(64);
+            if (r.acts[rk].d_pos == null) r.acts[rk].d_pos = try r.devs[rk].allocZero(64);
             r.gpus[rk] = r.devs[rk].g; // keep the module, kernel, queue and buffer handles tracked in gpus[rk].owned
         }
-        r.host_pos = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..r.tp], 1);
-        r.gpus[0] = r.devs[0].g;
+        if (r.host_pos.len == 0) {
+            r.host_pos = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..r.tp], 1);
+            r.gpus[0] = r.devs[0].g;
+        }
         r.l0_graph = true;
+    }
+
+    /// XPU_DDTREE=1: loads the DDTree images (`fn_ddtree.cl` + `fn_ddtree_gdn.cl`) and allocates per-rank
+    /// tree scratch (`d_tree`, `tree_gdn_state`, `tree_scores`, `host_tree`). Requires int8 KV and DFlash-2.
+    pub fn loadDdTree(r: *Runner, temp: f32, cut: f32) !void {
+        if (!r.kv_int8 or r.df == null) return;
+        const shape_35 = r.shp.ms.dims == 2560;
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadDdTree(shape_35);
+            try st.allocDdTree(&r.devs[rk], &r.acts[rk], r.shp.nv);
+            if (r.acts[rk].d_pos == null) r.acts[rk].d_pos = try r.devs[rk].allocZero(64);
+            r.gpus[rk] = r.devs[rk].g;
+        }
+        if (r.host_pos.len == 0) {
+            r.host_pos = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..r.tp], 1);
+        }
+        r.host_tree = try st.allocHostSlice(ddtree.TreeMeta, &r.devs[0], r.gpus[0..r.tp], 1);
+        r.gpus[0] = r.devs[0].g;
+        r.ddtree_temp = temp;
+        r.ddtree_cut = cut;
+        r.ddtree_on = true;
     }
 
     /// Destroys the regular lists of recorded passes that leave the cache (eviction, a freed stream, deinit).
@@ -325,6 +356,67 @@ pub const Runner = struct {
         try ops.checkIds(&.{anchor});
         if (r.tp == 1) return df.propose(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, want, out, probs);
         return r.dflashProposeTp(df, anchor, committed, @min(want, @min(out.len, probs.len)), out, probs);
+    }
+
+    /// XPU_DDTREE=1: proposes a best-first DDTree of up to `want` (<= 7) draft nodes after `anchor`.
+    /// Writes draft tokens into `out_tokens[0..n]`, their parent indices (relative to root 0 = anchor) into
+    /// `out_parents[0..n]`, and edge probabilities into `out_probs[0..n]`. Returns the full `WalkResult`.
+    pub fn dflashProposeTree(
+        r: *Runner,
+        anchor: u32,
+        committed: usize,
+        want: usize,
+        out_tokens: []u32,
+        out_parents: []i32,
+        out_probs: []f64,
+    ) !ddtree.WalkResult {
+        const df = r.df orelse return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
+        if (!r.ddtree_on) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
+        try ops.checkIds(&.{anchor});
+        const max_w = @min(want, @min(ddtree.max_draft, @min(out_tokens.len, @min(out_parents.len, out_probs.len))));
+        if (max_w == 0) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
+
+        const d0 = &r.devs[0];
+        const nd = try df.proposeHidden(d0, &r.cur.df, r.weights[0].embed, anchor, committed, max_w);
+        if (nd == 0) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
+
+        if (r.tp == 1) {
+            try ops.linearBf16(d0, r.weights[0].head, df.drafts(), df.logits, nd);
+            try df.proposeSelector(d0, nd);
+        } else {
+            defer r.dflashResetEvents();
+            const rows_b = nd * dflash2.hidden * 2;
+            try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, r.df_evs[0]));
+            for (1..r.tp) |rk| {
+                const d = &r.devs[rk];
+                const a = &r.acts[rk];
+                try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+                try d.copy(a.mixed, df.drafts(), rows_b);
+                try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, nd);
+                try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, r.df_evs[rk]));
+            }
+            try ops.linearBf16(d0, r.weights[0].head, df.drafts(), r.acts[0].shard_logits, nd);
+            try df.proposeSelector(d0, nd);
+            try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), r.df_evs[1..r.tp].ptr));
+            const vp = r.shp.vocab_per;
+            for (0..nd) |row| for (0..r.tp) |src_rk| {
+                const cp = dflash2.shardCopy(row, src_rk, vocab, vp);
+                try d0.copy(off(df.logits, cp.dst), off(r.acts[src_rk].shard_logits, cp.src), cp.len);
+            };
+        }
+
+        const res = try df.proposeFinishTree(d0, anchor, nd, r.acts[0].ddtree.?.tree_scores, .{
+            .n_draft = nd,
+            .tree_temp = r.ddtree_temp,
+            .tree_cut = r.ddtree_cut,
+            .tree_nodes = max_w,
+        });
+        for (0..res.n_out) |i| {
+            out_tokens[i] = res.draft[i];
+            out_parents[i] = res.meta.parent[i + 1];
+            out_probs[i] = res.probs[i];
+        }
+        return res;
     }
 
     /// TP > 1 proposal with the full vocabulary: the drafter's layers on rank 0, then each rank projects the draft rows
@@ -796,6 +888,356 @@ pub const Runner = struct {
             s.history = hist;
         }
         s.pos = s.win_pos0 + kept;
+        s.win_open = false;
+    }
+
+    /// XPU_DDTREE=1: verify an `n_nodes` (`1..8`) tree (`ids[0]` = anchor, `parents[0] == -1`, DFS pre-order).
+    /// Supports both L0 graph replay (`graph.Key.is_tree = true`) and immediate submission.
+    pub fn verifyTree(r: *Runner, ids: []const u32, parents: []const i32) !void {
+        if (!r.ddtree_on) return error.DdTreeOff;
+        if (ids.len == 0 or ids.len > ddtree.max_nodes or parents.len != ids.len) return error.WindowTooWide;
+        try ops.checkIds(ids);
+        const s = r.cur;
+        if (s.pos + ids.len > s.cap) return error.PromptTooLong;
+
+        const meta = try ddtree.finalizeMetaI32(parents);
+        r.last_tree_meta = meta;
+        s.win_tree_meta = meta;
+        const pos0 = s.pos;
+        const rows = ids.len;
+
+        s.win_pos0 = pos0;
+        s.win_rows = @intCast(rows);
+        s.win_history = s.history;
+        @memcpy(s.win_ids[0..rows], ids);
+        s.win_open = true;
+
+        const df_taps: ?*anyopaque = if (r.df != null) s.df.vtaps else null;
+        const can_graph = (graph.Conditions{
+            .enabled = r.l0_graph,
+            .kv_int8 = r.kv_int8,
+            .fast_ctrl = r.fast_ctrl and r.devs[0].kf_ctrl != null and r.acts[0].qsa_fast != null,
+            .profiling = r.devs[0].prof.on,
+            .rows = rows,
+            .save_prompt_streams = false,
+            .graph_safe_comm = r.comm.isGraphSafe(),
+            .df_row0 = 0,
+        }).usable();
+
+        if (can_graph and try r.graphPassTree(s, ids, &meta, df_taps, pos0)) {
+            r.last_rows = @intCast(rows);
+            return;
+        }
+        r.host_pos[0] = @intCast(pos0);
+        r.host_tree[0] = meta;
+        try r.passBodyTree(s, ids, &meta, df_taps, pos0, false);
+        try r.syncAll();
+        r.last_rows = @intCast(rows);
+    }
+
+    fn graphPassTree(r: *Runner, s: *Seq, ids: []const u32, meta: *const ddtree.TreeMeta, df_taps: ?*anyopaque, pos0: usize) !bool {
+        const rows = ids.len;
+        const bucket = graph.kvBucket(pos0 + rows) orelse return false;
+        const key: graph.Key = .{
+            .seq_ptr = @intFromPtr(s),
+            .rows = @intCast(rows),
+            .inplace = false,
+            .logits_mode = @backingInt(LogitsMode.all),
+            .bucket = bucket,
+            .has_df_taps = df_taps != null,
+            .is_tree = true,
+        };
+        const lists = r.graphs.get(key) orelse r.recordGraphTree(s, ids, meta, key, df_taps, pos0) catch |err| {
+            std.log.warn("XPU_L0_GRAPH: recording a {d}-row tree pass failed ({s}); passes run on the immediate lists from now on", .{ rows, @errorName(err) });
+            r.l0_graph = false;
+            r.graphs.deinit(r.graphDropper());
+            return false;
+        };
+        for (r.devs[0..r.tp]) |*d| if (d.imm_dirty) {
+            try r.syncAll();
+            break;
+        };
+        for (ids, 0..) |tok, i| r.host_ids[i] = @intCast(tok);
+        r.host_pos[0] = @intCast(pos0);
+        r.host_tree[0] = meta.*;
+        try r.ngram.rowsTree(&s.history, ids, meta.parent[0..rows], r.host_ple[0 .. rows * r.shp.ms.dims]);
+        for (0..r.tp) |rk| try r.devs[rk].g.execList(r.devs[rk].reg_queue, lists[rk]);
+        for (0..r.tp) |rk| try r.devs[rk].g.syncQueue(r.devs[rk].reg_queue);
+        if (r.tp > 1) try r.comm.checkSpinErr();
+        return true;
+    }
+
+    fn recordGraphTree(r: *Runner, s: *Seq, ids: []const u32, meta: *const ddtree.TreeMeta, key: graph.Key, df_taps: ?*anyopaque, pos0: usize) ![max_tp]ze.H {
+        if (r.tp > 1) try r.syncAll();
+        var lists: [max_tp]ze.H = @splat(null);
+        errdefer r.graphDropper().drop(lists);
+        for (0..r.tp) |rk| {
+            lists[rk] = try r.devs[rk].g.regularList(0);
+            r.gpus[rk] = r.devs[rk].g;
+        }
+        const saved_step = r.comm.step;
+        const saved_spin_used = r.comm.spin_used;
+        for (0..r.tp) |rk| {
+            const d = &r.devs[rk];
+            d.list = lists[rk];
+            r.lists[rk] = lists[rk];
+            d.graph_dpos = r.acts[rk].d_pos.?;
+            d.graph_bucket = key.bucket;
+        }
+        defer {
+            for (0..r.tp) |rk| {
+                const d = &r.devs[rk];
+                d.list = d.imm_list;
+                r.lists[rk] = d.imm_list;
+                d.graph_dpos = null;
+                d.graph_bucket = 0;
+            }
+            r.comm.step = saved_step;
+            r.comm.spin_used = saved_spin_used;
+        }
+        try r.passBodyTree(s, ids, meta, df_taps, pos0, true);
+        for (0..r.tp) |rk| try r.devs[rk].g.closeList(lists[rk]);
+        if (r.graphs.put(key, lists)) |old| r.graphDropper().drop(old.lists);
+        return lists;
+    }
+
+    fn passBodyTree(r: *Runner, s: *Seq, ids: []const u32, meta: *const ddtree.TreeMeta, df_taps: ?*anyopaque, pos0: usize, comptime graph_rec: bool) !void {
+        const rows = ids.len;
+        if (!graph_rec) for (ids, 0..) |tok, i| {
+            r.host_ids[i] = @intCast(tok);
+        };
+        var br_dst: [max_tp]*anyopaque = undefined;
+        for (0..r.tp) |rk| {
+            br_dst[rk] = r.acts[rk].branch;
+            const d = &r.devs[rk];
+            const a = &r.acts[rk];
+            try d.copy(a.d_pos.?, r.host_pos.ptr, 4);
+            try d.copy(a.ddtree.?.d_tree, r.host_tree.ptr, @sizeOf(ddtree.TreeMeta));
+            try d.copy(a.ids, r.host_ids.ptr, rows * 4);
+            const ew = r.weights[rk].embed;
+            if (ew.dense) {
+                try d.launch(d.k.embed_bf16, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
+            } else {
+                try d.launch(d.k.embed_q4, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
+            }
+        }
+
+        // Layer 0 (GDN tree) in parallel with CPU PLE gather
+        {
+            for (0..r.tp) |rk| {
+                const d = &r.devs[rk];
+                const a = &r.acts[rk];
+                const lw = &r.weights[rk].layers[0];
+                try ops.hcReadout(d, a, lw.attn_hc, a.h, a.dummy, a.dummy, 0, rows);
+                const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+                try ops.gdnRankTree(r, rk, lw, 0, &s.ranks[rk], rows, out_dst);
+            }
+            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
+            for (0..r.tp) |rk| {
+                const d = &r.devs[rk];
+                const a = &r.acts[rk];
+                const lw = &r.weights[rk].layers[0];
+                try ops.hcReadout(d, a, lw.mlp_hc, a.h, a.branch, a.inj, 1, rows);
+                const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+                try ops.moeRank(r, rk, lw, rows, moe_dst);
+            }
+            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
+            for (0..r.tp) |rk| {
+                const d = &r.devs[rk];
+                const a = &r.acts[rk];
+                try d.launch(d.k.hc_writeback_only, .{ .x = @intCast(rows), .y = @intCast(r.shp.ms.dims / 256) }, .{ a.h, a.branch, a.inj, @as(i32, 1) });
+            }
+        }
+
+        if (!graph_rec) try r.ngram.rowsTree(&s.history, ids, meta.parent[0..rows], r.host_ple[0 .. rows * r.shp.ms.dims]);
+        for (0..r.tp) |rk| {
+            try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * r.shp.ms.dims * 2);
+            try ops.pleRankTree(r, rk, &r.weights[rk].layers[1], &s.ranks[rk], rows);
+        }
+
+        var pending_br: i32 = 0;
+        for (1..r.shp.ms.layers_n) |l| {
+            for (0..r.tp) |rk| {
+                const d = &r.devs[rk];
+                const a = &r.acts[rk];
+                const lw = &r.weights[rk].layers[l];
+                try ops.hcReadout(d, a, lw.attn_hc, a.h, a.branch, a.inj, pending_br, rows);
+            }
+            if (df_taps) |taps| {
+                if (r.dflashTapSlotForNextLayer(l)) |tap_idx| {
+                    try r.captureDFlashTap(0, r.acts[0].h, r.acts[0].mixed, taps, rows, tap_idx, 0);
+                }
+            }
+            for (0..r.tp) |rk| {
+                const a = &r.acts[rk];
+                const lw = &r.weights[rk].layers[l];
+                const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+                if (lw.linear) {
+                    try ops.gdnRankTree(r, rk, lw, ld.linearIndex(l), &s.ranks[rk], rows, out_dst);
+                } else {
+                    try ops.attnRankTree(r, rk, lw, s.ranks[rk].layerKv(ld.attnIndex(l)), pos0, rows, out_dst);
+                }
+            }
+            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
+            for (0..r.tp) |rk| {
+                const d = &r.devs[rk];
+                const a = &r.acts[rk];
+                const lw = &r.weights[rk].layers[l];
+                try ops.hcReadout(d, a, lw.mlp_hc, a.h, a.branch, a.inj, 1, rows);
+            }
+            for (0..r.tp) |rk| {
+                const a = &r.acts[rk];
+                const lw = &r.weights[rk].layers[l];
+                const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+                try ops.moeRank(r, rk, lw, rows, moe_dst);
+            }
+            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
+            pending_br = 1;
+        }
+
+        for (0..r.tp) |rk| {
+            const d = &r.devs[rk];
+            const a = &r.acts[rk];
+            try d.launch(d.k.hc_writeback_only, .{ .x = @intCast(rows), .y = @intCast(r.shp.ms.dims / 256) }, .{ a.h, a.branch, a.inj, @as(i32, 1) });
+            try d.copy(s.ranks[rk].verify_streams, a.h, rows * r.shp.ms.wide * 2);
+            try d.copy(s.ranks[rk].last_streams, off(a.h, (rows - 1) * r.shp.ms.wide * 2), r.shp.ms.wide * 2);
+        }
+
+        // Final head & argmax over all `rows` tree nodes
+        for (0..r.tp) |rk| {
+            const d = &r.devs[rk];
+            const a = &r.acts[rk];
+            try ops.hcReadout(d, a, r.weights[rk].mixer, a.h, a.dummy, a.dummy, 0, rows);
+            const dst = if (r.tp == 1) a.logits_bf16.? else a.shard_logits;
+            try ops.linearBf16(d, r.weights[rk].head, a.mixed, dst, rows);
+        }
+        if (r.tp > 1) {
+            const d0 = &r.devs[0];
+            const a0 = &r.acts[0];
+            const vp = r.shp.vocab_per;
+            for (0..rows) |row| for (0..r.tp) |src_rk| {
+                const cp = dflash2.shardCopy(row, src_rk, vocab, vp);
+                try d0.copy(off(a0.logits_bf16.?, cp.dst), off(r.acts[src_rk].shard_logits, cp.src), cp.len);
+            };
+        }
+        const d0 = &r.devs[0];
+        const a0 = &r.acts[0];
+        try d0.launch(d0.k.logits_part, .{ .x = 256, .y = @intCast(rows) }, .{
+            a0.logits_bf16.?, @as(i32, vocab), a0.part_v.?, a0.part_i.?, a0.part_s.?,
+        });
+        try d0.launch(d0.k.logits_best, .{ .x = @intCast(rows) }, .{
+            a0.part_v.?, a0.part_i.?, a0.part_s.?, a0.out_tok.?, a0.out_best.?,
+        });
+        try d0.copy(r.host_tok.ptr, a0.out_tok.?, rows * 4);
+        try d0.copy(r.host_best.ptr, a0.out_best.?, rows * 16);
+    }
+
+    /// XPU_DDTREE=1: commit an arbitrary accepted root-to-node `path` (`path[0] == 0`, `1 <= path.len <= win_rows`).
+    pub fn keepRowsPath(r: *Runner, path: []const u32) !void {
+        return r.keepRowsPathSeq(r.cur, path);
+    }
+
+    pub fn keepRowsPathSeq(r: *Runner, s: *Seq, path: []const u32) !void {
+        if (!s.win_open) return;
+        if (path.len == 0 or path.len > s.win_rows or path.len > ddtree.max_nodes or path[0] != 0) return error.CannotRewind;
+
+        // If the path is a contiguous prefix 0..k-1 and not a tree pass, delegate to keepRowsSeq.
+        if (!r.ddtree_on) {
+            for (path, 0..) |p, i| if (p != i) return error.CannotRewind;
+            return r.keepRowsSeq(s, @intCast(path.len));
+        }
+
+        const k = path.len;
+        const k_i: i32 = @intCast(k);
+        const pos0 = s.win_pos0;
+        const pos0_i: i32 = @intCast(pos0);
+        var path_packed: u64 = 0;
+        var is_first_chain = (s.win_rows == s.win_tree_meta.n_nodes and k == @as(usize, s.win_tree_meta.first_leaf) + 1);
+        for (path, 0..) |p, i| {
+            if (p >= s.win_rows) return error.CannotRewind;
+            path_packed |= (@as(u64, p) & 0xFF) << @intCast(i * 8);
+            if (p != i) is_first_chain = false;
+        }
+
+        const nk_i: i32 = @intCast(r.shp.nk);
+        const nv_i: i32 = @intCast(r.shp.nv);
+        const nkv_i: i32 = @intCast(r.shp.nkv);
+        const st_b = r.shp.nv * 128 * 128 * 4;
+        const b0 = pos0 / ld.index_ratio;
+        const b1 = (pos0 + k) / ld.index_ratio;
+
+        for (0..r.tp) |rk| {
+            const d = &r.devs[rk];
+            const kd = d.kf_ddtree.?;
+            const rs = &s.ranks[rk];
+
+            // 1. Shift Layer 1 PLE tail along `path`
+            try d.launch(kd.shift_ple, .{ .x = @intCast((r.shp.ms.wide + 255) / 256) }, .{
+                rs.ple_tail, rs.saved_ple_nrow, k_i, @as(i32, @intCast(r.shp.ms.wide)), path_packed,
+            });
+
+            // 2. Compact KV + IKC along `path`, then pool any 4-token blocks completed by [pos0, pos0 + k)
+            for (0..r.shp.ms.layers_n) |l| {
+                if (ld.linearLayer(l)) continue;
+                const ai = ld.attnIndex(l);
+                const kv = rs.layerKv(ai);
+                const lw = &r.weights[rk].layers[l];
+                if (k > 1) {
+                    try d.launch(kd.compact_kv, .{ .x = @intCast(r.shp.nkv + 1) }, .{
+                        kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, kv.ikc, pos0_i, k_i, nkv_i, path_packed,
+                    });
+                }
+                if (b1 > b0) {
+                    try d.launch(d.kf_kv.?.qsa_pool_int8, .{ .x = @intCast(b1 - b0) }, .{
+                        kv.ikc, kv.pooled, kv.pooled_s.?, pos0_i, lw.ik_scale.?, r.weights[rk].inv_freq, @as(f32, 1e-6), k_i,
+                    });
+                }
+            }
+
+            // 3. Update GDN state + conv windows
+            if (is_first_chain) {
+                for (0..r.shp.ms.linear_n) |li| {
+                    try d.copy(rs.state[li], rs.tmp_state[li], st_b);
+                    try d.launch(d.k.shift_window, .{ .x = @intCast((r.shp.gdn_conv + 255) / 256) }, .{
+                        rs.conv[li], rs.saved_proj[li], @as(i64, @intCast(r.shp.gdn_pw)), k_i, @as(i32, 3), @as(i32, @intCast(r.shp.gdn_conv)),
+                    });
+                }
+            } else {
+                for (0..r.shp.ms.layers_n) |l| {
+                    if (!ld.linearLayer(l)) continue;
+                    const li = ld.linearIndex(l);
+                    const lw = &r.weights[rk].layers[l];
+                    try d.launch(kd.gdn_replay_path, .{ .x = @intCast(r.shp.nk) }, .{
+                        rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, rs.state[li], k_i, path_packed, nk_i, nv_i,
+                    });
+                }
+            }
+
+            // 4. Compact verify_streams along `path` and update last_streams
+            if (k > 1) {
+                try d.launch(kd.compact_rows, .{ .x = @intCast((r.shp.ms.wide + 255) / 256) }, .{
+                    rs.verify_streams, k_i, @as(i32, @intCast(r.shp.ms.wide)), path_packed,
+                });
+            }
+            try d.copy(rs.last_streams, off(rs.verify_streams, (k - 1) * r.shp.ms.wide * 2), r.shp.ms.wide * 2);
+        }
+
+        // 5. Compact DFlash-2 vtaps along `path` before absorbing into the drafter ring
+        if (r.df) |df| {
+            if (k > 1) {
+                const tw = df.cfg.ntaps * dflash2.hidden;
+                try r.devs[0].launch(r.devs[0].kf_ddtree.?.compact_rows, .{ .x = @intCast((tw + 255) / 256) }, .{
+                    s.df.vtaps.?, k_i, @as(i32, @intCast(tw)), path_packed,
+                });
+            }
+            try df.absorb(&r.devs[0], &s.df, s.df.vtaps.?, pos0, k, 0);
+        }
+
+        // 6. Advance PLE history along accepted path tokens
+        var hist = s.win_history;
+        for (path) |p| hist = .{ hist[1], @intCast(s.win_ids[p]) };
+        s.history = hist;
+        s.pos = @intCast(pos0 + k);
         s.win_open = false;
     }
 

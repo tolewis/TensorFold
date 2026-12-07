@@ -339,6 +339,23 @@ pub const GraphKvKernels = struct {
     qsa_emit: ze.H,
 };
 
+/// XPU_DDTREE=1 7-node best-first DDTree speculative verification kernels (`fn_ddtree.cl` + `fn_ddtree_gdn.cl`).
+pub const DdTreeKernels = struct {
+    df2_lattice: ze.H,
+    ple_conv_tree: ze.H,
+    attn_prep_tree: ze.H,
+    qsa_mask_scores: ze.H,
+    qsa_fix_nkr: ze.H,
+    attn_sparse_gqa8_tree: ze.H,
+    attn_sparse_tree: ze.H,
+    compact_kv: ze.H,
+    shift_ple: ze.H,
+    compact_rows: ze.H,
+    gdn_step_tree: ze.H,
+    gdn_replay_path: ze.H,
+    ratio: usize,
+};
+
 /// XPU_FUSE_STEP=1 fused MoE step kernels from `fn_fuse_fast.cl` (image flashnext_fusefast / flashnext35_fusefast):
 /// router top-k + compaction, routed + shared up, and routed down + shared down + combine, 1 row and 2..16 rows.
 pub const FuseKernels = struct {
@@ -506,6 +523,7 @@ pub const Dev = struct {
     graph_dpos: ?*anyopaque = null,
     graph_bucket: u8 = 0,
     kf_graph: ?GraphKvKernels = null, // set by loadGraphKv (XPU_L0_GRAPH=1)
+    kf_ddtree: ?DdTreeKernels = null, // set by loadDdTree (XPU_DDTREE=1)
     reg_queue: ze.H = null, // the in-order regular queue a recorded pass replays on (XPU_L0_GRAPH=1)
     k: Kernels,
     kv_int8: bool = false,
@@ -732,6 +750,31 @@ pub const Dev = struct {
             .qsa_emit = try d.loadK(ctrl, "fn_qsa_fast_emit_dpos", 256),
         };
         d.reg_queue = try d.g.regularQueue(0, 0);
+    }
+
+    /// Load the XPU_DDTREE=1 images (`fn_ddtree.cl` + `fn_ddtree_gdn.cl`) into `d.kf_ddtree`.
+    pub fn loadDdTree(d: *Dev, shape_35: bool) !void {
+        const tree_bin: []const u8 = if (shape_35) &kbin.flashnext35_ddtree else &kbin.flashnext_ddtree;
+        const gdn_bin: []const u8 = if (shape_35) &kbin.flashnext35_ddtree_gdn else &kbin.flashnext_ddtree_gdn;
+        const tm = try d.g.module(tree_bin);
+        const gm = try d.g.module(gdn_bin);
+        const ratio: usize = if (shape_35) 2 else 3;
+        const gdn_wg: u32 = @intCast(256 * ratio);
+        d.kf_ddtree = .{
+            .df2_lattice = try d.loadK(tm, "fn_df2_lattice", 256),
+            .ple_conv_tree = try d.loadK(tm, "fn_ple_conv_tree", 512),
+            .attn_prep_tree = try d.loadK(tm, "fn_attn_prep_int8_tree_dpos", 256),
+            .qsa_mask_scores = try d.loadK(tm, "fn_tree_qsa_mask_scores", 16),
+            .qsa_fix_nkr = try d.loadK(tm, "fn_tree_qsa_fix_nkr", 16),
+            .attn_sparse_gqa8_tree = try d.loadK(tm, "fn_attn_sparse_gqa8_int8_tree_dpos", 128),
+            .attn_sparse_tree = try d.loadK(tm, "fn_attn_sparse_int8_tree_dpos", 16),
+            .compact_kv = try d.loadK(tm, "fn_tree_compact_kv_int8", 256),
+            .shift_ple = try d.loadK(tm, "fn_tree_shift_ple", 256),
+            .compact_rows = try d.loadK(tm, "fn_tree_compact_rows", 256),
+            .gdn_step_tree = try d.loadK(gm, "fn_gdn_step_tree", gdn_wg),
+            .gdn_replay_path = try d.loadK(gm, "fn_gdn_replay_path", gdn_wg),
+            .ratio = ratio,
+        };
     }
 
     /// Notes an append: work on the immediate list makes it dirty until the next host wait.

@@ -58,6 +58,10 @@ pub const Options = struct {
     dflash2_tap_mixed: bool = true,
     /// XPU_DF2_FAST=1: run the fused DFlash2 trunk and register-Q attention kernels (fn_df2_fast.cl).
     df2_fast: bool = false,
+    /// XPU_DDTREE=1: 7-node best-first DDTree speculative verification (requires XPU_KV_INT8=1 and DFlash2).
+    ddtree: bool = false,
+    ddtree_temp: f64 = 1.0,
+    ddtree_cut: f64 = 0.0,
 };
 
 pub const Engine = struct {
@@ -118,6 +122,10 @@ pub const Engine = struct {
         };
         if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed, o.df2_fast) catch |err| {
             std.log.err("the DFlash2 drafter in {s} did not load: {s}", .{ dd, @errorName(err) });
+            runner.deinit();
+            return err;
+        };
+        if (o.ddtree) runner.loadDdTree(@floatCast(o.ddtree_temp), @floatCast(o.ddtree_cut)) catch |err| {
             runner.deinit();
             return err;
         };
@@ -311,6 +319,19 @@ pub const Engine = struct {
         try e.r.forwardPass(ids, false, .all, null);
     }
 
+    pub fn ddtreeOn(e: *const Engine) bool {
+        return e.r.ddtree_on;
+    }
+
+    pub fn verifyTree(e: *Engine, ids: []const u32, parents: []const i32) !void {
+        try e.r.verifyTree(ids, parents);
+    }
+
+    pub fn keepPath(e: *Engine, path: []const u32) !void {
+        try e.r.keepRowsPath(path);
+        e.m.pos = @intCast(e.r.cur.pos);
+    }
+
     pub fn verifyMulti(e: *Engine, slots_in: []const u32, wins: []const []const u32) !void {
         var sqs: [8]*Sequence = undefined;
         if (slots_in.len > sqs.len) return error.WindowTooWide;
@@ -405,6 +426,19 @@ pub const Engine = struct {
     pub fn draftKept(e: *Engine, follow: []const u32, start: u32, depth: u32, out: []u32) !usize {
         var probs: [16]f64 = undefined;
         return e.draftKeptProbs(follow, start, depth, out, &probs);
+    }
+
+    pub fn draftFirstTree(e: *Engine, first: u32, depth: u32, out_tokens: []u32, out_parents: []i32, out_probs: []f64) !usize {
+        const room = e.r.cur.cap -| (e.m.pos + 1);
+        const want = @min(@as(usize, depth), room);
+        if (want == 0) return 0;
+        const res = try e.r.dflashProposeTree(first, e.m.pos, want, out_tokens, out_parents, out_probs);
+        return res.n_out;
+    }
+
+    pub fn draftKeptTree(e: *Engine, follow: []const u32, _: u32, depth: u32, out_tokens: []u32, out_parents: []i32, out_probs: []f64) !usize {
+        if (follow.len == 0) return 0;
+        return e.draftFirstTree(follow[follow.len - 1], depth, out_tokens, out_parents, out_probs);
     }
 
     fn chainDraftsProbs(e: *Engine, first: ?fwd.Runner.MtpPick, depth: u32, out: []u32, probs: []f64) !usize {
@@ -527,6 +561,7 @@ test {
     _ = @import("xpu_k10a_test.zig");
     _ = @import("xpu_tp_hc_fuse_test.zig");
     _ = @import("xpu_graph_test.zig");
+    _ = @import("xpu_ddtree_test.zig");
     _ = @import("xpu_sample_test.zig");
 }
 

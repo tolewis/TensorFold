@@ -791,6 +791,112 @@ pub fn pleRank(r: *Runner, rk: usize, lw: *const LayerW, rs: *RankSeq, rows: usi
     }
 }
 
+/// XPU_DDTREE=1 Layer 1 PLE along tree ancestors (`fn_ple_conv_tree`). Never mutates `rs.ple_tail` in place.
+pub fn pleRankTree(r: *Runner, rk: usize, lw: *const LayerW, rs: *RankSeq, rows: usize) !void {
+    const d = &r.devs[rk];
+    const a = &r.acts[rk];
+    const kd = d.kf_ddtree.?;
+    const dt = a.ddtree.?;
+    const shp = r.shp;
+    try linearBf16(d, lw.ple_key, a.ple_emb, a.ple_keys, rows);
+    try linearBf16(d, lw.ple_val, a.ple_emb, a.ple_vals, rows);
+    try d.launch(d.k.ple_gate, .{ .x = @intCast(rows) }, .{
+        a.ple_keys, a.ple_vals, a.h, lw.ple_nk.?, lw.ple_nq.?, a.ple_gated, a.ple_pss, eps,
+    });
+    try d.launch(kd.ple_conv_tree, .{ .x = @intCast(rows), .y = @intCast(shp.ms.wide / 512) }, .{
+        a.ple_gated, a.ple_pss, lw.ple_nc.?, rs.ple_tail, lw.ple_cw.?, dt.d_tree, a.h, rs.saved_ple_nrow, eps,
+    });
+}
+
+/// XPU_DDTREE=1 tree GDN step (`fn_gdn_step_tree`, FP_CONTRACT OFF, no -cl-mad-enable).
+/// Saves branch states into `dt.tree_gdn_state`, and saves `first_leaf` state into `rs.tmp_state[li]`.
+pub fn gdnRankTree(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq, rows: usize, out_f32: *anyopaque) !void {
+    const d = &r.devs[rk];
+    const a = &r.acts[rk];
+    const kd = d.kf_ddtree.?;
+    const dt = a.ddtree.?;
+    const shp = r.shp;
+    const nk_i: i32 = @intCast(shp.nk);
+    const nv_i: i32 = @intCast(shp.nv);
+
+    try linearBf16(d, lw.proj, a.mixed, rs.saved_proj[li], rows);
+    try d.launch(kd.gdn_step_tree, .{ .x = @intCast(shp.nk) }, .{
+        rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, lw.norm.?, rs.state[li], rs.tmp_state[li],
+        dt.tree_gdn_state, dt.d_tree, a.gout, eps, nk_i, nv_i,
+    });
+    try linearF32(d, lw.out, a.gout, out_f32, rows);
+}
+
+/// XPU_DDTREE=1 tree QSA attention (RoPE at `pos0 + depth[r]`, ancestor-masked verify block, no QSA pooling).
+pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usize, rows: usize, out_f32: *anyopaque) !void {
+    const d = &r.devs[rk];
+    const a = &r.acts[rk];
+    const kd = d.kf_ddtree.?;
+    const dt = a.ddtree.?;
+    const shp = r.shp;
+    const dpos = d.graph_dpos orelse a.d_pos.?;
+    const nq_i: i32 = @intCast(shp.nq);
+    const nkv_i: i32 = @intCast(shp.nkv);
+    const pw_i: i32 = @intCast(shp.attn_pw);
+    const r_u: u32 = @intCast(rows);
+    const rows_i: i32 = @intCast(rows);
+    const nb_max: i32 = @intCast(r.cur.cap / ld.index_ratio);
+
+    try linearBf16(d, lw.proj, a.mixed, a.proj, rows);
+    try d.launch(kd.attn_prep_tree, .{ .x = r_u, .y = @intCast(shp.nq + shp.nkv + index_heads + 1) }, .{
+        a.proj, dpos, dt.d_tree, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, r.weights[rk].inv_freq, a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?,
+        a.iq, kv.ikc, eps, pw_i, nq_i, nkv_i,
+    });
+
+    const max_keys = @min(pos0 + rows, 2048 + 3 + rows);
+    const ns: usize = if (d.graph_dpos != null)
+        @max(graph.slices, (2048 + 3 + rows + 31) / 32)
+    else
+        (max_keys + 31) / 32;
+    const ns_i: i32 = @intCast(ns);
+
+    if (d.graph_dpos != null) {
+        const kg = d.kf_graph.?;
+        const qf = a.qsa_fast.?;
+        const parts: u32 = @intCast(ld.qsa_parts);
+        if (d.graph_bucket > 0) {
+            try d.launch(kg.qsa_scores, .{ .x = @intCast((rows + 15) / 16), .y = graph.scoreColumns(d.graph_bucket, @intCast(nb_max)) }, .{
+                a.iq, kv.pooled, kv.pooled_s.?, dpos, a.qsa_sc, nb_max, rows_i,
+            });
+            try d.launch(kd.qsa_mask_scores, .{ .x = r_u }, .{ a.qsa_sc, dpos, nb_max, rows_i });
+            try d.launch(kg.qsa_hist, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.hist, nb_max });
+            try d.launch(kg.qsa_collect, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.hist, qf.cand, qf.cnt, qf.win, nb_max });
+            try d.launch(kg.qsa_refine, .{ .x = r_u }, .{ dpos, qf.hist, qf.cand, qf.cnt, qf.win, qf.meta, qf.offs, nb_max });
+        }
+        try d.launch(kg.qsa_emit, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.meta, qf.offs, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max });
+        try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, rows_i });
+    } else {
+        const complete_max = pos0 / ld.index_ratio;
+        const need_sparse = (pos0 + rows) / ld.index_ratio > ld.index_top;
+        if (need_sparse) {
+            if (complete_max > 0) {
+                try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
+                    a.iq, kv.pooled, kv.pooled_s.?, @as(i32, @intCast(pos0)), a.qsa_sc, nb_max, rows_i,
+                });
+            }
+            try d.launch(kd.qsa_mask_scores, .{ .x = r_u }, .{ a.qsa_sc, dpos, nb_max, rows_i });
+        }
+        try qsaSelect(d, a, a.qsa_sc, pos0, rows, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max);
+        try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, rows_i });
+    }
+
+    const args = .{ a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, a.qsa_ids, a.qsa_nkr, a.qsa_spr, dpos, dt.d_tree, a.pm, a.pl, a.po, ns_i, nq_i, nkv_i };
+    if (useGqa8(shp.nq, shp.nkv)) {
+        try d.launch(kd.attn_sparse_gqa8_tree, .{ .x = @intCast(ns), .y = @intCast(shp.nkv), .z = r_u }, args);
+    } else {
+        try d.launch(kd.attn_sparse_tree, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = r_u }, args);
+    }
+    try d.launch(d.kf_kv.?.attn_merge_gate, .{ .x = @intCast(shp.nq), .y = r_u }, .{
+        a.pm, a.pl, a.po, a.qsa_nkr, a.proj, a.agated, ns_i, nq_i, pw_i,
+    });
+    try linearF32(d, lw.out, a.agated, out_f32, rows);
+}
+
 // Full 48-Layer Forward Pass (Prompt Chunks, Single Step, Verify Windows)
 
 pub fn gdnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, seqs: []*Seq, wins: []const []const u32, total: usize, out_f32: *anyopaque) !void {

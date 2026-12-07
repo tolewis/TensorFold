@@ -146,6 +146,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const df2_fast: bool = try settings.read(bool, "XPU_DF2_FAST", false);
     const root_copies: bool = try settings.read(bool, "XPU_ROOT_COPIES", false);
     const copy_match: i64 = try settings.read(i64, "XPU_COPY_MATCH", if (root_copies) 4 else 8);
+    const ddtree_on: bool = try settings.read(bool, "XPU_DDTREE", false);
+    const ddtree_temp: f64 = try settings.read(f64, "XPU_DDTREE_TEMP", 1.0);
+    const ddtree_cut: f64 = try settings.read(f64, "XPU_DDTREE_CUT", 0.0);
 
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
         .context = @intCast(window),
@@ -170,6 +173,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,
         .df2_fast = df2_fast,
+        .ddtree = ddtree_on,
+        .ddtree_temp = ddtree_temp,
+        .ddtree_cut = ddtree_cut,
     }) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load Qwen3.8 Flash Next from {s} at tp={d}: {s}", .{ o.dir, tp, @errorName(err) });
         return null;

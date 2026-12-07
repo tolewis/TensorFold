@@ -79,6 +79,7 @@ pub const Key = struct {
     logits_mode: u8,
     bucket: u8,
     has_df_taps: bool,
+    is_tree: bool = false,
 };
 
 pub const Entry = struct {
