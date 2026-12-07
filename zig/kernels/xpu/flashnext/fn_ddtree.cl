@@ -11,9 +11,9 @@
 #define FN_SHAPE 125
 #endif
 #if FN_SHAPE == 35
-#define FN_D 2560
+#define FN_D 2048
 #elif FN_SHAPE == 125
-#define FN_D 4096
+#define FN_D 2560
 #else
 #error "Unsupported FN_SHAPE"
 #endif

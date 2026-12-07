@@ -730,7 +730,7 @@ pub const Runner = struct {
     /// and pos0 in pinned host memory before each replay, the pass copies pos0 to the device first, and nothing waits.
     fn passBody(r: *Runner, s: *Seq, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque, df_taps: ?*anyopaque, df_row0: usize, pos0: usize, comptime graph_rec: bool) !void {
         const rows = ids.len;
-        const fuse_hc = r.tp_hc_fuse and r.comm.spinHcNormEligible(rows, r.shp.ms.dims);
+        const fuse_hc = r.tp_hc_fuse and rows > 1 and r.comm.spinHcNormEligible(rows, r.shp.ms.dims);
         // Stage token IDs into USM & queue async DMA + Embed + ALL of Layer 0 BEFORE host PLE gather!
         if (!graph_rec) for (ids, 0..) |tok, i| {
             r.host_ids[i] = @intCast(tok);
@@ -1117,12 +1117,19 @@ pub const Runner = struct {
 
     fn passBodyTree(r: *Runner, s: *Seq, ids: []const u32, meta: *const ddtree.TreeMeta, df_taps: ?*anyopaque, pos0: usize, comptime graph_rec: bool) !void {
         const rows = ids.len;
+        const fuse_hc = r.tp_hc_fuse and rows > 1 and r.comm.spinHcNormEligible(rows, r.shp.ms.dims);
         if (!graph_rec) for (ids, 0..) |tok, i| {
             r.host_ids[i] = @intCast(tok);
         };
         var br_dst: [max_tp]*anyopaque = undefined;
+        var h_ptrs: [max_tp]*anyopaque = undefined;
+        var inj_ptrs: [max_tp]*anyopaque = undefined;
+        var norm_ptrs: [max_tp]*anyopaque = undefined;
         for (0..r.tp) |rk| {
             br_dst[rk] = r.acts[rk].branch;
+            h_ptrs[rk] = r.acts[rk].h;
+            inj_ptrs[rk] = r.acts[rk].inj;
+            norm_ptrs[rk] = r.acts[rk].norm;
             const d = &r.devs[rk];
             const a = &r.acts[rk];
             try d.copy(a.d_pos.?, r.host_pos.ptr, 4);
@@ -1146,14 +1153,28 @@ pub const Runner = struct {
                 const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
                 try ops.gdnRankTree(r, rk, lw, 0, &s.ranks[rk], rows, out_dst);
             }
-            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
-            for (0..r.tp) |rk| {
-                const d = &r.devs[rk];
-                const a = &r.acts[rk];
-                const lw = &r.weights[rk].layers[0];
-                try ops.hcReadout(d, a, lw.mlp_hc, a.h, a.branch, a.inj, 1, rows);
-                const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
-                try ops.moeRank(r, rk, lw, rows, moe_dst);
+            if (fuse_hc) {
+                var scale_ptrs: [max_tp]*anyopaque = undefined;
+                for (0..r.tp) |rk| scale_ptrs[rk] = r.weights[rk].layers[0].mlp_hc.scale;
+                try r.comm.allReduceHcNormSpin(r.gpus[0..r.tp], r.lists[0..r.tp], null, h_ptrs[0..r.tp], inj_ptrs[0..r.tp], scale_ptrs[0..r.tp], norm_ptrs[0..r.tp], eps, rows, r.shp.ms.dims);
+                for (0..r.tp) |rk| {
+                    const d = &r.devs[rk];
+                    const a = &r.acts[rk];
+                    const lw = &r.weights[rk].layers[0];
+                    try ops.hcReadoutPostNorm(d, a, lw.mlp_hc, rows);
+                    const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+                    try ops.moeRank(r, rk, lw, rows, moe_dst);
+                }
+            } else {
+                try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
+                for (0..r.tp) |rk| {
+                    const d = &r.devs[rk];
+                    const a = &r.acts[rk];
+                    const lw = &r.weights[rk].layers[0];
+                    try ops.hcReadout(d, a, lw.mlp_hc, a.h, a.branch, a.inj, 1, rows);
+                    const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+                    try ops.moeRank(r, rk, lw, rows, moe_dst);
+                }
             }
             try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
             for (0..r.tp) |rk| {
@@ -1170,13 +1191,19 @@ pub const Runner = struct {
         }
 
         var pending_br: i32 = 0;
+        var attn_norm_ready = false;
         for (1..r.shp.ms.layers_n) |l| {
             for (0..r.tp) |rk| {
                 const d = &r.devs[rk];
                 const a = &r.acts[rk];
                 const lw = &r.weights[rk].layers[l];
-                try ops.hcReadout(d, a, lw.attn_hc, a.h, a.branch, a.inj, pending_br, rows);
+                if (attn_norm_ready) {
+                    try ops.hcReadoutPostNorm(d, a, lw.attn_hc, rows);
+                } else {
+                    try ops.hcReadout(d, a, lw.attn_hc, a.h, a.branch, a.inj, pending_br, rows);
+                }
             }
+            attn_norm_ready = false;
             if (df_taps) |taps| {
                 if (r.dflashTapSlotForNextLayer(l)) |tap_idx| {
                     try r.captureDFlashTap(0, r.acts[0].h, r.acts[0].mixed, taps, rows, tap_idx, 0);
@@ -1192,12 +1219,24 @@ pub const Runner = struct {
                     try ops.attnRankTree(r, rk, lw, s.ranks[rk].layerKv(ld.attnIndex(l)), pos0, rows, out_dst);
                 }
             }
-            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
-            for (0..r.tp) |rk| {
-                const d = &r.devs[rk];
-                const a = &r.acts[rk];
-                const lw = &r.weights[rk].layers[l];
-                try ops.hcReadout(d, a, lw.mlp_hc, a.h, a.branch, a.inj, 1, rows);
+            if (fuse_hc) {
+                var scale_ptrs: [max_tp]*anyopaque = undefined;
+                for (0..r.tp) |rk| scale_ptrs[rk] = r.weights[rk].layers[l].mlp_hc.scale;
+                try r.comm.allReduceHcNormSpin(r.gpus[0..r.tp], r.lists[0..r.tp], null, h_ptrs[0..r.tp], inj_ptrs[0..r.tp], scale_ptrs[0..r.tp], norm_ptrs[0..r.tp], eps, rows, r.shp.ms.dims);
+                for (0..r.tp) |rk| {
+                    const d = &r.devs[rk];
+                    const a = &r.acts[rk];
+                    const lw = &r.weights[rk].layers[l];
+                    try ops.hcReadoutPostNorm(d, a, lw.mlp_hc, rows);
+                }
+            } else {
+                try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
+                for (0..r.tp) |rk| {
+                    const d = &r.devs[rk];
+                    const a = &r.acts[rk];
+                    const lw = &r.weights[rk].layers[l];
+                    try ops.hcReadout(d, a, lw.mlp_hc, a.h, a.branch, a.inj, 1, rows);
+                }
             }
             for (0..r.tp) |rk| {
                 const a = &r.acts[rk];
@@ -1205,8 +1244,16 @@ pub const Runner = struct {
                 const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
                 try ops.moeRank(r, rk, lw, rows, moe_dst);
             }
-            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
-            pending_br = 1;
+            if (fuse_hc and l + 1 < r.shp.ms.layers_n) {
+                var scale_ptrs: [max_tp]*anyopaque = undefined;
+                for (0..r.tp) |rk| scale_ptrs[rk] = r.weights[rk].layers[l + 1].attn_hc.scale;
+                try r.comm.allReduceHcNormSpin(r.gpus[0..r.tp], r.lists[0..r.tp], null, h_ptrs[0..r.tp], inj_ptrs[0..r.tp], scale_ptrs[0..r.tp], norm_ptrs[0..r.tp], eps, rows, r.shp.ms.dims);
+                attn_norm_ready = true;
+                pending_br = 0;
+            } else {
+                try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.ms.dims);
+                pending_br = 1;
+            }
         }
 
         for (0..r.tp) |rk| {
@@ -1224,6 +1271,11 @@ pub const Runner = struct {
             try ops.hcReadout(d, a, r.weights[rk].mixer, a.h, a.dummy, a.dummy, 0, rows);
             const dst = if (r.tp == 1) a.logits_bf16.? else a.shard_logits;
             try ops.linearBf16(d, r.weights[rk].head, a.mixed, dst, rows);
+        }
+        if (!graph_rec) {
+            try r.syncAll();
+        } else if (r.tp > 1) {
+            try r.comm.barrierSpin(r.gpus[0..r.tp], r.lists[0..r.tp]);
         }
         if (r.tp > 1) {
             const d0 = &r.devs[0];
