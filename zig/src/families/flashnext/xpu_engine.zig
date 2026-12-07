@@ -58,6 +58,10 @@ pub const Options = struct {
     dflash2_tap_mixed: bool = true,
     /// XPU_DF2_FAST=1: run the fused DFlash2 trunk and register-Q attention kernels (fn_df2_fast.cl).
     df2_fast: bool = false,
+    /// XPU_DF2_SHORTLIST=1: in-place Qwen4 draft LM-head shortlist with hysteresis auto-widening.
+    df2_shortlist: bool = false,
+    /// XPU_DF2_TP_TOPK=1: per-rank DFlash2 top-16 + P2P merge on TP > 1.
+    df2_tp_topk: bool = false,
     /// XPU_DDTREE=1: 7-node best-first DDTree speculative verification (requires XPU_KV_INT8=1 and DFlash2).
     ddtree: bool = false,
     ddtree_temp: f64 = 1.0,
@@ -120,7 +124,7 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
-        if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed, o.df2_fast) catch |err| {
+        if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed, o.df2_fast, o.df2_shortlist, o.df2_tp_topk) catch |err| {
             std.log.err("the DFlash2 drafter in {s} did not load: {s}", .{ dd, @errorName(err) });
             runner.deinit();
             return err;
@@ -551,6 +555,7 @@ test {
     _ = @import("xpu_host_cache_test.zig");
     _ = @import("xpu_dflash2_test.zig");
     _ = @import("xpu_df2_fast_test.zig");
+    _ = @import("xpu_df2_shortlist_test.zig");
     _ = @import("xpu_kv_test.zig");
     _ = @import("xpu_q4fast_test.zig");
     _ = @import("xpu_ctrlfast_test.zig");

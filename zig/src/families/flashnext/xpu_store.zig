@@ -496,6 +496,8 @@ pub const DFlash2Kernels = struct {
     silu_mul: ze.H,
     topk_1: ze.H,
     topk_2: ze.H,
+    topk_1_off: ze.H,
+    topk_merge: ze.H,
     walk: ze.H,
 };
 
@@ -814,6 +816,8 @@ pub const Dev = struct {
             .silu_mul = try d.loadK(m, "fn_df2_silu_mul", 256),
             .topk_1 = try d.loadK(m, "fn_df2_topk16_stage1", 256),
             .topk_2 = try d.loadK(m, "fn_df2_topk16_stage2", 256),
+            .topk_1_off = try d.loadK(m, "fn_df2_topk16_stage1_off", 256),
+            .topk_merge = try d.loadK(m, "fn_df2_topk16_merge", 256),
             .walk = try d.loadK(m, "fn_df2_walk", 256),
         };
     }
