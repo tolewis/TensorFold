@@ -1,5 +1,6 @@
 //! Standalone CLI runner and verifier for Qwen3.8 Flash Next (qwen4_exp) on Intel Xe2 GPUs (TP={1,2,4} + PLE + MTP).
 const std = @import("std");
+const lanes = @import("lanes");
 const eng = @import("xpu_engine.zig");
 const ddtree = @import("xpu_ddtree.zig");
 const Engine = eng.Engine;
@@ -40,6 +41,8 @@ pub fn main(init: std.process.Init) !void {
     const ddtree_on: bool = try env.read(bool, "XPU_DDTREE", false);
     const ddtree_temp: f64 = try env.read(f64, "XPU_DDTREE_TEMP", 1.0);
     const ddtree_cut: f64 = try env.read(f64, "XPU_DDTREE_CUT", 0.0);
+    const root_copies: bool = try env.read(bool, "XPU_ROOT_COPIES", false);
+    const copy_match: i64 = try env.read(i64, "XPU_COPY_MATCH", if (root_copies) 4 else 8);
     var bench_lens: std.ArrayList(usize) = .empty;
     defer bench_lens.deinit(gpa);
     var file_ids: std.ArrayList(u32) = .empty;
@@ -83,8 +86,8 @@ pub fn main(init: std.process.Init) !void {
     e.r.ngram.waitWarm();
 
     std.debug.print(
-        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, l0_graph={s}, cache={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
-        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.prefillName(), e.ctrlName(), e.fuseName(), e.gdnChunkName(), e.attnPrefillName(), e.tpSpinName(), e.tpHcFuseName(), e.l0GraphName(), e.cacheName(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
+        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, l0_graph={s}, cache={s}, root_copies={s}, copy_match={d}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
+        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.prefillName(), e.ctrlName(), e.fuseName(), e.gdnChunkName(), e.attnPrefillName(), e.tpSpinName(), e.tpHcFuseName(), e.l0GraphName(), e.cacheName(), if (root_copies) "on" else "off", copy_match, @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
     );
 
     if (bench_lens.items.len > 0) {
@@ -93,22 +96,22 @@ pub fn main(init: std.process.Init) !void {
             if (n < 64 or n % 64 != 0 or (idx > 0 and n <= bench_lens.items[idx - 1])) can_sweep = false;
         }
         if (can_sweep) {
-            try runIncrementalSweep(e, bench_lens.items, steps);
+            try runIncrementalSweep(e, bench_lens.items, steps, root_copies, copy_match);
         } else {
             for (bench_lens.items) |n| {
                 var ids: std.ArrayList(u32) = .empty;
                 defer ids.deinit(gpa);
                 for (0..n) |i| try ids.append(gpa, @intCast((i * 7919 + 13) % 200000));
                 std.debug.print("\n=== Bench prompt_len={d} ===\n", .{n});
-                try runOnePrompt(e, ids.items, steps, verify_test);
+                try runOnePrompt(e, ids.items, steps, verify_test, root_copies, copy_match);
             }
         }
     } else {
-        try runOnePrompt(e, file_ids.items, steps, verify_test);
+        try runOnePrompt(e, file_ids.items, steps, verify_test, root_copies, copy_match);
     }
 }
 
-fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize) !void {
+fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize, root_copies: bool, copy_match: i64) !void {
     const max_n = lens[lens.len - 1];
     const ids = try gpa.alloc(u32, max_n);
     defer gpa.free(ids);
@@ -183,7 +186,7 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize) !void {
 
         if (e.head != null) {
             try e.snapRestore(sn);
-            try runMtpFromReady(e, first_tok, serial.items);
+            try runMtpFromReady(e, ids[0..target_n], first_tok, serial.items, root_copies, copy_match);
         }
 
         if (idx + 1 < lens.len) {
@@ -219,7 +222,7 @@ fn prefillPlain(e: *Engine, prompt_ids: []const u32) !void {
     }
 }
 
-fn runOnePrompt(e: *Engine, prompt_ids: []const u32, steps: usize, verify_test: bool) !void {
+fn runOnePrompt(e: *Engine, prompt_ids: []const u32, steps: usize, verify_test: bool, root_copies: bool, copy_match: i64) !void {
     // 1. Plain prefill + serial greedy decode
     try e.reset();
     e.r.devs[0].profReset();
@@ -253,7 +256,7 @@ fn runOnePrompt(e: *Engine, prompt_ids: []const u32, steps: usize, verify_test: 
 
     // 3. Real MTP speculative decode benchmark & bit-exactness check vs serial
     if (e.head != null) {
-        try runMtpBench(e, prompt_ids, serial.items);
+        try runMtpBench(e, prompt_ids, serial.items, root_copies, copy_match);
     }
 }
 
@@ -316,15 +319,15 @@ fn runVerifyTest(e: *Engine, prompt: []const u32, serial: []const u32) !void {
     }
 }
 
-fn runMtpBench(e: *Engine, prompt: []const u32, serial: []const u32) !void {
+fn runMtpBench(e: *Engine, prompt: []const u32, serial: []const u32, root_copies: bool, copy_match: i64) !void {
     try e.reset();
     try e.prefillSpan(prompt, 0, prompt.len, e.solo_rows);
     var g0: [1]i32 = undefined;
     try e.rowTokens(&g0);
-    try runMtpFromReady(e, @intCast(g0[0]), serial);
+    try runMtpFromReady(e, prompt, @intCast(g0[0]), serial, root_copies, copy_match);
 }
 
-fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
+fn runMtpFromReady(e: *Engine, prompt: []const u32, first_tok: u32, serial: []const u32, root_copies: bool, copy_match: i64) !void {
     const depth = e.maxDrafts();
     const conf = e.mtp_conf;
 
@@ -332,10 +335,25 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
     defer got.deinit(gpa);
     try got.append(gpa, first_tok);
 
+    var ctx: std.ArrayList(u32) = .empty;
+    defer ctx.deinit(gpa);
+    var lookup_opt: ?lanes.SuffixLookup = null;
+    defer if (lookup_opt) |*lu| lu.deinit();
+    if (root_copies) {
+        try ctx.ensureTotalCapacity(gpa, prompt.len + serial.len + 16);
+        try ctx.appendSlice(gpa, prompt);
+        try ctx.append(gpa, first_tok);
+        const ng: u8 = @intCast(@min(@max(copy_match, 1), 8));
+        lookup_opt = try lanes.SuffixLookup.init(gpa, .{ .ngram = ng, .min_match = copy_match });
+    }
+
     var drafts: [16]u32 = undefined;
     var parents_draft: [16]i32 = undefined;
     var probs_draft: [16]f64 = undefined;
     var rounds: usize = 0;
+    var lookup_hits: usize = 0;
+    var df2_calls: usize = 0;
+    var root_copy_miss = false;
     var total_drafted: usize = 0;
     var total_accepted: usize = 0;
     var t_draft: f64 = 0;
@@ -351,18 +369,39 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
     const t0 = eng.nowSec();
     while (got.items.len < serial.len) {
         const d0 = eng.nowSec();
-        const use_tree = e.ddtreeOn();
-        const nd = if (use_tree) blk: {
-            if (first_round) {
-                first_round = false;
-                break :blk try e.draftFirstTree(got.items[0], depth, &drafts, &parents_draft, &probs_draft);
-            } else {
-                break :blk try e.draftKeptTree(prev_kept[0..prev_kept_n], prev_start, depth, &drafts, &parents_draft, &probs_draft);
+        var used_lookup = false;
+        var nd: usize = 0;
+        if (lookup_opt) |*lu| if (!root_copy_miss) {
+            const span = try lu.proposer().propose(ctx.items, @intCast(depth));
+            if (span.len >= 2) {
+                nd = @min(span.len, drafts.len);
+                @memcpy(drafts[0..nd], span[0..nd]);
+                used_lookup = true;
+                lookup_hits += 1;
+                // Keep neural head synced with depth=0 (zero GPU work for DFlash-2; absorbs kept rows for MTP).
+                if (first_round) {
+                    first_round = false;
+                    _ = try e.draftFirst(got.items[0], 0, &drafts);
+                } else {
+                    _ = try e.draftKept(prev_kept[0..prev_kept_n], prev_start, 0, &drafts);
+                }
             }
-        } else if (first_round) blk: {
-            first_round = false;
-            break :blk try e.draftFirst(got.items[0], depth, &drafts);
-        } else try e.draftKept(prev_kept[0..prev_kept_n], prev_start, depth, &drafts);
+        };
+        const use_tree = e.ddtreeOn() and !used_lookup;
+        if (!used_lookup) {
+            df2_calls += 1;
+            nd = if (use_tree) blk: {
+                if (first_round) {
+                    first_round = false;
+                    break :blk try e.draftFirstTree(got.items[0], depth, &drafts, &parents_draft, &probs_draft);
+                } else {
+                    break :blk try e.draftKeptTree(prev_kept[0..prev_kept_n], prev_start, depth, &drafts, &parents_draft, &probs_draft);
+                }
+            } else if (first_round) blk: {
+                first_round = false;
+                break :blk try e.draftFirst(got.items[0], depth, &drafts);
+            } else try e.draftKept(prev_kept[0..prev_kept_n], prev_start, depth, &drafts);
+        }
         const d1 = eng.nowSec();
         t_draft += d1 - d0;
 
@@ -379,6 +418,8 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
             prev_kept[0] = next_tok;
             prev_kept_n = 1;
             try got.append(gpa, next_tok);
+            if (root_copies) try ctx.append(gpa, next_tok);
+            root_copy_miss = false;
         } else if (use_tree) {
             var win_parents: [ddtree.max_nodes]i32 = @splat(-1);
             for (0..nd) |i| win_parents[i + 1] = parents_draft[i];
@@ -392,10 +433,12 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
             for (0..acc_res.keep) |k| {
                 prev_kept[k] = acc_res.emit[k];
                 try got.append(gpa, acc_res.emit[k]);
+                if (root_copies) try ctx.append(gpa, acc_res.emit[k]);
             }
             prev_kept_n = acc_res.keep;
             total_drafted += nd;
             total_accepted += acc_res.keep - 1;
+            root_copy_miss = false;
         } else {
             try e.verifyRows(win[0..win_len]);
             var g: [16]i32 = undefined;
@@ -407,10 +450,12 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
                 const tok: u32 = @intCast(g[k]);
                 prev_kept[k] = tok;
                 try got.append(gpa, tok);
+                if (root_copies) try ctx.append(gpa, tok);
             }
             prev_kept_n = acc + 1;
             total_drafted += nd;
             total_accepted += acc;
+            root_copy_miss = used_lookup and (acc == 0);
         }
         t_verify += eng.nowSec() - v0;
         rounds += 1;
@@ -420,7 +465,7 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
     const gen_n = got.items.len - 1;
     const same = std.mem.eql(u32, got.items[0..serial.len], serial);
     std.debug.print(
-        "decode ({s} depth={d}, conf={d:.2}): {d} tokens in {d} rounds ({d:.2} tok/round, accepted {d}/{d}), {d:.1} tok/s (draft {d:.2} ms + verify {d:.2} ms/round), equal to serial: {}\n",
+        "decode ({s} depth={d}, conf={d:.2}): {d} tokens in {d} rounds ({d:.2} tok/round, accepted {d}/{d}, lookup_hits={d}, df2_calls={d}), {d:.1} tok/s (draft {d:.2} ms + verify {d:.2} ms/round), equal to serial: {}\n",
         .{
             if (e.r.df != null) "DFlash2" else "MTP",
             depth,
@@ -430,6 +475,8 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
             @as(f64, @floatFromInt(gen_n)) / @as(f64, @floatFromInt(rounds)),
             total_accepted,
             total_drafted,
+            lookup_hits,
+            df2_calls,
             @as(f64, @floatFromInt(gen_n)) / dt,
             t_draft * 1e3 / @as(f64, @floatFromInt(rounds)),
             t_verify * 1e3 / @as(f64, @floatFromInt(rounds)),
