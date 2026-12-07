@@ -142,6 +142,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
     const l0_graph: bool = try settings.read(bool, "XPU_L0_GRAPH", false);
     const gpu_sample: bool = try settings.read(bool, "XPU_GPU_SAMPLE", false);
+    const df2_fast: bool = try settings.read(bool, "XPU_DF2_FAST", false);
 
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
         .context = @intCast(window),
@@ -164,6 +165,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .gpu_sample = gpu_sample,
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,
+        .df2_fast = df2_fast,
     }) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load Qwen3.8 Flash Next from {s} at tp={d}: {s}", .{ o.dir, tp, @errorName(err) });
         return null;
