@@ -380,7 +380,7 @@ pub const Gpu = struct {
             try check(api.zeContextCreate(drv, &.{}, &ctx));
             for (out, 0..) |*g, i| {
                 g.* = .{
-                    .lib = if (i == 0) lib else undefined,
+                    .lib = lib,
                     .api = api,
                     .driver = drv,
                     .device = picked[i],
