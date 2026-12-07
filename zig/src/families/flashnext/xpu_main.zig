@@ -38,6 +38,8 @@ pub fn main(init: std.process.Init) !void {
     const drafter: ?[]const u8 = try env.path("XPU_DRAFTER", @import("sys").getenv("XPU_DRAFTER"));
     const tap_mixed = (try env.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
     const df2_fast: bool = try env.read(bool, "XPU_DF2_FAST", false);
+    const df2_shortlist: bool = try env.read(bool, "XPU_DF2_SHORTLIST", false);
+    const df2_tp_topk: bool = try env.read(bool, "XPU_DF2_TP_TOPK", false);
     const ddtree_on: bool = try env.read(bool, "XPU_DDTREE", false);
     const ddtree_temp: f64 = try env.read(f64, "XPU_DDTREE_TEMP", 1.0);
     const ddtree_cut: f64 = try env.read(f64, "XPU_DDTREE_CUT", 0.0);
@@ -78,6 +80,8 @@ pub fn main(init: std.process.Init) !void {
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,
         .df2_fast = df2_fast,
+        .df2_shortlist = df2_shortlist,
+        .df2_tp_topk = df2_tp_topk,
         .ddtree = ddtree_on,
         .ddtree_temp = ddtree_temp,
         .ddtree_cut = ddtree_cut,

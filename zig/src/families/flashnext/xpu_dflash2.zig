@@ -14,6 +14,7 @@ const ops = @import("xpu_ops.zig");
 const ddtree = @import("xpu_ddtree.zig");
 const host_pool = @import("host_pool.zig");
 pub const config = @import("xpu_dflash2_config.zig");
+pub const shortlist = @import("xpu_df2_shortlist.zig");
 
 const Dev = ld.Dev;
 const Q4 = ld.Q4;
@@ -33,6 +34,7 @@ pub const part_floats: usize = 136;
 pub const topk_groups: usize = 32;
 pub const topk_slice: usize = 8192;
 pub const top_k: usize = 16;
+pub const max_merge_sources: usize = 16;
 
 // ---------------------------------------------------------------------------------------------------------------
 // BF16 and the host quantizer.
@@ -187,6 +189,7 @@ pub const SeqState = struct {
     ring: ?*anyopaque = null, // [layers, 2 (K, V), ring, 256] bf16
     vtaps: ?*anyopaque = null, // [max_verify_rows, ntaps, 2048] bf16
     cur: Cursor = .{},
+    widen: shortlist.WidenTracker = .{},
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -242,10 +245,13 @@ pub const Drafter = struct {
     act: *anyopaque, // [16, inter] bf16
     part: *anyopaque, // [16, 16, chunks, 136] f32
     logits: *anyopaque, // [block - 1, vocab] bf16
+    logits_tail: *anyopaque, // [max_block, shortlist.tail_rows] bf16 (WP-K11b TP=1 shortlist tail)
     pv: *anyopaque, // [block - 1, 32, 16] f32
     pi: *anyopaque, // [block - 1, 32, 16] i32
     tv: *anyopaque, // [block - 1, 16] f32
     ti: *anyopaque, // [block - 1, 16] i32
+    merge_v: *anyopaque, // [max_merge_sources, max_block, 16] f32 (WP-K11b shortlist / TP top-16 merge)
+    merge_i: *anyopaque, // [max_merge_sources, max_block, 16] i32
     hid: *anyopaque, // [block - 1, 256] bf16
     out_id: *anyopaque, // [16] i32
     out_p: *anyopaque, // [16] f32
@@ -253,6 +259,8 @@ pub const Drafter = struct {
     host_p: []f32 = &.{},
     /// Rows of a prompt below this position are not absorbed (Engine.prefillSpan: the prompt's last window).
     skip_below: usize = 0,
+    shortlist_enabled: bool = false,
+    tp_topk_enabled: bool = false,
 
     /// Loads `dir` (config.json, model.safetensors) onto `d` for a target of `target_layers` layers, `dims` hidden
     /// and `vocab` tokens. Every matrix is quantized to Q4-G32 on the host.
@@ -316,10 +324,13 @@ pub const Drafter = struct {
             .act = undefined,
             .part = undefined,
             .logits = undefined,
+            .logits_tail = undefined,
             .pv = undefined,
             .pi = undefined,
             .tv = undefined,
             .ti = undefined,
+            .merge_v = undefined,
+            .merge_i = undefined,
             .hid = undefined,
             .out_id = undefined,
             .out_p = undefined,
@@ -377,10 +388,13 @@ pub const Drafter = struct {
         df.act = try d.allocZero(rows * inter * 2);
         df.part = try d.allocZero(rows * q_heads * df.maxChunks() * part_floats * 4);
         df.logits = try d.allocZero(draft_rows * vocab * 2);
+        df.logits_tail = try d.allocZero(rows * shortlist.tail_rows * 2);
         df.pv = try d.allocZero(draft_rows * topk_groups * top_k * 4);
         df.pi = try d.allocZero(draft_rows * topk_groups * top_k * 4);
         df.tv = try d.allocZero(draft_rows * top_k * 4);
         df.ti = try d.allocZero(draft_rows * top_k * 4);
+        df.merge_v = try d.allocZero(max_merge_sources * rows * top_k * 4);
+        df.merge_i = try d.allocZero(max_merge_sources * rows * top_k * 4);
         df.hid = try d.allocZero(draft_rows * cfg.sel_rank * 2);
         df.out_id = try d.allocZero(max_block * 4);
         df.out_p = try d.allocZero(max_block * 4);
@@ -428,6 +442,19 @@ pub const Drafter = struct {
     pub fn resetSeq(df: *const Drafter, d: *Dev, ss: *SeqState) !void {
         try d.zeroBuf(ss.ring.?, df.ringBytes());
         ss.cur = .{};
+        ss.widen.reset();
+    }
+
+    pub fn isNarrow(df: *const Drafter, ss: *const SeqState) bool {
+        return df.shortlist_enabled and !ss.widen.widened and df.vocab == shortlist.vocab_qwen4;
+    }
+
+    pub fn mergeSourceV(df: *const Drafter, src: usize) *anyopaque {
+        return off(df.merge_v, src * max_block * top_k * 4);
+    }
+
+    pub fn mergeSourceI(df: *const Drafter, src: usize) *anyopaque {
+        return off(df.merge_i, src * max_block * top_k * 4);
     }
 
     /// The target slot for the tap read right after layer `l`'s attention readout (tap layer l - 1), if any.
@@ -473,9 +500,41 @@ pub const Drafter = struct {
         if (head.n != df.vocab) return 0;
         const nd = try df.proposeHidden(d, ss, ew, anchor, committed, @min(want, @min(out.len, probs.len)));
         if (nd == 0) return 0;
+        if (df.isNarrow(ss)) {
+            try df.proposeShortlistTp1Topk(d, head, nd);
+            try df.proposeSelector(d, nd);
+            return df.proposeWalkFromTopk(d, anchor, nd, out, probs);
+        }
         try ops.linearBf16(d, head, df.drafts(), df.logits, nd);
         try df.proposeSelector(d, nd);
         return df.proposeFinish(d, anchor, nd, out, probs);
+    }
+
+    /// WP-K11b TP=1 shortlist: projects `[0, 98304)` and `[248000, 248320)` in-place via `rowView`,
+    /// runs offset-aware `topk_1_off` + `topk_2` on each slice, and merges into `df.tv` / `df.ti`.
+    pub fn proposeShortlistTp1Topk(df: *Drafter, d: *Dev, head: Q4, nd: usize) !void {
+        const c = df.cfg;
+        const k = d.kf_df2.?;
+        const ndu: u32 = @intCast(nd);
+        const mult: f32 = @floatCast(c.out_mult);
+        const softcap: f32 = @floatCast(c.softcap);
+        const head_slice = rowView(head, 0, shortlist.head_rows);
+        try ops.linearBf16(d, head_slice, df.drafts(), df.logits, nd);
+        try d.launch(k.topk_1_off, .{ .x = topk_groups, .y = ndu }, .{
+            df.logits, @as(i32, @intCast(shortlist.head_rows)), @as(i32, 0), mult, softcap, df.pv, df.pi,
+        });
+        try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.mergeSourceV(0), df.mergeSourceI(0) });
+
+        const tail_slice = rowView(head, shortlist.tail_lo, shortlist.tail_rows);
+        try ops.linearBf16(d, tail_slice, df.drafts(), df.logits_tail, nd);
+        try d.launch(k.topk_1_off, .{ .x = topk_groups, .y = ndu }, .{
+            df.logits_tail, @as(i32, @intCast(shortlist.tail_rows)), @as(i32, @intCast(shortlist.tail_lo)), mult, softcap, df.pv, df.pi,
+        });
+        try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.mergeSourceV(1), df.mergeSourceI(1) });
+
+        try d.launch(k.topk_merge, .{ .x = ndu }, .{
+            df.merge_v, df.merge_i, @as(i32, 2), @as(i32, @intCast(max_block)), df.tv, df.ti,
+        });
     }
 
     /// The final-norm hidden rows of drafts 1 .. nd (rows 1 .. nd of `h`, [nd, 2048] bf16).
@@ -567,14 +626,10 @@ pub const Drafter = struct {
         try ops.linearBf16(d, df.hp, df.drafts(), df.hid, nd);
     }
 
-    /// With the full-vocabulary logits of the `nd` draft rows in `logits` and the selector's projection queued:
-    /// the top 16 of each row, the selector's walk, and the drafts and their probabilities read back (syncs `d`).
-    pub fn proposeFinish(df: *Drafter, d: *Dev, anchor: u32, nd: usize, out: []u32, probs: []f64) !usize {
-        const c = df.cfg;
+    /// With `df.tv` / `df.ti` already populated (`[nd, 16]`) and the selector's projection queued:
+    /// runs `fn_df2_walk` and reads back drafts and probabilities (syncs `d`).
+    pub fn proposeWalkFromTopk(df: *Drafter, d: *Dev, anchor: u32, nd: usize, out: []u32, probs: []f64) !usize {
         const k = d.kf_df2.?;
-        const ndu: u32 = @intCast(nd);
-        try d.launch(k.topk_1, .{ .x = topk_groups, .y = ndu }, .{ df.logits, @as(i32, @intCast(df.vocab)), @as(f32, @floatCast(c.out_mult)), @as(f32, @floatCast(c.softcap)), df.pv, df.pi });
-        try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.tv, df.ti });
         try d.launch(k.walk, .{ .x = 1 }, .{ df.tv, df.ti, df.hid, df.pcb, df.scb, @as(i32, @intCast(anchor)), @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), df.out_id, df.out_p });
         try d.copy(df.host_id.ptr, df.out_id, nd * 4);
         try d.copy(df.host_p.ptr, df.out_p, nd * 4);
@@ -584,6 +639,43 @@ pub const Drafter = struct {
             probs[i] = df.host_p[i];
         }
         return nd;
+    }
+
+    /// With the full-vocabulary logits of the `nd` draft rows in `logits` and the selector's projection queued:
+    /// the top 16 of each row, the selector's walk, and the drafts and their probabilities read back (syncs `d`).
+    pub fn proposeFinish(df: *Drafter, d: *Dev, anchor: u32, nd: usize, out: []u32, probs: []f64) !usize {
+        const c = df.cfg;
+        const k = d.kf_df2.?;
+        const ndu: u32 = @intCast(nd);
+        try d.launch(k.topk_1, .{ .x = topk_groups, .y = ndu }, .{ df.logits, @as(i32, @intCast(df.vocab)), @as(f32, @floatCast(c.out_mult)), @as(f32, @floatCast(c.softcap)), df.pv, df.pi });
+        try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.tv, df.ti });
+        return df.proposeWalkFromTopk(d, anchor, nd, out, probs);
+    }
+
+    /// XPU_DDTREE=1: with `df.tv` / `df.ti` already populated (`[nd, 16]`), runs `fn_df2_lattice`, reads `[nd, 16]`
+    /// `ti` and `[nd, 16, 16]` `scores` back to host, and builds the best-first DDTree on CPU.
+    pub fn proposeTreeFromTopk(
+        df: *Drafter,
+        d: *Dev,
+        anchor: u32,
+        nd: usize,
+        tree_scores: *anyopaque,
+        params: ddtree.WalkParams,
+    ) !ddtree.WalkResult {
+        const kd = d.kf_ddtree.?;
+        const ndu: u32 = @intCast(nd);
+        try d.launch(kd.df2_lattice, .{ .x = ndu, .y = ddtree.topk }, .{
+            df.tv, df.ti, df.hid, df.pcb, df.scb, @as(i32, @intCast(anchor)), @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), tree_scores,
+        });
+        var cand_ids: [ddtree.max_draft * ddtree.topk]i32 = @splat(-1);
+        var scores: [ddtree.max_draft * ddtree.topk * ddtree.topk]f32 = @splat(-std.math.inf(f32));
+        try d.copy(&cand_ids, df.ti, nd * ddtree.topk * @sizeOf(i32));
+        try d.copy(&scores, tree_scores, nd * ddtree.topk * ddtree.topk * @sizeOf(f32));
+        try d.sync();
+        var wp = params;
+        wp.n_draft = nd;
+        wp.vocab_limit = @intCast(df.vocab);
+        return ddtree.buildDdTree(cand_ids[0 .. nd * ddtree.topk], scores[0 .. nd * ddtree.topk * ddtree.topk], wp);
     }
 
     /// XPU_DDTREE=1: runs `topk_1` + `topk_2` + `fn_df2_lattice`, reads `[nd, 16]` `ti` and `[nd, 16, 16]` `scores`
@@ -598,22 +690,10 @@ pub const Drafter = struct {
     ) !ddtree.WalkResult {
         const c = df.cfg;
         const k = d.kf_df2.?;
-        const kd = d.kf_ddtree.?;
         const ndu: u32 = @intCast(nd);
         try d.launch(k.topk_1, .{ .x = topk_groups, .y = ndu }, .{ df.logits, @as(i32, @intCast(df.vocab)), @as(f32, @floatCast(c.out_mult)), @as(f32, @floatCast(c.softcap)), df.pv, df.pi });
         try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.tv, df.ti });
-        try d.launch(kd.df2_lattice, .{ .x = ndu, .y = ddtree.topk }, .{
-            df.tv, df.ti, df.hid, df.pcb, df.scb, @as(i32, @intCast(anchor)), @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), tree_scores,
-        });
-        var cand_ids: [ddtree.max_draft * ddtree.topk]i32 = @splat(-1);
-        var scores: [ddtree.max_draft * ddtree.topk * ddtree.topk]f32 = @splat(-std.math.inf(f32));
-        try d.copy(&cand_ids, df.ti, nd * ddtree.topk * @sizeOf(i32));
-        try d.copy(&scores, tree_scores, nd * ddtree.topk * ddtree.topk * @sizeOf(f32));
-        try d.sync();
-        var wp = params;
-        wp.n_draft = nd;
-        wp.vocab_limit = @intCast(df.vocab);
-        return ddtree.buildDdTree(cand_ids[0 .. nd * ddtree.topk], scores[0 .. nd * ddtree.topk * ddtree.topk], wp);
+        return df.proposeTreeFromTopk(d, anchor, nd, tree_scores, params);
     }
 };
 

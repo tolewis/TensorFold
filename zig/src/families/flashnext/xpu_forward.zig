@@ -35,6 +35,13 @@ const Dev = ld.Dev;
 const TpShape = ld.TpShape;
 const off = ld.off;
 
+pub const DfRankTopk = struct {
+    pv: *anyopaque, // [max_block, 32, 16] f32
+    pi: *anyopaque, // [max_block, 32, 16] i32
+    tv: *anyopaque, // [max_block, 16] f32 (P2P-accessible from rank 0)
+    ti: *anyopaque, // [max_block, 16] i32 (P2P-accessible from rank 0)
+};
+
 pub const Runner = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -59,6 +66,8 @@ pub const Runner = struct {
     df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (no MTP head); TP > 1 shards its LM head
     // --drafter on TP > 1: device-scope events, [0] rank 0's draft rows are ready, [rk] rank rk's head slice is done
     df_evs: [max_tp]ze.H = @splat(null),
+    // WP-K11b XPU_DF2_TP_TOPK=1: per-rank top-16 staging for peer ranks (1..tp)
+    df_rk_topk: [max_tp]?DfRankTopk = @splat(null),
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
     gdn_chunk: bool = false, // XPU_GDN_CHUNK=1: >= 64-row GDN prefill on the chunked-WY kernels (devs[rk].kf_gdnchunk, acts[rk].gdn_chunk); set by loadGdnChunk
     tp_hc_fuse: bool = false, // XPU_TP_HC_FUSE=1: fused TP=2 spin AllReduce + HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and tp == 2)
@@ -318,11 +327,13 @@ pub const Runner = struct {
     /// --drafter: loads the DFlash2 drafter in `dir` onto rank 0 and gives every stream (`own` too) its ring.
     /// TP > 1: the drafter still runs on rank 0; its draft rows are resident on every rank, whose LM-head slices
     /// project them (dflashPropose), and a set of device-scope events orders the exchange without the host.
-    pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool, df2_fast: bool) !void {
+    pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool, df2_fast: bool, df2_shortlist: bool, df2_tp_topk: bool) !void {
         if (r.has_mtp) return error.DrafterWithMtp;
         const d0 = &r.devs[0];
         const df = try dflash2.Drafter.load(r.gpa, r.io, r.ngram.pool, d0, dir, r.shp.ms.dims, r.shp.ms.layers_n, vocab, r.chunk_cap, tap_mixed, r.tp > 1);
         errdefer r.gpa.destroy(df);
+        df.shortlist_enabled = df2_shortlist;
+        df.tp_topk_enabled = df2_tp_topk;
         if (df2_fast) try d0.loadDFlash2Fast();
         if (r.tp > 1) try dflash2.tpCheck(vocab, r.tp, df.cfg.block);
         r.gpus[0] = d0.g;
@@ -332,6 +343,24 @@ pub const Runner = struct {
         r.gpus[0] = d0.g;
         if (r.tp > 1) {
             for (1..r.tp) |rk| try r.devs[rk].g.makeResident(df.h, dflash2.max_block * dflash2.hidden * 2);
+            if (df2_tp_topk) {
+                const pv_b = dflash2.max_block * dflash2.topk_groups * dflash2.top_k * 4;
+                const tv_b = dflash2.max_block * dflash2.top_k * 4;
+                for (1..r.tp) |rk| {
+                    const d = &r.devs[rk];
+                    try d.loadDFlash2();
+                    const tv = try d.allocZeroPeer(tv_b);
+                    const ti = try d.allocZeroPeer(tv_b);
+                    try d0.g.makeResident(tv, tv_b);
+                    try d0.g.makeResident(ti, tv_b);
+                    r.df_rk_topk[rk] = .{
+                        .pv = try d.allocZero(pv_b),
+                        .pi = try d.allocZero(pv_b),
+                        .tv = tv,
+                        .ti = ti,
+                    };
+                }
+            }
             for (0..r.tp) |rk| r.gpus[rk] = r.devs[rk].g;
             try ze.Gpu.sharedEvents(r.gpus[0..r.tp], r.df_evs[0..r.tp]);
             for (0..r.tp) |rk| r.devs[rk].g = r.gpus[rk];
@@ -354,6 +383,7 @@ pub const Runner = struct {
     pub fn dflashPropose(r: *Runner, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
         const df = r.df orelse return 0;
         try ops.checkIds(&.{anchor});
+        r.cur.df.widen.observe(anchor);
         if (r.tp == 1) return df.propose(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, want, out, probs);
         return r.dflashProposeTp(df, anchor, committed, @min(want, @min(out.len, probs.len)), out, probs);
     }
@@ -373,6 +403,7 @@ pub const Runner = struct {
         const df = r.df orelse return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
         if (!r.ddtree_on) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
         try ops.checkIds(&.{anchor});
+        r.cur.df.widen.observe(anchor);
         const max_w = @min(want, @min(ddtree.max_draft, @min(out_tokens.len, @min(out_parents.len, out_probs.len))));
         if (max_w == 0) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
 
@@ -380,9 +411,20 @@ pub const Runner = struct {
         const nd = try df.proposeHidden(d0, &r.cur.df, r.weights[0].embed, anchor, committed, max_w);
         if (nd == 0) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
 
+        var have_topk = false;
         if (r.tp == 1) {
-            try ops.linearBf16(d0, r.weights[0].head, df.drafts(), df.logits, nd);
-            try df.proposeSelector(d0, nd);
+            if (df.isNarrow(&r.cur.df)) {
+                try df.proposeShortlistTp1Topk(d0, r.weights[0].head, nd);
+                try df.proposeSelector(d0, nd);
+                have_topk = true;
+            } else {
+                try ops.linearBf16(d0, r.weights[0].head, df.drafts(), df.logits, nd);
+                try df.proposeSelector(d0, nd);
+            }
+        } else if (df.tp_topk_enabled) {
+            defer r.dflashResetEvents();
+            try r.dflashProposeTpTopk(df, nd, df.isNarrow(&r.cur.df));
+            have_topk = true;
         } else {
             defer r.dflashResetEvents();
             const rows_b = nd * dflash2.hidden * 2;
@@ -405,18 +447,80 @@ pub const Runner = struct {
             };
         }
 
-        const res = try df.proposeFinishTree(d0, anchor, nd, r.acts[0].ddtree.?.tree_scores, .{
+        const wp: ddtree.WalkParams = .{
             .n_draft = nd,
             .tree_temp = r.ddtree_temp,
             .tree_cut = r.ddtree_cut,
             .tree_nodes = max_w,
-        });
+        };
+        const res = if (have_topk)
+            try df.proposeTreeFromTopk(d0, anchor, nd, r.acts[0].ddtree.?.tree_scores, wp)
+        else
+            try df.proposeFinishTree(d0, anchor, nd, r.acts[0].ddtree.?.tree_scores, wp);
         for (0..res.n_out) |i| {
             out_tokens[i] = res.draft[i];
             out_parents[i] = res.meta.parent[i + 1];
             out_probs[i] = res.probs[i];
         }
         return res;
+    }
+
+    /// WP-K11b (`XPU_DF2_TP_TOPK=1`): each rank projects its LM-head slice (full or narrow shortlist), runs local
+    /// `topk_1_off` + `topk_2`, and signals `df_evs[rk]`. Rank 0 waits on `df_evs[1..tp]`, copies only `[nd, 16]`
+    /// `tv`/`ti` (896 B for nd=7, tp=2) into `merge_v`/`merge_i`, and merges into `df.tv`/`df.ti`.
+    fn dflashProposeTpTopk(r: *Runner, df: *dflash2.Drafter, nd: usize, narrow: bool) !void {
+        const d0 = &r.devs[0];
+        const c = df.cfg;
+        const ndu: u32 = @intCast(nd);
+        const mult: f32 = @floatCast(c.out_mult);
+        const softcap: f32 = @floatCast(c.softcap);
+        const vp = r.shp.vocab_per;
+        const use_narrow = narrow and dflash2.shortlist.tpShortlistSupported(vocab, r.tp);
+        const rows_b = nd * dflash2.hidden * 2;
+        try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, r.df_evs[0]));
+        for (1..r.tp) |rk| {
+            const d = &r.devs[rk];
+            const a = &r.acts[rk];
+            const tk = r.df_rk_topk[rk].?;
+            const k = d.kf_df2.?;
+            try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+            try d.copy(a.mixed, df.drafts(), rows_b);
+            const head_slice = if (use_narrow) blk: {
+                const sl = dflash2.shortlist.rankShortlistSlice(rk, vp).?;
+                break :blk dflash2.rowView(r.weights[rk].head, sl.local_lo, sl.len);
+            } else r.weights[rk].head;
+            const n_cols: usize = if (use_narrow) dflash2.shortlist.rankShortlistSlice(rk, vp).?.len else vp;
+            const id_offset: usize = if (use_narrow) dflash2.shortlist.rankShortlistSlice(rk, vp).?.global_lo else rk * vp;
+            try ops.linearBf16(d, head_slice, a.mixed, a.shard_logits, nd);
+            try d.launch(k.topk_1_off, .{ .x = dflash2.topk_groups, .y = ndu }, .{
+                a.shard_logits, @as(i32, @intCast(n_cols)), @as(i32, @intCast(id_offset)), mult, softcap, tk.pv, tk.pi,
+            });
+            try d.launch(k.topk_2, .{ .x = ndu }, .{ tk.pv, tk.pi, tk.tv, tk.ti });
+            try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, r.df_evs[rk]));
+        }
+        const head_slice0 = if (use_narrow) blk: {
+            const sl = dflash2.shortlist.rankShortlistSlice(0, vp).?;
+            break :blk dflash2.rowView(r.weights[0].head, sl.local_lo, sl.len);
+        } else r.weights[0].head;
+        const n_cols0: usize = if (use_narrow) dflash2.shortlist.rankShortlistSlice(0, vp).?.len else vp;
+        const id_offset0: usize = if (use_narrow) dflash2.shortlist.rankShortlistSlice(0, vp).?.global_lo else 0;
+        try ops.linearBf16(d0, head_slice0, df.drafts(), r.acts[0].shard_logits, nd);
+        const k0 = d0.kf_df2.?;
+        try d0.launch(k0.topk_1_off, .{ .x = dflash2.topk_groups, .y = ndu }, .{
+            r.acts[0].shard_logits, @as(i32, @intCast(n_cols0)), @as(i32, @intCast(id_offset0)), mult, softcap, df.pv, df.pi,
+        });
+        try d0.launch(k0.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.mergeSourceV(0), df.mergeSourceI(0) });
+        try df.proposeSelector(d0, nd);
+        try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), r.df_evs[1..r.tp].ptr));
+        const tk_b = nd * dflash2.top_k * 4;
+        for (1..r.tp) |rk| {
+            const tk = r.df_rk_topk[rk].?;
+            try d0.copy(df.mergeSourceV(rk), tk.tv, tk_b);
+            try d0.copy(df.mergeSourceI(rk), tk.ti, tk_b);
+        }
+        try d0.launch(k0.topk_merge, .{ .x = ndu }, .{
+            df.merge_v, df.merge_i, @as(i32, @intCast(r.tp)), @as(i32, @intCast(dflash2.max_block)), df.tv, df.ti,
+        });
     }
 
     /// TP > 1 proposal with the full vocabulary: the drafter's layers on rank 0, then each rank projects the draft rows
@@ -428,6 +532,10 @@ pub const Runner = struct {
         const nd = try df.proposeHidden(d0, &r.cur.df, r.weights[0].embed, anchor, committed, want);
         if (nd == 0) return 0;
         defer r.dflashResetEvents();
+        if (df.tp_topk_enabled) {
+            try r.dflashProposeTpTopk(df, nd, df.isNarrow(&r.cur.df));
+            return df.proposeWalkFromTopk(d0, anchor, nd, out, probs);
+        }
         const rows_b = nd * dflash2.hidden * 2;
         try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, r.df_evs[0]));
         for (1..r.tp) |rk| {
@@ -523,7 +631,10 @@ pub const Runner = struct {
             .all => @intCast(rows),
         };
         // --drafter: absorb the pass's context rows now (queued after the readback; the next submission orders it)
-        if (inplace) if (r.df) |df| try df.absorb(&r.devs[0], &s.df, df.taps, pos0, rows, df.skip_below);
+        if (inplace) if (r.df) |df| {
+            s.df.widen.observeSlice(ids);
+            try df.absorb(&r.devs[0], &s.df, df.taps, pos0, rows, df.skip_below);
+        };
         if (inplace) {
             s.pos += @intCast(rows);
             s.win_open = false;
@@ -880,7 +991,10 @@ pub const Runner = struct {
         }
 
         // --drafter: the kept rows' taps become context
-        if (r.df) |df| try df.absorb(&r.devs[0], &s.df, s.df.vtaps.?, s.win_pos0, k, 0);
+        if (r.df) |df| {
+            s.df.widen.observeSlice(s.win_ids[0..k]);
+            try df.absorb(&r.devs[0], &s.df, s.df.vtaps.?, s.win_pos0, k, 0);
+        }
 
         if (kept < s.win_rows) {
             var hist = s.win_history;
@@ -1230,6 +1344,7 @@ pub const Runner = struct {
                     s.df.vtaps.?, k_i, @as(i32, @intCast(tw)), path_packed,
                 });
             }
+            for (path) |p| s.df.widen.observe(s.win_ids[p]);
             try df.absorb(&r.devs[0], &s.df, s.df.vtaps.?, pos0, k, 0);
         }
 
