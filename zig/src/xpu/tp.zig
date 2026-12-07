@@ -8,16 +8,28 @@ pub const MAX_PIPE_STEPS = 256; // 64 layers * 2 collectives = 128 steps per for
 /// Threshold above which 2-shot P2P ReduceScatter + DMA AllGather replaces 1-shot P2P AllReduce.
 pub const RS_THRESHOLD_BYTES: usize = 512 * 1024;
 /// XPU_TP_SPIN=1: the most floats one tp2_allreduce_f32_spin call reduces (TP_SPIN_MAX_N4 * 4 in tp.cl): 16 rows of
-/// 2048, so every decode and verify call. Bigger calls (prompt chunks) keep the event path.
-pub const SPIN_MAX_F32: usize = 32768;
-/// u32 words of a rank's spin flag buffer: the arrival flag at 0 and the epoch at 16 (separate 64-byte lines).
-pub const SPIN_FLAG_WORDS: usize = 32;
+/// up to 2560 (35B D=2048 and 125B D=2560), so every decode and verify call. Bigger calls (prompt chunks) keep the event path.
+pub const SPIN_MAX_F32: usize = 40960;
+pub const SPIN_MAX_ROWS: usize = 16;
+/// u32 words of a rank's spin flag buffer (each word on its own 64-byte cache line, stride 16 u32):
+/// - 0: 1-WG spin / barrierSpin arrival flag
+/// - 16: 1-WG spin / barrierSpin epoch
+/// - 32..287: per-row arrival flags for r = 0..15 (32 + r * 16)
+/// - 288..543: per-row epochs for r = 0..15 (288 + r * 16)
 pub const SPIN_FLAG_AT: usize = 0;
 pub const SPIN_EPOCH_AT: usize = 16;
+pub const SPIN_ROW_FLAG_BASE: usize = 32;
+pub const SPIN_ROW_EPOCH_BASE: usize = 288;
+pub const SPIN_FLAG_WORDS: usize = 544;
 
 /// True when an AllReduce of `count_f32` floats runs on the spin kernel: spin mode is on, TP=2, and the call fits.
 pub fn spinEligible(spin_mode: bool, tp: usize, count_f32: usize) bool {
     return spin_mode and tp == 2 and count_f32 > 0 and count_f32 <= SPIN_MAX_F32 and count_f32 % 4 == 0;
+}
+
+/// True when a fused TP=2 spin AllReduce + HC writeback + RMSNorm call is eligible.
+pub fn spinHcNormEligibleArgs(spin_mode: bool, tp: usize, rows: usize, dims: usize) bool {
+    return spin_mode and tp == 2 and rows >= 1 and rows <= SPIN_MAX_ROWS and (dims == 2048 or dims == 2560) and rows * dims <= SPIN_MAX_F32;
 }
 
 /// The receive slot of epoch `ep` (tp.cl: `ep & 1`).
@@ -61,7 +73,9 @@ pub const TpComm = struct {
     spin_mode: bool = false,
     spin_used: bool = false,
     spin_k: [MAX_TP]ze.H = @splat(null),
-    recv_buf: [MAX_TP]*anyopaque = undefined, // [2][SPIN_MAX_F32] f32, written by the peer
+    spin_hc_norm_k: [MAX_TP]ze.H = @splat(null),
+    recv_buf: [MAX_TP]*anyopaque = undefined, // [2][SPIN_MAX_F32] f32, written by the peer (tp2_allreduce_f32_spin)
+    hc_recv_buf: [MAX_TP]*anyopaque = undefined, // [2][SPIN_MAX_F32] f32, written by the peer (tp2_allreduce_hc_norm_spin)
     flag_buf: [MAX_TP]*anyopaque = undefined, // [SPIN_FLAG_WORDS] u32, the flag written by the peer
     spin_err: []u32 = &.{}, // host USM [MAX_TP * 16] u32: rank r's watchdog word at r * 16
 
@@ -125,19 +139,22 @@ pub const TpComm = struct {
         @memset(c.spin_err, 0);
         for (gpus, 0..) |*g, r| {
             c.recv_buf[r] = try g.deviceAllocUncompressed(recv_bytes);
+            c.hc_recv_buf[r] = try g.deviceAllocUncompressed(recv_bytes);
             c.flag_buf[r] = try g.deviceAllocUncompressed(flag_bytes);
             c.spin_k[r] = try loadK(g, c.mods[r], "tp2_allreduce_f32_spin");
+            c.spin_hc_norm_k[r] = try loadK(g, c.mods[r], "tp2_allreduce_hc_norm_spin");
         }
         for (gpus) |*g_dst| {
             for (0..c.tp) |r_src| {
                 try g_dst.makeResident(c.recv_buf[r_src], recv_bytes);
+                try g_dst.makeResident(c.hc_recv_buf[r_src], recv_bytes);
                 try g_dst.makeResident(c.flag_buf[r_src], flag_bytes);
             }
         }
-        // epochs and flags start at 0 on both ranks before the first call (copied from the zeroed host words)
-        comptime std.debug.assert(SPIN_FLAG_WORDS <= MAX_TP * 16);
+        // epochs and flags start at 0 on both ranks before the first call
+        var zeros: [SPIN_FLAG_WORDS]u32 = @splat(0);
         for (gpus, lists, 0..) |*g, l, r| {
-            try ze.check(g.api.zeCommandListAppendMemoryCopy(l, c.flag_buf[r], c.spin_err.ptr, flag_bytes, null, 0, null));
+            try ze.check(g.api.zeCommandListAppendMemoryCopy(l, c.flag_buf[r], &zeros, flag_bytes, null, 0, null));
             try ze.check(g.api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)));
         }
         c.spin_mode = true;
@@ -197,6 +214,59 @@ pub const TpComm = struct {
             try g.arg(k, 9, slot_n4);
             try g.arg(k, 10, @as(i32, @intCast(r)));
             try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &one, null, 0, null));
+        }
+        c.spin_used = true;
+    }
+
+    /// True when this TpComm can run the fused TP=2 spin AllReduce + HC writeback + RMSNorm kernel.
+    pub fn spinHcNormEligible(c: *const TpComm, rows: usize, dims: usize) bool {
+        return spinHcNormEligibleArgs(c.spin_mode, c.tp, rows, dims);
+    }
+
+    /// Queues tp2_allreduce_hc_norm_spin on both ranks: event-free P2P spin AllReduce fused with 4-stream HC
+    /// writeback into `h_ptrs[r]` and stream RMSNorm into `norm_ptrs[r]`.
+    pub fn allReduceHcNormSpin(
+        c: *TpComm,
+        gpus: []ze.Gpu,
+        lists: []const ze.H,
+        src_opt: ?[]const *anyopaque,
+        h_ptrs: []const *anyopaque,
+        inj_ptrs: []const *anyopaque,
+        scale_ptrs: []const *anyopaque,
+        norm_ptrs: []const *anyopaque,
+        eps: f32,
+        rows: usize,
+        dims: usize,
+    ) !void {
+        if (!c.spinHcNormEligible(rows, dims)) return error.InvalidAllReduceSize;
+        if (c.step >= MAX_PIPE_STEPS) try c.syncAll(gpus, lists);
+        const s = c.step;
+        const slot = s % RING_SLOTS;
+        c.step += 1;
+        const slot_n4: i32 = @intCast(SPIN_MAX_F32 / 4);
+        const d_i: i32 = @intCast(dims);
+        const groups: ze.GroupCount = .{ .x = @intCast(rows) };
+        for (0..2) |r| {
+            const g = &gpus[r];
+            const k = c.spin_hc_norm_k[r];
+            const peer = 1 - r;
+            const src_r = if (src_opt) |so| so[r] else c.send_buf[r][slot];
+            try g.arg(k, 0, src_r);
+            try g.arg(k, 1, c.hc_recv_buf[peer]);
+            try g.arg(k, 2, c.hc_recv_buf[r]);
+            try g.arg(k, 3, c.flagWord(peer, SPIN_ROW_FLAG_BASE));
+            try g.arg(k, 4, c.flagWord(r, SPIN_ROW_FLAG_BASE));
+            try g.arg(k, 5, c.flagWord(r, SPIN_ROW_EPOCH_BASE));
+            try g.arg(k, 6, @as(*anyopaque, @ptrCast(&c.spin_err[r * 16])));
+            try g.arg(k, 7, h_ptrs[r]);
+            try g.arg(k, 8, inj_ptrs[r]);
+            try g.arg(k, 9, scale_ptrs[r]);
+            try g.arg(k, 10, norm_ptrs[r]);
+            try g.arg(k, 11, eps);
+            try g.arg(k, 12, d_i);
+            try g.arg(k, 13, slot_n4);
+            try g.arg(k, 14, @as(i32, @intCast(r)));
+            try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &groups, null, 0, null));
         }
         c.spin_used = true;
     }

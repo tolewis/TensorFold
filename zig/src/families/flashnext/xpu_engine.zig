@@ -49,6 +49,8 @@ pub const Options = struct {
     attn_prefill: bool = false,
     /// XPU_TP_SPIN=1: TP=2 decode and verify AllReduces on the event-free peer-store spin kernel (tp.cl).
     tp_spin: bool = false,
+    /// XPU_TP_HC_FUSE=1: fuse TP=2 spin AllReduce with HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and TP=2).
+    tp_hc_fuse: bool = false,
     /// XPU_L0_GRAPH=1: replay 1..16-row passes from recorded Level Zero regular command lists (xpu_graph.zig); needs
     /// XPU_KV_INT8=1 and XPU_FAST_CTRL=1 (plus XPU_TP_SPIN=1 when TP=2), else it stays off.
     l0_graph: bool = false,
@@ -105,6 +107,7 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
+        if (o.tp_hc_fuse) runner.loadTpHcFuse();
         if (o.l0_graph) runner.loadGraph() catch |err| {
             runner.deinit();
             return err;
@@ -176,6 +179,11 @@ pub const Engine = struct {
     /// The TP AllReduce for the startup banner: "spin" (XPU_TP_SPIN=1 on TP=2) or "events".
     pub fn tpSpinName(e: *const Engine) []const u8 {
         return if (e.r.comm.spin_mode) "spin" else "events";
+    }
+
+    /// The TP+HC fusion for the startup banner: "on" (XPU_TP_HC_FUSE=1 with XPU_TP_SPIN=1 on TP=2) or "off".
+    pub fn tpHcFuseName(e: *const Engine) []const u8 {
+        return if (e.r.tp_hc_fuse) "on" else "off";
     }
 
     /// The 1..16-row pass submission for the startup banner: "graph" (XPU_L0_GRAPH=1 with an int8 cache and the fast
@@ -517,6 +525,7 @@ test {
     _ = @import("xpu_gdn_chunk_test.zig");
     _ = @import("xpu_attn_prefill_test.zig");
     _ = @import("xpu_k10a_test.zig");
+    _ = @import("xpu_tp_hc_fuse_test.zig");
     _ = @import("xpu_graph_test.zig");
     _ = @import("xpu_sample_test.zig");
 }
