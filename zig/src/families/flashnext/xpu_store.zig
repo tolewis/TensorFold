@@ -481,6 +481,15 @@ pub const DFlash2Kernels = struct {
     topk_2: ze.H,
     walk: ze.H,
 };
+
+/// WP-K11c fused DFlash2 trunk + register-Q attention (`XPU_DF2_FAST=1`, `fn_df2_fast.cl`, image flashnext_df2fast).
+pub const DFlash2FastKernels = struct {
+    embed_norm_bf16: ze.H,
+    embed_norm_q4: ze.H,
+    conv_res_norm: ze.H,
+    cproj_conv0: ze.H,
+    attend_fast: ze.H,
+};
 /// QSA fast-select partitions of a score row (QSA_P in fn_ctrl_fast.cl) and its coarse histogram bins (QSA_NB).
 pub const qsa_parts: usize = 16;
 pub const qsa_bins: usize = 2048;
@@ -511,6 +520,7 @@ pub const Dev = struct {
     kf_ctrl: ?CtrlFastKernels = null, // set by loadCtrl: the ops then run ctrl kernels from fn_ctrl_fast.cl
     kf_sample: ?SampleKernels = null, // set by loadSample (rank 0): sampled draws race on the device
     kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
+    kf_df2_fast: ?DFlash2FastKernels = null, // set by loadDFlash2Fast (`XPU_DF2_FAST=1`)
     kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
     kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1|2): Q4 projections on rows > 16
@@ -762,6 +772,18 @@ pub const Dev = struct {
             .topk_1 = try d.loadK(m, "fn_df2_topk16_stage1", 256),
             .topk_2 = try d.loadK(m, "fn_df2_topk16_stage2", 256),
             .walk = try d.loadK(m, "fn_df2_walk", 256),
+        };
+    }
+
+    /// Load the WP-K11c fused DFlash2 trunk + register-Q attention image (`XPU_DF2_FAST=1`) into `d.kf_df2_fast`.
+    pub fn loadDFlash2Fast(d: *Dev) !void {
+        const m = try d.g.module(&kbin.flashnext_df2fast);
+        d.kf_df2_fast = .{
+            .embed_norm_bf16 = try d.loadK(m, "fn_df2_embed_norm_bf16", 256),
+            .embed_norm_q4 = try d.loadK(m, "fn_df2_embed_norm_q4", 256),
+            .conv_res_norm = try d.loadK(m, "fn_df2_conv_res_norm", 256),
+            .cproj_conv0 = try d.loadK(m, "fn_df2_cproj_conv0", 256),
+            .attend_fast = try d.loadK(m, "fn_df2_attend_fast", 128),
         };
     }
 

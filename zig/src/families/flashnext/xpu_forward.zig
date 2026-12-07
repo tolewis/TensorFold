@@ -286,11 +286,12 @@ pub const Runner = struct {
     /// --drafter: loads the DFlash2 drafter in `dir` onto rank 0 and gives every stream (`own` too) its ring.
     /// TP > 1: the drafter still runs on rank 0; its draft rows are resident on every rank, whose LM-head slices
     /// project them (dflashPropose), and a set of device-scope events orders the exchange without the host.
-    pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool) !void {
+    pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool, df2_fast: bool) !void {
         if (r.has_mtp) return error.DrafterWithMtp;
         const d0 = &r.devs[0];
         const df = try dflash2.Drafter.load(r.gpa, r.io, r.ngram.pool, d0, dir, r.shp.ms.dims, r.shp.ms.layers_n, vocab, r.chunk_cap, tap_mixed, r.tp > 1);
         errdefer r.gpa.destroy(df);
+        if (df2_fast) try d0.loadDFlash2Fast();
         if (r.tp > 1) try dflash2.tpCheck(vocab, r.tp, df.cfg.block);
         r.gpus[0] = d0.g;
         df.host_id = try st.allocHostSlice(i32, d0, r.gpus[0..r.tp], dflash2.max_block);

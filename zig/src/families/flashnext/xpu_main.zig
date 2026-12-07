@@ -34,6 +34,7 @@ pub fn main(init: std.process.Init) !void {
     const l0_graph: bool = try env.read(bool, "XPU_L0_GRAPH", false);
     const drafter: ?[]const u8 = try env.path("XPU_DRAFTER", @import("sys").getenv("XPU_DRAFTER"));
     const tap_mixed = (try env.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
+    const df2_fast: bool = try env.read(bool, "XPU_DF2_FAST", false);
     var bench_lens: std.ArrayList(usize) = .empty;
     defer bench_lens.deinit(gpa);
     var file_ids: std.ArrayList(u32) = .empty;
@@ -67,6 +68,7 @@ pub fn main(init: std.process.Init) !void {
         .l0_graph = l0_graph,
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,
+        .df2_fast = df2_fast,
     });
     defer e.deinit();
     e.r.ngram.waitWarm();

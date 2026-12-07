@@ -497,6 +497,36 @@ pub const Drafter = struct {
         const span: u32 = hidden / 256;
         const anchor_i: i32 = @intCast(anchor);
         const mask_i: i32 = @intCast(c.mask_id);
+        const first = ss.cur.first(committed, c.window);
+        const at: i32 = @intCast(committed);
+        if (d.kf_df2_fast) |kf| {
+            if (ew.dense) {
+                try d.launch(kf.embed_norm_bf16, .{ .x = ri }, .{ ew.w, df.layers[0].in_ln, df.x, df.h, anchor_i, mask_i, eps });
+            } else {
+                try d.launch(kf.embed_norm_q4, .{ .x = ri }, .{ ew.w, ew.s.?, ew.b.?, df.layers[0].in_ln, df.x, df.h, anchor_i, mask_i, eps });
+            }
+            const nk = committed - first + rows;
+            const fast_span: usize = if (nk <= 256) 256 else attend_chunk;
+            const fast_chunks = @max(@as(usize, 1), (nk + fast_span - 1) / fast_span);
+            const fast_attend_ints = .{ at, @as(i32, @intCast(first)), at, @as(i32, @intCast(df.ring)), @as(i32, @intCast(c.window)), @as(i32, @intCast(rows)), @as(i32, @intFromBool(c.causal)), @as(i32, @intCast(fast_chunks)), @as(i32, @intCast(fast_span)) };
+            for (0..c.layers) |l| {
+                const lw = &df.layers[l];
+                const next_norm = if (l + 1 < c.layers) df.layers[l + 1].in_ln else df.norm;
+                try d.launch(kf.cproj_conv0, .{ .x = 8 }, .{ lw.a_dyn.w, lw.a_dyn.s, lw.a_dyn.b, df.h, lw.a_base, df.dyn, df.h2, @as(i32, @intCast(rows)) });
+                try ops.linearBf16(d, lw.qkv, df.h2, df.qkv, rows);
+                try d.launch(k.block_qkv, .{ .x = ri, .y = @intCast(q_heads + c.kv_heads) }, .{ df.qkv, lw.q_norm, lw.k_norm, df.inv_freq, df.qb, df.kb, df.vb, at, eps });
+                try d.launch(kf.attend_fast, .{ .x = @intCast(c.kv_heads), .y = ri, .z = @intCast(fast_chunks) }, .{ df.qb, df.kb, df.vb, df.ringK(ss, l), df.ringV(ss, l), df.ao, df.part } ++ fast_attend_ints);
+                if (fast_chunks > 1) try d.launch(k.attend_merge, .{ .x = q_heads, .y = ri }, .{ df.part, df.ao, @as(i32, @intCast(fast_chunks)) });
+                try ops.linearBf16(d, lw.o, df.ao, df.o, rows);
+                try d.launch(kf.conv_res_norm, .{ .x = ri }, .{ df.o, df.dyn, lw.a_base, df.x, lw.post_ln, df.h, eps });
+                try d.launch(kf.cproj_conv0, .{ .x = 8 }, .{ lw.m_dyn.w, lw.m_dyn.s, lw.m_dyn.b, df.h, lw.m_base, df.dyn, df.h2, @as(i32, @intCast(rows)) });
+                try ops.linearBf16(d, lw.gate_up, df.h2, df.gu, rows);
+                try d.launch(k.silu_mul, .{ .x = ri, .y = @intCast(c.inter / 256) }, .{ df.gu, df.act, @as(i32, @intCast(c.inter)) });
+                try ops.linearBf16(d, lw.down, df.act, df.o, rows);
+                try d.launch(kf.conv_res_norm, .{ .x = ri }, .{ df.o, df.dyn, lw.m_base, df.x, next_norm, df.h, eps });
+            }
+            return nd;
+        }
         if (ew.dense) {
             try d.launch(k.embed_bf16, .{ .x = ri, .y = span }, .{ ew.w, df.x, anchor_i, mask_i });
         } else {
@@ -504,9 +534,7 @@ pub const Drafter = struct {
         }
         try d.launch(k.rmsnorm, .{ .x = ri }, .{ df.x, df.layers[0].in_ln, df.h, eps });
 
-        const first = ss.cur.first(committed, c.window);
         const chunks = (committed - first + rows + attend_chunk - 1) / attend_chunk;
-        const at: i32 = @intCast(committed);
         const attend_ints = .{ at, @as(i32, @intCast(first)), at, @as(i32, @intCast(df.ring)), @as(i32, @intCast(c.window)), @as(i32, @intCast(rows)), @as(i32, @intFromBool(c.causal)), @as(i32, @intCast(chunks)) };
         for (0..c.layers) |l| {
             const lw = &df.layers[l];

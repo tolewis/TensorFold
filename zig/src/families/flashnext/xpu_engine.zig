@@ -54,6 +54,8 @@ pub const Options = struct {
     l0_graph: bool = false,
     /// XPU_DFLASH2_TAP_MODE: true (mixed, default for RadixArk Qwen4-35B-A3B-Dflash2) captures next layer's attention input; false (mean) averages the 4 mHC streams.
     dflash2_tap_mixed: bool = true,
+    /// XPU_DF2_FAST=1: run the fused DFlash2 trunk and register-Q attention kernels (fn_df2_fast.cl).
+    df2_fast: bool = false,
 };
 
 pub const Engine = struct {
@@ -111,7 +113,7 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
-        if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed) catch |err| {
+        if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed, o.df2_fast) catch |err| {
             std.log.err("the DFlash2 drafter in {s} did not load: {s}", .{ dd, @errorName(err) });
             runner.deinit();
             return err;
@@ -506,6 +508,7 @@ test {
     _ = @import("xpu_dflash2_config.zig");
     _ = @import("xpu_host_cache_test.zig");
     _ = @import("xpu_dflash2_test.zig");
+    _ = @import("xpu_df2_fast_test.zig");
     _ = @import("xpu_kv_test.zig");
     _ = @import("xpu_q4fast_test.zig");
     _ = @import("xpu_ctrlfast_test.zig");

@@ -150,6 +150,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_L0_GRAPH", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 replays Flash Next passes of 1 to 16 rows from recorded Level Zero command lists at tp 1, or tp 2 with XPU_TP_SPIN=1, with XPU_KV_INT8=1 and XPU_FAST_CTRL=1; default 0)" },
     .{ .name = "XPU_GPU_SAMPLE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 draws Flash Next sampled rows with top_k 0, top_p 1 and min_p 0 on the GPU; default 0)" },
     .{ .name = "XPU_DRAFTER", .scope = .xpu, .kind = .path, .forms = "a DFlash2 drafter folder without control characters (Flash Next drafts with it instead of MTP)" },
+    .{ .name = "XPU_DF2_FAST", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the fused DFlash2 trunk and register-Q attention kernels in fn_df2_fast.cl; default 0)" },
     .{ .name = "XPU_DFLASH2_TAP_MODE", .scope = .xpu, .kind = .word, .words = &.{ "mean", "mixed" }, .forms = "mean or mixed (the DFlash2 target taps: the mean of the four streams, or the next layer's attention input; default mixed)" },
     .{ .name = "XPU_CHUNK", .scope = .xpu, .kind = .u32, .min = 1, .max = 2048, .forms = "a whole busy prompt row count from 1 to 2048 (default 64)" },
     .{ .name = "XPU_CHUNK_SOLO", .scope = .xpu, .kind = .u32, .min = 1, .max = 2048, .forms = "a whole solo prompt row count from busy to 2048 (default 2048)" },
