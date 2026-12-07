@@ -477,6 +477,13 @@ pub const SampleKernels = struct {
     race_final: ze.H,
 };
 
+/// XPU_PLE_VRAM=1 sharded VRAM PLE gather + dequant kernels from `fn_ple_vram.cl` (image flashnext_plevram, shape-free).
+pub const PleVramKernels = struct {
+    gather: ze.H,
+    gather_ids: ze.H,
+    f32_to_bf16: ze.H,
+};
+
 /// Parts of a logits row in the GPU race (SMP_W in fn_sample.cl; the 256 parts of fn_logits_part).
 pub const race_parts: usize = 256;
 
@@ -537,6 +544,7 @@ pub const Dev = struct {
     kf_q4: ?Q4FastKernels = null, // set by loadQ4Fast: the ops then run 1..16-row Q4 projections on the fast image
     kf_ctrl: ?CtrlFastKernels = null, // set by loadCtrl: the ops then run ctrl kernels from fn_ctrl_fast.cl
     kf_sample: ?SampleKernels = null, // set by loadSample (rank 0): sampled draws race on the device
+    ple_vram: ?PleVramKernels = null, // set by loadPleVram (XPU_PLE_VRAM=1): sharded VRAM PLE gather + dequant
     kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
     kf_df2_fast: ?DFlash2FastKernels = null, // set by loadDFlash2Fast (`XPU_DF2_FAST=1`)
     kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
@@ -793,6 +801,16 @@ pub const Dev = struct {
         d.kf_sample = .{
             .race_part = try d.loadK(m, "fn_sample_race_part", race_parts),
             .race_final = try d.loadK(m, "fn_sample_race_final", race_parts),
+        };
+    }
+
+    /// Load the XPU_PLE_VRAM=1 sharded VRAM PLE gather image (`fn_ple_vram.cl`, shape-free) into `d.ple_vram`.
+    pub fn loadPleVram(d: *Dev) !void {
+        const m = try d.g.module(&kbin.flashnext_plevram);
+        d.ple_vram = .{
+            .gather = try d.loadK(m, "fn_ple_gather_vram", 128),
+            .gather_ids = try d.loadK(m, "fn_ple_gather_ids_vram", 128),
+            .f32_to_bf16 = try d.loadK(m, "fn_ple_f32_to_bf16", 256),
         };
     }
 

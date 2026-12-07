@@ -4,6 +4,7 @@ const ze = @import("ze");
 const tp_mod = @import("xpu_tp");
 const kbin = @import("xpu_flashnext_kernels");
 const ple = @import("xpu_ple.zig");
+pub const ple_vram = @import("xpu_ple_vram.zig");
 const ld = @import("xpu_load.zig");
 pub const st = @import("xpu_state.zig");
 pub const ops = @import("xpu_ops.zig");
@@ -81,12 +82,17 @@ pub const Runner = struct {
     ddtree_cut: f32 = 0.0,
     host_tree: []ddtree.TreeMeta = &.{}, // [1] pinned TreeMeta, copied to acts[rk].ddtree.d_tree
     last_tree_meta: ddtree.TreeMeta = .{},
+    // XPU_PLE_VRAM=1: sharded VRAM PLE table (zero host PLE gather/copy)
+    ple_vram_on: bool = false,
+    ple_vram_tables: [max_tp]ple_vram.RankTable = undefined,
+    host_ple_hist: []i64 = &.{}, // [ple.max_n] pinned pre-pass history for linear gather
+    host_ple_ids: []i64 = &.{}, // [chunk_cap * heads] pinned precomputed IDs for tree/batch gather
     // Sequence binding
     own: Seq = undefined,
     cur: *Seq = undefined,
     last_rows: u32 = 0,
 
-    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, kv_int8: bool, fast_ctrl: bool, host_cache: bool) !*Runner {
+    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, kv_int8: bool, fast_ctrl: bool, host_cache: bool, ple_vram_req: bool) !*Runner {
         const chunk_cap = @min(@max(chunk_cap_in, ld.chunk_rows), ld.max_chunk_rows);
         const ms = try ld.ModelShape.detect(gpa, io, dir);
         const shp = try TpShape.forTpShape(tp, ms);
@@ -164,9 +170,46 @@ pub const Runner = struct {
         r.own = try r.initSeqValue(max_len);
         r.cur = &r.own;
 
-        // Trigger background host-RAM warm-up of the 29.8 GiB PLE table after weights are uploaded!
-        r.ngram.warm();
+        // Trigger background host-RAM warm-up of the PLE table after weights are uploaded (skipped when XPU_PLE_VRAM=1).
+        if (!ple_vram_req) r.ngram.warm();
         return r;
+    }
+
+    /// XPU_PLE_VRAM=1: upload sharded PLE tables to GPU VRAM if free VRAM permits (with 4 GiB headroom).
+    /// Falls back cleanly to host RAM PLE (and starts host warm) if free VRAM is insufficient.
+    pub fn loadPleVram(r: *Runner) !bool {
+        if (!ple_vram.allRanksFit(r.devs[0..r.tp], &r.ngram)) {
+            r.ngram.warm();
+            return false;
+        }
+        const heads = r.ngram.hash.heads;
+        r.host_ple_hist = try st.allocHostSlice(i64, &r.devs[0], r.gpus[0..r.tp], ple.max_n);
+        r.host_ple_ids = try st.allocHostSlice(i64, &r.devs[0], r.gpus[0..r.tp], r.chunk_cap * heads);
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadPleVram();
+            r.acts[rk].d_ple_hist = try r.devs[rk].allocZero(ple.max_n * 8);
+            r.acts[rk].d_ple_ids = try r.devs[rk].allocZero(r.chunk_cap * heads * 8);
+            r.ple_vram_tables[rk] = try ple_vram.RankTable.upload(&r.devs[rk], &r.ngram, rk, r.tp);
+            r.gpus[rk] = r.devs[rk].g;
+        }
+        r.ple_vram_on = true;
+        r.ngram.releaseHostMmap();
+        std.log.info("flashnext-xpu: XPU_PLE_VRAM=1 active ({d:.2} GiB/rank, {d} shards/rank)", .{
+            @as(f64, @floatFromInt(r.ple_vram_tables[0].total_bytes)) / (1 << 30),
+            r.ple_vram_tables[0].shard_hi - r.ple_vram_tables[0].shard_lo,
+        });
+        return true;
+    }
+
+    fn advanceHistory(history: []i64, ids: []const u32) void {
+        const hlen = history.len;
+        if (ids.len >= hlen) {
+            for (0..hlen) |i| history[i] = @intCast(ids[ids.len - hlen + i]);
+        } else if (ids.len > 0) {
+            const keep = hlen - ids.len;
+            for (0..keep) |i| history[i] = history[i + ids.len];
+            for (0..ids.len) |i| history[keep + i] = @intCast(ids[i]);
+        }
     }
 
     pub fn deinit(r: *Runner) void {
@@ -573,7 +616,13 @@ pub const Runner = struct {
         };
         for (ids, 0..) |tok, i| r.host_ids[i] = @intCast(tok);
         r.host_pos[0] = @intCast(pos0);
-        try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * r.shp.ms.dims]);
+        if (r.ple_vram_on) {
+            const hlen = s.history.len;
+            @memcpy(r.host_ple_hist[0..hlen], s.history[0..hlen]);
+            advanceHistory(&s.history, ids);
+        } else {
+            try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * r.shp.ms.dims]);
+        }
         for (0..r.tp) |rk| try r.devs[rk].g.execList(r.devs[rk].reg_queue, lists[rk]);
         for (0..r.tp) |rk| try r.devs[rk].g.syncQueue(r.devs[rk].reg_queue);
         if (r.tp > 1) try r.comm.checkSpinErr();
@@ -687,11 +736,22 @@ pub const Runner = struct {
             }
         }
 
-        // Gather Layer 1 PLE n-gram embeddings from host RAM while GPUs execute Layer 0!
-        if (!graph_rec) try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * r.shp.ms.dims]);
-        for (0..r.tp) |rk| {
-            try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * r.shp.ms.dims * 2);
-            try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
+        // Gather Layer 1 PLE n-gram embeddings (GPU VRAM when XPU_PLE_VRAM=1, else host RAM while GPUs run Layer 0)
+        if (r.ple_vram_on) {
+            const hlen = s.history.len;
+            if (!graph_rec) {
+                @memcpy(r.host_ple_hist[0..hlen], s.history[0..hlen]);
+                advanceHistory(&s.history, ids);
+            }
+            for (0..r.tp) |rk| try r.devs[rk].copy(r.acts[rk].d_ple_hist.?, r.host_ple_hist.ptr, hlen * 8);
+            try ple_vram.gatherLinear(r.devs[0..r.tp], r.gpus[0..r.tp], r.lists[0..r.tp], r.acts[0..r.tp], r.ple_vram_tables[0..r.tp], &r.comm, r.ngram.hash.heads, r.shp.ms.dims, rows);
+            for (0..r.tp) |rk| try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
+        } else {
+            if (!graph_rec) try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * r.shp.ms.dims]);
+            for (0..r.tp) |rk| {
+                try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * r.shp.ms.dims * 2);
+                try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
+            }
         }
 
         // Queue Layers 1..47!
@@ -960,7 +1020,11 @@ pub const Runner = struct {
         for (ids, 0..) |tok, i| r.host_ids[i] = @intCast(tok);
         r.host_pos[0] = @intCast(pos0);
         r.host_tree[0] = meta.*;
-        try r.ngram.rowsTree(&s.history, ids, meta.parent[0..rows], r.host_ple[0 .. rows * r.shp.ms.dims]);
+        if (r.ple_vram_on) {
+            try ple.Ngram.treeIds(r.ngram.hash, &s.history, ids, meta.parent[0..rows], r.host_ple_ids[0 .. rows * r.ngram.hash.heads]);
+        } else {
+            try r.ngram.rowsTree(&s.history, ids, meta.parent[0..rows], r.host_ple[0 .. rows * r.shp.ms.dims]);
+        }
         for (0..r.tp) |rk| try r.devs[rk].g.execList(r.devs[rk].reg_queue, lists[rk]);
         for (0..r.tp) |rk| try r.devs[rk].g.syncQueue(r.devs[rk].reg_queue);
         if (r.tp > 1) try r.comm.checkSpinErr();
@@ -1049,10 +1113,18 @@ pub const Runner = struct {
             }
         }
 
-        if (!graph_rec) try r.ngram.rowsTree(&s.history, ids, meta.parent[0..rows], r.host_ple[0 .. rows * r.shp.ms.dims]);
-        for (0..r.tp) |rk| {
-            try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * r.shp.ms.dims * 2);
-            try ops.pleRankTree(r, rk, &r.weights[rk].layers[1], &s.ranks[rk], rows);
+        if (r.ple_vram_on) {
+            const heads = r.ngram.hash.heads;
+            if (!graph_rec) try ple.Ngram.treeIds(r.ngram.hash, &s.history, ids, meta.parent[0..rows], r.host_ple_ids[0 .. rows * heads]);
+            for (0..r.tp) |rk| try r.devs[rk].copy(r.acts[rk].d_ple_ids.?, r.host_ple_ids.ptr, rows * heads * 8);
+            try ple_vram.gatherIds(r.devs[0..r.tp], r.gpus[0..r.tp], r.lists[0..r.tp], r.acts[0..r.tp], r.ple_vram_tables[0..r.tp], &r.comm, heads, r.shp.ms.dims, rows);
+            for (0..r.tp) |rk| try ops.pleRankTree(r, rk, &r.weights[rk].layers[1], &s.ranks[rk], rows);
+        } else {
+            if (!graph_rec) try r.ngram.rowsTree(&s.history, ids, meta.parent[0..rows], r.host_ple[0 .. rows * r.shp.ms.dims]);
+            for (0..r.tp) |rk| {
+                try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * r.shp.ms.dims * 2);
+                try ops.pleRankTree(r, rk, &r.weights[rk].layers[1], &s.ranks[rk], rows);
+            }
         }
 
         var pending_br: i32 = 0;

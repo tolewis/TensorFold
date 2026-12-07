@@ -298,6 +298,8 @@ pub const RankActs = struct {
     ple_gated: *anyopaque, // [chunk_rows, 10240] bf16
     ple_pss: *anyopaque, // [chunk_rows, 4] f32
     ple_nrow: *anyopaque, // [chunk_rows, 10240] bf16
+    d_ple_hist: ?*anyopaque = null, // [max_n] i64 (XPU_PLE_VRAM=1)
+    d_ple_ids: ?*anyopaque = null, // [chunk_rows, heads] i64 (XPU_PLE_VRAM=1 tree/batch)
     // GDN scratch + verify window saved projections & temp end-states
     gq: *anyopaque, // [chunk_rows, nk, 128] f32
     gk: *anyopaque, // [chunk_rows, nk, 128] f32
