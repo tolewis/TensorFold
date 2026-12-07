@@ -172,11 +172,20 @@ pub fn allRanksFit(devs: []ld.Dev, ngram: *const ple.Ngram) bool {
     }
     for (devs, 0..) |*d, rk| {
         const lay = buildLayout(ngram.hash, ngram.scale, rk, tp, w_lens[0..ngram.hash.shards], sb_lens[0..ngram.hash.shards]);
-        const mem = d.g.memory() catch return false;
-        if (!checkVramFits(lay.total_bytes, mem.free)) {
+        const free_bytes: u64 = blk: {
+            if (d.g.memory()) |mem| {
+                if (mem.free > 0) break :blk mem.free;
+            } else |_| {}
+            const total = d.g.coreMemory() catch |err| {
+                std.log.warn("XPU_PLE_VRAM=1: rank {d} VRAM query failed ({s}); falling back to host RAM PLE", .{ rk, @errorName(err) });
+                return false;
+            };
+            break :blk total -| @as(u64, @intCast(d.allocated));
+        };
+        if (!checkVramFits(lay.total_bytes, free_bytes)) {
             std.log.warn(
                 "XPU_PLE_VRAM=1: rank {d} needs {d:.2} GiB + 4.0 GiB headroom, only {d:.2} GiB free; falling back to host RAM PLE",
-                .{ rk, @as(f64, @floatFromInt(lay.total_bytes)) / (1 << 30), @as(f64, @floatFromInt(mem.free)) / (1 << 30) },
+                .{ rk, @as(f64, @floatFromInt(lay.total_bytes)) / (1 << 30), @as(f64, @floatFromInt(free_bytes)) / (1 << 30) },
             );
             return false;
         }
