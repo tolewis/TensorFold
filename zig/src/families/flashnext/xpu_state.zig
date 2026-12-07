@@ -351,7 +351,30 @@ pub const RankActs = struct {
     d_pos: ?*anyopaque = null,
     // XPU_ATTN_PREFILL=1 block unions of one 64-row attention tile (see allocAttnPrefill); null when off
     attn_union: ?AttnUnion = null,
+    // XPU_DDTREE=1 tree verify scratch (see allocDdTree); null and 0 bytes when off
+    ddtree: ?DdTreeScratch = null,
 };
+
+/// Scratch of XPU_DDTREE=1 (7-node best-first tree verify):
+/// - `d_tree`: 128-byte device copy of `xpu_ddtree.TreeMeta`
+/// - `tree_gdn_state`: `[4, nv, 128, 128]` f32 GDN branch save/restore slots (8 MiB on 35B TP=1, 4 MiB/rank TP=2)
+/// - `tree_scores`: `[7, 16, 16]` f32 DFlash-2 pairwise selector lattice scores (rank 0)
+pub const DdTreeScratch = struct {
+    d_tree: *anyopaque,
+    tree_gdn_state: *anyopaque,
+    tree_scores: *anyopaque,
+};
+
+/// Allocate the XPU_DDTREE=1 scratch of one rank.
+pub fn allocDdTree(d: *Dev, a: *RankActs, nv: usize) !void {
+    const gdn_bytes = 4 * nv * 128 * 128 * @sizeOf(f32);
+    const scores_bytes = 7 * 16 * 16 * @sizeOf(f32);
+    a.ddtree = .{
+        .d_tree = try d.allocZero(128),
+        .tree_gdn_state = try d.allocZero(gdn_bytes),
+        .tree_scores = try d.allocZero(scores_bytes),
+    };
+}
 
 /// Scratch of the XPU_ATTN_PREFILL=1 sparse tiles: fn_qsa_tile8_union writes it, fn_attn_prefill_tile8_int8 reads it.
 /// One slot per 8-row tile of an `attn_tile_rows`-row attention tile.
@@ -494,7 +517,7 @@ pub fn allocHostSlice(comptime T: type, d0: *Dev, gpus: []ze.Gpu, count: usize) 
     const ptr = try d0.g.hostAlloc(bytes);
     for (gpus) |*g| try g.makeResident(ptr, bytes);
     const slice = @as([*]T, @ptrCast(@alignCast(ptr)))[0..count];
-    @memset(slice, 0);
+    @memset(std.mem.sliceAsBytes(slice), 0);
     return slice;
 }
 

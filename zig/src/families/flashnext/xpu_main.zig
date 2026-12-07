@@ -1,6 +1,7 @@
 //! Standalone CLI runner and verifier for Qwen3.8 Flash Next (qwen4_exp) on Intel Xe2 GPUs (TP={1,2,4} + PLE + MTP).
 const std = @import("std");
 const eng = @import("xpu_engine.zig");
+const ddtree = @import("xpu_ddtree.zig");
 const Engine = eng.Engine;
 
 const gpa = std.heap.c_allocator;
@@ -34,6 +35,9 @@ pub fn main(init: std.process.Init) !void {
     const l0_graph: bool = try env.read(bool, "XPU_L0_GRAPH", false);
     const drafter: ?[]const u8 = try env.path("XPU_DRAFTER", @import("sys").getenv("XPU_DRAFTER"));
     const tap_mixed = (try env.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
+    const ddtree_on: bool = try env.read(bool, "XPU_DDTREE", false);
+    const ddtree_temp: f64 = try env.read(f64, "XPU_DDTREE_TEMP", 1.0);
+    const ddtree_cut: f64 = try env.read(f64, "XPU_DDTREE_CUT", 0.0);
     var bench_lens: std.ArrayList(usize) = .empty;
     defer bench_lens.deinit(gpa);
     var file_ids: std.ArrayList(u32) = .empty;
@@ -67,6 +71,9 @@ pub fn main(init: std.process.Init) !void {
         .l0_graph = l0_graph,
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,
+        .ddtree = ddtree_on,
+        .ddtree_temp = ddtree_temp,
+        .ddtree_cut = ddtree_cut,
     });
     defer e.deinit();
     e.r.ngram.waitWarm();
@@ -293,6 +300,8 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
     try got.append(gpa, first_tok);
 
     var drafts: [16]u32 = undefined;
+    var parents_draft: [16]i32 = undefined;
+    var probs_draft: [16]f64 = undefined;
     var rounds: usize = 0;
     var total_drafted: usize = 0;
     var total_accepted: usize = 0;
@@ -309,7 +318,15 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
     const t0 = eng.nowSec();
     while (got.items.len < serial.len) {
         const d0 = eng.nowSec();
-        const nd = if (first_round) blk: {
+        const use_tree = e.ddtreeOn();
+        const nd = if (use_tree) blk: {
+            if (first_round) {
+                first_round = false;
+                break :blk try e.draftFirstTree(got.items[0], depth, &drafts, &parents_draft, &probs_draft);
+            } else {
+                break :blk try e.draftKeptTree(prev_kept[0..prev_kept_n], prev_start, depth, &drafts, &parents_draft, &probs_draft);
+            }
+        } else if (first_round) blk: {
             first_round = false;
             break :blk try e.draftFirst(got.items[0], depth, &drafts);
         } else try e.draftKept(prev_kept[0..prev_kept_n], prev_start, depth, &drafts);
@@ -329,6 +346,23 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
             prev_kept[0] = next_tok;
             prev_kept_n = 1;
             try got.append(gpa, next_tok);
+        } else if (use_tree) {
+            var win_parents: [ddtree.max_nodes]i32 = @splat(-1);
+            for (0..nd) |i| win_parents[i + 1] = parents_draft[i];
+            try e.verifyTree(win[0..win_len], win_parents[0..win_len]);
+            var g: [ddtree.max_nodes]i32 = undefined;
+            try e.rowTokens(g[0..win_len]);
+            var picks: [ddtree.max_nodes]u32 = undefined;
+            for (0..win_len) |i| picks[i] = @intCast(g[i]);
+            const acc_res = ddtree.treeAccept(&e.r.last_tree_meta, win[0..win_len], picks[0..win_len], serial.len - got.items.len + 1, &.{});
+            try e.keepPath(acc_res.path[0..acc_res.keep]);
+            for (0..acc_res.keep) |k| {
+                prev_kept[k] = acc_res.emit[k];
+                try got.append(gpa, acc_res.emit[k]);
+            }
+            prev_kept_n = acc_res.keep;
+            total_drafted += nd;
+            total_accepted += acc_res.keep - 1;
         } else {
             try e.verifyRows(win[0..win_len]);
             var g: [16]i32 = undefined;

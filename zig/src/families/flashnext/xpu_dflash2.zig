@@ -11,6 +11,7 @@ const core = @import("core");
 const ze = @import("ze");
 const ld = @import("xpu_load.zig");
 const ops = @import("xpu_ops.zig");
+const ddtree = @import("xpu_ddtree.zig");
 const host_pool = @import("host_pool.zig");
 pub const config = @import("xpu_dflash2_config.zig");
 
@@ -555,6 +556,36 @@ pub const Drafter = struct {
             probs[i] = df.host_p[i];
         }
         return nd;
+    }
+
+    /// XPU_DDTREE=1: runs `topk_1` + `topk_2` + `fn_df2_lattice`, reads `[nd, 16]` `ti` and `[nd, 16, 16]` `scores`
+    /// back to host, and builds the best-first DDTree on CPU.
+    pub fn proposeFinishTree(
+        df: *Drafter,
+        d: *Dev,
+        anchor: u32,
+        nd: usize,
+        tree_scores: *anyopaque,
+        params: ddtree.WalkParams,
+    ) !ddtree.WalkResult {
+        const c = df.cfg;
+        const k = d.kf_df2.?;
+        const kd = d.kf_ddtree.?;
+        const ndu: u32 = @intCast(nd);
+        try d.launch(k.topk_1, .{ .x = topk_groups, .y = ndu }, .{ df.logits, @as(i32, @intCast(df.vocab)), @as(f32, @floatCast(c.out_mult)), @as(f32, @floatCast(c.softcap)), df.pv, df.pi });
+        try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.tv, df.ti });
+        try d.launch(kd.df2_lattice, .{ .x = ndu, .y = ddtree.topk }, .{
+            df.tv, df.ti, df.hid, df.pcb, df.scb, @as(i32, @intCast(anchor)), @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), tree_scores,
+        });
+        var cand_ids: [ddtree.max_draft * ddtree.topk]i32 = @splat(-1);
+        var scores: [ddtree.max_draft * ddtree.topk * ddtree.topk]f32 = @splat(-std.math.inf(f32));
+        try d.copy(&cand_ids, df.ti, nd * ddtree.topk * @sizeOf(i32));
+        try d.copy(&scores, tree_scores, nd * ddtree.topk * ddtree.topk * @sizeOf(f32));
+        try d.sync();
+        var wp = params;
+        wp.n_draft = nd;
+        wp.vocab_limit = @intCast(df.vocab);
+        return ddtree.buildDdTree(cand_ids[0 .. nd * ddtree.topk], scores[0 .. nd * ddtree.topk * ddtree.topk], wp);
     }
 };
 

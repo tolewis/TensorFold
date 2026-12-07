@@ -1,0 +1,286 @@
+//! Host unit tests for WP-K11d 7-node best-first DDTree speculative verification (`xpu_ddtree.zig`, `xpu_ple.zig`,
+//! and host mirrors of `fn_gdn_step_tree`, `fn_gdn_replay_path`, `fn_tree_compact_kv_int8`, and ancestor-masked attention).
+const std = @import("std");
+const ddtree = @import("xpu_ddtree.zig");
+const ple = @import("xpu_ple.zig");
+
+test "ddtree: TreeMeta size and chain meta" {
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(ddtree.TreeMeta));
+    const m = ddtree.setChainMeta(8);
+    try std.testing.expectEqual(@as(u8, 8), m.n_nodes);
+    try std.testing.expectEqual(@as(u8, 7), m.first_leaf);
+    try std.testing.expectEqual(@as(u8, 0), m.is_tree);
+    for (0..8) |i| {
+        try std.testing.expectEqual(@as(i8, if (i == 0) -1 else @intCast(i - 1)), m.parent[i]);
+        try std.testing.expectEqual(@as(u8, @intCast(i)), m.depth[i]);
+        const expected_mask: u8 = @intCast((@as(u16, 1) << @intCast(i + 1)) - 1);
+        try std.testing.expectEqual(expected_mask, m.anc_mask[i]);
+        try std.testing.expectEqual(@as(i8, -1), m.gdn_save[i]);
+        try std.testing.expectEqual(@as(i8, -1), m.gdn_restore[i]);
+    }
+    try std.testing.expectEqual([3]i8{ -1, -1, -1 }, m.ple_anc[0]);
+    try std.testing.expectEqual([3]i8{ 0, -1, -1 }, m.ple_anc[1]);
+    try std.testing.expectEqual([3]i8{ 1, 0, -1 }, m.ple_anc[2]);
+    try std.testing.expectEqual([3]i8{ 2, 1, 0 }, m.ple_anc[3]);
+}
+
+test "ddtree: buildDdTree DFS pre-order, gdn_slots, anc_mask, first-child best path, dedup, temp & cut" {
+    var cand_ids: [ddtree.max_draft * ddtree.topk]i32 = @splat(-1);
+    var scores: [ddtree.max_draft * ddtree.topk * ddtree.topk]f32 = @splat(-100.0);
+
+    // Depth 0 (from anchor pk=0): two strong candidates (100, 101) + duplicate of 100 with lower score
+    cand_ids[0 * 16 + 0] = 100;
+    cand_ids[0 * 16 + 1] = 101;
+    cand_ids[0 * 16 + 2] = 100; // duplicate!
+    scores[(0 * 16 + 0) * 16 + 0] = 3.0;
+    scores[(0 * 16 + 0) * 16 + 1] = 2.6;
+    scores[(0 * 16 + 0) * 16 + 2] = 1.0; // lower score duplicate must be dropped
+
+    // Depth 1: from pk=0 (tok 100) -> 200 (strong), 201 (medium); from pk=1 (tok 101) -> 202 (strong)
+    cand_ids[1 * 16 + 0] = 200;
+    cand_ids[1 * 16 + 1] = 201;
+    cand_ids[1 * 16 + 2] = 202;
+    scores[(1 * 16 + 0) * 16 + 0] = 3.0;
+    scores[(1 * 16 + 0) * 16 + 1] = 2.2;
+    scores[(1 * 16 + 1) * 16 + 2] = 3.2;
+
+    // Depth 2: from pk=0 (tok 200) -> 300; from pk=2 (tok 202) -> 301
+    cand_ids[2 * 16 + 0] = 300;
+    cand_ids[2 * 16 + 1] = 301;
+    scores[(2 * 16 + 0) * 16 + 0] = 2.8;
+    scores[(2 * 16 + 2) * 16 + 1] = 2.5;
+
+    // Depth 3: from pk=0 (tok 300) -> 400
+    cand_ids[3 * 16 + 0] = 400;
+    scores[(3 * 16 + 0) * 16 + 0] = 2.5;
+
+    const res = try ddtree.buildDdTree(&cand_ids, &scores, .{ .n_draft = 4, .tree_nodes = 7, .tree_temp = 1.0, .tree_cut = 0.0 });
+    try std.testing.expect(res.n_out >= 5);
+    try std.testing.expectEqual(@as(u8, 1), res.meta.is_tree);
+
+    // Verify DFS pre-order, gdn_slots <= 3, anc_mask, and no duplicate children under root 0
+    var root_kids: [8]u32 = undefined;
+    var root_k_n: usize = 0;
+    for (1..res.meta.n_nodes) |i| {
+        const p = res.meta.parent[i];
+        try std.testing.expect(p >= 0 and p < @as(i8, @intCast(i)));
+        try std.testing.expect(((res.meta.anc_mask[i] >> @intCast(i)) & 1) == 1);
+        try std.testing.expect(((res.meta.anc_mask[i] >> @intCast(p)) & 1) == 1);
+        try std.testing.expect(res.meta.gdn_save[i] < 3);
+        try std.testing.expect(res.meta.gdn_restore[i] < 3);
+        if (p == 0) {
+            for (root_kids[0..root_k_n]) |prev| try std.testing.expect(prev != res.draft[i - 1]);
+            root_kids[root_k_n] = res.draft[i - 1];
+            root_k_n += 1;
+        }
+    }
+    // First-child chain must start with highest-prob root child (100 -> 200 -> ...)
+    try std.testing.expectEqual(@as(u32, 100), res.draft[0]);
+    try std.testing.expectEqual(@as(u32, 200), res.draft[1]);
+
+    // Verify tree_cut stops expansion when exp(cum_logp) < tree_cut
+    const cut_res = try ddtree.buildDdTree(&cand_ids, &scores, .{ .n_draft = 4, .tree_nodes = 7, .tree_temp = 1.0, .tree_cut = 0.99 });
+    try std.testing.expectEqual(@as(usize, 0), cut_res.n_out);
+
+    // Verify sharper tree_temp concentrates probability on the top path
+    const sharp_res = try ddtree.buildDdTree(&cand_ids, &scores, .{ .n_draft = 4, .tree_nodes = 7, .tree_temp = 0.2, .tree_cut = 0.0 });
+    try std.testing.expect(sharp_res.probs[0] > res.probs[0]);
+}
+
+test "ddtree: treeAccept on chain, depth-1 branch, depth-3 branch, and full reject" {
+    // DFS pre-order tree: 0 -> 1 -> 2 -> 3 (first chain), 2 -> 4 -> 5 (depth-3 branch), 0 -> 6 -> 7 (depth-1 branch)
+    const parents = [_]i8{ -1, 0, 1, 2, 2, 4, 0, 6 };
+    const meta = try ddtree.finalizeMeta(&parents);
+    const toks = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+
+    // 1. Accept full first-child chain 0 -> 1 -> 2 -> 3
+    {
+        const picks = [_]u32{ 11, 12, 13, 99, 0, 0, 0, 0 };
+        const acc = ddtree.treeAccept(&meta, &toks, &picks, 8, &.{});
+        try std.testing.expectEqual(@as(usize, 4), acc.keep);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, acc.path[0..acc.keep]);
+        try std.testing.expectEqualSlices(u32, &.{ 11, 12, 13, 99 }, acc.emit[0..acc.keep]);
+    }
+    // 2. Accept depth-1 branch 0 -> 6 -> 7
+    {
+        const picks = [_]u32{ 16, 0, 0, 0, 0, 0, 17, 88 };
+        const acc = ddtree.treeAccept(&meta, &toks, &picks, 8, &.{});
+        try std.testing.expectEqual(@as(usize, 3), acc.keep);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 6, 7 }, acc.path[0..acc.keep]);
+        try std.testing.expectEqualSlices(u32, &.{ 16, 17, 88 }, acc.emit[0..acc.keep]);
+    }
+    // 3. Accept depth-3 branch 0 -> 1 -> 2 -> 4 -> 5
+    {
+        const picks = [_]u32{ 11, 12, 14, 0, 15, 77, 0, 0 };
+        const acc = ddtree.treeAccept(&meta, &toks, &picks, 8, &.{});
+        try std.testing.expectEqual(@as(usize, 5), acc.keep);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 4, 5 }, acc.path[0..acc.keep]);
+        try std.testing.expectEqualSlices(u32, &.{ 11, 12, 14, 15, 77 }, acc.emit[0..acc.keep]);
+    }
+    // 4. Full rejection -> keep = 1 (root only)
+    {
+        const picks = [_]u32{ 555, 0, 0, 0, 0, 0, 0, 0 };
+        const acc = ddtree.treeAccept(&meta, &toks, &picks, 8, &.{});
+        try std.testing.expectEqual(@as(usize, 1), acc.keep);
+        try std.testing.expectEqualSlices(u32, &.{0}, acc.path[0..acc.keep]);
+        try std.testing.expectEqualSlices(u32, &.{555}, acc.emit[0..acc.keep]);
+    }
+}
+
+test "ddtree: Ngram.treeIds matches serial lastIds along every root-to-node path" {
+    const h = try ple.Hash.init(.{
+        .vocab = 1000,
+        .ngram = 3,
+        .per = 2,
+        .base = 101,
+        .divisor = 8,
+        .shards = 4,
+        .seed = 42,
+        .eos = 0,
+        .ple_dim = 64,
+        .ple_index = 0,
+    });
+    const history = [_]i64{ 7, 8 };
+    const parents = [_]i8{ -1, 0, 1, 2, 0, 4, 2, 6 };
+    const toks = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+    var tree_out: [8 * 4]i64 = undefined;
+    try ple.Ngram.treeIds(h, &history, &toks, &parents, &tree_out);
+
+    // For every node i, build its root-to-node path and run serial lastIds
+    for (0..8) |target| {
+        var rev_path: [8]usize = undefined;
+        var plen: usize = 0;
+        var cur: i8 = @intCast(target);
+        while (cur >= 0) {
+            rev_path[plen] = @intCast(cur);
+            plen += 1;
+            cur = parents[@intCast(cur)];
+        }
+        var hist = history;
+        var serial_ids: [4]i64 = undefined;
+        var k = plen;
+        while (k > 0) {
+            k -= 1;
+            const node = rev_path[k];
+            try ple.lastIds(h, &hist, @intCast(toks[node]), &serial_ids);
+            hist = .{ hist[1], @intCast(toks[node]) };
+        }
+        try std.testing.expectEqualSlices(i64, &serial_ids, tree_out[target * 4 ..][0..4]);
+    }
+}
+
+test "ddtree: host mirror of fn_gdn_step_tree + fn_gdn_replay_path is bit-exact vs serial" {
+    const parents = [_]i8{ -1, 0, 1, 2, 2, 4, 0, 6 };
+    const meta = try ddtree.finalizeMeta(&parents);
+    const D: usize = 4;
+
+    // Synthetic conv tail [3][D], projections P[8][D], conv weights cw[4], decay g[8], beta[8]
+    const conv0 = [3][D]f32{
+        .{ 0.1, -0.2, 0.3, -0.4 },
+        .{ 0.5, 0.2, -0.1, 0.3 },
+        .{ -0.3, 0.4, 0.2, -0.1 },
+    };
+    const cw = [4]f32{ 0.25, -0.5, 0.75, 1.0 };
+    var P: [8][D]f32 = undefined;
+    var g_dec: [8]f32 = undefined;
+    var beta: [8]f32 = undefined;
+    for (0..8) |r| {
+        g_dec[r] = 0.85 + 0.01 * @as(f32, @floatFromInt(r));
+        beta[r] = 0.2 + 0.05 * @as(f32, @floatFromInt(r));
+        for (0..D) |d| P[r][d] = 0.1 * @as(f32, @floatFromInt(@as(i32, @intCast(r * D + d)) - 12));
+    }
+
+    const stepOne = struct {
+        fn run(s: *[D]f32, w0: [D]f32, w1: [D]f32, w2: [D]f32, w3: [D]f32, cww: [4]f32, g: f32, b: f32) f32 {
+            var kv: f32 = 0.0;
+            var x: [D]f32 = undefined;
+            for (0..D) |d| {
+                const acc = cww[0] * w0[d] + cww[1] * w1[d] + cww[2] * w2[d] + cww[3] * w3[d];
+                x[d] = acc / (1.0 + @exp(-acc));
+                s[d] *= g;
+                kv += s[d] * x[d];
+            }
+            const delta = (x[0] - kv) * b;
+            var out: f32 = 0.0;
+            for (0..D) |d| {
+                s[d] += x[d] * delta;
+                out += s[d] * x[d];
+            }
+            return out;
+        }
+    }.run;
+
+    // 1. Run tree step (exact mirror of fn_gdn_step_tree)
+    var s_tree: [D]f32 = .{ 0.2, -0.1, 0.3, 0.05 };
+    var slots: [4][D]f32 = undefined;
+    var tmp_state: [D]f32 = undefined;
+    var tree_out: [8]f32 = undefined;
+    for (0..meta.n_nodes) |r| {
+        if (meta.gdn_restore[r] >= 0) s_tree = slots[@intCast(meta.gdn_restore[r])];
+        const dep: usize = meta.depth[r];
+        const a3 = meta.ple_anc[r][2];
+        const a2 = meta.ple_anc[r][1];
+        const a1 = meta.ple_anc[r][0];
+        const w0 = if (a3 >= 0) P[@intCast(a3)] else conv0[dep + 0];
+        const w1 = if (a2 >= 0) P[@intCast(a2)] else conv0[dep + 1];
+        const w2 = if (a1 >= 0) P[@intCast(a1)] else conv0[dep + 2];
+        tree_out[r] = stepOne(&s_tree, w0, w1, w2, P[r], cw, g_dec[r], beta[r]);
+        if (meta.gdn_save[r] >= 0) slots[@intCast(meta.gdn_save[r])] = s_tree;
+        if (r == meta.first_leaf) tmp_state = s_tree;
+    }
+
+    // 2. Verify bit-exact parity against serial along EVERY root-to-node path
+    for (0..meta.n_nodes) |target| {
+        var rev_path: [8]usize = undefined;
+        var plen: usize = 0;
+        var cur: i8 = @intCast(target);
+        while (cur >= 0) {
+            rev_path[plen] = @intCast(cur);
+            plen += 1;
+            cur = parents[@intCast(cur)];
+        }
+        var s_ser: [D]f32 = .{ 0.2, -0.1, 0.3, 0.05 };
+        var c_ser = conv0;
+        var last_out: f32 = 0.0;
+        var k = plen;
+        while (k > 0) {
+            k -= 1;
+            const node = rev_path[k];
+            last_out = stepOne(&s_ser, c_ser[0], c_ser[1], c_ser[2], P[node], cw, g_dec[node], beta[node]);
+            c_ser[0] = c_ser[1];
+            c_ser[1] = c_ser[2];
+            c_ser[2] = P[node];
+        }
+        // Output at `target` must be bit-identical
+        try std.testing.expectEqual(@as(u32, @bitCast(last_out)), @as(u32, @bitCast(tree_out[target])));
+        // If `target == first_leaf`, tmp_state must be bit-identical to serial state
+        if (target == meta.first_leaf) {
+            for (0..D) |d| try std.testing.expectEqual(@as(u32, @bitCast(s_ser[d])), @as(u32, @bitCast(tmp_state[d])));
+        }
+    }
+}
+
+test "ddtree: host mirror of fn_tree_compact_kv_int8 + ancestor mask matches serial KV" {
+    const parents = [_]i8{ -1, 0, 1, 2, 2, 4, 0, 6 };
+    const meta = try ddtree.finalizeMeta(&parents);
+    const pos0: usize = 10;
+    var kv: [32]i8 = @splat(0);
+    for (0..pos0) |p| kv[p] = @intCast(p + 1);
+    // Write tree slots pos0 + r
+    for (0..8) |r| kv[pos0 + r] = @intCast(50 + r);
+
+    // Verify ancestor mask for node 4 (path 0 -> 1 -> 2 -> 4) sees only {0..9, 10, 11, 12, 14}
+    const mask4 = meta.anc_mask[4];
+    for (0..8) |k| {
+        const visible = ((mask4 >> @intCast(k)) & 1) != 0;
+        const expected = (k == 0 or k == 1 or k == 2 or k == 4);
+        try std.testing.expectEqual(expected, visible);
+    }
+
+    // Compact accepted path [0, 1, 2, 4, 5] in-place (ascending i = 1..keep-1)
+    const path = [_]usize{ 0, 1, 2, 4, 5 };
+    for (1..path.len) |i| {
+        kv[pos0 + i] = kv[pos0 + path[i]];
+    }
+    try std.testing.expectEqualSlices(i8, &.{ 50, 51, 52, 54, 55 }, kv[pos0 .. pos0 + path.len]);
+}

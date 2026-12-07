@@ -474,4 +474,53 @@ pub const Ngram = struct {
         }
         @memcpy(history, hist[0..history.len]);
     }
+
+    /// Compute n-gram PLE hash IDs for each tree node along its ancestor chain (falling back to `history`
+    /// above root 0) without mutating `history`.
+    pub fn treeIds(h: Hash, history: []const i64, tokens: []const u32, parents: []const i8, out_ids: []i64) !void {
+        const heads = h.heads;
+        const hlen = h.n - 1;
+        if (history.len != hlen or parents.len != tokens.len or out_ids.len != tokens.len * heads) {
+            return error.UnexpectedTensor;
+        }
+        var node_hist: [max_n]i64 = undefined;
+        for (0..tokens.len) |t| {
+            // Walk up `hlen` ancestors from `t`; reverse into `node_hist[0..hlen]`.
+            var anc: i8 = parents[t];
+            var fill_i: usize = hlen;
+            var h_from_end: usize = 0;
+            while (fill_i > 0) {
+                fill_i -= 1;
+                if (anc >= 0) {
+                    const a: usize = @intCast(anc);
+                    node_hist[fill_i] = @intCast(tokens[a]);
+                    anc = parents[a];
+                } else {
+                    node_hist[fill_i] = history[hlen - 1 - h_from_end];
+                    h_from_end += 1;
+                }
+            }
+            try lastIds(h, node_hist[0..hlen], @intCast(tokens[t]), out_ids[t * heads ..][0..heads]);
+        }
+    }
+
+    /// Gather `[tokens.len, 2560]` bf16 PLE embeddings for a tree without mutating `history`.
+    pub fn rowsTree(g: *const Ngram, history: []const i64, tokens: []const u32, parents: []const i8, out: []u16) !void {
+        const heads = g.hash.heads;
+        const w = g.width();
+        if (history.len != g.hash.n - 1 or parents.len != tokens.len or out.len != tokens.len * w) {
+            return error.UnexpectedTensor;
+        }
+        const items = tokens.len * heads;
+        const ids = try g.gpa.alloc(i64, items);
+        defer g.gpa.free(ids);
+        try treeIds(g.hash, history, tokens, parents, ids);
+        const n_threads = @min(host_pool.max_parts, items / 4);
+        if (n_threads <= 1 or g.pool == null) {
+            try g.fill(ids, out, 0, items);
+        } else {
+            const split: Split = .{ .g = g, .ids = ids, .out = out, .per = (items + n_threads - 1) / n_threads };
+            try g.pool.?.run(n_threads, .{ .ctx = &split, .run = Split.part });
+        }
+    }
 };
