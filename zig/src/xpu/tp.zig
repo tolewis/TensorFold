@@ -74,7 +74,8 @@ pub const TpComm = struct {
     spin_used: bool = false,
     spin_k: [MAX_TP]ze.H = @splat(null),
     spin_hc_norm_k: [MAX_TP]ze.H = @splat(null),
-    recv_buf: [MAX_TP]*anyopaque = undefined, // [2][SPIN_MAX_F32] f32, written by the peer
+    recv_buf: [MAX_TP]*anyopaque = undefined, // [2][SPIN_MAX_F32] f32, written by the peer (tp2_allreduce_f32_spin)
+    hc_recv_buf: [MAX_TP]*anyopaque = undefined, // [2][SPIN_MAX_F32] f32, written by the peer (tp2_allreduce_hc_norm_spin)
     flag_buf: [MAX_TP]*anyopaque = undefined, // [SPIN_FLAG_WORDS] u32, the flag written by the peer
     spin_err: []u32 = &.{}, // host USM [MAX_TP * 16] u32: rank r's watchdog word at r * 16
 
@@ -138,6 +139,7 @@ pub const TpComm = struct {
         @memset(c.spin_err, 0);
         for (gpus, 0..) |*g, r| {
             c.recv_buf[r] = try g.deviceAllocUncompressed(recv_bytes);
+            c.hc_recv_buf[r] = try g.deviceAllocUncompressed(recv_bytes);
             c.flag_buf[r] = try g.deviceAllocUncompressed(flag_bytes);
             c.spin_k[r] = try loadK(g, c.mods[r], "tp2_allreduce_f32_spin");
             c.spin_hc_norm_k[r] = try loadK(g, c.mods[r], "tp2_allreduce_hc_norm_spin");
@@ -145,6 +147,7 @@ pub const TpComm = struct {
         for (gpus) |*g_dst| {
             for (0..c.tp) |r_src| {
                 try g_dst.makeResident(c.recv_buf[r_src], recv_bytes);
+                try g_dst.makeResident(c.hc_recv_buf[r_src], recv_bytes);
                 try g_dst.makeResident(c.flag_buf[r_src], flag_bytes);
             }
         }
@@ -249,8 +252,8 @@ pub const TpComm = struct {
             const peer = 1 - r;
             const src_r = if (src_opt) |so| so[r] else c.send_buf[r][slot];
             try g.arg(k, 0, src_r);
-            try g.arg(k, 1, c.recv_buf[peer]);
-            try g.arg(k, 2, c.recv_buf[r]);
+            try g.arg(k, 1, c.hc_recv_buf[peer]);
+            try g.arg(k, 2, c.hc_recv_buf[r]);
             try g.arg(k, 3, c.flagWord(peer, SPIN_ROW_FLAG_BASE));
             try g.arg(k, 4, c.flagWord(r, SPIN_ROW_FLAG_BASE));
             try g.arg(k, 5, c.flagWord(r, SPIN_ROW_EPOCH_BASE));

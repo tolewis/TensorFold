@@ -167,7 +167,7 @@ KERNEL(256) void tp4_rs_f32(
 
 // ---------------------------------------------------------------------------------------------------------------
 // XPU_TP_SPIN=1: TP=2 FP32 AllReduce with no Level Zero events (peer store + device epoch flags).
-// One work-group of 256 per rank, at most TP_SPIN_MAX_N4 float4 (rows <= 16 of 2048: decode and verify).
+// One work-group of 256 per rank, at most TP_SPIN_MAX_N4 float4 (rows <= 16 of up to 2560: decode and verify).
 //
 // Per rank: RECV [2][slot_n4] float4 (the peer writes it), FLAG (the peer's arrival epoch, written by the peer),
 // EPOCH (this rank's last finished epoch). All three are uncompressed and resident on both GPUs; FLAG and EPOCH
