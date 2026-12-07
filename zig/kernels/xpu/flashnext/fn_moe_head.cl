@@ -378,7 +378,6 @@ KERNEL(128) void fn_moe_sh_up_dpas(global const ushort *X,
   const long safe_nb = nb_ok ? (long)nb : 0;
   float8 ga = 0.0f, ua = 0.0f;
   for (int q = 0; q < 4; q++) {
-    float8 g0 = 0.0f, u0 = 0.0f;
     for (int g = q * (FN_D_GROUPS / 4); g < (q + 1) * (FN_D_GROUPS / 4); g += 2) {
       for (int e = lid; e < 32 * 16; e += 128) {
         const int rr = e >> 4, cc = (e & 15) * 4;
@@ -387,26 +386,25 @@ KERNEL(128) void fn_moe_sh_up_dpas(global const ushort *X,
       }
       barrier(CLK_LOCAL_MEM_FENCE);
       for (int sub = 0; sub < 2; sub++) {
-        short8 a0, a1;
-        const int kb = sub * 32;
-        for (int r = 0; r < 8; r++) {
-          a0[r] = (short)xl[sg_m * 8 + r][kb + lane];
-          a1[r] = (short)xl[sg_m * 8 + r][kb + 16 + lane];
+        for (int pass = 0; pass < 2; pass++) {
+          short8 a0, a1;
+          const int kb = sub * 32;
+          for (int r = 0; r < 8; r++) {
+            a0[r] = (short)xl[sg_m * 8 + r][kb + lane];
+            a1[r] = (short)xl[sg_m * 8 + r][kb + 16 + lane];
+          }
+          const float8 xs = dpas32_8(a0, a1, ONES_BF16, ONES_BF16);
+          int8 b0 = 0, b1 = 0;
+          float sc = 0.0f, bi = 0.0f;
+          if (pass == 0) load_q4_tile(GW, GS, GB, safe_nb, FN_D_GROUPS, g + sub, lane, &b0, &b1, &sc, &bi);
+          else load_q4_tile(UW, US, UB, safe_nb, FN_D_GROUPS, g + sub, lane, &b0, &b1, &sc, &bi);
+          const float8 gd = dpas32_8(a0, a1, b0, b1);
+          if (pass == 0) { for (int r = 0; r < 8; r++) ga[r] = fma(xs[r], bi, fma(gd[r], sc, ga[r])); }
+          else { for (int r = 0; r < 8; r++) ua[r] = fma(xs[r], bi, fma(gd[r], sc, ua[r])); }
         }
-        const float8 xs = dpas32_8(a0, a1, ONES_BF16, ONES_BF16);
-        int8 b0 = 0, b1 = 0;
-        float sc = 0.0f, bi = 0.0f;
-        if (nb_ok) load_q4_tile(GW, GS, GB, safe_nb, FN_D_GROUPS, g + sub, lane, &b0, &b1, &sc, &bi);
-        const float8 gd = dpas32_8(a0, a1, b0, b1);
-        for (int r = 0; r < 8; r++) g0[r] = fma(xs[r], bi, fma(gd[r], sc, g0[r]));
-        if (nb_ok) load_q4_tile(UW, US, UB, safe_nb, FN_D_GROUPS, g + sub, lane, &b0, &b1, &sc, &bi);
-        const float8 ud = dpas32_8(a0, a1, b0, b1);
-        for (int r = 0; r < 8; r++) u0[r] = fma(xs[r], bi, fma(ud[r], sc, u0[r]));
       }
       barrier(CLK_LOCAL_MEM_FENCE);
     }
-    ga = (q == 0) ? g0 : (ga + g0);
-    ua = (q == 0) ? u0 : (ua + u0);
   }
   if (col < sh_w) {
     for (int r = 0; r < 8; r++) {
