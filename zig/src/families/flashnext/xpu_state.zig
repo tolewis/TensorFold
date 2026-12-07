@@ -579,7 +579,7 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .exp_grp = try d.allocZero(chunk_cap * shp.ms.topk * 4),
         .n_act = try d.allocZero(16),
         .row_list = try d.allocZero(chunk_cap * shp.ms.slots * 4),
-        .moe_act = try d.allocZero(chunk_cap * shp.ms.topk * shp.ms.moe_w * 2),
+        .moe_act = try d.allocZero(chunk_cap * shp.ms.topk * shp.local_moe_w * 2),
         .moe_down = try d.allocZero(moeDownBytes(shp.ms, chunk_cap)),
         .sh_act = try d.allocZero(chunk_cap * @max(shp.sh_w, 16) * 2),
         .sh_out = try d.allocZero(chunk_cap * shp.ms.dims * 4),

@@ -180,6 +180,8 @@ pub const TpShape = struct {
     attn_pw: usize,
     attn_odim: usize,
     local_e: usize,
+    local_moe_w: usize,
+    moe_ishard: bool = false,
     sh_w: usize,
     vocab_per: usize,
 
@@ -207,9 +209,22 @@ pub const TpShape = struct {
             .attn_pw = attn_pw,
             .attn_odim = attn_odim,
             .local_e = ms.experts_n / tp,
+            .local_moe_w = ms.moe_w,
+            .moe_ishard = false,
             .sh_w = ms.moe_w / tp,
             .vocab_per = vocab / tp,
         };
+    }
+
+    /// Opt-in TP=2 intermediate-sharded MoE (`XPU_MOE_ISHARD=1`): Qwen4-35B keeps all 256 experts on
+    /// every rank at half intermediate width (`512 -> 256`), leaving TP=1/TP=4 and 125B unchanged.
+    pub fn withMoeIshard(self: TpShape, enable: bool) TpShape {
+        if (!enable or self.tp != 2 or self.ms.variant() != .qwen4_35b) return self;
+        var s = self;
+        s.moe_ishard = true;
+        s.local_e = self.ms.experts_n;
+        s.local_moe_w = self.ms.moe_w / self.tp;
+        return s;
     }
 
     pub fn forTp(tp: usize) !TpShape {
@@ -546,7 +561,7 @@ pub const Dev = struct {
     kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention + XMX scores
     prof: Prof = .{},
 
-    pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool) !Dev {
+    pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool, moe_ishard: bool) !Dev {
         var d: Dev = .{ .g = g, .list = null, .k = undefined, .kv_int8 = kv_int8 };
         d.list = try d.g.immediate(0, 0);
         d.imm_list = d.list;
@@ -554,7 +569,10 @@ pub const Dev = struct {
             d.prof.events = try d.g.events(4096);
             d.prof.on = true;
         }
-        const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35 else &kbin.flashnext);
+        const m = try d.g.module(if (variant == .qwen4_35b)
+            (if (moe_ishard) &kbin.flashnext35_is2 else &kbin.flashnext35)
+        else
+            &kbin.flashnext);
         d.k = .{
             .embed_q4 = try d.loadK(m, "fn_embed_q4", 256),
             .embed_bf16 = try d.loadK(m, "fn_embed_bf16", 256),
@@ -616,9 +634,14 @@ pub const Dev = struct {
     }
 
     /// Loads the fast Q4-G32 image for this variant (35B or 125B shape); the ops use it while `kf_q4` is set.
-    pub fn loadQ4Fast(d: *Dev, variant: Variant) !void {
+    pub fn loadQ4Fast(d: *Dev, variant: Variant, moe_ishard: bool) !void {
         const q4f = @import("xpu_q4fast.zig");
-        const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35_q4fast else &kbin.flashnext_q4fast);
+        const is2 = variant == .qwen4_35b and moe_ishard;
+        const m = try d.g.module(if (variant == .qwen4_35b)
+            (if (is2) &kbin.flashnext35_q4fast_is2 else &kbin.flashnext35_q4fast)
+        else
+            &kbin.flashnext_q4fast);
+        const wg_md: u32 = if (is2) q4f.wg_moe_down / 2 else q4f.wg_moe_down;
         d.kf_q4 = .{
             .hc_down_1 = try d.loadK(m, "fn_hc_down_1_fast", q4f.wg_hc_down),
             .hc_down_mr = try d.loadK(m, "fn_hc_down_mr", q4f.wg_hc_down),
@@ -634,8 +657,8 @@ pub const Dev = struct {
             .qmv16_f32 = try d.loadK(m, "fn_qmv16_f32_fast", q4f.wg_qmv),
             .moe_up_1 = try d.loadK(m, "fn_moe_up_1_fast", q4f.wg_moe_up),
             .moe_up_mr = try d.loadK(m, "fn_moe_up_mr", q4f.wg_moe_up),
-            .moe_down_1 = try d.loadK(m, "fn_moe_down_1_fast", q4f.wg_moe_down),
-            .moe_down_mr = try d.loadK(m, "fn_moe_down_mr", q4f.wg_moe_down),
+            .moe_down_1 = try d.loadK(m, "fn_moe_down_1_fast", wg_md),
+            .moe_down_mr = try d.loadK(m, "fn_moe_down_mr", wg_md),
         };
     }
 
@@ -658,17 +681,23 @@ pub const Dev = struct {
     }
 
     /// Load the XPU_FUSE_STEP=1 images for `variant` into `d.kf_fuse` and `d.kf_gdnx`.
-    pub fn loadFuse(d: *Dev, variant: Variant) !void {
+    pub fn loadFuse(d: *Dev, variant: Variant, moe_ishard: bool) !void {
         const is35 = variant == .qwen4_35b;
+        const is2 = is35 and moe_ishard;
         const ms = if (is35) ModelShape.qwen4_35b else ModelShape.fn125b;
-        const mf = try d.g.module(if (is35) &kbin.flashnext35_fusefast else &kbin.flashnext_fusefast);
+        const mf = try d.g.module(if (is35)
+            (if (is2) &kbin.flashnext35_fusefast_is2 else &kbin.flashnext35_fusefast)
+        else
+            &kbin.flashnext_fusefast);
+        const wg_dc1 = if (is2) fuseWgDownCombine1(ms.topk) / 2 else fuseWgDownCombine1(ms.topk);
+        const wg_dcm = if (is2) fuse_wg_down_combine_mr / 2 else fuse_wg_down_combine_mr;
         d.kf_fuse = .{
             .topk_compact_1 = try d.loadK(mf, "fn_route_topk_compact_1_fast", fuse_wg_topk_compact_1),
             .topk_compact_mr = try d.loadK(mf, "fn_route_topk_compact_mr_fast", fuse_wg_topk_compact_mr),
             .up_all_1 = try d.loadK(mf, "fn_moe_up_all_1_fast", fuse_wg_up_all),
             .up_all_mr = try d.loadK(mf, "fn_moe_up_all_mr_fast", fuse_wg_up_all),
-            .down_combine_1 = try d.loadK(mf, "fn_moe_down_combine_1_fast", fuseWgDownCombine1(ms.topk)),
-            .down_combine_mr = try d.loadK(mf, "fn_moe_down_combine_mr_fast", fuse_wg_down_combine_mr),
+            .down_combine_1 = try d.loadK(mf, "fn_moe_down_combine_1_fast", wg_dc1),
+            .down_combine_mr = try d.loadK(mf, "fn_moe_down_combine_mr_fast", wg_dcm),
         };
         const mg = try d.g.module(if (is35) &kbin.flashnext35_gdnexact else &kbin.flashnext_gdnexact);
         const ratio = ms.gdn_nv / ms.gdn_nk;
@@ -681,11 +710,15 @@ pub const Dev = struct {
 
     /// Load the XPU_FAST_PREFILL=1|2 image for `variant` into `d.kf_prefill` (mode 2 also its W4A8 kernels; the
     /// W4A8 scratch is Runner.loadPrefillFast's).
-    pub fn loadPrefillFast(d: *Dev, variant: Variant, mode: @import("xpu_prefill.zig").Mode) !void {
+    pub fn loadPrefillFast(d: *Dev, variant: Variant, mode: @import("xpu_prefill.zig").Mode, moe_ishard: bool) !void {
         const pf = @import("xpu_prefill.zig");
         const is35 = variant == .qwen4_35b;
+        const is2 = is35 and moe_ishard;
         const ms = if (is35) ModelShape.qwen4_35b else ModelShape.fn125b;
-        const m = try d.g.module(if (is35) &kbin.flashnext35_prefillfast else &kbin.flashnext_prefillfast);
+        const m = try d.g.module(if (is35)
+            (if (is2) &kbin.flashnext35_prefillfast_is2 else &kbin.flashnext35_prefillfast)
+        else
+            &kbin.flashnext_prefillfast);
         d.kf_prefill = .{
             .qmm_bf16 = try d.loadK(m, "fn_qmm_bf16_fast", pf.wg_qmm),
             .qmm_f32 = try d.loadK(m, "fn_qmm_f32_fast", pf.wg_qmm),

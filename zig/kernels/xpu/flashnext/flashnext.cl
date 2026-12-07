@@ -6,6 +6,9 @@
 #define SG 16
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 
+#ifndef FN_MOE_ISHARD
+#define FN_MOE_ISHARD 1
+#endif
 #ifndef FN_SHAPE
 #define FN_SHAPE 125
 #endif
@@ -16,16 +19,16 @@
 #define FN_EXPERTS 256
 #define FN_TOPK 8
 #define FN_SLOTS 9
-#define FN_MOE_W 512
+#define FN_MOE_W (512 / FN_MOE_ISHARD)
 #define FN_D_CHUNKS 8
 #define FN_D_GROUPS 64
 #define FN_D_TILES 128
 #define FN_WIDE_GROUPS 256
 #define FN_LOW_GROUPS 8
 #define FN_ROUTER_NB 17
-#define FN_MOE_TILES 32
-#define FN_MOE_GROUPS 16
-#define FN_MOE_SUB 4
+#define FN_MOE_TILES (FN_MOE_W / 16)
+#define FN_MOE_GROUPS (FN_MOE_W / 32)
+#define FN_MOE_SUB (FN_MOE_GROUPS / 4)
 #elif FN_SHAPE == 125
 #define FN_D 2560
 #define FN_WIDE 10240

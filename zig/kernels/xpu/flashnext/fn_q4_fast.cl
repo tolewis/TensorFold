@@ -10,6 +10,9 @@
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 #define INLINE static inline __attribute__((always_inline))
 
+#ifndef FN_MOE_ISHARD
+#define FN_MOE_ISHARD 1
+#endif
 #ifndef FN_SHAPE
 #define FN_SHAPE 125
 #endif
@@ -23,9 +26,9 @@
 #define FN_WIDE_GROUPS 256
 #define FN_LOW_GROUPS 8
 #define FN_ROUTER_NB 17
-#define FN_MOE_W 512
-#define FN_MOE_TILES 32
-#define FN_MOE_GROUPS 16
+#define FN_MOE_W (512 / FN_MOE_ISHARD)
+#define FN_MOE_TILES (FN_MOE_W / 16)
+#define FN_MOE_GROUPS (FN_MOE_W / 32)
 #elif FN_SHAPE == 125
 #define FN_D 2560
 #define FN_WIDE 10240
@@ -53,7 +56,7 @@
 #define SH_KS 16                             // shared gate/up: 16 x (4 | 5) of FN_D_GROUPS each
 #define RT_KS 32                             // router: 32 x (4 | 5) of FN_D_TILES 16-wide K blocks
 #define MU_KS 8                              // routed gate/up: 8 x (8 | 10) of FN_D_GROUPS each
-#define MD_KS 4                              // routed down: 4 x (4 | 5) of FN_MOE_GROUPS
+#define MD_KS (4 / FN_MOE_ISHARD)            // routed down: (4 | 2) x (4 | 5) of FN_MOE_GROUPS
 #if (FN_WIDE_GROUPS != HCD_KS * 2 * QB) || (FN_LOW_GROUPS != HCU_KS * QB) || (FN_D_GROUPS != SH_KS * QB) || \
     (FN_D_TILES != RT_KS * QB) || (FN_D_GROUPS != MU_KS * 2 * QB) || (FN_MOE_GROUPS != MD_KS * QB) || (QB > QB_MAX)
 #error "fn_q4_fast.cl partition does not divide the shape"
@@ -541,11 +544,11 @@ KERNEL(256) void fn_moe_up_mr(global const ushort *X, global const int *ACTIVE, 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Routed down (K = FN_MOE_W, N = FN_D per expert): WG = 64 (4-way split-K), f32 out per pair.
+// Routed down (K = FN_MOE_W, N = FN_D per expert): WG = 16 * MD_KS (4-way or 2-way split-K), f32 out per pair.
 
-KERNEL(64) void fn_moe_down_1_fast(global const ushort *MOE_ACT, global const int *ACTIVE, global const int *N_ACT,
-                                   global const uint *DW, global const ushort *DS, global const ushort *DB,
-                                   global float *MOE_DOWN) {
+KERNEL(16 * MD_KS) void fn_moe_down_1_fast(global const ushort *MOE_ACT, global const int *ACTIVE, global const int *N_ACT,
+                                           global const uint *DW, global const ushort *DS, global const ushort *DB,
+                                           global float *MOE_DOWN) {
   local float kp[MD_KS * 16];
   const int pair_idx = (int)get_group_id(1);
   if (pair_idx >= N_ACT[1]) return;
@@ -557,9 +560,9 @@ KERNEL(64) void fn_moe_down_1_fast(global const ushort *MOE_ACT, global const in
   if (lid < 16) MOE_DOWN[(long)pair_idx * FN_D + nb_col * 16 + lid] = fold(kp + lid, MD_KS, 16);
 }
 
-KERNEL(64) void fn_moe_down_mr(global const ushort *MOE_ACT, global const int *EXP_GRP, global const int *N_ACT,
-                               global const uint *DW, global const ushort *DS, global const ushort *DB,
-                               global float *MOE_DOWN) {
+KERNEL(16 * MD_KS) void fn_moe_down_mr(global const ushort *MOE_ACT, global const int *EXP_GRP, global const int *N_ACT,
+                                       global const uint *DW, global const ushort *DS, global const ushort *DB,
+                                       global float *MOE_DOWN) {
   local float kp[MD_KS * 256];
   const int grp_idx = (int)get_group_id(1);
   if (grp_idx >= N_ACT[0]) return;
@@ -576,7 +579,7 @@ KERNEL(64) void fn_moe_down_mr(global const ushort *MOE_ACT, global const int *E
 #undef XROW
     mr_put(kp, sg, lane, q0, q1, mm);
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (int it = lid; it < mm * 16; it += 64) {
+    for (int it = lid; it < mm * 16; it += 16 * MD_KS) {
       const int r = it >> 4, l = it & 15;
       MOE_DOWN[(long)(p0 + j0 + r) * FN_D + nb_col * 16 + l] = fold(kp + r * 16 + l, MD_KS, 256);
     }

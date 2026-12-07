@@ -16,6 +16,9 @@
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 #define INLINE static inline __attribute__((always_inline))
 
+#ifndef FN_MOE_ISHARD
+#define FN_MOE_ISHARD 1
+#endif
 #ifndef FN_SHAPE
 #define FN_SHAPE 125
 #endif
@@ -26,9 +29,9 @@
 #define FN_SLOTS 9
 #define FN_D_GROUPS 64
 #define FN_D_TILES 128
-#define FN_MOE_W 512
-#define FN_MOE_TILES 32
-#define FN_MOE_GROUPS 16
+#define FN_MOE_W (512 / FN_MOE_ISHARD)
+#define FN_MOE_TILES (FN_MOE_W / 16)
+#define FN_MOE_GROUPS (FN_MOE_W / 32)
 #elif FN_SHAPE == 125
 #define FN_D 2560
 #define FN_EXPERTS 512
@@ -49,7 +52,7 @@
 #define QB_HALF ((QB + 1) / 2)
 #define SH_KS 16 // shared gate/up: 16 x QB of FN_D_GROUPS each
 #define MU_KS 8  // routed gate/up: 8 x 2 * QB of FN_D_GROUPS each
-#define MD_KS 4  // routed down: 4 x QB of FN_MOE_GROUPS
+#define MD_KS (4 / FN_MOE_ISHARD)  // routed down: (4 | 2) x QB of FN_MOE_GROUPS
 #define QMV_KS_MAX 8 // the shared down's split-K (qmvPlan: 1, 2, 4 or 8)
 #if (FN_D_GROUPS != SH_KS * QB) || (FN_D_GROUPS != MU_KS * 2 * QB) || (FN_MOE_GROUPS != MD_KS * QB) || (QB > QB_MAX)
 #error "fn_fuse_fast.cl partition does not divide the shape"
