@@ -276,7 +276,7 @@ pub const Runner = struct {
     /// tree scratch (`d_tree`, `tree_gdn_state`, `tree_scores`, `host_tree`). Requires int8 KV and DFlash-2.
     pub fn loadDdTree(r: *Runner, temp: f32, cut: f32) !void {
         if (!r.kv_int8 or r.df == null) return;
-        const shape_35 = r.shp.ms.dims == 2560;
+        const shape_35 = r.shp.ms.variant() == .qwen4_35b;
         for (0..r.tp) |rk| {
             try r.devs[rk].loadDdTree(shape_35);
             try st.allocDdTree(&r.devs[rk], &r.acts[rk], r.shp.nv);
