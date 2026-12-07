@@ -386,3 +386,97 @@ test "draft sources: WP-K7b lone stream keeps drafting deeply after a 150 ms spi
     while (plain.engine.activeCount() > 0) try plain.engine.step();
     try std.testing.expectEqualSlices(u32, pa.emitted(), a.emitted());
 }
+
+test "draft sources: WP-K11e facts() carriages root_copies and copy_match without changing DFlash2 rows" {
+    var e: StubEngine = .{ .df = true };
+    var b = try @import("xpu_lane.zig").Xpu(struct {
+        pub const Engine = StubEngine;
+    }).init(gpa, &e);
+    defer b.deinit();
+    b.streams = 2;
+    b.costs = @splat(.{ .width = 1, .ms = 1.0 });
+    b.mtp_ms = 2.0;
+
+    const off = b.facts();
+    try std.testing.expect(!off.root_copies);
+    try std.testing.expectEqual(@as(i64, 8), off.copy_match);
+    b.copy_match = 4;
+    b.root_copies = true;
+    const on = b.facts();
+    try std.testing.expect(on.root_copies);
+    try std.testing.expectEqual(@as(i64, 4), on.copy_match);
+    try std.testing.expect(on.fixed_draft_block);
+    try std.testing.expectEqual(@as(u32, 7), on.drafts);
+}
+
+/// The Go instruction carries a 4-gram span that repeats once, then a fresh value each round.
+const copy_context = [_]u32{ 5, 9, 13, 21, 5, 9, 13, 21, 40, 41, 42, 43 };
+
+test "draft sources: WP-K11e root copies take the repeated span, then draft on the fresh tail like plain" {
+    var fake: lanes.fake.Fake = .{ .gpa = gpa, .probe_prompt = 0, .cycle_after = 0 };
+    defer fake.deinit();
+    var cfg: lanes.Config = try lanes.Config.init(gpa, .{
+        .exact_width = 16,
+        .gpu_tokens = false,
+        .mtp = true,
+        .speculate = true,
+        .speculate_early = false,
+        .plain_guard = true,
+        .drafts = 7,
+        .draft_probabilities = true,
+        .plain_streams = 16,
+        .window_costs = &.{},
+        .mtp_step_ms = 2.0,
+        .hidden_rows = false,
+        .batch_rows = 16,
+        .max_streams = 1,
+        .fixed_draft_block = true,
+        .allocate_shared_drafts = true,
+        .granted_depth = true,
+        .draft_slack = 7,
+        .root_copies = true,
+        .copy_match = 4,
+    }, 16, 15);
+    defer cfg.deinit(gpa);
+    var clock: lanes.fake.FixedClock = .{};
+    var engine = lanes.Engine.init(gpa, &cfg, fake.backend(), clock.clock());
+    defer engine.deinit();
+
+    var stream = try lanes.Stream.init(gpa, .{ .id = "copy4", .prompt = &copy_context, .max_new = 24, .drafts = true });
+    defer stream.deinit(gpa);
+    stream.pending = 21; // the first fed token starts the repeated span
+    var suffix = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 });
+    defer suffix.deinit();
+    stream.proposer = suffix.proposer();
+    try engine.addStream(&stream);
+    var steps: usize = 0;
+    while (stream.emitted().len == 0 and steps < 1000) {
+        try engine.step();
+        steps += 1;
+    }
+    while (!stream.finished and steps < 1000) {
+        try engine.step();
+        steps += 1;
+    }
+    try std.testing.expect(steps > 0);
+    // Token-for-token equality against plain decode with drafting off.
+    var plain_cfg: lanes.Config = try lanes.Config.init(gpa, .{
+        .exact_width = 16,
+        .gpu_tokens = false,
+        .drafts = 0,
+        .root_copies = false,
+        .copy_match = 4,
+    }, 16, 15);
+    defer plain_cfg.deinit(gpa);
+    var plain_engine = lanes.Engine.init(gpa, &plain_cfg, fake.backend(), clock.clock());
+    defer plain_engine.deinit();
+    var plain = try lanes.Stream.init(gpa, .{ .id = "copy4-plain", .prompt = &copy_context, .max_new = 24 });
+    defer plain.deinit(gpa);
+    plain.pending = 21;
+    try plain_engine.addStream(&plain);
+    var psteps: usize = 0;
+    while (plain_engine.activeCount() > 0 and psteps < 2000) : (psteps += 1) try plain_engine.step();
+    try std.testing.expectEqualSlices(u32, plain.emitted(), stream.emitted());
+    // Root copies on with a spent copy window fall back to the shared rounds (draft on the fresh tail).
+    try std.testing.expect(fake.drafts_calls > 0);
+}
