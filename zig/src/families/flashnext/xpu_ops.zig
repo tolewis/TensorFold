@@ -128,6 +128,11 @@ fn linearW8(d: *Dev, w8: ld.PrefillW8, q: Q4, x: *anyopaque, y: *anyopaque, rows
 pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *anyopaque, inj_in: *anyopaque, has_br: i32, rows: usize) !void {
     const wb_norm = if (d.kf_ctrl) |kf| kf.hc_writeback_norm else d.k.hc_writeback_norm;
     try d.launch(wb_norm, .{ .x = 4, .y = @intCast(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br });
+    try hcReadoutPostNorm(d, a, hc, rows);
+}
+
+/// Runs `hc_down` + `hc_upmix` assuming `a.h` and `a.norm` were already produced (e.g. by `allReduceHcNormSpin`).
+pub fn hcReadoutPostNorm(d: *Dev, a: *RankActs, hc: HcW, rows: usize) !void {
     const ndn_i: i32 = @intCast(hc.n_down);
     const r_i: i32 = @intCast(rows);
     if (d.kf_q4) |kf| if (rows <= q4f.max_rows) {

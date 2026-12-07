@@ -140,6 +140,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const gdn_chunk: bool = try settings.read(bool, "XPU_GDN_CHUNK", false);
     const attn_prefill: bool = try settings.read(bool, "XPU_ATTN_PREFILL", false);
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
+    const tp_hc_fuse: bool = try settings.read(bool, "XPU_TP_HC_FUSE", false);
     const l0_graph: bool = try settings.read(bool, "XPU_L0_GRAPH", false);
     const gpu_sample: bool = try settings.read(bool, "XPU_GPU_SAMPLE", false);
 
@@ -160,6 +161,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .gdn_chunk = gdn_chunk,
         .attn_prefill = attn_prefill,
         .tp_spin = tp_spin,
+        .tp_hc_fuse = tp_hc_fuse,
         .l0_graph = l0_graph,
         .gpu_sample = gpu_sample,
         .drafter = drafter,
@@ -217,7 +219,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const variant = engine.r.shp.ms.name();
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, l0_graph={s}, sample={s}, cache={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, l0_graph={s}, sample={s}, cache={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             variant,
             tp,
@@ -238,6 +240,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             engine.gdnChunkName(),
             engine.attnPrefillName(),
             engine.tpSpinName(),
+            engine.tpHcFuseName(),
             engine.l0GraphName(),
             engine.sampleName(),
             engine.cacheName(),
