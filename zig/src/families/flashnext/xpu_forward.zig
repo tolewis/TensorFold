@@ -101,10 +101,10 @@ pub const Runner = struct {
     cur: *Seq = undefined,
     last_rows: u32 = 0,
 
-    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, kv_int8: bool, fast_ctrl: bool, host_cache: bool, ple_vram_req: bool) !*Runner {
+    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, kv_int8: bool, fast_ctrl: bool, host_cache: bool, ple_vram_req: bool, moe_ishard: bool) !*Runner {
         const chunk_cap = @min(@max(chunk_cap_in, ld.chunk_rows), ld.max_chunk_rows);
         const ms = try ld.ModelShape.detect(gpa, io, dir);
-        const shp = try TpShape.forTpShape(tp, ms);
+        const shp = (try TpShape.forTpShape(tp, ms)).withMoeIshard(moe_ishard);
         const r = try gpa.create(Runner);
         errdefer gpa.destroy(r);
         r.* = .{
@@ -127,7 +127,7 @@ pub const Runner = struct {
         errdefer ze.Gpu.closePeers(r.gpus[0..tp]);
 
         for (0..tp) |rk| {
-            r.devs[rk] = try Dev.initFromGpu(r.gpus[rk], shp.ms.variant(), kv_int8);
+            r.devs[rk] = try Dev.initFromGpu(r.gpus[rk], shp.ms.variant(), kv_int8, shp.moe_ishard);
             if (fast_ctrl) try r.devs[rk].loadCtrl(shp.ms.variant());
             r.gpus[rk] = r.devs[rk].g; // keep module/kernel/list handles tracked in gpus[rk].owned
             r.lists[rk] = r.devs[rk].list;
@@ -239,7 +239,7 @@ pub const Runner = struct {
     /// XPU_FAST_Q4=1: loads the fast Q4-G32 image on every rank (1..16-row projections then run on it).
     pub fn loadFastQ4(r: *Runner) !void {
         for (0..r.tp) |rk| {
-            try r.devs[rk].loadQ4Fast(r.shp.ms.variant());
+            try r.devs[rk].loadQ4Fast(r.shp.ms.variant(), r.shp.moe_ishard);
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
     }
@@ -247,7 +247,7 @@ pub const Runner = struct {
     /// XPU_FUSE_STEP=1: loads the fused step images (fn_fuse_fast.cl, fn_gdn_exact.cl) on every rank. No buffers.
     pub fn loadFuse(r: *Runner) !void {
         for (0..r.tp) |rk| {
-            try r.devs[rk].loadFuse(r.shp.ms.variant());
+            try r.devs[rk].loadFuse(r.shp.ms.variant(), r.shp.moe_ishard);
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
         r.fuse_step = true;
@@ -260,10 +260,10 @@ pub const Runner = struct {
         if (mode == .off) return;
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
-            try d.loadPrefillFast(r.shp.ms.variant(), mode);
+            try d.loadPrefillFast(r.shp.ms.variant(), mode, r.shp.moe_ishard);
             if (d.kf_prefill.?.w8) |*w8| {
                 const ms = r.shp.ms;
-                const l = pf.W8Layout.init(ms.dims, ms.moe_w, ms.wide, ms.topk, r.chunk_cap, st.moeDownBytes(ms, r.chunk_cap));
+                const l = pf.W8Layout.init(ms.dims, r.shp.local_moe_w, ms.wide, ms.topk, r.chunk_cap, st.moeDownBytes(ms, r.chunk_cap));
                 w8.layout = l;
                 if (l.shared) {
                     w8.base = r.acts[rk].moe_down;

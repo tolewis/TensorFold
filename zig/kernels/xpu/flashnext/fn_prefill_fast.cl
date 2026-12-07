@@ -34,6 +34,9 @@
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 #define INLINE static inline __attribute__((always_inline))
 
+#ifndef FN_MOE_ISHARD
+#define FN_MOE_ISHARD 1
+#endif
 #ifndef FN_SHAPE
 #define FN_SHAPE 125
 #endif
@@ -45,9 +48,9 @@
 #define FN_D_TILES 128
 #define FN_WIDE_GROUPS 256
 #define FN_LOW_GROUPS 8
-#define FN_MOE_W 512
-#define FN_MOE_TILES 32
-#define FN_MOE_GROUPS 16
+#define FN_MOE_W (512 / FN_MOE_ISHARD)
+#define FN_MOE_TILES (FN_MOE_W / 16)
+#define FN_MOE_GROUPS (FN_MOE_W / 32)
 #define FN_EXPERTS 256
 #define FN_TOPK 8
 #define FN_SLOTS 9

@@ -324,6 +324,56 @@ fn uploadRoutedSliceQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, 
     return packAndUploadQ4(gpa, pool, d, t.w.bytes[first_e * e_wb ..][0 .. local_e * e_wb], t.s.bytes[first_e * e_gb ..][0 .. local_e * e_gb], t.b.bytes[first_e * e_gb ..][0 .. local_e * e_gb], local_e * n, k);
 }
 
+fn uploadRoutedRowSliceQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, prefix: []const u8, full_n: usize, k: usize, row_from: usize, row_len: usize, shp: TpShape) !Q4 {
+    if (row_from + row_len > full_n) return error.UnexpectedTensor;
+    var buf: [256]u8 = undefined;
+    const t = try holdTriple(store, &buf, prefix);
+    if (!t.w.is(.u32, &.{ shp.ms.experts_n, full_n, k / 8 }) or !t.s.is(.bf16, &.{ shp.ms.experts_n, full_n, k / 32 }) or !t.b.is(.bf16, &.{ shp.ms.experts_n, full_n, k / 32 })) return error.UnexpectedTensor;
+    const wb = (k / 8) * 4;
+    const gb = (k / 32) * 2;
+    const e_n = shp.ms.experts_n;
+    const w_host = try gpa.alloc(u8, e_n * row_len * wb);
+    defer gpa.free(w_host);
+    const s_host = try gpa.alloc(u8, e_n * row_len * gb);
+    defer gpa.free(s_host);
+    const b_host = try gpa.alloc(u8, e_n * row_len * gb);
+    defer gpa.free(b_host);
+    for (0..e_n) |e| {
+        const src_r = e * full_n + row_from;
+        const dst_r = e * row_len;
+        @memcpy(w_host[dst_r * wb ..][0 .. row_len * wb], t.w.bytes[src_r * wb ..][0 .. row_len * wb]);
+        @memcpy(s_host[dst_r * gb ..][0 .. row_len * gb], t.s.bytes[src_r * gb ..][0 .. row_len * gb]);
+        @memcpy(b_host[dst_r * gb ..][0 .. row_len * gb], t.b.bytes[src_r * gb ..][0 .. row_len * gb]);
+    }
+    return packAndUploadQ4(gpa, pool, d, w_host, s_host, b_host, e_n * row_len, k);
+}
+
+fn uploadRoutedColSliceQ4(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, prefix: []const u8, n: usize, full_k: usize, col_from: usize, col_len: usize, shp: TpShape) !Q4 {
+    if (col_from % 32 != 0 or col_len % 32 != 0 or col_from + col_len > full_k) return error.UnexpectedTensor;
+    var buf: [256]u8 = undefined;
+    const t = try holdTriple(store, &buf, prefix);
+    if (!t.w.is(.u32, &.{ shp.ms.experts_n, n, full_k / 8 }) or !t.s.is(.bf16, &.{ shp.ms.experts_n, n, full_k / 32 }) or !t.b.is(.bf16, &.{ shp.ms.experts_n, n, full_k / 32 })) return error.UnexpectedTensor;
+    const full_wb = (full_k / 8) * 4;
+    const full_gb = (full_k / 32) * 2;
+    const part_wb = (col_len / 8) * 4;
+    const part_gb = (col_len / 32) * 2;
+    const woff = (col_from / 8) * 4;
+    const goff = (col_from / 32) * 2;
+    const total_rows = shp.ms.experts_n * n;
+    const w_host = try gpa.alloc(u8, total_rows * part_wb);
+    defer gpa.free(w_host);
+    const s_host = try gpa.alloc(u8, total_rows * part_gb);
+    defer gpa.free(s_host);
+    const b_host = try gpa.alloc(u8, total_rows * part_gb);
+    defer gpa.free(b_host);
+    for (0..total_rows) |r| {
+        @memcpy(w_host[r * part_wb ..][0..part_wb], t.w.bytes[r * full_wb + woff ..][0..part_wb]);
+        @memcpy(s_host[r * part_gb ..][0..part_gb], t.s.bytes[r * full_gb + goff ..][0..part_gb]);
+        @memcpy(b_host[r * part_gb ..][0..part_gb], t.b.bytes[r * full_gb + goff ..][0..part_gb]);
+    }
+    return packAndUploadQ4(gpa, pool, d, w_host, s_host, b_host, total_rows, col_len);
+}
+
 fn loadHcW(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, prefix: []const u8, inject: bool, shp: TpShape) !HcW {
     var buf: [256]u8 = undefined;
     const gamma = try store.hold(try std.fmt.bufPrint(&buf, "{s}.hc_norm.weight", .{prefix}));
@@ -509,10 +559,17 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         lw.ple_cw = try d.upload(pconv.bytes);
     }
 
-    const first_e = rk * shp.local_e;
-    lw.routed_gate = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.gate_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, first_e, shp.local_e, shp);
-    lw.routed_up = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.up_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, first_e, shp.local_e, shp);
-    lw.routed_down = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.down_proj", .{mlp_root}), shp.ms.dims, shp.ms.moe_w, first_e, shp.local_e, shp);
+    if (shp.moe_ishard) {
+        const moe_off = rk * shp.local_moe_w;
+        lw.routed_gate = try uploadRoutedRowSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.gate_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, moe_off, shp.local_moe_w, shp);
+        lw.routed_up = try uploadRoutedRowSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.up_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, moe_off, shp.local_moe_w, shp);
+        lw.routed_down = try uploadRoutedColSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.down_proj", .{mlp_root}), shp.ms.dims, shp.ms.moe_w, moe_off, shp.local_moe_w, shp);
+    } else {
+        const first_e = rk * shp.local_e;
+        lw.routed_gate = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.gate_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, first_e, shp.local_e, shp);
+        lw.routed_up = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.up_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, first_e, shp.local_e, shp);
+        lw.routed_down = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.down_proj", .{mlp_root}), shp.ms.dims, shp.ms.moe_w, first_e, shp.local_e, shp);
+    }
 
     lw.shared_gate = try uploadRowSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.gate_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, rk * shp.sh_w, shp.sh_w);
     lw.shared_up = try uploadRowSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.up_proj", .{mlp_root}), shp.ms.moe_w, shp.ms.dims, rk * shp.sh_w, shp.sh_w);

@@ -575,7 +575,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const a = &r.acts[rk];
     const shp = r.shp;
     const r_i: i32 = @intCast(rows);
-    const first_e: i32 = @intCast(rk * shp.local_e);
+    const first_e: i32 = if (shp.moe_ishard) 0 else @intCast(rk * shp.local_e);
     const local_e: i32 = @intCast(shp.local_e);
     const sh_w_i: i32 = @intCast(shp.sh_w);
 
@@ -626,7 +626,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
             });
         } else if (rows == 1) {
             const pairs = q4f.moePairs(rows, shp.ms.topk, shp.local_e);
-            try d.launch(kf.moe_up_1, .{ .x = @intCast(shp.ms.moe_w / 16), .y = pairs }, .{
+            try d.launch(kf.moe_up_1, .{ .x = @intCast(shp.local_moe_w / 16), .y = pairs }, .{
                 a.mixed, a.active, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
             });
             try d.launch(kf.moe_down_1, .{ .x = @intCast(shp.ms.dims / 16), .y = pairs }, .{
@@ -634,7 +634,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
             });
         } else {
             const experts = q4f.moeExperts(rows, shp.ms.topk, shp.local_e);
-            try d.launch(kf.moe_up_mr, .{ .x = @intCast(shp.ms.moe_w / 16), .y = experts }, .{
+            try d.launch(kf.moe_up_mr, .{ .x = @intCast(shp.local_moe_w / 16), .y = experts }, .{
                 a.mixed, a.active, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
             });
             try d.launch(kf.moe_down_mr, .{ .x = @intCast(shp.ms.dims / 16), .y = experts }, .{
@@ -643,7 +643,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         }
     } else if (rows <= 16) {
         const max_p: u32 = @intCast(rows * @min(@as(usize, shp.ms.topk), shp.local_e));
-        try d.launch(d.k.moe_up_1, .{ .x = @intCast(shp.ms.moe_w / 16), .y = max_p }, .{
+        try d.launch(d.k.moe_up_1, .{ .x = @intCast(shp.local_moe_w / 16), .y = max_p }, .{
             a.mixed, a.active, a.n_act, lw.routed_gate.w.?, lw.routed_gate.s.?, lw.routed_gate.b.?, lw.routed_up.w.?, lw.routed_up.s.?, lw.routed_up.b.?, a.moe_act,
         });
         try d.launch(d.k.moe_down_1, .{ .x = @intCast(shp.ms.dims / 16), .y = max_p }, .{
@@ -651,7 +651,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         });
     } else {
         const max_grp: u32 = @intCast(@min(rows * shp.ms.topk, shp.local_e + (rows * shp.ms.topk) / 32));
-        try d.launch(d.k.moe_up_dpas, .{ .x = @intCast(shp.ms.moe_w / 64), .y = max_grp }, .{
+        try d.launch(d.k.moe_up_dpas, .{ .x = @intCast(shp.local_moe_w / 64), .y = max_grp }, .{
             a.mixed, a.active, a.exp_grp, a.n_act, lw.routed_gate.w.?, lw.routed_gate.s.?, lw.routed_gate.b.?, lw.routed_up.w.?, lw.routed_up.s.?, lw.routed_up.b.?, a.moe_act,
         });
         try d.launch(d.k.moe_down_dpas, .{ .x = @intCast(shp.ms.dims / 64), .y = max_grp }, .{
@@ -708,7 +708,7 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
         const gq = q8Ptrs(w.base.?, l.gq_off, l.gq);
         const aq = q8Ptrs(w.base.?, l.aq_off, l.aq);
         try d.launch(w.gather_q8, .{ .x = pairs }, .{ x.q, x.s, x.b, x.ms, a.active, a.n_act, gq.q, gq.s, gq.b, gq.ms });
-        try d.launch(w.moe_up, .{ .x = pf.moeUpW8X(shp.ms.moe_w), .y = groups }, .{
+        try d.launch(w.moe_up, .{ .x = pf.moeUpW8X(shp.local_moe_w), .y = groups }, .{
             gq.q, gq.s, gq.b, gq.ms, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, aq.q, aq.s, aq.b,
         });
         try d.launch(w.moe_down, .{ .x = pf.moeDownW8X(shp.ms.dims), .y = groups }, .{
@@ -720,7 +720,7 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
     } else {
         // the gathered BF16 pair rows sit in moe_down until fn_moe_down_dpas_fast overwrites them with its outputs
         try d.launch(kp.moe_gather_bf16, .{ .x = pairs }, .{ a.mixed, a.active, a.n_act, a.moe_down });
-        try d.launch(kp.moe_up, .{ .x = pf.moeUpX(shp.ms.moe_w), .y = groups }, .{
+        try d.launch(kp.moe_up, .{ .x = pf.moeUpX(shp.local_moe_w), .y = groups }, .{
             a.moe_down, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
         });
         try d.launch(kp.moe_down, .{ .x = pf.moeDownX(shp.ms.dims), .y = groups }, .{
@@ -750,7 +750,7 @@ fn moeFused(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kf: ld.Fu
     const sh_down = .{ a.sh_act, sd.w.?, sd.s.?, sd.b.?, out_f32, @as(i32, @intCast(sd.k)), @as(i32, @intCast(plan.ks)), @as(i32, 1) };
     const routed_up = .{ gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act };
     const routed_down = .{ a.row_list, a.wts, down.w.?, down.s.?, down.b.? };
-    const up_tiles: u32 = @intCast(@max(shp.ms.moe_w, shp.sh_w) / 16);
+    const up_tiles: u32 = @intCast(@max(shp.local_moe_w, shp.sh_w) / 16);
     const d_tiles: u32 = @intCast(shp.ms.dims / 16);
     const pairs = q4f.moePairs(1, shp.ms.topk, shp.local_e);
     try d.launch(kf.up_all_1, .{ .x = up_tiles, .y = pairs + 1 }, .{ a.mixed, a.active, a.n_act } ++ routed_up ++ sh_up);
@@ -766,7 +766,7 @@ fn moeUpAll(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kf: ld.Fu
     const su = lw.shared_up;
     const sh_up = .{ sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, @as(i32, @intCast(shp.sh_w)) };
     const routed_up = .{ gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act };
-    const up_tiles: u32 = @intCast(@max(shp.ms.moe_w, shp.sh_w) / 16);
+    const up_tiles: u32 = @intCast(@max(shp.local_moe_w, shp.sh_w) / 16);
     const experts = q4f.moeExperts(rows, shp.ms.topk, shp.local_e);
     try d.launch(kf.up_all_mr, .{ .x = up_tiles, .y = experts + 1 }, .{ a.mixed, a.active, a.exp_grp, a.n_act } ++ routed_up ++ sh_up ++ .{@as(i32, @intCast(rows))});
 }

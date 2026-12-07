@@ -201,6 +201,8 @@ const valid = [_]Case{
     .{ .name = "XPU_TP_HC_FUSE", .raw = "1", .n = 1 },
     .{ .name = "XPU_PLE_VRAM", .raw = "0", .n = 0 },
     .{ .name = "XPU_PLE_VRAM", .raw = "1", .n = 1 },
+    .{ .name = "XPU_MOE_ISHARD", .raw = "0", .n = 0 },
+    .{ .name = "XPU_MOE_ISHARD", .raw = "1", .n = 1 },
     .{ .name = "XPU_L0_GRAPH", .raw = "0", .n = 0 },
     .{ .name = "XPU_L0_GRAPH", .raw = "1", .n = 1 },
     .{ .name = "XPU_DF2_FAST", .raw = "0", .n = 0 },
@@ -370,6 +372,15 @@ test "environment: XPU_PLE_VRAM is a 0 or 1 flag, off when unset or blank" {
     try t.expect(!try e.value(bool, name, "0", false));
     try t.expect(try e.value(bool, name, "1", false));
     for ([_][]const u8{ "2", "01", "vram", "-1" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+}
+
+test "environment: XPU_MOE_ISHARD is a 0 or 1 flag, off when unset or blank" {
+    const name = "XPU_MOE_ISHARD";
+    try t.expect(!try e.value(bool, name, null, false));
+    try t.expect(!try e.value(bool, name, " ", false));
+    try t.expect(!try e.value(bool, name, "0", false));
+    try t.expect(try e.value(bool, name, "1", false));
+    for ([_][]const u8{ "2", "01", "ishard", "-1" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
 }
 
 test "environment: a path setting keeps its text exactly, reads blank as unset and refuses control characters" {

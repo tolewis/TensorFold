@@ -53,6 +53,8 @@ pub const Options = struct {
     tp_hc_fuse: bool = false,
     /// XPU_PLE_VRAM=1: shard Layer 1 PLE n-gram table into GPU VRAM (falls back to host RAM if < 4 GiB headroom).
     ple_vram: bool = false,
+    /// XPU_MOE_ISHARD=1: shard Qwen4-35B routed MoE experts along intermediate width I=512->256/rank on TP=2.
+    moe_ishard: bool = false,
     /// XPU_L0_GRAPH=1: replay 1..16-row passes from recorded Level Zero regular command lists (xpu_graph.zig); needs
     /// XPU_KV_INT8=1 and XPU_FAST_CTRL=1 (plus XPU_TP_SPIN=1 when TP=2), else it stays off.
     l0_graph: bool = false,
@@ -92,7 +94,7 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
-        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.kv_int8, o.fast_ctrl, o.host_cache, o.ple_vram);
+        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.kv_int8, o.fast_ctrl, o.host_cache, o.ple_vram, o.moe_ishard);
         if (o.fast_q4) runner.loadFastQ4() catch |err| {
             runner.deinit();
             return err;
@@ -204,6 +206,11 @@ pub const Engine = struct {
     /// The PLE table location for the startup banner: "vram" (XPU_PLE_VRAM=1 active) or "host".
     pub fn pleName(e: *const Engine) []const u8 {
         return if (e.r.ple_vram_on) "vram" else "host";
+    }
+
+    /// The routed MoE sharding for the startup banner: "ishard" (XPU_MOE_ISHARD=1 on TP=2 35B) or "expert".
+    pub fn moeShardName(e: *const Engine) []const u8 {
+        return if (e.r.shp.moe_ishard) "ishard" else "expert";
     }
 
     /// The 1..16-row pass submission for the startup banner: "graph" (XPU_L0_GRAPH=1 with an int8 cache and the fast
@@ -574,6 +581,7 @@ test {
     _ = @import("xpu_k10a_test.zig");
     _ = @import("xpu_tp_hc_fuse_test.zig");
     _ = @import("xpu_ple_vram_test.zig");
+    _ = @import("xpu_moe_ishard_test.zig");
     _ = @import("xpu_graph_test.zig");
     _ = @import("xpu_ddtree_test.zig");
     _ = @import("xpu_sample_test.zig");
