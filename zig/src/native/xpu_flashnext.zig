@@ -142,6 +142,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
     const l0_graph: bool = try settings.read(bool, "XPU_L0_GRAPH", false);
     const gpu_sample: bool = try settings.read(bool, "XPU_GPU_SAMPLE", false);
+    const root_copies: bool = try settings.read(bool, "XPU_ROOT_COPIES", false);
+    const copy_match: i64 = try settings.read(i64, "XPU_COPY_MATCH", if (root_copies) 4 else 8);
 
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
         .context = @intCast(window),
@@ -201,6 +203,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
 
     h.backend = try lane.Xpu(Spec).init(gpa, engine);
     errdefer h.backend.deinit();
+    h.backend.root_copies = root_copies;
+    h.backend.copy_match = copy_match;
     h.backend.halt = &stopping;
     h.backend.started = chainStopHandlers;
     try h.backend.measure();
@@ -217,7 +221,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const variant = engine.r.shp.ms.name();
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, l0_graph={s}, sample={s}, cache={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, l0_graph={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             variant,
             tp,
@@ -241,6 +245,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             engine.l0GraphName(),
             engine.sampleName(),
             engine.cacheName(),
+            if (root_copies) "on" else "off",
+            copy_match,
             chunks.busy,
             chunks.solo,
             @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),

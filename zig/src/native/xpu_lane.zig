@@ -84,8 +84,10 @@ pub fn Xpu(comptime S: type) type {
         costs: [max_rows]lanes.config.Cost = undefined,
         mtp_ms: f64 = 0,
         row_logits: []f32 = &.{},
-        /// Context tokens a copy draft must match (copy-only engines).
+        /// Context tokens a copy draft must match (copy-only engines and root-copy verify rows).
         copy_match: i64 = 4,
+        /// XPU_ROOT_COPIES=1: verified context copies enter the verify window and DFlash-2's ring, skip the draft pass on hit rows (lossless check)
+        root_copies: bool = false,
 
         /// The engine family has drafted rounds (an MTP head) and it loaded one.
         fn drafting(self: *const Self) bool {
@@ -166,6 +168,8 @@ pub fn Xpu(comptime S: type) type {
                 .allocate_shared_drafts = fixed_block,
                 .granted_depth = if (fixed_block) has_probs else false,
                 .draft_slack = if (fixed_block and has_probs) max_drafts else 0,
+                .root_copies = self.root_copies,
+                .copy_match = if (self.root_copies) self.copy_match else 8,
             };
         }
 
