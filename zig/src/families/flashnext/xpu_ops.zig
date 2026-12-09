@@ -1,5 +1,6 @@
 //! Qwen3.8 Flash Next device sub-block kernels and batched multi-stream verifyMulti on Intel Xe2.
 const std = @import("std");
+const ze = @import("ze");
 const ld = @import("xpu_load.zig");
 const st = @import("xpu_state.zig");
 const fwd = @import("xpu_forward.zig");
