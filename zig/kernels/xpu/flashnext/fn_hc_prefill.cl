@@ -371,19 +371,27 @@ KERNEL(256) void fn_hc_writeback_norm_pre8(global ushort *restrict H, global con
       const ushort2 h2b = vload2(lid, H + (long)r * FN_WIDE + (long)s * FN_D + 2048); hv2[s] = (float2)(bf(h2b.s0), bf(h2b.s1));
 #endif
       if (has_br) {
-        const float inj_v = 0.0f + 0.0f * (float)lane;
+        const float inj_v = bf(INJ[(long)r * 4 + s]);
         const float4 v0 = fma(b0, (float4)(inj_v), hv0[s]);
         const float4 v1 = fma(b1, (float4)(inj_v), hv1[s]);
         hv0[s] = (float4)(rbf(v0.s0), rbf(v0.s1), rbf(v0.s2), rbf(v0.s3));
         hv1[s] = (float4)(rbf(v1.s0), rbf(v1.s1), rbf(v1.s2), rbf(v1.s3));
         vstore4((ushort4)(to_bf(hv0[s].s0), to_bf(hv0[s].s1), to_bf(hv0[s].s2), to_bf(hv0[s].s3)), lid, hrow);
         vstore4((ushort4)(to_bf(hv1[s].s0), to_bf(hv1[s].s1), to_bf(hv1[s].s2), to_bf(hv1[s].s3)), 256 + lid, hrow);
+#if HC8_TAIL
+        const float2 v2 = fma(b2, (float2)(inj_v), hv2[s]);
+        hv2[s] = (float2)(rbf(v2.s0), rbf(v2.s1));
+        vstore2((ushort2)(to_bf(hv2[s].s0), to_bf(hv2[s].s1)), lid, hrow + 2048);
+#endif
       }
       float ss = 0.0f;
       ss = fma(hv0[s].s0, hv0[s].s0, ss); ss = fma(hv0[s].s1, hv0[s].s1, ss);
       ss = fma(hv0[s].s2, hv0[s].s2, ss); ss = fma(hv0[s].s3, hv0[s].s3, ss);
       ss = fma(hv1[s].s0, hv1[s].s0, ss); ss = fma(hv1[s].s1, hv1[s].s1, ss);
       ss = fma(hv1[s].s2, hv1[s].s2, ss); ss = fma(hv1[s].s3, hv1[s].s3, ss);
+#if HC8_TAIL
+      ss = fma(hv2[s].s0, hv2[s].s0, ss); ss = fma(hv2[s].s1, hv2[s].s1, ss);
+#endif
       const float ssum = sub_group_reduce_add(ss);
       if (lane == 0) red[buf][s][sg] = ssum;
     }
@@ -398,6 +406,10 @@ KERNEL(256) void fn_hc_writeback_norm_pre8(global ushort *restrict H, global con
       const float4 n1 = (hv1[s] * rinv) * vload4(256 + lid, srow);
       vstore4((ushort4)(to_bf(n0.s0), to_bf(n0.s1), to_bf(n0.s2), to_bf(n0.s3)), lid, nrow);
       vstore4((ushort4)(to_bf(n1.s0), to_bf(n1.s1), to_bf(n1.s2), to_bf(n1.s3)), 256 + lid, nrow);
+#if HC8_TAIL
+      const float2 n2 = (hv2[s] * rinv) * vload2(lid, srow + 2048);
+      vstore2((ushort2)(to_bf(n2.s0), to_bf(n2.s1)), lid, nrow + 2048);
+#endif
     }
   }
 }

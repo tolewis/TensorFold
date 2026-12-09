@@ -53,6 +53,8 @@ pub const Options = struct {
     prefill_v2: bool = false,
     /// XPU_ATTN_PREFILL=1: run the rows > 16 int8 GQA-8 attention on the one-pass prefill kernel (fn_attn_prefill.cl).
     attn_prefill: bool = false,
+    /// XPU_PF_HC4=1: 128-GRF HC prefill kernels (writeback_norm_pre8, down_pre128, upmix_pre128, act_q8_g32_v2).
+    hc_pf_hc4: bool = false,
     /// XPU_TP_SPIN=1: TP=2 decode and verify AllReduces on the event-free peer-store spin kernel (tp.cl).
     tp_spin: bool = false,
     /// XPU_TP_HC_FUSE=1: fuse TP=2 spin AllReduce with HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and TP=2).
@@ -133,6 +135,10 @@ pub const Engine = struct {
             return err;
         };
         if (o.attn_prefill) runner.loadAttnPrefill() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.hc_pf_hc4) runner.loadHcPrefill() catch |err| {
             runner.deinit();
             return err;
         };

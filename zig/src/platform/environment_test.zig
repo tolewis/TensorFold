@@ -199,6 +199,8 @@ const valid = [_]Case{
     .{ .name = "XPU_GDN_CHUNK", .raw = "1", .n = 1 },
     .{ .name = "XPU_ATTN_PREFILL", .raw = "0", .n = 0 },
     .{ .name = "XPU_ATTN_PREFILL", .raw = "1", .n = 1 },
+    .{ .name = "XPU_PF_HC4", .raw = "0", .n = 0 },
+    .{ .name = "XPU_PF_HC4", .raw = "1", .n = 1 },
     .{ .name = "XPU_TP_SPIN", .raw = "0", .n = 0 },
     .{ .name = "XPU_TP_SPIN", .raw = "1", .n = 1 },
     .{ .name = "XPU_TP_HC_FUSE", .raw = "0", .n = 0 },
