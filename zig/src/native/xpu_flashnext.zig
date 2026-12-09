@@ -139,6 +139,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const verify_fuse: bool = try settings.read(bool, "XPU_VERIFY_FUSE", false);
     const fast_prefill: u32 = try settings.read(u32, "XPU_FAST_PREFILL", 0);
     const gdn_chunk: bool = try settings.read(bool, "XPU_GDN_CHUNK", false);
+    const prefill_v2: bool = try settings.read(bool, "XPU_PREFILL_V2", false);
     const attn_prefill: bool = try settings.read(bool, "XPU_ATTN_PREFILL", false);
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
     const tp_hc_fuse: bool = try settings.read(bool, "XPU_TP_HC_FUSE", false);
@@ -174,6 +175,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .verify_fuse = verify_fuse,
         .fast_prefill = fast_prefill,
         .gdn_chunk = gdn_chunk,
+        .prefill_v2 = prefill_v2,
         .attn_prefill = attn_prefill,
         .tp_spin = tp_spin,
         .tp_hc_fuse = tp_hc_fuse,
@@ -247,7 +249,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const variant = engine.r.shp.ms.name();
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, ple={s}, moe_shard={s}, l0_graph={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, prefill_v2={s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, ple={s}, moe_shard={s}, l0_graph={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             variant,
             tp,
@@ -266,6 +268,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             engine.ctrlName(),
             engine.fuseName(),
             engine.gdnChunkName(),
+            engine.prefillV2Name(),
             engine.attnPrefillName(),
             engine.tpSpinName(),
             engine.tpHcFuseName(),

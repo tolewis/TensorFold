@@ -48,6 +48,9 @@ pub const Options = struct {
     host_cache: bool = false,
     /// XPU_GDN_CHUNK=1: run the >= 64-row Gated DeltaNet prefill on the chunked-WY kernels (fn_gdn_chunk.cl).
     gdn_chunk: bool = false,
+    /// XPU_PREFILL_V2=1: the v2 prefill kernels (256 x 256 W4A8 tiles, wider MoE tiles, fused int8 epilogues, 4-row HC
+    /// norm, 512-row GDN sub-ranges) where their v1 images are loaded (xpu_prefill.zig v2 section).
+    prefill_v2: bool = false,
     /// XPU_ATTN_PREFILL=1: run the rows > 16 int8 GQA-8 attention on the one-pass prefill kernel (fn_attn_prefill.cl).
     attn_prefill: bool = false,
     /// XPU_TP_SPIN=1: TP=2 decode and verify AllReduces on the event-free peer-store spin kernel (tp.cl).
@@ -122,6 +125,10 @@ pub const Engine = struct {
             return err;
         };
         if (o.gdn_chunk) runner.loadGdnChunk() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.prefill_v2) runner.loadPrefillV2() catch |err| {
             runner.deinit();
             return err;
         };
@@ -215,6 +222,11 @@ pub const Engine = struct {
     /// The GDN prefill for the startup banner: "on" (XPU_GDN_CHUNK=1, chunked-WY) or "off" (fn_gdn_rows).
     pub fn gdnChunkName(e: *const Engine) []const u8 {
         return if (e.r.gdn_chunk) "on" else "off";
+    }
+
+    /// The v2 prefill kernels for the startup banner: "on" (XPU_PREFILL_V2=1) or "off".
+    pub fn prefillV2Name(e: *const Engine) []const u8 {
+        return if (e.r.prefill_v2) "on" else "off";
     }
 
     /// The rows > 16 int8 attention for the startup banner: "fast" (XPU_ATTN_PREFILL=1 on an int8 cache) or "ref".

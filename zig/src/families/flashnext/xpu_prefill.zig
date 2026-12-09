@@ -301,3 +301,133 @@ pub fn exchangeRoom(kernel: Kernel) usize {
     const chunk = chunk_groups * 32 * tileRows(kernel) * 2;
     return if (kernel == .hc_upmix) 2 * chunk else chunk;
 }
+
+// ---- XPU_PREFILL_V2=1 (with XPU_FAST_PREFILL=2): wider W4A8 tiles and quantizing epilogues ----
+//
+// Every v2 kernel runs the per-element math of its v1 kernel (W8_BIAS, then W8_KLOOP in ascending groups), so each
+// output keeps its bits; the fused epilogues write the int8 activation of the next GEMM exactly like fn_act_q8_g32.
+
+/// fn_qmm_*_w4a8_v2: 4 M x 8 N sub-groups of 64 rows x 32 columns, 256 x 256 a work-group.
+pub const wg_qmm_v2: u32 = 512;
+pub const qmm_v2_tile: usize = 256;
+/// Column work-groups per L2 swizzle panel (QMM2_PANEL).
+pub const qmm_v2_panel: usize = 8;
+
+/// The v2 linear runs for at least one full 256 x 256 tile; smaller GEMMs stay on fn_qmm_*_w4a8.
+pub fn qmmV2(rows: usize, n: usize) bool {
+    return rows >= qmm_v2_tile and n >= qmm_v2_tile;
+}
+
+pub fn qmmV2X(n: usize) u32 {
+    return @intCast((n + qmm_v2_tile - 1) / qmm_v2_tile);
+}
+
+pub fn qmmV2Y(rows: usize) u32 {
+    return @intCast((rows + qmm_v2_tile - 1) / qmm_v2_tile);
+}
+
+/// The (column work-group, row tile) of qmm v2 work-group (gx, gy) of an (nx, ny) grid (qmm2_tile): panels of
+/// qmm_v2_panel column work-groups walk the row tiles, so the weights of a panel stay in L2. A bijection of the grid.
+pub fn qmmV2Tile(nx: usize, ny: usize, gx: usize, gy: usize) QmmTile {
+    const lin = gy * nx + gx;
+    const per = qmm_v2_panel * ny;
+    const panel = lin / per;
+    const rem = lin - panel * per;
+    const first = panel * qmm_v2_panel;
+    const pw = @min(qmm_v2_panel, nx - first);
+    const y = rem / pw;
+    return .{ .col = first + (rem - y * pw), .row = y };
+}
+
+/// fn_hc_down_w4a8_v2: low / 32 sub-groups of 64 rows x 32 columns (one ACT group each), plus one for the INJ tile.
+pub fn hcDownV2Tiles(low: usize) usize {
+    return low / 32 + 1;
+}
+
+pub fn wgHcDownV2(low: usize) u32 {
+    return @intCast(16 * hcDownV2Tiles(low));
+}
+
+/// fn_hc_upmix_w4a8_v2: the tiles of fn_hc_upmix_w4a8 (grid hcUpmixW8X x rowTiles) and an 8 KiB SLM row swap.
+pub const wg_hc_upmix_v2: u32 = 128;
+
+/// fn_moe_up_w4a8_v2 32-column groups a work-group (MU2_CG): every group of a 35B expert (16, or 8 with
+/// XPU_MOE_ISHARD), half of a 125B one (10 of 20).
+pub fn moeUpV2Groups(moe_w: usize) usize {
+    const g = moe_w / 32;
+    return if (g <= 16) g else g / 2;
+}
+
+pub fn wgMoeUpV2(moe_w: usize) u32 {
+    return @intCast(32 * moeUpV2Groups(moe_w));
+}
+
+pub fn moeUpV2X(moe_w: usize) u32 {
+    return @intCast(moe_w / 32 / moeUpV2Groups(moe_w));
+}
+
+/// fn_moe_down_w4a8_v2: two EXP_GRP64 entries (2 x 8 sub-groups) a work-group, 256 columns.
+pub const wg_moe_down_v2: u32 = 256;
+
+pub fn moeDownV2Y(groups: u32) u32 {
+    return (groups + 1) / 2;
+}
+
+/// fn_moe_combine_inv_bf16: 8 columns a thread, grid (dims / 512, rows), WG 64.
+pub const wg_combine_inv: u32 = 64;
+
+pub fn combineInvX(dims: usize) u32 {
+    return @intCast(dims / 512);
+}
+
+/// fn_hc_writeback_norm_pre4(_q8): 4 rows a work-group, grid (4 streams, ceil(rows / 4)), WG 256.
+pub const hc_pre4_rows: usize = 4;
+pub const wg_hc_pre4: u32 = 256;
+
+pub fn hcPre4Y(rows: usize) u32 {
+    return @intCast((rows + hc_pre4_rows - 1) / hc_pre4_rows);
+}
+
+/// Rows of one GDN prefill sub-range (gdnRank): front, chunk prep, chunk scan and norm run on 512 rows at a time, so
+/// the W, U and QKc scratch of a sub-range (about 20 MiB on the 35B at TP 1) stays in L2 from prep to scan. A
+/// multiple of the 64-row chunk, so the chunks of the sub-ranges are the chunks of the whole prompt chunk.
+pub const gdn_sub_rows: usize = 512;
+
+/// The sub-ranges of a `rows`-row GDN prefill: [start, start + len) for start = 0, sub, 2 sub, ...
+pub fn gdnSubCount(rows: usize) usize {
+    return (rows + gdn_sub_rows - 1) / gdn_sub_rows;
+}
+
+/// The chunk scratch rows of the v2 GDN prefill: one sub-range.
+pub fn gdnScratchRows(chunk_cap: usize) usize {
+    return @min(chunk_cap, gdn_sub_rows);
+}
+
+/// The v2 quantized activations, in one buffer of `total` bytes next to the W8Layout scratch:
+///   aq: the quantized ACT of fn_hc_down_w4a8_v2 (ms_d rows, K = low), read by fn_hc_upmix_w4a8_v2;
+///   mq: the quantized MIXED of fn_hc_upmix_w4a8_v2 (ms_d rows, K = dims), read by the next mixer projection or the
+///       MoE; it also holds the quantized shared SwiGLU (K = sh_w) when the MoE input came from W8Layout.dq.
+/// The XB parts start 64-byte aligned (ms_d is a multiple of 64).
+pub const V2Layout = struct {
+    ms_d: usize,
+    aq: Q8,
+    aq_off: usize,
+    /// K of the quantized MIXED (dims).
+    mq_k: usize,
+    mq_off: usize,
+    mq_bytes: usize,
+    total: usize,
+
+    pub fn init(dims: usize, low: usize, sh_w: usize, chunk_cap: usize) V2Layout {
+        const ms_d = roundUp(chunk_cap, 64);
+        const aq: Q8 = .{ .ms = ms_d, .k = low };
+        const mq_off = roundUp(aq.bytes(), 64);
+        const mq_bytes = @max((Q8{ .ms = ms_d, .k = dims }).bytes(), (Q8{ .ms = ms_d, .k = @max(sh_w, 32) }).bytes());
+        return .{ .ms_d = ms_d, .aq = aq, .aq_off = 0, .mq_k = dims, .mq_off = mq_off, .mq_bytes = mq_bytes, .total = mq_off + mq_bytes };
+    }
+
+    /// The mq region as a quantized activation of `k` columns (dims for MIXED, sh_w for the shared SwiGLU).
+    pub fn mq(l: V2Layout, k: usize) Q8 {
+        return .{ .ms = l.ms_d, .k = k };
+    }
+};
