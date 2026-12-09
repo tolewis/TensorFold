@@ -164,7 +164,7 @@ KERNEL(128) void fn_gdn_front_fast(
   const int r_end = min(R, r0 + 16);
   float w[8][4], act[8];
   for (int j = 0; j < 8; j++) {
-    const int c = c0 + j * 16 + lane;
+    const int c = c0 + lane * 8 + j;
     w[j][0] = bf(cw[(long)c * 4 + 0]);
     w[j][1] = bf(cw[(long)c * 4 + 1]);
     w[j][2] = bf(cw[(long)c * 4 + 2]);
@@ -197,7 +197,7 @@ KERNEL(128) void fn_gdn_front_fast(
       }
       const float inv = rsqrt(sub_group_reduce_add(ss) + 1e-6f) * extra;
       float *row = dst + ((long)r * NK + hk) * 128;
-      for (int j = 0; j < 8; j++) row[j * 16 + lane] = act[j] * inv;
+      for (int j = 0; j < 8; j++) row[lane * 8 + j] = act[j] * inv;
       for (int j = 0; j < 8; j++) { x0[j] = x1[j]; x1[j] = x2[j]; x2[j] = xn[j]; }
     }
   } else {
@@ -209,8 +209,8 @@ KERNEL(128) void fn_gdn_front_fast(
       for (int j = 0; j < 8; j++) {
         const float x3 = bf(v3[j]);
         const float acc = ((w[j][0] * x0[j] + w[j][1] * x1[j]) + w[j][2] * x2[j]) + w[j][3] * x3;
-        // v row is 128-channel: local columns j * 16 + lane.
-        v[((long)r * NV + hv) * 128 + j * 16 + lane] = rbf(acc * tf_sigmoid(acc));
+        // v row is 128-channel: columns c0 = .strip*128, local j index lane*8 + j (block_read_us8 layout).
+        v[((long)r * NV + hv) * 128 + lane * 8 + j] = rbf(acc * tf_sigmoid(acc));
         xn[j] = x3;
       }
       if (lane == 0) {
