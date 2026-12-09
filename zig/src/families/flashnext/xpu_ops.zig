@@ -146,6 +146,26 @@ fn linearW8Q(d: *Dev, w8: ld.PrefillW8, q: Q4, p: Q8Ptrs, y: *anyopaque, rows: u
         });
         return;
     };
+    // WP-K14d V3: XPU_PF_QMM4 mode 1/2/3 runs the direct-build 256-GRF kernels. Fall back to fn_qmm_*_64 when
+    // rows <= 64 or N < 128; Mode 2 falls back to Mode 1 tile when N < 256 or rows < 128.
+    const qmm4 = pf.Qmm4Mode;
+    if (d.kf_qmmv3) |k| if (qmm4.fits(qmm4.fromMode(qmm4ModeFor), rows, q.n)) {
+        const kern = if (f32_out) switch (qmm4ModeFor) {
+            1 => k.fn_qmm_f32_w4a8_v3_256x128,
+            2 => k.fn_qmm_f32_w4a8_v3_128x256,
+            3 => k.fn_qmm_f32_w4a8_v3_128x128,
+            else => unreachable,
+        } else switch (qmm4ModeFor) {
+            1 => k.fn_qmm_bf16_w4a8_v3_256x128,
+            2 => k.fn_qmm_bf16_w4a8_v3_128x256,
+            3 => k.fn_qmm_bf16_w4a8_v3_128x128,
+            else => unreachable,
+        };
+        try d.launch(kern, .{ .x = qmm4.tileX(qmm4ModeFor(), q.n), .y = qmm4.tileY(qmm4ModeFor(), rows) }, .{
+            q.w.?, q.s.?, p.q, p.s, p.ms, @as(i32, @intCast(q.k)), @as(i32, @intCast(q.n)), @as(i32, @intCast(rows)), y,
+        });
+        return;
+    };
     const big = rows > 64;
     const kern = if (f32_out) (if (big) w8.qmm_f32 else w8.qmm_f32_64) else (if (big) w8.qmm_bf16 else w8.qmm_bf16_64);
     try d.launch(kern, .{ .x = pf.qmmW8X(q.n), .y = pf.qmmW8Y(rows) }, .{

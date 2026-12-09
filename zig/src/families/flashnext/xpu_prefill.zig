@@ -339,10 +339,49 @@ pub fn qmmV2Tile(nx: usize, ny: usize, gx: usize, gy: usize) QmmTile {
     return .{ .col = first + (rem - y * pw), .row = y };
 }
 
-/// fn_hc_down_w4a8_v2: low / 32 sub-groups of 64 rows x 32 columns (one ACT group each), plus one for the INJ tile.
-pub fn hcDownV2Tiles(low: usize) usize {
-    return low / 32 + 1;
+// WP-K14d V3 QMM4 tile: each mode is (width, height) of one work-group tile, in columns / rows.
+
+/// Mode 1 (256x128): 256 columns x 128 rows.
+pub fn qmmV3Tile1X(n: usize) u32 { return @intCast((n + 255) / 256); }
+pub fn qmmV3Tile1Y(rows: usize) u32 { return @intCast((rows + 127) / 128); }
+
+/// Qmm4 mode gate: mode R requires the tile to fit. Mode 1 (256x128): rows >= 128, N >= 256.
+// Mode 2 (128x256): rows >= 128 (fall back to mode 1 if rows < 128). Mode 3 (128x128): rows >= 128 and N >= 256.
+pub fn qmmV3Fits(mode: u32, rows: usize, n: usize) bool {
+    return switch (mode) {
+        1 => rows >= 128 and n >= 256,
+        2 => rows >= 128 and n >= 256,
+        3 => rows >= 128 and n >= 256,
+        else => false,
+    };
 }
+
+/// Tile grid helpers for direct-build kernels: dimensions of one work-group per mode.
+pub fn qmmV3TileX(mode: u32, n: usize) u32 {
+    return switch (mode) {
+        1 => @intCast((n + 255) / 256),
+        2 => @intCast((n + 127) / 128),
+        3 => @intCast((n + 127) / 128),
+        else => 0,
+    };
+}
+pub fn qmmV3TileY(mode: u32, rows: usize) u32 {
+    return switch (mode) {
+        1 => @intCast((rows + 127) / 128),
+        2 => @intCast((rows + 127) / 128),
+        3 => @intCast((rows + 127) / 128),
+        else => 0,
+    };
+}
+
+pub const Qmm4Mode = struct {
+    pub fn fits(mode: u32, rows: usize, n: usize) bool { return qmmV3Fits(mode, rows, n); }
+    pub fn fromMode(mode: u32) u32 { return mode; }
+    pub fn tileX(mode: u32, n: usize) u32 { return qmmV3TileX(mode, n); }
+    pub fn tileY(mode: u32, rows: usize) u32 { return qmmV3TileY(mode, rows); }
+};
+
+/// qmm_v2_panel column work-groups walk the row tiles, so the weights of a panel stay in L2. A bijection of the grid.
 
 pub fn wgHcDownV2(low: usize) u32 {
     return @intCast(16 * hcDownV2Tiles(low));

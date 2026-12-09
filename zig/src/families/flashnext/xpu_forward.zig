@@ -298,6 +298,14 @@ pub const Runner = struct {
         }
     }
 
+    /// WP-K14d V3: loads the direct-build W4A8 QMM kernels (XPU_PF_QMM4=1) on every rank.
+    pub fn loadQmmv3(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadQmmv3(r.shp.ms.variant());
+            r.gpus[rk] = r.devs[rk].g;
+        }
+    }
+
     /// XPU_GDN_CHUNK=1: loads the chunked-WY GDN prefill image (fn_gdn_chunk.cl) and its scratch on every rank.
     pub fn loadGdnChunk(r: *Runner) !void {
         for (0..r.tp) |rk| {
