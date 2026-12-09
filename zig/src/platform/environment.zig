@@ -144,6 +144,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_FAST_CTRL", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the fn_ctrl_fast.cl control kernels)" },
     .{ .name = "XPU_FUSE_STEP", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs Flash Next 1..16-row GDN and MoE steps on the fused kernels; default 0)" },
     .{ .name = "XPU_FAST_PREFILL", .scope = .xpu, .kind = .u32, .only = &.{ 0, 1, 2 }, .forms = "0, 1 or 2 (Flash Next Q4 projections over 16 rows: 1 runs the fast BF16 prefill kernels, 2 the per-group W4A8 int8 kernels; default 0)" },
+    .{ .name = "XPU_PREFILL_V2", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next prefill v2 kernels: 256 x 256 W4A8 tiles, wider MoE tiles, fused int8 epilogues and 4-row HC norm with XPU_FAST_PREFILL=2 and XPU_FAST_CTRL=1, 512-row GDN sub-ranges with XPU_GDN_CHUNK=1; default 0)" },
     .{ .name = "XPU_GDN_CHUNK", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next Gated DeltaNet prefill of 64 rows or more on the chunked-WY DPAS kernels; default 0)" },
     .{ .name = "XPU_ATTN_PREFILL", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next int8 GQA-8 attention of more than 16 rows on the one-pass prefill kernel; default 0)" },
     .{ .name = "XPU_TP_SPIN", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs Flash Next TP=2 AllReduces of up to 16 rows on the event-free peer-store spin kernel; default 0)" },

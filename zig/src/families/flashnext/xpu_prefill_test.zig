@@ -2233,3 +2233,958 @@ fn slotOf(k: usize) usize {
     for (0..32) |s| if (slotK(s) == k) return s;
     unreachable;
 }
+
+// ===============================================================================================================
+// XPU_PREFILL_V2=1 CPU mirrors and parity tests.
+
+/// q8_store_row_exact: ascending K xsum (identical to fn_act_q8_g32 / quantGroup), stored into `qb`.
+fn storeRowExact(qb: *Q8Buf, row: usize, cg: usize, a: [32]u16) void {
+    const qg = quantGroup(&a);
+    qb.store(row, cg, qg.q, qg.sx, qg.xsum, true);
+}
+
+/// Compare every valid (row < rows, g in `want_g`, or all groups if `want_g` empty) entry of XQ, XS and XB bit for bit.
+fn expectQ8Equal(want: *const Q8Buf, got: *const Q8Buf, rows: usize, want_g: []const usize) !void {
+    try t.expectEqual(want.k, got.k);
+    const ng = want.groups();
+    for (0..rows) |row| {
+        for (0..ng) |g| {
+            if (want_g.len > 0 and !has(want_g, g)) continue;
+            try t.expectEqualSlices(u8, want.xq[row * want.k + g * 32 ..][0..32], got.xq[row * got.k + g * 32 ..][0..32]);
+            try t.expectEqual(@as(u32, @bitCast(want.xs[g * want.ms + row])), @as(u32, @bitCast(got.xs[g * got.ms + row])));
+            for (0..4) |part| {
+                try t.expectEqual(want.xb[want.bIdx(row, g, part)], got.xb[got.bIdx(row, g, part)]);
+            }
+        }
+    }
+}
+
+/// fn_qmm_{bf16,f32}_w4a8_v2: grid (qmmV2X(n), qmmV2Y(rows)), QMM2_PANEL=8 swizzle, 32 SGs (4 M x 8 N), each
+/// 64 rows x 32 cols.
+fn runQmmW8V2(qb: *const Q8Buf, p: ?*const Packed, tg_total: usize, k: usize, n: usize, rows: usize, want: []const usize, y: *Out) !void {
+    const groups = k / 32;
+    const nbt = (n + 15) / 16;
+    const nx: usize = pf.qmmV2X(n);
+    const ny: usize = pf.qmmV2Y(rows);
+    for (0..nx) |gx| for (0..ny) |gy| {
+        const tile = pf.qmmV2Tile(nx, ny, gx, gy);
+        for (0..32) |sg| {
+            const m0 = tile.row * 256 + (sg >> 3) * 64;
+            if (m0 >= rows) continue;
+            const vrows = @min(64, rows - m0);
+            const nb0 = (tile.col * 8 + (sg & 7)) * 2;
+            if (nb0 >= nbt) continue;
+            try t.expect(m0 + 8 * blocks((vrows + 7) / 8) <= qb.ms);
+            for (0..2) |c| {
+                const nb = nb0 + c;
+                if (nb >= nbt) continue;
+                try t.expect((nb + 1) * groups <= tg_total);
+                const comp = p != null and has(want, nb);
+                for (0..16) |l| {
+                    const col = nb * 16 + l;
+                    if (col >= n) continue;
+                    for (0..vrows) |j| y.put((m0 + j) * n + col, if (comp) w8Sum(qb, p.?, nb * groups, groups, m0 + j, l) else null);
+                }
+            }
+        }
+    };
+}
+
+/// fn_moe_up_w4a8_v2 with parameterized `moe_w` (512 for 35B, 256 for 35B ishard=2, 640 for 125B).
+fn runMoeUpW8V2(dims: usize, moe_w: usize, gq: *const Q8Buf, gate: ?*const Packed, up: ?*const Packed, tg_total: usize, exp_grp: []const i32, n_act: usize, grid_y: usize, want: []const usize, aq: *Q8Buf) !void {
+    const moe_tiles = moe_w / 16;
+    const ng = dims / 32;
+    const mu2_cg = pf.moeUpV2Groups(moe_w);
+    for (0..pf.moeUpV2X(moe_w)) |gx| for (0..grid_y) |gy| {
+        if (gy >= n_act) continue;
+        const e = grpDecode(exp_grp[gy]);
+        try t.expect(e.m >= 1 and e.m <= pf.moe_rows);
+        for (0..2 * mu2_cg) |sg| {
+            const j0 = (sg & 1) * 32;
+            if (j0 >= e.m) continue;
+            const vrows = @min(32, e.m - j0);
+            try t.expect(e.p0 + j0 + 8 * blocks32((vrows + 7) / 8) <= gq.ms);
+            const cg = gx * mu2_cg + sg / 2;
+            const tgb = [2]usize{ (e.le * moe_tiles + 2 * cg) * ng, (e.le * moe_tiles + 2 * cg + 1) * ng };
+            try t.expect(tgb[1] + ng <= tg_total);
+            const comp = gate != null and has(want, cg);
+            for (0..vrows) |j| {
+                const prow = e.p0 + j0 + j;
+                if (comp) {
+                    const qr = quantRow32(gateUp(gq, gate.?, up.?, tgb, ng, prow));
+                    aq.store(prow, cg, qr.q, qr.sx, qr.xsum, true);
+                } else {
+                    aq.store(prow, cg, undefined, 0, 0, false);
+                }
+            }
+        }
+    };
+}
+
+/// fn_moe_up_w4a8 with parameterized `moe_w` (for 35B ishard=2 comparison).
+fn runMoeUpW8Par(dims: usize, moe_w: usize, gq: *const Q8Buf, gate: ?*const Packed, up: ?*const Packed, tg_total: usize, exp_grp: []const i32, n_act: usize, grid_y: usize, want: []const usize, aq: *Q8Buf) !void {
+    const moe_tiles = moe_w / 16;
+    const ng = dims / 32;
+    for (0..pf.moeUpW8X(moe_w)) |gx| for (0..grid_y) |gy| {
+        if (gy >= n_act) continue;
+        const e = grpDecode(exp_grp[gy]);
+        for (0..8) |sg| {
+            const j0 = (sg & 1) * 32;
+            if (j0 >= e.m) continue;
+            const vrows = @min(32, e.m - j0);
+            const cg = gx * 4 + sg / 2;
+            const tgb = [2]usize{ (e.le * moe_tiles + 2 * cg) * ng, (e.le * moe_tiles + 2 * cg + 1) * ng };
+            try t.expect(tgb[1] + ng <= tg_total);
+            const comp = gate != null and has(want, cg);
+            for (0..vrows) |j| {
+                const prow = e.p0 + j0 + j;
+                if (comp) {
+                    const qr = quantRow32(gateUp(gq, gate.?, up.?, tgb, ng, prow));
+                    aq.store(prow, cg, qr.q, qr.sx, qr.xsum, true);
+                } else {
+                    aq.store(prow, cg, undefined, 0, 0, false);
+                }
+            }
+        }
+    };
+}
+
+/// fn_moe_down_w4a8_v2: 2 EXP_GRP64 entries per WG (2 x 8 SGs), grid (dims / 256, moeDownV2Y(groups)).
+fn runMoeDownW8V2(dims: usize, moe_w: usize, aq: *const Q8Buf, p: ?*const Packed, tg_total: usize, exp_grp: []const i32, n_act: usize, grid_y: usize, want: []const usize, down: *Out) !void {
+    const d_tiles = dims / 16;
+    const ng = moe_w / 32;
+    for (0..pf.moeDownW8X(dims)) |gx| for (0..pf.moeDownV2Y(@intCast(grid_y))) |gy| {
+        for (0..16) |sg| {
+            const grp_idx = gy * 2 + (sg >> 3);
+            if (grp_idx >= n_act) continue;
+            const e = grpDecode(exp_grp[grp_idx]);
+            try t.expect(e.p0 + 8 * blocks((e.m + 7) / 8) <= aq.ms);
+            for (0..2) |c| {
+                const nb = (gx * 8 + (sg & 7)) * 2 + c;
+                const tgb = (e.le * d_tiles + nb) * ng;
+                try t.expect(tgb + ng <= tg_total);
+                const comp = p != null and has(want, nb);
+                for (0..16) |l| {
+                    for (0..e.m) |j| down.put((e.p0 + j) * dims + nb * 16 + l, if (comp) rbf(w8Sum(aq, p.?, tgb, ng, e.p0 + j, l)) else null);
+                }
+            }
+        }
+    };
+}
+
+/// fn_moe_down_w4a8 with parameterized `moe_w`.
+fn runMoeDownW8Par(dims: usize, moe_w: usize, aq: *const Q8Buf, p: ?*const Packed, tg_total: usize, exp_grp: []const i32, n_act: usize, grid_y: usize, want: []const usize, down: *Out) !void {
+    const d_tiles = dims / 16;
+    const ng = moe_w / 32;
+    for (0..pf.moeDownW8X(dims)) |gx| for (0..grid_y) |gy| {
+        if (gy >= n_act) continue;
+        const e = grpDecode(exp_grp[gy]);
+        for (0..8) |sg| {
+            for (0..2) |c| {
+                const nb = (gx * 8 + sg) * 2 + c;
+                const tgb = (e.le * d_tiles + nb) * ng;
+                try t.expect(tgb + ng <= tg_total);
+                const comp = p != null and has(want, nb);
+                for (0..16) |l| {
+                    for (0..e.m) |j| down.put((e.p0 + j) * dims + nb * 16 + l, if (comp) rbf(w8Sum(aq, p.?, tgb, ng, e.p0 + j, l)) else null);
+                }
+            }
+        }
+    };
+}
+
+/// fn_moe_sh_up_w4a8_q8: grid (moeUpW8X(sh_w), rowTiles(rows)), writes quantized SwiGLU via q8_store_row_exact.
+fn runShUpW8Q8(dims: usize, qb: *const Q8Buf, gate: *const Packed, up: *const Packed, rows: usize, sh_w: usize, want_cg: []const usize, aq: *Q8Buf) !void {
+    const ng = dims / 32;
+    for (0..pf.moeUpW8X(sh_w)) |gx| for (0..pf.rowTiles(rows)) |gy| {
+        for (0..8) |sg| {
+            const m0 = gy * 64 + (sg & 1) * 32;
+            const cg = gx * 4 + sg / 2;
+            if (m0 >= rows or cg >= sh_w / 32) continue;
+            const vrows = @min(32, rows - m0);
+            try t.expect(m0 + 8 * blocks32((vrows + 7) / 8) <= qb.ms);
+            const tgb = [2]usize{ 2 * cg * ng, (2 * cg + 1) * ng };
+            const comp = has(want_cg, cg);
+            for (0..vrows) |j| {
+                if (comp) {
+                    const vals = gateUp(qb, gate, up, tgb, ng, m0 + j);
+                    var bv: [32]u16 = undefined;
+                    for (0..32) |k| bv[k] = toBf16(vals[k]);
+                    storeRowExact(aq, m0 + j, cg, bv);
+                } else {
+                    aq.store(m0 + j, cg, undefined, 0, 0, false);
+                }
+            }
+        }
+    };
+}
+
+/// fn_moe_combine_inv_bf16: grid (dims / 512, rows), WG 64, 8 cols a thread, preloads all FN_TOPK pair rows.
+fn runCombineInvBf16(md: []const u16, sh: []const f32, active: []const i32, row_list: []const i32, wts: []const f32, slots: usize, topk: usize, dims: usize, has_sh: bool, rows: usize, out: *Out) !void {
+    for (0..pf.combineInvX(dims)) |gx| for (0..rows) |r| {
+        for (0..pf.wg_combine_inv) |lid| {
+            const col0 = (gx * pf.wg_combine_inv + lid) * 8;
+            if (col0 >= dims) continue;
+            var pair: [16]usize = undefined;
+            var live: [16]bool = undefined;
+            var on = true;
+            for (0..topk) |c| {
+                const p = row_list[r * slots + c];
+                on = on and p >= 0;
+                live[c] = on;
+                pair[c] = if (on) @intCast(p) else 0;
+            }
+            var mdv: [16][8]u16 = undefined;
+            var wv: [16]f32 = undefined;
+            for (0..topk) |c| {
+                for (0..8) |u| mdv[c][u] = md[pair[c] * dims + col0 + u];
+                const slot: usize = @intCast((active[pair[c]] >> 10) & 0xF);
+                wv[c] = wts[r * slots + (if (live[c]) slot else 0)];
+            }
+            var tot: [8]f32 = @splat(0.0);
+            for (0..topk) |c| {
+                if (live[c]) {
+                    for (0..8) |u| tot[u] = @mulAdd(f32, fromBf16(mdv[c][u]), wv[c], tot[u]);
+                }
+            }
+            if (has_sh) {
+                const sw = wts[r * slots + topk];
+                for (0..8) |u| tot[u] = @mulAdd(f32, sh[r * dims + col0 + u], sw, tot[u]);
+            }
+            for (0..8) |u| out.put(r * dims + col0 + u, tot[u]);
+        }
+    };
+}
+
+/// fn_hc_down_w4a8_v2: grid (1, rowTiles(rows)), HCD2_T = low/32 + 1 SGs (2 col tiles each), writes ACT, INJ and
+/// quantized ACT (`aq`) via q8_store_row_exact.
+fn runHcDownW8V2(ms: ld.ModelShape, qb: *const Q8Buf, p: *const Packed, rows: usize, ndn: usize, has_inj: bool, want_cg: []const usize, act: *Out, inj: *Out, aq: *Q8Buf) !void {
+    const ng = ms.wide / 32;
+    const nbt = (ndn + 15) / 16;
+    const hcd2_t = pf.hcDownV2Tiles(ms.low);
+    for (0..pf.rowTiles(rows)) |gy| {
+        const m0 = gy * 64;
+        const vrows = @min(64, rows - m0);
+        try t.expect(m0 + 8 * blocks((vrows + 7) / 8) <= qb.ms);
+        for (0..hcd2_t) |sg| {
+            const nb0 = 2 * sg;
+            if (nb0 >= nbt) continue;
+            if (nb0 * 16 < ms.low) {
+                const cg = sg;
+                const comp = has(want_cg, cg);
+                for (0..vrows) |j| {
+                    var row32: [32]u16 = undefined;
+                    for (0..16) |l| {
+                        if (comp) {
+                            const s0 = w8Sum(qb, p, nb0 * ng, ng, m0 + j, l);
+                            const s1 = w8Sum(qb, p, (nb0 + 1) * ng, ng, m0 + j, l);
+                            const h0 = toBf16(bsilu(rbf(rbf(s0) * 0.25)));
+                            const h1 = toBf16(bsilu(rbf(rbf(s1) * 0.25)));
+                            act.put((m0 + j) * ms.low + cg * 32 + l, fromBf16(h0));
+                            act.put((m0 + j) * ms.low + cg * 32 + 16 + l, fromBf16(h1));
+                            row32[l] = h0;
+                            row32[16 + l] = h1;
+                        } else {
+                            act.put((m0 + j) * ms.low + cg * 32 + l, null);
+                            act.put((m0 + j) * ms.low + cg * 32 + 16 + l, null);
+                        }
+                    }
+                    if (comp) storeRowExact(aq, m0 + j, cg, row32) else aq.store(m0 + j, cg, undefined, 0, 0, false);
+                }
+            } else if (has_inj) {
+                for (0..vrows) |j| {
+                    for (0..4) |l| {
+                        const s0 = w8Sum(qb, p, nb0 * ng, ng, m0 + j, l);
+                        inj.put((m0 + j) * ld.streams + l, hcdValue(s0, false));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// fn_hc_upmix_w4a8_v2: grid (hcUpmixW8X(4 * D), rowTiles(rows)), WG 128; computes 32 rows x 16 cols per SG, swaps
+/// through SLM ex[8][32][16] and quantizes MIXED via q8_store_row_exact (each SG handles 16 rows of its 32-col group).
+fn runHcUpmixW8V2(ms: ld.ModelShape, aq: *const Q8Buf, p: *const Packed, norm: []const u16, rows: usize, want_cg: []const usize, mixed: *Out, mq: *Q8Buf) !void {
+    const d_tiles = ms.dims / 16;
+    const ng = ms.low / 32;
+    for (0..pf.hcUpmixW8X(ms.wide)) |gx| for (0..pf.rowTiles(rows)) |gy| {
+        var ex: [8][32][16]u16 = @splat(@splat(@splat(0x7FC0)));
+        for (0..8) |sg| {
+            const hh = sg & 1;
+            const tt = sg >> 1;
+            const m0 = gy * 64 + hh * 32;
+            const nb = gx * 4 + tt;
+            if (m0 >= rows) continue;
+            const vrows = @min(32, rows - m0);
+            try t.expect(m0 + 8 * blocks32((vrows + 7) / 8) <= aq.ms);
+            const cg = gx * 2 + (tt >> 1);
+            const comp = has(want_cg, cg);
+            for (0..vrows) |j| {
+                const r = m0 + j;
+                for (0..16) |l| {
+                    const col = nb * 16 + l;
+                    if (comp) {
+                        var total: f32 = 0;
+                        for (0..ld.streams) |s| {
+                            const tgb = (s * d_tiles + nb) * ng;
+                            total += hcuTerm(w8Sum(aq, p, tgb, ng, r, l), norm[r * ms.wide + s * ms.dims + col]);
+                        }
+                        const o = toBf16(total * 0.25);
+                        mixed.put(r * ms.dims + col, fromBf16(o));
+                        ex[sg][j][l] = o;
+                    } else {
+                        mixed.put(r * ms.dims + col, null);
+                    }
+                }
+            }
+        }
+        // barrier: swap pairs of 16-col tiles through SLM and quantize 16 rows per SG
+        for (0..8) |sg| {
+            const hh = sg & 1;
+            const tt = sg >> 1;
+            const m0 = gy * 64 + hh * 32;
+            if (m0 >= rows) continue;
+            const vrows = @min(32, rows - m0);
+            const c = tt >> 1;
+            const e = tt & 1;
+            const sa = 4 * c + hh;
+            const sb = 4 * c + 2 + hh;
+            const cg = gx * 2 + c;
+            const comp = has(want_cg, cg);
+            var j = 16 * e;
+            const j_end = @min(16 * e + 16, vrows);
+            while (j < j_end) : (j += 1) {
+                if (comp) {
+                    var row32: [32]u16 = undefined;
+                    for (0..16) |l| {
+                        row32[l] = ex[sa][j][l];
+                        row32[16 + l] = ex[sb][j][l];
+                    }
+                    storeRowExact(mq, m0 + j, cg, row32);
+                } else {
+                    mq.store(m0 + j, cg, undefined, 0, 0, false);
+                }
+            }
+        }
+    };
+}
+
+/// Mirror of fn_hc_writeback_norm_fast (1 row/WG, WG 256, exact per-SG wg_sum order).
+fn runHcWritebackNormFast(d: usize, h: []u16, br: []const f32, inj: []const u16, scale: []const f32, norm: []u16, eps: f32, has_br: bool, rows: usize) void {
+    const tail = d > 2048;
+    for (0..4) |s| for (0..rows) |r| {
+        const hrow = h[r * 4 * d + s * d ..][0..d];
+        const nrow = norm[r * 4 * d + s * d ..][0..d];
+        const brow = br[r * d ..][0..d];
+        const srow = scale[s * d ..][0..d];
+        const inj_v: f32 = if (has_br) fromBf16(inj[r * 4 + s]) else 0.0;
+        var hv0: [256][4]f32 = undefined;
+        var hv1: [256][4]f32 = undefined;
+        var hv2: [256][2]f32 = undefined;
+        var red: [16]f32 = @splat(0.0);
+        for (0..16) |sg| {
+            var sg_ss: f32 = 0.0;
+            for (0..16) |lane| {
+                const lid = sg * 16 + lane;
+                for (0..4) |k| {
+                    hv0[lid][k] = fromBf16(hrow[4 * lid + k]);
+                    hv1[lid][k] = fromBf16(hrow[1024 + 4 * lid + k]);
+                }
+                if (tail) for (0..2) |k| {
+                    hv2[lid][k] = fromBf16(hrow[2048 + 2 * lid + k]);
+                };
+                if (has_br) {
+                    for (0..4) |k| {
+                        hv0[lid][k] = rbf(@mulAdd(f32, rbf(brow[4 * lid + k]), inj_v, hv0[lid][k]));
+                        hv1[lid][k] = rbf(@mulAdd(f32, rbf(brow[1024 + 4 * lid + k]), inj_v, hv1[lid][k]));
+                        hrow[4 * lid + k] = toBf16(hv0[lid][k]);
+                        hrow[1024 + 4 * lid + k] = toBf16(hv1[lid][k]);
+                    }
+                    if (tail) for (0..2) |k| {
+                        hv2[lid][k] = rbf(@mulAdd(f32, rbf(brow[2048 + 2 * lid + k]), inj_v, hv2[lid][k]));
+                        hrow[2048 + 2 * lid + k] = toBf16(hv2[lid][k]);
+                    };
+                }
+                var ss: f32 = 0.0;
+                for (0..4) |k| ss = @mulAdd(f32, hv0[lid][k], hv0[lid][k], ss);
+                for (0..4) |k| ss = @mulAdd(f32, hv1[lid][k], hv1[lid][k], ss);
+                if (tail) for (0..2) |k| {
+                    ss = @mulAdd(f32, hv2[lid][k], hv2[lid][k], ss);
+                };
+                sg_ss += ss;
+            }
+            red[sg] = sg_ss;
+        }
+        var tot: f32 = 0.0;
+        for (red) |v| tot += v;
+        const rinv: f32 = 1.0 / @sqrt(tot / @as(f32, @floatFromInt(d)) + eps);
+        for (0..256) |lid| {
+            for (0..4) |k| {
+                nrow[4 * lid + k] = toBf16((hv0[lid][k] * rinv) * srow[4 * lid + k]);
+                nrow[1024 + 4 * lid + k] = toBf16((hv1[lid][k] * rinv) * srow[1024 + 4 * lid + k]);
+            }
+            if (tail) for (0..2) |k| {
+                nrow[2048 + 2 * lid + k] = toBf16((hv2[lid][k] * rinv) * srow[2048 + 2 * lid + k]);
+            };
+        }
+    };
+}
+
+/// Mirror of fn_hc_writeback_norm_pre4 / fn_hc_writeback_norm_pre4_q8 (4 rows/WG, WG 256, SCALE loaded once per WG,
+/// hq8_group4 for 0..2047 and hq8_group2 for 2048..2559 when D=2560).
+fn runHcWritebackNormPre4(d: usize, h: []u16, br: []const f32, inj: []const u16, scale: []const f32, norm: []u16, eps: f32, has_br: bool, rows: usize, qb: ?*Q8Buf) !void {
+    const tail = d > 2048;
+    for (0..4) |s| {
+        const srow = scale[s * d ..][0..d];
+        const g0 = (s * d) >> 5;
+        for (0..pf.hcPre4Y(rows)) |gy| {
+            // SCALE loaded once into registers for the 4 rows of the work-group
+            var sc0: [256][4]f32 = undefined;
+            var sc1: [256][4]f32 = undefined;
+            var sc2: [256][2]f32 = undefined;
+            for (0..256) |lid| {
+                for (0..4) |k| {
+                    sc0[lid][k] = srow[4 * lid + k];
+                    sc1[lid][k] = srow[1024 + 4 * lid + k];
+                }
+                if (tail) for (0..2) |k| {
+                    sc2[lid][k] = srow[2048 + 2 * lid + k];
+                };
+            }
+            for (0..pf.hc_pre4_rows) |rr| {
+                const r = gy * pf.hc_pre4_rows + rr;
+                if (r >= rows) break;
+                const hrow = h[r * 4 * d + s * d ..][0..d];
+                const nrow = norm[r * 4 * d + s * d ..][0..d];
+                const brow = br[r * d ..][0..d];
+                const inj_v: f32 = if (has_br) fromBf16(inj[r * 4 + s]) else 0.0;
+                var hv0: [256][4]f32 = undefined;
+                var hv1: [256][4]f32 = undefined;
+                var hv2: [256][2]f32 = undefined;
+                var red: [16]f32 = @splat(0.0);
+                for (0..16) |sg| {
+                    var sg_ss: f32 = 0.0;
+                    for (0..16) |lane| {
+                        const lid = sg * 16 + lane;
+                        for (0..4) |k| {
+                            hv0[lid][k] = fromBf16(hrow[4 * lid + k]);
+                            hv1[lid][k] = fromBf16(hrow[1024 + 4 * lid + k]);
+                        }
+                        if (tail) for (0..2) |k| {
+                            hv2[lid][k] = fromBf16(hrow[2048 + 2 * lid + k]);
+                        };
+                        if (has_br) {
+                            for (0..4) |k| {
+                                hv0[lid][k] = rbf(@mulAdd(f32, rbf(brow[4 * lid + k]), inj_v, hv0[lid][k]));
+                                hv1[lid][k] = rbf(@mulAdd(f32, rbf(brow[1024 + 4 * lid + k]), inj_v, hv1[lid][k]));
+                                hrow[4 * lid + k] = toBf16(hv0[lid][k]);
+                                hrow[1024 + 4 * lid + k] = toBf16(hv1[lid][k]);
+                            }
+                            if (tail) for (0..2) |k| {
+                                hv2[lid][k] = rbf(@mulAdd(f32, rbf(brow[2048 + 2 * lid + k]), inj_v, hv2[lid][k]));
+                                hrow[2048 + 2 * lid + k] = toBf16(hv2[lid][k]);
+                            };
+                        }
+                        var ss: f32 = 0.0;
+                        for (0..4) |k| ss = @mulAdd(f32, hv0[lid][k], hv0[lid][k], ss);
+                        for (0..4) |k| ss = @mulAdd(f32, hv1[lid][k], hv1[lid][k], ss);
+                        if (tail) for (0..2) |k| {
+                            ss = @mulAdd(f32, hv2[lid][k], hv2[lid][k], ss);
+                        };
+                        sg_ss += ss;
+                    }
+                    red[sg] = sg_ss;
+                }
+                var tot: f32 = 0.0;
+                for (red) |v| tot += v;
+                const rinv: f32 = 1.0 / @sqrt(tot / @as(f32, @floatFromInt(d)) + eps);
+                var o0: [256][4]u16 = undefined;
+                var o1: [256][4]u16 = undefined;
+                var o2: [256][2]u16 = undefined;
+                for (0..256) |lid| {
+                    for (0..4) |k| {
+                        o0[lid][k] = toBf16((hv0[lid][k] * rinv) * sc0[lid][k]);
+                        o1[lid][k] = toBf16((hv1[lid][k] * rinv) * sc1[lid][k]);
+                        nrow[4 * lid + k] = o0[lid][k];
+                        nrow[1024 + 4 * lid + k] = o1[lid][k];
+                    }
+                    if (tail) for (0..2) |k| {
+                        o2[lid][k] = toBf16((hv2[lid][k] * rinv) * sc2[lid][k]);
+                        nrow[2048 + 2 * lid + k] = o2[lid][k];
+                    };
+                }
+                if (qb) |q| {
+                    // hq8_group4: 8 lanes x 4 values per group -> 32 groups in [0, 1024) and 32 in [1024, 2048)
+                    for (0..32) |gh| {
+                        var v0: [32]u16 = undefined;
+                        var v1: [32]u16 = undefined;
+                        for (0..8) |m| for (0..4) |k| {
+                            v0[4 * m + k] = o0[gh * 8 + m][k];
+                            v1[4 * m + k] = o1[gh * 8 + m][k];
+                        };
+                        storeRowExact(q, r, g0 + gh, v0);
+                        storeRowExact(q, r, g0 + 32 + gh, v1);
+                    }
+                    // hq8_group2: 16 lanes x 2 values per group -> 16 groups in [2048, 2560)
+                    if (tail) {
+                        for (0..16) |gt| {
+                            var v2: [32]u16 = undefined;
+                            for (0..16) |l| {
+                                v2[2 * l] = o2[gt * 16 + l][0];
+                                v2[2 * l + 1] = o2[gt * 16 + l][1];
+                            }
+                            storeRowExact(q, r, g0 + 64 + gt, v2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "flashnext xpu prefill v2: geometry, L2 panel swizzle, V2Layout and off-by-default flags" {
+    // qmmV2 gate and grid
+    try t.expect(!pf.qmmV2(255, 256));
+    try t.expect(!pf.qmmV2(256, 255));
+    try t.expect(pf.qmmV2(256, 256));
+    try t.expect(pf.qmmV2(512, 12288));
+    try t.expectEqual(@as(u32, 1), pf.qmmV2X(256));
+    try t.expectEqual(@as(u32, 8), pf.qmmV2X(2048));
+    try t.expectEqual(@as(u32, 48), pf.qmmV2X(12288));
+    try t.expectEqual(@as(u32, 2), pf.qmmV2Y(300));
+    try t.expectEqual(@as(u32, 2), pf.qmmV2Y(512));
+
+    // qmmV2Tile bijection across panel boundaries
+    for ([_]usize{ 1, 2, 7, 8, 9, 16, 17, 48 }) |nx| {
+        for ([_]usize{ 1, 2, 3, 5, 8 }) |ny| {
+            const seen = try gpa.alloc(u8, nx * ny);
+            defer gpa.free(seen);
+            @memset(seen, 0);
+            for (0..ny) |gy| for (0..nx) |gx| {
+                const tl = pf.qmmV2Tile(nx, ny, gx, gy);
+                try t.expect(tl.col < nx and tl.row < ny);
+                seen[tl.row * nx + tl.col] += 1;
+            };
+            for (seen) |h| try t.expectEqual(@as(u8, 1), h);
+        }
+    }
+
+    // WG sizes and grid helpers for 35B, 35B ishard=2, and 125B
+    try t.expectEqual(@as(u32, 144), pf.wgHcDownV2(ld.ModelShape.qwen4_35b.low));
+    try t.expectEqual(@as(u32, 176), pf.wgHcDownV2(ld.ModelShape.fn125b.low));
+    try t.expectEqual(@as(u32, 512), pf.wgMoeUpV2(512));
+    try t.expectEqual(@as(u32, 1), pf.moeUpV2X(512));
+    try t.expectEqual(@as(u32, 256), pf.wgMoeUpV2(256));
+    try t.expectEqual(@as(u32, 1), pf.moeUpV2X(256));
+    try t.expectEqual(@as(u32, 320), pf.wgMoeUpV2(640));
+    try t.expectEqual(@as(u32, 2), pf.moeUpV2X(640));
+    try t.expectEqual(@as(u32, 4), pf.combineInvX(2048));
+    try t.expectEqual(@as(u32, 5), pf.combineInvX(2560));
+    try t.expectEqual(@as(u32, 1), pf.moeDownV2Y(1));
+    try t.expectEqual(@as(u32, 1), pf.moeDownV2Y(2));
+    try t.expectEqual(@as(u32, 2), pf.moeDownV2Y(3));
+    try t.expectEqual(@as(u32, 1), pf.hcPre4Y(4));
+    try t.expectEqual(@as(u32, 2), pf.hcPre4Y(5));
+    try t.expectEqual(@as(usize, 4), pf.gdnSubCount(2048));
+    try t.expectEqual(@as(usize, 2), pf.gdnSubCount(513));
+    try t.expectEqual(@as(usize, 512), pf.gdnScratchRows(2048));
+    try t.expectEqual(@as(usize, 256), pf.gdnScratchRows(256));
+
+    // V2Layout alignment and non-overlap
+    for (shapes) |ms| {
+        const sh_w = ms.moe_w;
+        for ([_]usize{ 17, 64, 256, 512, 2048 }) |cap| {
+            const vl = pf.V2Layout.init(ms.dims, ms.low, sh_w, cap);
+            try t.expect(vl.ms_d % 64 == 0 and vl.ms_d >= cap);
+            try t.expectEqual(@as(usize, 0), vl.aq_off);
+            try t.expect(vl.mq_off % 64 == 0 and vl.mq_off >= vl.aq.bytes());
+            try t.expect(vl.mq_bytes >= vl.mq(ms.dims).bytes());
+            try t.expect(vl.mq_bytes >= vl.mq(sh_w).bytes());
+            try t.expectEqual(vl.mq_off + vl.mq_bytes, vl.total);
+        }
+    }
+
+    // XPU_PREFILL_V2=0 off by default
+    const eng = @import("xpu_engine.zig");
+    const fwd = @import("xpu_forward.zig");
+    const default_opts: eng.Options = .{};
+    try t.expect(!default_opts.prefill_v2);
+    inline for (@typeInfo(ld.Dev).@"struct".field_names, @typeInfo(ld.Dev).@"struct".field_attrs) |n, a| {
+        if (comptime std.mem.eql(u8, n, "kf_v2")) try t.expect(a.defaultValue(@FieldType(ld.Dev, "kf_v2")).? == null);
+    }
+    inline for (@typeInfo(fwd.Runner).@"struct".field_names, @typeInfo(fwd.Runner).@"struct".field_attrs) |n, a| {
+        if (comptime std.mem.eql(u8, n, "prefill_v2")) try t.expect(!a.defaultValue(@FieldType(fwd.Runner, "prefill_v2")).?);
+    }
+}
+
+test "flashnext xpu prefill v2: fn_qmm_*_w4a8_v2 (R=256,300,512; N=256,2048,12288) bit-exact vs fn_qmm_*_w4a8" {
+    var prng = std.Random.DefaultPrng.init(0xd2_0001);
+    const r = prng.random();
+    const k: usize = 64;
+    const rows_list = [_]usize{ 256, 300, 512 };
+    const n_list = [_]usize{ 256, 2048, 12288 };
+    var total_checked: usize = 0;
+
+    for (n_list) |n| {
+        const nbt = (n + 15) / 16;
+        const pw = try Packed.init(r, k, nbt);
+        defer pw.deinit();
+        // Sample first, mid-panel, panel-8 boundary, and last column tiles
+        var want_buf: [8]usize = undefined;
+        var wn: usize = 0;
+        for ([_]usize{ 0, 1, 7, 15, nbt / 2, nbt - 1 }) |nb| {
+            if (nb < nbt and !has(want_buf[0..wn], nb)) {
+                want_buf[wn] = nb;
+                wn += 1;
+            }
+        }
+        const want = want_buf[0..wn];
+
+        for (rows_list) |rows| {
+            const ms = (rows + 63) / 64 * 64;
+            const x = try gpa.alloc(u16, rows * k);
+            defer gpa.free(x);
+            for (x) |*v| v.* = toBf16(r.floatNorm(f32) * 0.5);
+            var qb = try Q8Buf.init(ms, k);
+            defer qb.deinit();
+            try runActQ8(x, rows, &qb);
+
+            var y_v1 = try Out.init(rows * n);
+            defer y_v1.deinit();
+            var y_v2 = try Out.init(rows * n);
+            defer y_v2.deinit();
+            try runQmmW8(&qb, &pw, pw.count(), k, n, rows, want, &y_v1);
+            try runQmmW8V2(&qb, &pw, pw.count(), k, n, rows, want, &y_v2);
+            try y_v1.once();
+            try y_v2.once();
+            for (want) |nb| {
+                for (0..16) |l| {
+                    const col = nb * 16 + l;
+                    if (col >= n) continue;
+                    for (0..rows) |row| {
+                        const idx = row * n + col;
+                        const a = y_v1.val[idx];
+                        const b = y_v2.val[idx];
+                        try t.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+                        try t.expectEqual(toBf16(a), toBf16(b));
+                        total_checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    std.debug.print("xpu prefill v2 qmm: {d} outputs across R=256,300,512 x N=256,2048,12288 bit-exact vs v1 (max_abs=0.0)\n", .{total_checked});
+}
+
+test "flashnext xpu prefill v2: MoE up_v2, down_v2, sh_up_q8, combine_inv_bf16 bit-exact (35B, 35B ishard=2, 125B)" {
+    var prng = std.Random.DefaultPrng.init(0xd2_0002);
+    const r = prng.random();
+
+    const MoeCase = struct { ms: ld.ModelShape, moe_w: usize, sh_w: usize, tag: []const u8 };
+    const mcases = [_]MoeCase{
+        .{ .ms = ld.ModelShape.qwen4_35b, .moe_w = 512, .sh_w = 512, .tag = "35B-ishard1" },
+        .{ .ms = ld.ModelShape.qwen4_35b, .moe_w = 256, .sh_w = 512, .tag = "35B-ishard2" },
+        .{ .ms = ld.ModelShape.fn125b, .moe_w = 640, .sh_w = 640, .tag = "125B-ishard1" },
+    };
+
+    for (mcases) |mc| {
+        const ms = mc.ms;
+        const rows: usize = 80;
+        const local_e: usize = 16; // > ms.topk (10 on 125B), with hot expert 0 to trigger >64 pair tiles (2+ entries/expert)
+        const mg = mc.moe_w / 32;
+        const moe_tiles = mc.moe_w / 16;
+        const d_tiles = ms.dims / 16;
+
+        const picks = try gpa.alloc(i32, rows * ms.slots);
+        defer gpa.free(picks);
+        @memset(picks, -1);
+        for (0..rows) |row| {
+            // Mix full local, partial local (TP sharded), and hot expert 0 (>64 pairs -> 2 consecutive EXP_GRP64 tiles)
+            var got: usize = 0;
+            if (row < 70) {
+                picks[row * ms.slots + got] = 0;
+                got += 1;
+            }
+            var ex: usize = 1;
+            while (got < ms.topk) : (ex += 1) {
+                const target: i32 = if (row % 5 == 0 and got >= 3) @intCast(local_e + got) else @intCast((row + ex) % (local_e - 1) + 1);
+                var dup = false;
+                for (0..got) |g| if (picks[row * ms.slots + g] == target) {
+                    dup = true;
+                };
+                if (dup) continue;
+                picks[row * ms.slots + got] = target;
+                got += 1;
+            }
+        }
+        const cp = try compact64(picks, rows, ms.slots, ms.topk, ms.experts_n, 0, local_e);
+        defer cp.deinit();
+        try t.expect(cp.n_tiles >= 3);
+
+        const lay = pf.W8Layout.init(ms.dims, mc.moe_w, ms.wide, ms.topk, rows, rows * ms.topk * ms.dims * 4);
+        const x = try gpa.alloc(u16, rows * ms.dims);
+        defer gpa.free(x);
+        for (x) |*v| v.* = toBf16(r.floatNorm(f32) * 0.4);
+        var dq = try Q8Buf.init(lay.ms_d, ms.dims);
+        defer dq.deinit();
+        try runActQ8(x, rows, &dq);
+
+        var gq = try Q8Buf.init(lay.ms_p, ms.dims);
+        defer gq.deinit();
+        try runGatherQ8(&dq, cp.active, cp.n_pairs, cp.n_pairs + 5, &gq, true);
+
+        const gate = try Packed.init(r, ms.dims, local_e * moe_tiles);
+        defer gate.deinit();
+        const up = try Packed.init(r, ms.dims, local_e * moe_tiles);
+        defer up.deinit();
+        const dw = try Packed.init(r, mc.moe_w, local_e * d_tiles);
+        defer dw.deinit();
+
+        const want_cg = [_]usize{ 0, mg - 1 };
+        var aq_v1 = try Q8Buf.init(lay.ms_p, mc.moe_w);
+        defer aq_v1.deinit();
+        var aq_v2 = try Q8Buf.init(lay.ms_p, mc.moe_w);
+        defer aq_v2.deinit();
+        try runMoeUpW8Par(ms.dims, mc.moe_w, &gq, &gate, &up, gate.count(), cp.exp_grp, cp.n_tiles, cp.n_tiles + 1, &want_cg, &aq_v1);
+        try runMoeUpW8V2(ms.dims, mc.moe_w, &gq, &gate, &up, gate.count(), cp.exp_grp, cp.n_tiles, cp.n_tiles + 1, &want_cg, &aq_v2);
+        try aq_v1.once(cp.n_pairs, false);
+        try aq_v2.once(cp.n_pairs, false);
+        try expectQ8Equal(&aq_v1, &aq_v2, cp.n_pairs, &want_cg);
+
+        // Full quantized input for moe_down_v2 vs moe_down_v1 (all mg groups populated)
+        const act_in = try gpa.alloc(u16, cp.n_pairs * mc.moe_w);
+        defer gpa.free(act_in);
+        for (act_in) |*v| v.* = toBf16(r.floatNorm(f32) * 0.4);
+        var aq_full = try Q8Buf.init(lay.ms_p, mc.moe_w);
+        defer aq_full.deinit();
+        try runActQ8(act_in, cp.n_pairs, &aq_full);
+
+        const want_down = [_]usize{ 0, 16, d_tiles - 1 };
+        var dn_v1 = try Out.init(cp.n_pairs * ms.dims);
+        defer dn_v1.deinit();
+        var dn_v2 = try Out.init(cp.n_pairs * ms.dims);
+        defer dn_v2.deinit();
+        try runMoeDownW8Par(ms.dims, mc.moe_w, &aq_full, &dw, dw.count(), cp.exp_grp, cp.n_tiles, cp.n_tiles + 1, &want_down, &dn_v1);
+        try runMoeDownW8V2(ms.dims, mc.moe_w, &aq_full, &dw, dw.count(), cp.exp_grp, cp.n_tiles, cp.n_tiles + 1, &want_down, &dn_v2);
+        try dn_v1.once();
+        try dn_v2.once();
+        for (want_down) |nb| for (0..16) |l| for (0..cp.n_pairs) |pi| {
+            const idx = pi * ms.dims + nb * 16 + l;
+            try t.expectEqual(@as(u32, @bitCast(dn_v1.val[idx])), @as(u32, @bitCast(dn_v2.val[idx])));
+        };
+
+        // Shared expert fused sh_up_w4a8_q8 vs sh_up_w4a8 + act_q8_g32
+        const sh_tiles = mc.sh_w / 16;
+        const sh_ng = mc.sh_w / 32;
+        const want_sg = [_]usize{ 0, sh_ng - 1 };
+        const sh_g = try Packed.init(r, ms.dims, sh_tiles);
+        defer sh_g.deinit();
+        const sh_u = try Packed.init(r, ms.dims, sh_tiles);
+        defer sh_u.deinit();
+        var sh_out = try Out.init(rows * mc.sh_w);
+        defer sh_out.deinit();
+        try runShUpW8(ms, &dq, &sh_g, &sh_u, sh_g.count(), rows, mc.sh_w, &want_sg, &sh_out);
+        try sh_out.once();
+        const sh_bf16 = try gpa.alloc(u16, rows * mc.sh_w);
+        defer gpa.free(sh_bf16);
+        for (sh_out.val, 0..) |v, i| sh_bf16[i] = if (std.math.isNan(v)) 0 else toBf16(v);
+        var sq_ref = try Q8Buf.init(lay.ms_d, mc.sh_w);
+        defer sq_ref.deinit();
+        try runActQ8(sh_bf16, rows, &sq_ref);
+        var sq_v2 = try Q8Buf.init(lay.ms_d, mc.sh_w);
+        defer sq_v2.deinit();
+        try runShUpW8Q8(ms.dims, &dq, &sh_g, &sh_u, rows, mc.sh_w, &want_sg, &sq_v2);
+        try sq_v2.once(rows, false);
+        try expectQ8Equal(&sq_ref, &sq_v2, rows, &want_sg);
+
+        // fn_moe_combine_inv_bf16 vs fn_moe_combine_bf16 (with and without shared expert)
+        const md_bf = try gpa.alloc(u16, @max(cp.n_pairs, 1) * ms.dims);
+        defer gpa.free(md_bf);
+        for (md_bf) |*v| v.* = toBf16(r.floatNorm(f32) * 0.5);
+        const sh_f32 = try gpa.alloc(f32, rows * ms.dims);
+        defer gpa.free(sh_f32);
+        for (sh_f32) |*v| v.* = r.floatNorm(f32) * 0.5;
+        const wts = try gpa.alloc(f32, rows * ms.slots);
+        defer gpa.free(wts);
+        for (wts) |*v| v.* = rbf(r.float(f32) * 0.4 + 0.05);
+
+        for ([_]bool{ false, true }) |has_sh| {
+            var comb = try Out.init(rows * ms.dims);
+            defer comb.deinit();
+            try runCombineInvBf16(md_bf, sh_f32, cp.active, cp.row_list, wts, ms.slots, ms.topk, ms.dims, has_sh, rows, &comb);
+            try comb.once();
+            for (0..rows) |row| for (0..ms.dims) |col| {
+                const want_v = combineBf16(md_bf, sh_f32, cp.active, cp.row_list, wts, ms.slots, ms.topk, ms.dims, has_sh, row, col);
+                try t.expectEqual(@as(u32, @bitCast(want_v)), @as(u32, @bitCast(comb.val[row * ms.dims + col])));
+            };
+        }
+        std.debug.print("xpu prefill v2 moe ({s}): pairs={d} tiles={d} up_v2/down_v2/sh_up_q8/combine_inv bit-exact\n", .{ mc.tag, cp.n_pairs, cp.n_tiles });
+    }
+}
+
+test "flashnext xpu prefill v2: HC writeback_norm_pre4(_q8), hc_down_w4a8_v2, hc_upmix_w4a8_v2 bit-exact (35B, 125B)" {
+    var prng = std.Random.DefaultPrng.init(0xd2_0003);
+    const r = prng.random();
+    const eps: f32 = 1e-6;
+
+    for (shapes) |ms| {
+        // 1. fn_hc_writeback_norm_pre4 & _pre4_q8 vs fn_hc_writeback_norm_fast + fn_act_q8_g32
+        for ([_]usize{ 1, 3, 4, 5, 17, 65 }) |rows| {
+            const ms_d = (rows + 63) / 64 * 64;
+            const h_init = try gpa.alloc(u16, rows * ms.wide);
+            defer gpa.free(h_init);
+            const br = try gpa.alloc(f32, rows * ms.dims);
+            defer gpa.free(br);
+            const inj = try gpa.alloc(u16, rows * 4);
+            defer gpa.free(inj);
+            const scale = try gpa.alloc(f32, ms.wide);
+            defer gpa.free(scale);
+            for (h_init) |*v| v.* = toBf16(r.floatNorm(f32) * 0.7);
+            for (br) |*v| v.* = r.floatNorm(f32) * 0.5;
+            for (inj) |*v| v.* = toBf16(r.float(f32) * 1.5);
+            for (scale) |*v| v.* = 0.5 + r.float(f32);
+
+            for ([_]bool{ false, true }) |has_br| {
+                const h_ref = try gpa.dupe(u16, h_init);
+                defer gpa.free(h_ref);
+                const n_ref = try gpa.alloc(u16, rows * ms.wide);
+                defer gpa.free(n_ref);
+                runHcWritebackNormFast(ms.dims, h_ref, br, inj, scale, n_ref, eps, has_br, rows);
+
+                const h_p4 = try gpa.dupe(u16, h_init);
+                defer gpa.free(h_p4);
+                const n_p4 = try gpa.alloc(u16, rows * ms.wide);
+                defer gpa.free(n_p4);
+                try runHcWritebackNormPre4(ms.dims, h_p4, br, inj, scale, n_p4, eps, has_br, rows, null);
+                try t.expectEqualSlices(u16, h_ref, h_p4);
+                try t.expectEqualSlices(u16, n_ref, n_p4);
+
+                const h_q8 = try gpa.dupe(u16, h_init);
+                defer gpa.free(h_q8);
+                const n_q8 = try gpa.alloc(u16, rows * ms.wide);
+                defer gpa.free(n_q8);
+                var q_v2 = try Q8Buf.init(ms_d, ms.wide);
+                defer q_v2.deinit();
+                try runHcWritebackNormPre4(ms.dims, h_q8, br, inj, scale, n_q8, eps, has_br, rows, &q_v2);
+                try t.expectEqualSlices(u16, h_ref, h_q8);
+                try t.expectEqualSlices(u16, n_ref, n_q8);
+                try q_v2.once(rows, false);
+
+                var q_ref = try Q8Buf.init(ms_d, ms.wide);
+                defer q_ref.deinit();
+                try runActQ8(n_ref, rows, &q_ref);
+                try expectQ8Equal(&q_ref, &q_v2, rows, &.{});
+            }
+        }
+
+        // 2. fn_hc_down_w4a8_v2 + fn_hc_upmix_w4a8_v2 vs v1 + fn_act_q8_g32 across SLM-swap row boundaries
+        const ndn = ms.low + ld.streams;
+        const dn_w = try Packed.init(r, ms.wide, (ndn + 15) / 16);
+        defer dn_w.deinit();
+        const up_w = try Packed.init(r, ms.low, ld.streams * (ms.dims / 16));
+        defer up_w.deinit();
+
+        const low_g = ms.low / 32;
+        const want_dn_cg = [_]usize{ 0, low_g - 1 };
+        const want_dn_nb = [_]usize{ 0, 1, 2 * (low_g - 1), 2 * (low_g - 1) + 1, ms.low / 16 };
+        const d_groups = ms.dims / 32;
+        const want_up_cg = [_]usize{ 0, d_groups - 1 };
+        const want_up_nb = [_]usize{ 0, 1, 2 * (d_groups - 1), 2 * (d_groups - 1) + 1 };
+
+        // hc_down_w4a8_v2 vs hc_down_w4a8 + act_q8_g32(act) on R = 17 (partial) and R = 65 (2 row tiles)
+        for ([_]usize{ 17, 65 }) |rows| {
+            const ms_d = (rows + 63) / 64 * 64;
+            const norm = try gpa.alloc(u16, rows * ms.wide);
+            defer gpa.free(norm);
+            for (norm) |*v| v.* = toBf16(r.floatNorm(f32) * 0.5);
+
+            var nq = try Q8Buf.init(ms_d, ms.wide);
+            defer nq.deinit();
+            try runActQ8(norm, rows, &nq);
+
+            const dn_cg_slice: []const usize = if (rows == 17) &want_dn_cg else want_dn_cg[0..1];
+            const dn_nb_slice: []const usize = if (rows == 17) &want_dn_nb else &.{ 0, 1, ms.low / 16 };
+
+            var sums_v1 = try Out.init(rows * ndn);
+            defer sums_v1.deinit();
+            var act_v1 = try Out.init(rows * ms.low);
+            defer act_v1.deinit();
+            var inj_v1 = try Out.init(rows * ld.streams);
+            defer inj_v1.deinit();
+            try runHcDownW8(ms, &nq, &dn_w, dn_w.count(), rows, ndn, true, dn_nb_slice, &sums_v1, &act_v1, &inj_v1);
+            try act_v1.once();
+            try inj_v1.once();
+
+            var act_v2 = try Out.init(rows * ms.low);
+            defer act_v2.deinit();
+            var inj_v2 = try Out.init(rows * ld.streams);
+            defer inj_v2.deinit();
+            var aq_v2 = try Q8Buf.init(ms_d, ms.low);
+            defer aq_v2.deinit();
+            try runHcDownW8V2(ms, &nq, &dn_w, rows, ndn, true, dn_cg_slice, &act_v2, &inj_v2, &aq_v2);
+            try act_v2.once();
+            try inj_v2.once();
+            try aq_v2.once(rows, false);
+
+            const act_bf = try gpa.alloc(u16, rows * ms.low);
+            defer gpa.free(act_bf);
+            @memset(act_bf, 0);
+            for (dn_cg_slice) |cg| for (0..rows) |row| for (0..32) |k| {
+                const idx = row * ms.low + cg * 32 + k;
+                try t.expectEqual(@as(u32, @bitCast(act_v1.val[idx])), @as(u32, @bitCast(act_v2.val[idx])));
+                act_bf[idx] = toBf16(act_v1.val[idx]);
+            };
+            for (0..rows * ld.streams) |i| {
+                try t.expectEqual(@as(u32, @bitCast(inj_v1.val[i])), @as(u32, @bitCast(inj_v2.val[i])));
+            }
+            var aq_ref = try Q8Buf.init(ms_d, ms.low);
+            defer aq_ref.deinit();
+            try runActQ8(act_bf, rows, &aq_ref);
+            try expectQ8Equal(&aq_ref, &aq_v2, rows, dn_cg_slice);
+        }
+
+        // hc_upmix_w4a8_v2 vs hc_upmix_w4a8 + act_q8_g32(mixed) across all SLM-swap row boundaries
+        for ([_]usize{ 17, 31, 32, 33, 48, 49, 64, 65 }) |rows| {
+            const ms_d = (rows + 63) / 64 * 64;
+            const norm = try gpa.alloc(u16, rows * ms.wide);
+            defer gpa.free(norm);
+            for (norm) |*v| v.* = toBf16(r.floatNorm(f32) * 0.5);
+            const act_bf = try gpa.alloc(u16, rows * ms.low);
+            defer gpa.free(act_bf);
+            for (act_bf) |*v| v.* = toBf16(r.floatNorm(f32) * 0.5);
+            var aq = try Q8Buf.init(ms_d, ms.low);
+            defer aq.deinit();
+            try runActQ8(act_bf, rows, &aq);
+
+            var sums_u1 = try Out.init(rows * ms.wide);
+            defer sums_u1.deinit();
+            var mix_v1 = try Out.init(rows * ms.dims);
+            defer mix_v1.deinit();
+            try runHcUpmixW8(ms, &aq, &up_w, up_w.count(), norm, rows, &want_up_nb, &sums_u1, &mix_v1);
+            try mix_v1.once();
+
+            var mix_v2 = try Out.init(rows * ms.dims);
+            defer mix_v2.deinit();
+            var mq_v2 = try Q8Buf.init(ms_d, ms.dims);
+            defer mq_v2.deinit();
+            try runHcUpmixW8V2(ms, &aq, &up_w, norm, rows, &want_up_cg, &mix_v2, &mq_v2);
+            try mix_v2.once();
+            try mq_v2.once(rows, false);
+
+            const mix_bf = try gpa.alloc(u16, rows * ms.dims);
+            defer gpa.free(mix_bf);
+            @memset(mix_bf, 0);
+            for (want_up_cg) |cg| for (0..rows) |row| for (0..32) |k| {
+                const idx = row * ms.dims + cg * 32 + k;
+                try t.expectEqual(@as(u32, @bitCast(mix_v1.val[idx])), @as(u32, @bitCast(mix_v2.val[idx])));
+                mix_bf[idx] = toBf16(mix_v1.val[idx]);
+            };
+            var mq_ref = try Q8Buf.init(ms_d, ms.dims);
+            defer mq_ref.deinit();
+            try runActQ8(mix_bf, rows, &mq_ref);
+            try expectQ8Equal(&mq_ref, &mq_v2, rows, &want_up_cg);
+        }
+        std.debug.print("xpu prefill v2 hc (D={d} low={d}): writeback_norm_pre4(_q8), hc_down_v2, hc_upmix_v2 bit-exact\n", .{ ms.dims, ms.low });
+    }
+}

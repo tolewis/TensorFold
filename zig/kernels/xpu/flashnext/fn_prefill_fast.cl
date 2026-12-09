@@ -1145,3 +1145,344 @@ KERNEL(128) void fn_moe_sh_up_w4a8(global const uchar *XQ, global const float *X
 #undef GU_W
 #undef GU_S
 #undef GU_B
+
+// ===============================================================================================================
+// XPU_PREFILL_V2=1 (with XPU_FAST_PREFILL=2): wider W4A8 tiles and quantizing epilogues. Every kernel below runs the
+// per-element math of its v1 kernel above (W8_BIAS, then W8_KLOOP in ascending groups), so each output has the same
+// bits. Only the tile shape, the work-group shape and the order of the work-groups change.
+//
+// The fused epilogues write the int8 activation of the next GEMM like fn_act_q8_g32: q8_store_row_exact adds the
+// 32 values of a group in ascending K order (one uniform chain), so XQ, XS and XB equal fn_act_q8_g32 of the BF16
+// output.
+
+// q8_store_row with the xsum of fn_act_q8_g32: a0 at group column lane, a1 at 16 + lane, both BF16 values.
+INLINE void q8_store_row_exact(float a0, float a1, int prow, int cg, global uchar *AQ, global float *AS,
+                               global ushort *AB, int ms, int Ka, int ka, int kb) {
+  const int lane = get_sub_group_local_id();
+  const float amax = sub_group_reduce_max(fmax(fabs(a0), fabs(a1)));
+  float xsum = 0.0f;
+  __attribute__((opencl_unroll_hint)) for (int k = 0; k < 16; k++) xsum += sub_group_broadcast(a0, k);
+  __attribute__((opencl_unroll_hint)) for (int k = 0; k < 16; k++) xsum += sub_group_broadcast(a1, k);
+  const float sx = amax / 127.0f, inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+  const uint pk = (uint)(q8_round(a0, inv) & 0xFF) | ((uint)(q8_round(a1, inv) & 0xFF) << 8);
+  const uint va = (intel_sub_group_shuffle(pk, (uint)(ka & 15)) >> (8 * (ka >> 4))) & 0xFFu;
+  const uint vb = (intel_sub_group_shuffle(pk, (uint)(kb & 15)) >> (8 * (kb >> 4))) & 0xFFu;
+  intel_sub_group_block_write_us((global ushort *)(AQ + (long)prow * Ka + cg * 32), (ushort)(va | (vb << 8)));
+  const float x8 = 8.0f * xsum;
+  const ushort hi = to_bf(xsum), h8 = to_bf(x8);
+  const ushort v = lane == 0 ? hi : (lane == 1 ? to_bf(xsum - bf(hi)) : (lane == 2 ? h8 : to_bf(x8 - bf(h8))));
+  if (lane < 4) AB[Q8_XB(prow, cg >> 4, ms) + (long)lane * ms * 16 + (cg & 15)] = v;
+  if (lane == 4) AS[(long)cg * ms + prow] = sx;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Generic Q4 linear, 256 x 256 work-group tiles: 4 M x 8 N sub-groups, each 64 rows x 32 columns (2 column tiles) as
+// in fn_qmm_*_w4a8, so 4 sub-groups share every weight tile in L1. No SLM, no barrier. Grid: (ceil(N / 256),
+// ceil(R / 256)) in the QMM2_PANEL swizzle: panels of 8 column work-groups walk the row tiles, so the weights of 8
+// column work-groups and the XQ rows of a row tile stay in L2. The host runs it for R >= 256 and N >= 256.
+#define QMM2_PANEL 8
+INLINE int2 qmm2_tile(void) {
+  const int gx = (int)get_num_groups(0), gy = (int)get_num_groups(1);
+  const int lin = (int)get_group_id(1) * gx + (int)get_group_id(0);
+  const int per = QMM2_PANEL * gy;
+  const int panel = lin / per, rem = lin - panel * per;
+  const int first = panel * QMM2_PANEL, pw = min(QMM2_PANEL, gx - first);
+  const int y = rem / pw;
+  return (int2)(first + (rem - y * pw), y);
+}
+
+#define FN_QMM_W8_V2_BODY(STORE)                                                                             \
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();                                        \
+  const int2 tile = qmm2_tile();                                                                             \
+  const int m0 = tile.y * 256 + (sg >> 3) * 64, vrows = min(64, R - m0);                                     \
+  if (vrows <= 0) return;                                                                                    \
+  const int nblk = (vrows + 7) >> 3, groups = K >> 5, nbt = (N + 15) >> 4;                                   \
+  const int nb0 = (tile.x * 8 + (sg & 7)) * 2;                                                               \
+  if (nb0 >= nbt) return;                                                                                    \
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < 2; c++) {                                          \
+    intel_sub_group_block_prefetch_ui4(W + (long)TGBQ(c) * 64);                                              \
+    intel_sub_group_block_prefetch_us(S + (long)TGBQ(c) * 16);                                               \
+    if (groups > 1) {                                                                                        \
+      intel_sub_group_block_prefetch_ui4(W + (long)(TGBQ(c) + 1) * 64);                                      \
+      intel_sub_group_block_prefetch_us(S + (long)(TGBQ(c) + 1) * 16);                                       \
+    }                                                                                                        \
+  }                                                                                                          \
+  W8_ACC(2, 8)                                                                                               \
+  W8_TILE(acc, 2, groups, WPQ, SPQ, BPQ, TGBQ, XQ, XS, XB, K, ms, m0)                                        \
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < 2; c++) {                                          \
+    const int col = (nb0 + c) * 16 + lane;                                                                   \
+    if (nb0 + c < nbt && col < N) {                                                                          \
+      __attribute__((opencl_unroll_hint)) for (int k = 0; k < 8; k++) {                                      \
+        __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {                                    \
+          const int j = k * 8 + r;                                                                           \
+          if (j < vrows) {                                                                                   \
+            const long idx = (long)(m0 + j) * N + col;                                                       \
+            const float val = acc[c][k][r];                                                                  \
+            STORE;                                                                                           \
+          }                                                                                                  \
+        }                                                                                                    \
+      }                                                                                                      \
+    }                                                                                                        \
+  }
+
+#define WPQ(c) W
+#define SPQ(c) S
+#define BPQ(c) B
+#define TGBQ(c) (min(nb0 + (c), nbt - 1) * groups)
+KERNEL(512) void fn_qmm_bf16_w4a8_v2(FN_QMM_W8_ARGS, global ushort *Y) { FN_QMM_W8_V2_BODY(Y[idx] = to_bf(val)) }
+KERNEL(512) void fn_qmm_f32_w4a8_v2(FN_QMM_W8_ARGS, global float *Y) { FN_QMM_W8_V2_BODY(Y[idx] = val) }
+#undef WPQ
+#undef SPQ
+#undef BPQ
+#undef TGBQ
+
+// ---------------------------------------------------------------------------------------------------------------
+// Hyper-connection down with the quantized ACT: a sub-group owns 64 rows x 2 column tiles (32 columns, one group of
+// ACT), HCD2_T sub-groups cover N = FN_LOW + 4: the last one owns the INJ tile. ACT / INJ as fn_hc_down_w4a8, and
+// the ACT rows quantized like fn_act_q8_g32 to AQ / AS / AB (ms rows, K = FN_LOW). Grid: (1, ceil(R / 64)).
+#define HCD2_T (FN_LOW / 32 + 1)
+#define WPH(c) W
+#define SPH(c) S
+#define BPH(c) B
+#define TGBH(c) (min(nb0 + (c), nbt - 1) * FN_WIDE_GROUPS)
+KERNEL(16 * HCD2_T) void fn_hc_down_w4a8_v2(global const uchar *XQ, global const float *XS, global const ushort *XB,
+                                            int ms, global const uint *W, global const ushort *S,
+                                            global const ushort *B, global ushort *ACT, global ushort *INJ, int R,
+                                            int N, int has_inj, global uchar *AQ, global float *AS, global ushort *AB,
+                                            int ms_a) {
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int m0 = (int)get_group_id(1) * 64, vrows = min(64, R - m0), nblk = (vrows + 7) >> 3;
+  const int nbt = (N + 15) >> 4, nb0 = 2 * sg;
+  if (nb0 >= nbt) return;
+  W8_ACC(2, 8)
+  W8_TILE(acc, 2, FN_WIDE_GROUPS, WPH, SPH, BPH, TGBH, XQ, XS, XB, FN_WIDE, ms, m0)
+  if (nb0 * 16 < FN_LOW) {
+    const int cg = sg, ka = Q8_SLOT_K(2 * lane), kb = Q8_SLOT_K(2 * lane + 1);
+    __attribute__((opencl_unroll_hint)) for (int k = 0; k < 8; k++) {
+      __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
+        const int j = k * 8 + r;
+        if (j < vrows) {
+          const ushort h0 = to_bf(bsilu(rbf(rbf(acc[0][k][r]) * 0.25f)));
+          const ushort h1 = to_bf(bsilu(rbf(rbf(acc[1][k][r]) * 0.25f)));
+          global ushort *o = ACT + (long)(m0 + j) * FN_LOW + cg * 32 + lane;
+          o[0] = h0;
+          o[16] = h1;
+          q8_store_row_exact(bf(h0), bf(h1), m0 + j, cg, AQ, AS, AB, ms_a, FN_LOW, ka, kb);
+        }
+      }
+    }
+  } else if (has_inj && lane < 4) {
+    __attribute__((opencl_unroll_hint)) for (int k = 0; k < 8; k++) {
+      __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
+        const int j = k * 8 + r;
+        if (j < vrows) hcd_store(acc[0][k][r], m0 + j, FN_LOW + lane, ACT, INJ, has_inj);
+      }
+    }
+  }
+}
+#undef WPH
+#undef SPH
+#undef BPH
+#undef TGBH
+
+// ---------------------------------------------------------------------------------------------------------------
+// Hyper-connection up-mix with the quantized MIXED: the tiles of fn_hc_upmix_w4a8 (32 rows x 16 columns of all 4
+// streams a sub-group), then the two sub-groups of a 32-column group swap their BF16 rows through SLM and each
+// quantizes 16 of the 32 rows like fn_act_q8_g32 (MQ / MS / MB, ms_m rows, K = FN_D). Grid: (FN_D / 64,
+// ceil(R / 64)), WG = 128.
+#define WPU(c) W
+#define SPU(c) S
+#define BPU(c) B
+#define TGBU(c) (((c) * FN_D_TILES + nb) * FN_LOW_GROUPS)
+KERNEL(128) void fn_hc_upmix_w4a8_v2(global const uchar *XQ, global const float *XS, global const ushort *XB, int ms,
+                                     global const ushort *NORM, global const uint *W, global const ushort *S,
+                                     global const ushort *B, global ushort *MIXED, int R, global uchar *MQ,
+                                     global float *MSC, global ushort *MB, int ms_m) {
+  local ushort ex[8 * 32 * 16] __attribute__((aligned(64))); // [sub-group][row][lane]
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int hh = sg & 1, t = sg >> 1;
+  const int m0 = (int)get_group_id(1) * 64 + hh * 32, vrows = min(32, R - m0);
+  const int nblk = (vrows + 7) >> 3, nb = (int)get_group_id(0) * 4 + t;
+  if (vrows > 0) {
+    W8_ACC(4, 4)
+    W8_TILE32(acc, 4, FN_LOW_GROUPS, WPU, SPU, BPU, TGBU, XQ, XS, XB, FN_LOW, ms, m0)
+    global const ushort *nrm = NORM + (long)m0 * FN_WIDE + nb * 16 + lane;
+    global ushort *out = MIXED + (long)m0 * FN_D + nb * 16 + lane;
+    __attribute__((opencl_unroll_hint)) for (int k = 0; k < 4; k++) {
+      ushort8 tv = (ushort8)(0);
+      __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
+        const int j = k * 8 + r;
+        if (j < vrows) {
+          float total = 0.0f;
+          __attribute__((opencl_unroll_hint)) for (int s = 0; s < 4; s++)
+            total += hcu_term(acc[s][k][r], nrm[(long)j * FN_WIDE + s * FN_D]);
+          const ushort o = to_bf(total * 0.25f);
+          out[(long)j * FN_D] = o;
+          tv[r] = o;
+        }
+      }
+      __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) ex[(sg * 32 + k * 8 + r) * 16 + lane] = tv[r];
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // group c = t / 2 of this work-group: column tiles 2 c (sub-groups 4 c + hh) and 2 c + 1 (4 c + 2 + hh); the
+  // sub-group of tile 2 c + e quantizes rows 16 e .. 16 e + 15 of its hh
+  const int c = t >> 1, e = t & 1;
+  const int sa = 4 * c + hh, sb = 4 * c + 2 + hh;
+  const int cg = (int)get_group_id(0) * 2 + c, ka = Q8_SLOT_K(2 * lane), kb = Q8_SLOT_K(2 * lane + 1);
+  for (int j = 16 * e; j < min(16 * e + 16, vrows); j++) {
+    const float a0 = bf(ex[(sa * 32 + j) * 16 + lane]), a1 = bf(ex[(sb * 32 + j) * 16 + lane]);
+    q8_store_row_exact(a0, a1, m0 + j, cg, MQ, MSC, MB, ms_m, FN_D, ka, kb);
+  }
+}
+#undef WPU
+#undef SPU
+#undef BPU
+#undef TGBU
+
+// ---------------------------------------------------------------------------------------------------------------
+// Gate/up column tiles of the v2 gate + up kernels (as GU_W ... above, which are undefined by now).
+#define GU2_W(c) ((c) < 2 ? GW : UW)
+#define GU2_S(c) ((c) < 2 ? GS : US)
+#define GU2_B(c) ((c) < 2 ? GB : UB)
+
+// Routed gate + up, one EXP_GRP64 entry per work-group: 2 x MU2_CG sub-groups own 64 pairs x MU2_CG 32-column groups
+// (all FN_MOE_W columns for 35B, both shardings; half of them for 125B), so the pair rows of a tile load once (35B)
+// instead of FN_MOE_W / 128 times. Sub-group tiles and epilogue as fn_moe_up_w4a8. Grid: (FN_MOE_GROUPS / MU2_CG,
+// groups), WG = 32 MU2_CG.
+#define MU2_CG (FN_MOE_GROUPS <= 16 ? FN_MOE_GROUPS : FN_MOE_GROUPS / 2)
+#if FN_MOE_GROUPS % MU2_CG
+#error "MU2_CG does not divide FN_MOE_GROUPS"
+#endif
+#define TGBM(c) ((le * FN_MOE_TILES + 2 * cg + ((c) & 1)) * FN_D_GROUPS)
+KERNEL(32 * MU2_CG) void fn_moe_up_w4a8_v2(global const uchar *PQ, global const float *PS, global const ushort *PB,
+                                           int ms, global const int *EXP_GRP, global const int *N_ACT,
+                                           global const uint *GW, global const ushort *GS, global const ushort *GB,
+                                           global const uint *UW, global const ushort *US, global const ushort *UB,
+                                           global uchar *AQ, global float *AS, global ushort *AB) {
+  const int grp_idx = (int)get_group_id(1);
+  if (grp_idx >= N_ACT[0]) return;
+  const uint grp = (uint)EXP_GRP[grp_idx];
+  const int le = G64_LE(grp), m = G64_M(grp), p0 = G64_P0(grp);
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int j0 = (sg & 1) * 32, vrows = min(32, m - j0);
+  if (vrows <= 0) return;
+  const int nblk = (vrows + 7) >> 3, cg = (int)get_group_id(0) * MU2_CG + (sg >> 1);
+  W8_ACC(4, 4)
+  W8_TILE32(acc, 4, FN_D_GROUPS, GU2_W, GU2_S, GU2_B, TGBM, PQ, PS, PB, FN_D, ms, p0 + j0)
+  const int ka = Q8_SLOT_K(2 * lane), kb = Q8_SLOT_K(2 * lane + 1);
+  __attribute__((opencl_unroll_hint)) for (int k = 0; k < 4; k++) {
+    __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
+      const int j = k * 8 + r;
+      if (j < vrows) {
+        const float a0 = bf(swiglu(acc[0][k][r], acc[2][k][r])), a1 = bf(swiglu(acc[1][k][r], acc[3][k][r]));
+        q8_store_row(a0, a1, p0 + j0 + j, cg, AQ, AS, AB, ms, FN_MOE_W, ka, kb);
+      }
+    }
+  }
+}
+#undef TGBM
+
+// Routed down, two EXP_GRP64 entries per work-group (2 x 8 sub-groups: up to 128 pairs x 256 columns; consecutive
+// entries of one expert share the weight tiles in L1). Sub-group tiles as fn_moe_down_w4a8. Grid: (FN_D / 256,
+// ceil(groups / 2)), WG = 256.
+#define WPD(c) DW
+#define SPD(c) DS
+#define BPD(c) DB
+#define TGBD(c) ((le * FN_D_TILES + nb0 + (c)) * FN_MOE_GROUPS)
+KERNEL(256) void fn_moe_down_w4a8_v2(global const uchar *AQ, global const float *AS, global const ushort *AB, int ms,
+                                     global const int *EXP_GRP, global const int *N_ACT,
+                                     global const uint *DW, global const ushort *DS, global const ushort *DB,
+                                     global ushort *MOE_DOWN) {
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int grp_idx = (int)get_group_id(1) * 2 + (sg >> 3);
+  if (grp_idx >= N_ACT[0]) return;
+  const uint grp = (uint)EXP_GRP[grp_idx];
+  const int le = G64_LE(grp), m = G64_M(grp), p0 = G64_P0(grp);
+  const int nblk = (m + 7) >> 3, nb0 = ((int)get_group_id(0) * 8 + (sg & 7)) * 2;
+  W8_ACC(2, 8)
+  W8_TILE(acc, 2, FN_MOE_GROUPS, WPD, SPD, BPD, TGBD, AQ, AS, AB, FN_MOE_W, ms, p0)
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < 2; c++) {
+    const int col = (nb0 + c) * 16 + lane;
+    __attribute__((opencl_unroll_hint)) for (int k = 0; k < 8; k++) {
+      __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
+        const int j = k * 8 + r;
+        if (j < m) MOE_DOWN[(long)(p0 + j) * FN_D + col] = to_bf(acc[c][k][r]);
+      }
+    }
+  }
+}
+#undef WPD
+#undef SPD
+#undef BPD
+#undef TGBD
+
+// Shared expert gate + up with the quantized SwiGLU: the tiles of fn_moe_sh_up_w4a8; each SwiGLU row of a group goes
+// out like fn_act_q8_g32 of SH_ACT (AQ / AS / AB, ms_a rows, K = sh_w) instead of BF16. Grid: (ceil(sh_w / 128),
+// ceil(R / 64)), WG = 128.
+#define TGBS(c) ((2 * cg + ((c) & 1)) * FN_D_GROUPS)
+KERNEL(128) void fn_moe_sh_up_w4a8_q8(global const uchar *XQ, global const float *XS, global const ushort *XB, int ms,
+                                      global const uint *GW, global const ushort *GS, global const ushort *GB,
+                                      global const uint *UW, global const ushort *US, global const ushort *UB,
+                                      int sh_w, int R, global uchar *AQ, global float *AS, global ushort *AB,
+                                      int ms_a) {
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int m0 = (int)get_group_id(1) * 64 + (sg & 1) * 32, vrows = min(32, R - m0);
+  const int cg = (int)get_group_id(0) * 4 + (sg >> 1);
+  if (vrows <= 0 || cg >= (sh_w >> 5)) return;
+  const int nblk = (vrows + 7) >> 3;
+  W8_ACC(4, 4)
+  W8_TILE32(acc, 4, FN_D_GROUPS, GU2_W, GU2_S, GU2_B, TGBS, XQ, XS, XB, FN_D, ms, m0)
+  const int ka = Q8_SLOT_K(2 * lane), kb = Q8_SLOT_K(2 * lane + 1);
+  __attribute__((opencl_unroll_hint)) for (int k = 0; k < 4; k++) {
+    __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
+      const int j = k * 8 + r;
+      if (j < vrows) {
+        const float a0 = bf(swiglu(acc[0][k][r], acc[2][k][r])), a1 = bf(swiglu(acc[1][k][r], acc[3][k][r]));
+        q8_store_row_exact(a0, a1, m0 + j, cg, AQ, AS, AB, ms_a, sh_w, ka, kb);
+      }
+    }
+  }
+}
+#undef TGBS
+#undef GU2_W
+#undef GU2_S
+#undef GU2_B
+
+// MoE combine from BF16 routed outputs through the row's pair list (ROW_LIST, the inverse of the pair permutation):
+// 8 columns a thread, all FN_TOPK pair rows loaded (one 16-byte load each) before the fma chain of
+// fn_moe_combine_bf16 (ascending slot order, then the shared expert). Grid: (FN_D / 512, R), WG = 64.
+KERNEL(64) void fn_moe_combine_inv_bf16(global const ushort *MOE_DOWN, global const float *SH_OUT,
+                                        global const int *ACTIVE, global const int *ROW_LIST, global const float *WTS,
+                                        global float *OUT, int has_sh, int R) {
+  const int col = ((int)get_group_id(0) * 64 + (int)get_local_id(0)) * 8;
+  const int r = (int)get_group_id(1);
+  if (col >= FN_D || r >= R) return;
+  int pair[FN_TOPK];
+  bool live[FN_TOPK];
+  bool on = true;
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) pair[c] = ROW_LIST[(long)r * FN_SLOTS + c];
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    on = on && pair[c] >= 0;
+    live[c] = on;
+    if (!on) pair[c] = 0;
+  }
+  ushort8 md[FN_TOPK];
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) md[c] = vload8(0, MOE_DOWN + (long)pair[c] * FN_D + col);
+  float w[FN_TOPK];
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    const int slot = (ACTIVE[pair[c]] >> 10) & 0xF;
+    w[c] = WTS[(long)r * FN_SLOTS + (live[c] ? slot : 0)];
+  }
+  float8 total = (float8)(0.0f);
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    const float8 v = (float8)(bf(md[c].s0), bf(md[c].s1), bf(md[c].s2), bf(md[c].s3), bf(md[c].s4), bf(md[c].s5),
+                              bf(md[c].s6), bf(md[c].s7));
+    if (live[c]) total = fma(v, (float8)(w[c]), total);
+  }
+  if (has_sh) {
+    const float8 sh = vload8(0, SH_OUT + (long)r * FN_D + col);
+    total = fma(sh, (float8)(WTS[(long)r * FN_SLOTS + FN_TOPK]), total);
+  }
+  vstore8(total, 0, OUT + (long)r * FN_D + col);
+}

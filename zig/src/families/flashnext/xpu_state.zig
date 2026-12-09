@@ -472,6 +472,14 @@ pub fn freePrefillW8(d: *Dev) void {
     };
 }
 
+/// Free the XPU_PREFILL_V2=1 scratch buffer of one rank (after a sync); a no-op when it is off.
+pub fn freePrefillV2(d: *Dev) void {
+    if (d.kf_v2) |*v| if (v.w8) |*w| {
+        if (w.base) |p| d.freeBuf(p, w.layout.total);
+        w.base = null;
+    };
+}
+
 /// Free the XPU_GDN_CHUNK=1 scratch of one rank (after a sync); a no-op when it is off.
 pub fn freeGdnChunk(d: *Dev, a: *RankActs) void {
     const sc = a.gdn_chunk orelse return;

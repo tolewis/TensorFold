@@ -121,6 +121,195 @@ KERNEL(256) void fn_hc_writeback_norm_fast(global ushort *restrict H, global con
 #endif
 }
 
+// 1b. XPU_PREFILL_V2=1: fn_hc_writeback_norm_fast for 4 rows a work-group. The SCALE row of the stream loads once
+// into registers for the 4 rows; each row runs the exact per-row code of fn_hc_writeback_norm_fast (same thread
+// mapping, same sums, same order), so H and NORM get the same bits. Grid: (4, ceil(rows / 4)), WG = 256.
+// fn_hc_writeback_norm_pre4_q8 also writes NORM quantized like fn_act_q8_g32 (fn_prefill_fast.cl, K = 4 FN_D): XQ
+// [ms][4 D] int8 in group slot order, XS [4 D / 32][ms] f32, XB [gt][4][ms][16] bf16.
+
+// Element (row, 16 gt) of part 0 of XB (fn_prefill_fast.cl Q8_XB).
+#define HQ8_XB(row, gt, ms) (((long)(gt) * 4 * (ms) + (row)) * 16)
+
+static inline int hq8_round(float x, float inv) { return clamp(convert_int_rte(x * inv), -127, 127); }
+
+// One group's XS and XB entries: sx = amax / 127 and the split xsum parts (fn_act_q8_g32). Lanes p < 4 of the
+// group's lanes write part p; part p = 4 writes XS.
+static inline void hq8_meta(int p, float amax, float xsum, int row, int g, global float *XS, global ushort *XB,
+                            int ms) {
+  const float x8 = 8.0f * xsum;
+  const ushort hi = to_bf(xsum), h8 = to_bf(x8);
+  const ushort v = p == 0 ? hi : (p == 1 ? to_bf(xsum - bf(hi)) : (p == 2 ? h8 : to_bf(x8 - bf(h8))));
+  if (p < 4) XB[HQ8_XB(row, g >> 4, ms) + (long)p * ms * 16 + (g & 15)] = v;
+  if (p == 4) XS[(long)g * ms + row] = amax / 127.0f;
+}
+
+// A group held by 8 lanes (lane & 8 picks the half of the sub-group) with 4 BF16 values each: lane m = lane & 7
+// holds K 4 m .. 4 m + 3 of group g. Lane m writes byte word m of the group (group slot order: word 2 j = K 8 j + 0,
+// 2, 4, 6, word 2 j + 1 = K 8 j + 1, 3, 5, 7), amax over the 8 lanes, xsum in ascending K.
+static inline void hq8_group4(float4 v, int row, int g, global uchar *XQ, global float *XS, global ushort *XB, int ms,
+                              int K) {
+  const int lane = get_sub_group_local_id(), base = lane & 8, m = lane & 7;
+  float amax = fmax(fmax(fabs(v.s0), fabs(v.s1)), fmax(fabs(v.s2), fabs(v.s3)));
+  amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
+  amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 2));
+  amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 4));
+  float xsum = 0.0f;
+  for (int j = 0; j < 8; j++) {
+    xsum += intel_sub_group_shuffle(v.s0, (uint)(base + j));
+    xsum += intel_sub_group_shuffle(v.s1, (uint)(base + j));
+    xsum += intel_sub_group_shuffle(v.s2, (uint)(base + j));
+    xsum += intel_sub_group_shuffle(v.s3, (uint)(base + j));
+  }
+  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+  const uint q0 = (uint)(hq8_round(v.s0, inv) & 0xFF), q1 = (uint)(hq8_round(v.s1, inv) & 0xFF);
+  const uint q2 = (uint)(hq8_round(v.s2, inv) & 0xFF), q3 = (uint)(hq8_round(v.s3, inv) & 0xFF);
+  const uint pe = q0 | (q2 << 8), po = q1 | (q3 << 8);
+  const uint src = (uint)(base + (m & 6));
+  const uint e0 = intel_sub_group_shuffle(pe, src), e1 = intel_sub_group_shuffle(pe, src + 1);
+  const uint o0 = intel_sub_group_shuffle(po, src), o1 = intel_sub_group_shuffle(po, src + 1);
+  const uint w = (m & 1) ? (o0 | (o1 << 16)) : (e0 | (e1 << 16));
+  ((global uint *)(XQ + (long)row * K + g * 32))[m] = w;
+  hq8_meta(m, amax, xsum, row, g, XS, XB, ms);
+}
+
+// A group held by the 16 lanes of a sub-group with 2 BF16 values each: lane l holds K 2 l, 2 l + 1. Lane m < 8 writes
+// word m (word m = K 8 (m / 2) + (m & 1) + 2 b of lanes 4 (m / 2) + b, b = 0..3).
+static inline void hq8_group2(float2 v, int row, int g, global uchar *XQ, global float *XS, global ushort *XB, int ms,
+                              int K) {
+  const int lane = get_sub_group_local_id();
+  const float amax = sub_group_reduce_max(fmax(fabs(v.s0), fabs(v.s1)));
+  float xsum = 0.0f;
+  for (int j = 0; j < 16; j++) {
+    xsum += sub_group_broadcast(v.s0, j);
+    xsum += sub_group_broadcast(v.s1, j);
+  }
+  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+  const uint q0 = (uint)(hq8_round(v.s0, inv) & 0xFF), q1 = (uint)(hq8_round(v.s1, inv) & 0xFF);
+  const uint src = (uint)(4 * ((lane & 7) >> 1));
+  uint w = 0;
+  for (int b = 0; b < 4; b++) {
+    const uint e = intel_sub_group_shuffle(q0, src + b), o = intel_sub_group_shuffle(q1, src + b);
+    w |= ((lane & 1) ? o : e) << (8 * b);
+  }
+  if (lane < 8) ((global uint *)(XQ + (long)row * K + g * 32))[lane] = w;
+  hq8_meta(lane, amax, xsum, row, g, XS, XB, ms);
+}
+
+#define HC_PRE4_BODY(Q8)                                                                                     \
+  local float red[16];                                                                                       \
+  const int s = get_group_id(0), lid = get_local_id(0);                                                      \
+  const int D = FN_D;                                                                                        \
+  global const float *srow = SCALE + (long)s * D;                                                            \
+  float4 sc[2];                                                                                              \
+  sc[0] = vload4(lid, srow);                                                                                 \
+  sc[1] = vload4(256 + lid, srow);                                                                           \
+  HC_PRE4_TAIL_SC                                                                                            \
+  for (int rr = 0; rr < 4; rr++) {                                                                           \
+    const int r = (int)get_group_id(1) * 4 + rr;                                                             \
+    if (r >= R) break;                                                                                       \
+    global ushort *hrow = H + (long)r * (4 * D) + (long)s * D;                                               \
+    global ushort *nrow = NORM + (long)r * (4 * D) + (long)s * D;                                            \
+    global const float *brow = BR + (long)r * D;                                                             \
+    float4 hv[2], br[2];                                                                                     \
+    ushort4 h0 = vload4(lid, hrow), h1 = vload4(256 + lid, hrow);                                            \
+    HC_PRE4_TAIL_LOAD                                                                                        \
+    float inj_v = 0.0f;                                                                                      \
+    if (has_br) {                                                                                            \
+      inj_v = bf(INJ[(long)r * 4 + s]);                                                                      \
+      br[0] = vload4(lid, brow);                                                                             \
+      br[1] = vload4(256 + lid, brow);                                                                       \
+      HC_PRE4_TAIL_BR                                                                                        \
+    }                                                                                                        \
+    hv[0] = (float4)(bf(h0.s0), bf(h0.s1), bf(h0.s2), bf(h0.s3));                                            \
+    hv[1] = (float4)(bf(h1.s0), bf(h1.s1), bf(h1.s2), bf(h1.s3));                                            \
+    HC_PRE4_TAIL_HV                                                                                          \
+    if (has_br) {                                                                                            \
+      const float4 b0 = (float4)(rbf(br[0].s0), rbf(br[0].s1), rbf(br[0].s2), rbf(br[0].s3));                \
+      const float4 b1 = (float4)(rbf(br[1].s0), rbf(br[1].s1), rbf(br[1].s2), rbf(br[1].s3));                \
+      const float4 v0 = fma(b0, (float4)(inj_v), hv[0]), v1 = fma(b1, (float4)(inj_v), hv[1]);               \
+      hv[0] = (float4)(rbf(v0.s0), rbf(v0.s1), rbf(v0.s2), rbf(v0.s3));                                      \
+      hv[1] = (float4)(rbf(v1.s0), rbf(v1.s1), rbf(v1.s2), rbf(v1.s3));                                      \
+      vstore4((ushort4)(to_bf(hv[0].s0), to_bf(hv[0].s1), to_bf(hv[0].s2), to_bf(hv[0].s3)), lid, hrow);     \
+      vstore4((ushort4)(to_bf(hv[1].s0), to_bf(hv[1].s1), to_bf(hv[1].s2), to_bf(hv[1].s3)), 256 + lid,      \
+              hrow);                                                                                         \
+      HC_PRE4_TAIL_WB                                                                                        \
+    }                                                                                                        \
+    float ss = 0.0f;                                                                                         \
+    ss = fma(hv[0].s0, hv[0].s0, ss);                                                                        \
+    ss = fma(hv[0].s1, hv[0].s1, ss);                                                                        \
+    ss = fma(hv[0].s2, hv[0].s2, ss);                                                                        \
+    ss = fma(hv[0].s3, hv[0].s3, ss);                                                                        \
+    ss = fma(hv[1].s0, hv[1].s0, ss);                                                                        \
+    ss = fma(hv[1].s1, hv[1].s1, ss);                                                                        \
+    ss = fma(hv[1].s2, hv[1].s2, ss);                                                                        \
+    ss = fma(hv[1].s3, hv[1].s3, ss);                                                                        \
+    HC_PRE4_TAIL_SS                                                                                          \
+    const float tot = wg_sum(ss, red, 16);                                                                   \
+    const float rinv = rsqrt(tot / (float)D + eps);                                                          \
+    const float4 n0 = (hv[0] * rinv) * sc[0], n1 = (hv[1] * rinv) * sc[1];                                   \
+    const ushort4 o0 = (ushort4)(to_bf(n0.s0), to_bf(n0.s1), to_bf(n0.s2), to_bf(n0.s3));                    \
+    const ushort4 o1 = (ushort4)(to_bf(n1.s0), to_bf(n1.s1), to_bf(n1.s2), to_bf(n1.s3));                    \
+    vstore4(o0, lid, nrow);                                                                                  \
+    vstore4(o1, 256 + lid, nrow);                                                                            \
+    HC_PRE4_TAIL_OUT                                                                                         \
+    if (Q8) {                                                                                                \
+      const int g0 = (s * D) >> 5;                                                                           \
+      hq8_group4((float4)(bf(o0.s0), bf(o0.s1), bf(o0.s2), bf(o0.s3)), r, g0 + (lid >> 3), XQ, XS, XB, ms,   \
+                 4 * D);                                                                                     \
+      hq8_group4((float4)(bf(o1.s0), bf(o1.s1), bf(o1.s2), bf(o1.s3)), r, g0 + 32 + (lid >> 3), XQ, XS, XB,  \
+                 ms, 4 * D);                                                                                 \
+      HC_PRE4_TAIL_Q8                                                                                        \
+    }                                                                                                        \
+  }
+
+#if HC_TAIL > 0
+#define HC_PRE4_TAIL_SC const float2 sc2 = vload2(lid, srow + 2048);
+#define HC_PRE4_TAIL_LOAD                                                                                    \
+  ushort2 h2 = vload2(lid, hrow + 2048);                                                                     \
+  float2 br2 = (float2)(0.0f), hv2;
+#define HC_PRE4_TAIL_BR br2 = vload2(lid, brow + 2048);
+#define HC_PRE4_TAIL_HV hv2 = (float2)(bf(h2.s0), bf(h2.s1));
+#define HC_PRE4_TAIL_WB                                                                                      \
+  const float2 v2 = fma((float2)(rbf(br2.s0), rbf(br2.s1)), (float2)(inj_v), hv2);                           \
+  hv2 = (float2)(rbf(v2.s0), rbf(v2.s1));                                                                    \
+  vstore2((ushort2)(to_bf(hv2.s0), to_bf(hv2.s1)), lid, hrow + 2048);
+#define HC_PRE4_TAIL_SS                                                                                      \
+  ss = fma(hv2.s0, hv2.s0, ss);                                                                              \
+  ss = fma(hv2.s1, hv2.s1, ss);
+#define HC_PRE4_TAIL_OUT                                                                                     \
+  const float2 n2 = (hv2 * rinv) * sc2;                                                                      \
+  const ushort2 o2 = (ushort2)(to_bf(n2.s0), to_bf(n2.s1));                                                  \
+  vstore2(o2, lid, nrow + 2048);
+#define HC_PRE4_TAIL_Q8 hq8_group2((float2)(bf(o2.s0), bf(o2.s1)), r, g0 + 64 + (lid >> 4), XQ, XS, XB, ms, 4 * D);
+#else
+#define HC_PRE4_TAIL_SC
+#define HC_PRE4_TAIL_LOAD
+#define HC_PRE4_TAIL_BR
+#define HC_PRE4_TAIL_HV
+#define HC_PRE4_TAIL_WB
+#define HC_PRE4_TAIL_SS
+#define HC_PRE4_TAIL_OUT
+#define HC_PRE4_TAIL_Q8
+#endif
+
+KERNEL(256) void fn_hc_writeback_norm_pre4(global ushort *restrict H, global const float *restrict BR,
+                                           global const ushort *restrict INJ, global const float *restrict SCALE,
+                                           global ushort *restrict NORM, float eps, int has_br, int R) {
+  global uchar *XQ = 0;
+  global float *XS = 0;
+  global ushort *XB = 0;
+  const int ms = 0;
+  HC_PRE4_BODY(0)
+}
+
+KERNEL(256) void fn_hc_writeback_norm_pre4_q8(global ushort *restrict H, global const float *restrict BR,
+                                              global const ushort *restrict INJ, global const float *restrict SCALE,
+                                              global ushort *restrict NORM, float eps, int has_br, int R,
+                                              global uchar *restrict XQ, global float *restrict XS,
+                                              global ushort *restrict XB, int ms) {
+  HC_PRE4_BODY(1)
+}
+
 // 2. Exact top-FN_TOPK of FN_EXPERTS experts (ties: lowest id) + the shared-expert sigmoid gate in one subgroup.
 // Grid: (R), WG = 16. Bit-identical PICK/WTS to fn_route_topk, without its 2 * FN_TOPK work-group barriers.
 KERNEL(16) void fn_route_topk_fast(global const float *restrict L, global int *restrict PICK,

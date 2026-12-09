@@ -31,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
     const fuse_step: bool = try env.read(bool, "XPU_FUSE_STEP", false);
     const fast_prefill: u32 = try env.read(u32, "XPU_FAST_PREFILL", 0);
     const gdn_chunk: bool = try env.read(bool, "XPU_GDN_CHUNK", false);
+    const prefill_v2: bool = try env.read(bool, "XPU_PREFILL_V2", false);
     const attn_prefill: bool = try env.read(bool, "XPU_ATTN_PREFILL", false);
     const tp_spin: bool = try env.read(bool, "XPU_TP_SPIN", false);
     const tp_hc_fuse: bool = try env.read(bool, "XPU_TP_HC_FUSE", false);
@@ -75,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
         .fuse_step = fuse_step,
         .fast_prefill = fast_prefill,
         .gdn_chunk = gdn_chunk,
+        .prefill_v2 = prefill_v2,
         .attn_prefill = attn_prefill,
         .tp_spin = tp_spin,
         .tp_hc_fuse = tp_hc_fuse,
@@ -94,8 +96,8 @@ pub fn main(init: std.process.Init) !void {
     e.r.ngram.waitWarm();
 
     std.debug.print(
-        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, ple={s}, moe_shard={s}, l0_graph={s}, cache={s}, root_copies={s}, copy_match={d}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
-        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.prefillName(), e.ctrlName(), e.fuseName(), e.gdnChunkName(), e.attnPrefillName(), e.tpSpinName(), e.tpHcFuseName(), e.pleName(), e.moeShardName(), e.l0GraphName(), e.cacheName(), if (root_copies) "on" else "off", copy_match, @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), if (e.r.ple_vram_on) @as(f64, 0.0) else @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
+        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, prefill_v2={s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, ple={s}, moe_shard={s}, l0_graph={s}, cache={s}, root_copies={s}, copy_match={d}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
+        .{ e.r.shp.ms.name(), tp, e.solo_rows, e.head != null, e.draftName(), if (e.r.kv_int8) "int8" else "bf16", e.q4Name(), e.prefillName(), e.ctrlName(), e.fuseName(), e.gdnChunkName(), e.prefillV2Name(), e.attnPrefillName(), e.tpSpinName(), e.tpHcFuseName(), e.pleName(), e.moeShardName(), e.l0GraphName(), e.cacheName(), if (root_copies) "on" else "off", copy_match, @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), if (e.r.ple_vram_on) @as(f64, 0.0) else @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
     );
 
     if (bench_lens.items.len > 0) {

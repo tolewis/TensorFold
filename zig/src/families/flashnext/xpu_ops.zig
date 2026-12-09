@@ -116,9 +116,35 @@ fn quantDense(d: *Dev, w8: ld.PrefillW8, x: *anyopaque, rows: usize, k: usize) !
     return p;
 }
 
-/// XPU_FAST_PREFILL=2 linear for rows > 16: quantize X, then the W4A8 GEMM (128-row tiles above 64 rows).
+/// XPU_PREFILL_V2=1: the quantized MIXED that fn_hc_upmix_w4a8_v2 left for `rows` rows of `x`, or null.
+fn mixedQ8(d: *Dev, x: *anyopaque, rows: usize, k: usize) ?Q8Ptrs {
+    const v = d.kf_v2 orelse return null;
+    const w = v.w8 orelse return null;
+    if (v.mixed_rows == 0 or v.mixed_rows != rows or v.mixed_ptr != x) return null;
+    if (k != w.layout.mq_k) return null;
+    return q8Ptrs(w.base.?, w.layout.mq_off, w.layout.mq(k));
+}
+
+/// XPU_PREFILL_V2=1: forget the quantized MIXED of this rank (a kernel or copy other than hcReadout wrote mixed).
+pub fn mixedDirty(d: *Dev) void {
+    if (d.kf_v2) |*v| v.mixed_rows = 0;
+}
+
+/// XPU_FAST_PREFILL=2 linear for rows > 16: quantize X (or take the quantized MIXED), then the W4A8 GEMM.
 fn linearW8(d: *Dev, w8: ld.PrefillW8, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !void {
-    const p = try quantDense(d, w8, x, rows, q.k);
+    const p = mixedQ8(d, x, rows, q.k) orelse try quantDense(d, w8, x, rows, q.k);
+    try linearW8Q(d, w8, q, p, y, rows, f32_out);
+}
+
+/// The W4A8 GEMM of an already quantized X: 256 x 256 v2 tiles (XPU_PREFILL_V2=1, rows and N >= 256), else 128-row
+/// tiles above 64 rows, else 64-row tiles. Every variant gives the same bits.
+fn linearW8Q(d: *Dev, w8: ld.PrefillW8, q: Q4, p: Q8Ptrs, y: *anyopaque, rows: usize, f32_out: bool) !void {
+    if (d.kf_v2) |v| if (v.w8) |w| if (pf.qmmV2(rows, q.n)) {
+        try d.launch(if (f32_out) w.qmm_f32 else w.qmm_bf16, .{ .x = pf.qmmV2X(q.n), .y = pf.qmmV2Y(rows) }, .{
+            q.w.?, q.s.?, q.b.?, p.q, p.s, p.b, p.ms, @as(i32, @intCast(q.k)), @as(i32, @intCast(q.n)), @as(i32, @intCast(rows)), y,
+        });
+        return;
+    };
     const big = rows > 64;
     const kern = if (f32_out) (if (big) w8.qmm_f32 else w8.qmm_f32_64) else (if (big) w8.qmm_bf16 else w8.qmm_bf16_64);
     try d.launch(kern, .{ .x = pf.qmmW8X(q.n), .y = pf.qmmW8Y(rows) }, .{
@@ -127,13 +153,32 @@ fn linearW8(d: *Dev, w8: ld.PrefillW8, q: Q4, x: *anyopaque, y: *anyopaque, rows
 }
 
 pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *anyopaque, inj_in: *anyopaque, has_br: i32, rows: usize) !void {
+    mixedDirty(d);
+    // XPU_PREFILL_V2=1 on rows > 16: 4 rows a work-group, NORM also quantized for the W4A8 hc_down when it runs
+    if (rows > q4f.max_rows) if (d.kf_v2) |v| if (v.hc_pre4 != null) {
+        const r_i: i32 = @intCast(rows);
+        if (v.w8 != null) if (d.kf_prefill) |kp| if (kp.w8) |w8| if (w8.layout.denseFits(rows, hc.down.k)) {
+            const p = q8Ptrs(w8.base.?, w8.layout.dq_off, .{ .ms = w8.layout.ms_d, .k = hc.down.k });
+            try d.launch(v.hc_pre4_q8, .{ .x = 4, .y = pf.hcPre4Y(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, r_i, p.q, p.s, p.b, p.ms });
+            return hcReadoutPost(d, a, hc, rows, p);
+        };
+        try d.launch(v.hc_pre4, .{ .x = 4, .y = pf.hcPre4Y(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, r_i });
+        return hcReadoutPost(d, a, hc, rows, null);
+    };
     const wb_norm = if (d.kf_ctrl) |kf| kf.hc_writeback_norm else d.k.hc_writeback_norm;
     try d.launch(wb_norm, .{ .x = 4, .y = @intCast(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br });
-    try hcReadoutPostNorm(d, a, hc, rows);
+    try hcReadoutPost(d, a, hc, rows, null);
 }
 
 /// Runs `hc_down` + `hc_upmix` assuming `a.h` and `a.norm` were already produced (e.g. by `allReduceHcNormSpin`).
 pub fn hcReadoutPostNorm(d: *Dev, a: *RankActs, hc: HcW, rows: usize) !void {
+    mixedDirty(d);
+    try hcReadoutPost(d, a, hc, rows, null);
+}
+
+/// hcReadoutPostNorm with NORM optionally already quantized (`nq`, fn_hc_writeback_norm_pre4_q8). XPU_PREFILL_V2=1
+/// runs fn_hc_down_w4a8_v2 (ACT also quantized) and fn_hc_upmix_w4a8_v2 (MIXED also quantized, for mixedQ8).
+fn hcReadoutPost(d: *Dev, a: *RankActs, hc: HcW, rows: usize, nq: ?Q8Ptrs) !void {
     const ndn_i: i32 = @intCast(hc.n_down);
     const r_i: i32 = @intCast(rows);
     if (d.kf_q4) |kf| if (rows <= q4f.max_rows) {
@@ -157,7 +202,21 @@ pub fn hcReadoutPostNorm(d: *Dev, a: *RankActs, hc: HcW, rows: usize) !void {
         });
     } else if (d.kf_prefill) |kp| {
         if (kp.w8) |w8| if (w8.layout.denseFits(rows, hc.down.k)) {
-            const xn = try quantDense(d, w8, a.norm, rows, hc.down.k);
+            const xn = nq orelse try quantDense(d, w8, a.norm, rows, hc.down.k);
+            if (d.kf_v2) |*v| if (v.w8) |w| if (hc.up.k == w.layout.aq.k and hc.down.k == 4 * w.layout.mq_k and hc.up.n == hc.down.k) {
+                const l = w.layout;
+                const aq = q8Ptrs(w.base.?, l.aq_off, l.aq);
+                const mq = q8Ptrs(w.base.?, l.mq_off, l.mq(l.mq_k));
+                try d.launch(w.hc_down, .{ .x = 1, .y = pf.rowTiles(rows) }, .{
+                    xn.q, xn.s, xn.b, xn.ms, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj, aq.q, aq.s, aq.b, aq.ms,
+                });
+                try d.launch(w.hc_upmix, .{ .x = pf.hcUpmixW8X(hc.up.n), .y = pf.rowTiles(rows) }, .{
+                    aq.q, aq.s, aq.b, aq.ms, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed, r_i, mq.q, mq.s, mq.b, mq.ms,
+                });
+                v.mixed_rows = rows;
+                v.mixed_ptr = a.mixed;
+                return;
+            };
             try d.launch(w8.hc_down, .{ .x = pf.hcDownX(hc.n_down, kp.hcd_tiles), .y = pf.rowTiles(rows) }, .{
                 xn.q, xn.s, xn.b, xn.ms, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj,
             });
@@ -200,6 +259,16 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
         try linearF32(d, lw.out, a.gout, out_f32, rows);
         return;
     }
+    if (gdnChunk(d, a, rows) != null) if (d.kf_v2) |v| if (v.gdn) |g| {
+        const q = try gdnSubRanges(d, a, g, shp, lw, proj_dst, rs.conv[li], rs.state[li], st_out, rows);
+        if (inplace) {
+            try d.launch(d.k.shift_window, .{ .x = @intCast((shp.gdn_conv + 255) / 256) }, .{
+                rs.conv[li], proj_dst, @as(i64, @intCast(shp.gdn_pw)), r_i, @as(i32, 3), @as(i32, @intCast(shp.gdn_conv)),
+            });
+        }
+        if (q) |p| return linearW8Q(d, d.kf_prefill.?.w8.?, lw.out, p, out_f32, rows, true);
+        return linearF32(d, lw.out, a.gout, out_f32, rows);
+    };
     try d.launch(d.k.gdn_front, .{ .x = @intCast(rows), .y = @intCast(shp.nk + shp.nv) }, .{
         proj_dst, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
     });
@@ -225,6 +294,52 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
         });
     }
     try linearF32(d, lw.out, a.gout, out_f32, rows);
+}
+
+/// XPU_PREFILL_V2=1 GDN prefill (XPU_GDN_CHUNK=1, rows >= 64): front, chunk prep (section 4b on all 8 sub-groups),
+/// chunk scan and norm on 512-row sub-ranges, so the W, U and QKc scratch of a sub-range stays in L2 from prep to scan.
+/// The sub-ranges start at multiples of 64 rows, so their chunks are the chunks of the whole range; the f32 state goes
+/// from one sub-range scan to the next through `state_out` (the scan loads and stores the full f32 H), and the front
+/// reads the conv taps of the absolute rows: every output has the bits of one pass over `rows`. With the W4A8 scratch
+/// the norm also writes the quantized GOUT (dense region) and the function returns it for the out projection.
+fn gdnSubRanges(d: *Dev, a: *RankActs, g: ld.GdnSubKernels, shp: ld.TpShape, lw: *const LayerW, p: *anyopaque, conv: *anyopaque, state_in: *anyopaque, state_out: *anyopaque, rows: usize) !?Q8Ptrs {
+    const sc = a.gdn_chunk.?;
+    const nk_i: i32 = @intCast(shp.nk);
+    const nv_i: i32 = @intCast(shp.nv);
+    const kv = shp.nv * 128;
+    var gq: ?Q8Ptrs = null;
+    if (d.kf_prefill) |kp| if (kp.w8) |w8| if (w8.layout.denseFits(rows, kv)) {
+        gq = q8Ptrs(w8.base.?, w8.layout.dq_off, .{ .ms = w8.layout.ms_d, .k = kv });
+    };
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += pf.gdn_sub_rows) {
+        const len = @min(pf.gdn_sub_rows, rows - r0);
+        const len_i: i32 = @intCast(len);
+        const r0_i: i32 = @intCast(r0);
+        const qk_at = r0 * shp.nk * 128 * 4;
+        const v_at = r0 * kv * 4;
+        const sin = if (r0 == 0) state_in else state_out;
+        try d.launch(g.front_r0, .{ .x = @intCast(len), .y = @intCast(shp.nk + shp.nv) }, .{
+            p, conv, lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i, r0_i,
+        });
+        try d.launch(g.prep, .{ .x = @intCast(ld.gdnChunkCount(len)), .y = @intCast(shp.nv) }, .{
+            off(a.gq, qk_at), off(a.gk, qk_at), off(a.gv, v_at), off(a.ggb, r0 * shp.nv * 2 * 4), sc.wt, sc.ut, sc.qkt, sc.dv, len_i, nk_i, nv_i,
+        });
+        try d.launch(d.kf_gdnchunk.?.scan, .{ .x = ld.gdn_chunk_vtiles, .y = @intCast(shp.nv) }, .{
+            off(a.gq, qk_at), off(a.gk, qk_at), sc.wt, sc.ut, sc.qkt, sc.dv, sin, state_out, len_i, off(a.ys, v_at), nk_i, nv_i,
+        });
+        if (gq) |q| {
+            try d.launch(g.norm_q8, .{ .x = @intCast(len), .y = @intCast(shp.nv) }, .{
+                a.ys, p, lw.norm.?, eps, a.gout, nk_i, nv_i, r0_i, q.q, q.s, q.b, q.ms,
+            });
+        }
+    }
+    if (gq == null) {
+        try d.launch(d.k.gdn_norm, .{ .x = @intCast(rows), .y = @intCast(shp.nv) }, .{
+            a.ys, p, lw.norm.?, eps, a.gout, nk_i, nv_i,
+        });
+    }
+    return gq;
 }
 
 /// XPU_GDN_CHUNK=1: fn_gdn_chunk_prep + fn_gdn_chunk_scan replace fn_gdn_rows for `rows` >= 64 when the image and
@@ -704,10 +819,43 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
     const w8: ?ld.PrefillW8 = if (kp.w8) |w| (if (w.layout.denseFits(rows, shp.ms.dims)) w else null) else null;
     if (w8) |w| {
         const l = w.layout;
-        const x = try quantDense(d, w, a.mixed, rows, shp.ms.dims);
+        const v2: ?ld.PrefillV2W8 = if (d.kf_v2) |v| v.w8 else null;
+        const from_mq = if (v2 != null) mixedQ8(d, a.mixed, rows, shp.ms.dims) else null;
+        const x = from_mq orelse try quantDense(d, w, a.mixed, rows, shp.ms.dims);
         const gq = q8Ptrs(w.base.?, l.gq_off, l.gq);
         const aq = q8Ptrs(w.base.?, l.aq_off, l.aq);
         try d.launch(w.gather_q8, .{ .x = pairs }, .{ x.q, x.s, x.b, x.ms, a.active, a.n_act, gq.q, gq.s, gq.b, gq.ms });
+        if (v2) |v| {
+            // XPU_PREFILL_V2=1: wider routed tiles, the shared SwiGLU quantized in its gate + up, the combine through
+            // ROW_LIST with 8 columns a thread
+            try d.launch(v.moe_up, .{ .x = pf.moeUpV2X(shp.local_moe_w), .y = groups }, .{
+                gq.q, gq.s, gq.b, gq.ms, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, aq.q, aq.s, aq.b,
+            });
+            try d.launch(v.moe_down, .{ .x = pf.moeDownW8X(shp.ms.dims), .y = pf.moeDownV2Y(groups) }, .{
+                aq.q, aq.s, aq.b, aq.ms, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+            });
+            if (has_sh and l.denseFits(rows, shp.sh_w)) {
+                // the quantized SwiGLU goes to the region X does not use: dq when X is the quantized MIXED, else mq
+                const sq = if (from_mq != null)
+                    q8Ptrs(w.base.?, l.dq_off, .{ .ms = l.ms_d, .k = shp.sh_w })
+                else
+                    q8Ptrs(v.base.?, v.layout.mq_off, v.layout.mq(shp.sh_w));
+                try d.launch(v.sh_up_q8, .{ .x = pf.moeUpW8X(shp.sh_w), .y = pf.rowTiles(rows) }, .{
+                    x.q, x.s, x.b, x.ms, sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, sh_w_i, r_i, sq.q, sq.s, sq.b, sq.ms,
+                });
+                mixedDirty(d);
+                try linearW8Q(d, w, lw.shared_down, sq, a.sh_out, rows, true);
+            } else if (has_sh) {
+                try d.launch(w.sh_up, .{ .x = pf.moeUpW8X(shp.sh_w), .y = pf.rowTiles(rows) }, .{
+                    x.q, x.s, x.b, x.ms, sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, sh_w_i, r_i,
+                });
+                try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
+            }
+            try d.launch(v.combine_inv, .{ .x = pf.combineInvX(shp.ms.dims), .y = @intCast(rows) }, .{
+                a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(has_sh)), r_i,
+            });
+            return;
+        }
         try d.launch(w.moe_up, .{ .x = pf.moeUpW8X(shp.local_moe_w), .y = groups }, .{
             gq.q, gq.s, gq.b, gq.ms, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, aq.q, aq.s, aq.b,
         });

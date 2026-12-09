@@ -70,6 +70,7 @@ pub const Runner = struct {
     // WP-K11b XPU_DF2_TP_TOPK=1: per-rank top-16 staging for peer ranks (1..tp)
     df_rk_topk: [max_tp]?DfRankTopk = @splat(null),
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
+    prefill_v2: bool = false, // XPU_PREFILL_V2=1: devs[rk].kf_v2 loaded; set by loadPrefillV2
     gdn_chunk: bool = false, // XPU_GDN_CHUNK=1: >= 64-row GDN prefill on the chunked-WY kernels (devs[rk].kf_gdnchunk, acts[rk].gdn_chunk); set by loadGdnChunk
     tp_hc_fuse: bool = false, // XPU_TP_HC_FUSE=1: fused TP=2 spin AllReduce + HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and tp == 2)
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
@@ -227,6 +228,7 @@ pub const Runner = struct {
         for (0..r.tp) |rk| st.freeGdnChunk(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| st.freeDdTree(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| st.freePrefillW8(&r.devs[rk]);
+        for (0..r.tp) |rk| st.freePrefillV2(&r.devs[rk]);
         for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
         if (r.draft_ids.len > 0) r.gpa.free(r.draft_ids);
@@ -284,6 +286,28 @@ pub const Runner = struct {
             r.gpus[rk] = r.devs[rk].g; // keep the module, kernel and buffer handles tracked in gpus[rk].owned
         }
         r.gdn_chunk = true;
+    }
+
+    /// XPU_PREFILL_V2=1: loads the v2 prefill kernels on every rank (Dev.loadPrefillV2; call it after loadPrefillFast,
+    /// loadGdnChunk and the control image). The W4A8 part gets its own quantized-activation buffer (pf.V2Layout); the
+    /// GDN part shrinks the chunk scratch to one 512-row sub-range (pf.gdnScratchRows).
+    pub fn loadPrefillV2(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            const d = &r.devs[rk];
+            try d.loadPrefillV2(r.shp.ms.variant(), r.shp.moe_ishard);
+            const v = &d.kf_v2.?;
+            if (v.w8) |*w| {
+                const ms = r.shp.ms;
+                w.layout = pf.V2Layout.init(ms.dims, ms.low, r.shp.sh_w, r.chunk_cap);
+                w.base = try d.allocBuf(w.layout.total);
+            }
+            if (v.gdn != null and r.acts[rk].gdn_chunk != null) {
+                st.freeGdnChunk(d, &r.acts[rk]);
+                try st.allocGdnChunk(d, &r.acts[rk], r.shp.nv, pf.gdnScratchRows(r.chunk_cap));
+            }
+            r.gpus[rk] = d.g; // keep the module, kernel and buffer handles tracked in gpus[rk].owned
+        }
+        r.prefill_v2 = true;
     }
 
     /// XPU_ATTN_PREFILL=1: loads the int8 GQA-8 prefill attention image (fn_attn_prefill.cl) and its 8-row union
@@ -476,6 +500,7 @@ pub const Runner = struct {
                 const d = &r.devs[rk];
                 const a = &r.acts[rk];
                 try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+                ops.mixedDirty(d);
                 try d.copy(a.mixed, df.drafts(), rows_b);
                 try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, nd);
                 try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, r.df_evs[rk]));
@@ -527,6 +552,7 @@ pub const Runner = struct {
             const tk = r.df_rk_topk[rk].?;
             const k = d.kf_df2.?;
             try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+            ops.mixedDirty(d);
             try d.copy(a.mixed, df.drafts(), rows_b);
             const head_slice = if (use_narrow) blk: {
                 const sl = dflash2.shortlist.rankShortlistSlice(rk, vp).?;
@@ -585,6 +611,7 @@ pub const Runner = struct {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
             try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+            ops.mixedDirty(d);
             try d.copy(a.mixed, df.drafts(), rows_b);
             try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, nd);
             try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, r.df_evs[rk]));
@@ -1506,6 +1533,7 @@ pub const Runner = struct {
             } else {
                 try d.launch(d.k.embed_q4, .{ .x = @intCast(m) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.ple_keys, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, 1) });
             }
+            ops.mixedDirty(d);
             try d.launch(d.k.rmsnorm_rows, .{ .x = @intCast(m) }, .{ a.ple_keys, @as(i32, @intCast(r.shp.ms.dims)), mw.norm_e, a.mixed, eps, @as(i32, @intCast(r.shp.ms.dims)) });
             try ops.linearBf16(d, mw.fc_e, a.mixed, a.mtp_branch, m);
 

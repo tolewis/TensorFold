@@ -339,6 +339,8 @@ pub const CtrlFastKernels = struct {
     qsa_collect: ze.H,
     qsa_refine: ze.H,
     qsa_emit: ze.H,
+    /// The image module (XPU_PREFILL_V2=1 loads fn_hc_writeback_norm_pre4(_q8) from it).
+    module: ze.H = null,
 };
 
 /// XPU_L0_GRAPH=1: the device-position (`_dpos`) copies of the int8 K/V prep and QSA-select kernels (fn_graph_kv.cl,
@@ -419,6 +421,8 @@ pub const PrefillFastKernels = struct {
     hcd_tiles: usize,
     /// XPU_FAST_PREFILL=2: the W4A8 kernels and their scratch (Runner.loadPrefillFast sets the scratch); null for 1.
     w8: ?PrefillW8 = null,
+    /// The image module (XPU_PREFILL_V2=1 loads its v2 kernels from it).
+    module: ze.H = null,
 };
 
 /// XPU_FAST_PREFILL=2 per-group-32 W4A8 kernels of `fn_prefill_fast.cl` and where their quantized activations live.
@@ -446,6 +450,44 @@ pub const PrefillW8 = struct {
 pub const GdnChunkKernels = struct {
     prep: ze.H,
     scan: ze.H,
+    /// The image module (XPU_PREFILL_V2=1 loads fn_gdn_chunk_prep_v2 from it).
+    module: ze.H = null,
+};
+
+/// XPU_PREFILL_V2=1 kernels (xpu_prefill.zig v2 section). Each part needs the image of its v1 kernels:
+///   w8: the wider W4A8 GEMMs and quantizing epilogues of `fn_prefill_fast.cl` (XPU_FAST_PREFILL=2) and their scratch;
+///   hc_pre4 / hc_pre4_q8: the 4-row HC writeback + norm of `fn_ctrl_fast.cl` (XPU_FAST_CTRL=1);
+///   gdn: the 512-row sub-range GDN prefill (XPU_GDN_CHUNK=1): fn_gdn_chunk_prep_v2 and `fn_gdn_sub.cl`.
+pub const PrefillV2Kernels = struct {
+    w8: ?PrefillV2W8 = null,
+    hc_pre4: ze.H = null,
+    hc_pre4_q8: ze.H = null,
+    gdn: ?GdnSubKernels = null,
+    /// Rows of the quantized MIXED that fn_hc_upmix_w4a8_v2 left in w8 (V2Layout.mq) for the GEMMs that read
+    /// `mixed_ptr` (the mixer projection, the MoE, the head); 0: none. Every hcReadout sets or clears it, and every
+    /// other writer of the rank's mixed buffer clears it (xpu_ops.mixedDirty).
+    mixed_rows: usize = 0,
+    mixed_ptr: ?*anyopaque = null,
+};
+
+pub const PrefillV2W8 = struct {
+    qmm_bf16: ze.H,
+    qmm_f32: ze.H,
+    hc_down: ze.H,
+    hc_upmix: ze.H,
+    moe_up: ze.H,
+    moe_down: ze.H,
+    sh_up_q8: ze.H,
+    combine_inv: ze.H,
+    /// The buffer of `layout` (layout.total bytes), this rank's.
+    base: ?*anyopaque = null,
+    layout: @import("xpu_prefill.zig").V2Layout = undefined,
+};
+
+pub const GdnSubKernels = struct {
+    prep: ze.H,
+    front_r0: ze.H,
+    norm_q8: ze.H,
 };
 
 /// Rows of one chunk of the chunked-WY prefill (CK in fn_gdn_chunk.cl); fewer rows stay on fn_gdn_rows.
@@ -568,6 +610,7 @@ pub const Dev = struct {
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
     kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1|2): Q4 projections on rows > 16
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
+    kf_v2: ?PrefillV2Kernels = null, // set by loadPrefillV2 (XPU_PREFILL_V2=1): wider prefill tiles and fused epilogues
     kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention + XMX scores
     prof: Prof = .{},
 
@@ -687,6 +730,7 @@ pub const Dev = struct {
             .qsa_collect = try d.loadK(m, "fn_qsa_fast_collect", 256),
             .qsa_refine = try d.loadK(m, "fn_qsa_fast_refine", 256),
             .qsa_emit = try d.loadK(m, "fn_qsa_fast_emit", 256),
+            .module = m,
         };
     }
 
@@ -741,6 +785,7 @@ pub const Dev = struct {
             .moe_gather_bf16 = try d.loadK(m, "fn_moe_gather_bf16", pf.wg_gather_bf16),
             .moe_combine_bf16 = try d.loadK(m, "fn_moe_combine_bf16", pf.wg_combine),
             .hcd_tiles = pf.hcDownTilesPerWg(ms.low),
+            .module = m,
         };
         if (mode != .w4a8) return;
         d.kf_prefill.?.w8 = .{
@@ -764,7 +809,46 @@ pub const Dev = struct {
         d.kf_gdnchunk = .{
             .prep = try d.loadK(m, "fn_gdn_chunk_prep", gdn_chunk_wg_prep),
             .scan = try d.loadK(m, "fn_gdn_chunk_scan", gdn_chunk_wg_scan),
+            .module = m,
         };
+    }
+
+    /// Load the XPU_PREFILL_V2=1 kernels into `d.kf_v2` from the images already loaded: the W4A8 part needs the
+    /// XPU_FAST_PREFILL=2 image, the HC norm part the XPU_FAST_CTRL=1 image, the GDN part the XPU_GDN_CHUNK=1 image
+    /// (plus the shape-free flashnext_gdnsub image). A part whose image is missing stays null (its v1 path runs).
+    /// The W4A8 scratch is Runner.loadPrefillV2's.
+    pub fn loadPrefillV2(d: *Dev, variant: Variant, moe_ishard: bool) !void {
+        const pf = @import("xpu_prefill.zig");
+        const is35 = variant == .qwen4_35b;
+        const ms = if (is35) ModelShape.qwen4_35b else ModelShape.fn125b;
+        const local_moe_w = if (is35 and moe_ishard) ms.moe_w / 2 else ms.moe_w;
+        var v: PrefillV2Kernels = .{};
+        if (d.kf_prefill) |kp| if (kp.w8 != null) {
+            const m = kp.module;
+            v.w8 = .{
+                .qmm_bf16 = try d.loadK(m, "fn_qmm_bf16_w4a8_v2", pf.wg_qmm_v2),
+                .qmm_f32 = try d.loadK(m, "fn_qmm_f32_w4a8_v2", pf.wg_qmm_v2),
+                .hc_down = try d.loadK(m, "fn_hc_down_w4a8_v2", pf.wgHcDownV2(ms.low)),
+                .hc_upmix = try d.loadK(m, "fn_hc_upmix_w4a8_v2", pf.wg_hc_upmix_v2),
+                .moe_up = try d.loadK(m, "fn_moe_up_w4a8_v2", pf.wgMoeUpV2(local_moe_w)),
+                .moe_down = try d.loadK(m, "fn_moe_down_w4a8_v2", pf.wg_moe_down_v2),
+                .sh_up_q8 = try d.loadK(m, "fn_moe_sh_up_w4a8_q8", pf.wg_w8),
+                .combine_inv = try d.loadK(m, "fn_moe_combine_inv_bf16", pf.wg_combine_inv),
+            };
+        };
+        if (d.kf_ctrl) |kc| {
+            v.hc_pre4 = try d.loadK(kc.module, "fn_hc_writeback_norm_pre4", pf.wg_hc_pre4);
+            v.hc_pre4_q8 = try d.loadK(kc.module, "fn_hc_writeback_norm_pre4_q8", pf.wg_hc_pre4);
+        }
+        if (d.kf_gdnchunk) |kc| {
+            const mg = try d.g.module(&kbin.flashnext_gdnsub);
+            v.gdn = .{
+                .prep = try d.loadK(kc.module, "fn_gdn_chunk_prep_v2", gdn_chunk_wg_prep),
+                .front_r0 = try d.loadK(mg, "fn_gdn_front_r0", 256),
+                .norm_q8 = try d.loadK(mg, "fn_gdn_norm_q8", 128),
+            };
+        }
+        d.kf_v2 = v;
     }
 
     /// Load the XPU_ATTN_PREFILL=1 image (`fn_attn_prefill.cl`, both shapes, 4 kernels) into `d.kf_attnprefill`.
