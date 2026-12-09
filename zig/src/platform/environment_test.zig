@@ -205,6 +205,8 @@ const valid = [_]Case{
     .{ .name = "XPU_TP_HC_FUSE", .raw = "1", .n = 1 },
     .{ .name = "XPU_PLE_VRAM", .raw = "0", .n = 0 },
     .{ .name = "XPU_PLE_VRAM", .raw = "1", .n = 1 },
+    .{ .name = "XPU_PLE_ASYNC", .raw = "0", .n = 0 },
+    .{ .name = "XPU_PLE_ASYNC", .raw = "1", .n = 1 },
     .{ .name = "XPU_MOE_ISHARD", .raw = "0", .n = 0 },
     .{ .name = "XPU_MOE_ISHARD", .raw = "1", .n = 1 },
     .{ .name = "XPU_L0_GRAPH", .raw = "0", .n = 0 },

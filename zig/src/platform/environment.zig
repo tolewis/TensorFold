@@ -151,6 +151,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_TP_SPIN", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs Flash Next TP=2 AllReduces of up to 16 rows on the event-free peer-store spin kernel; default 0)" },
     .{ .name = "XPU_TP_HC_FUSE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 fuses Flash Next TP=2 spin AllReduce with 4-stream HC writeback and RMSNorm; requires XPU_TP_SPIN=1 and tp 2; default 0)" },
     .{ .name = "XPU_PLE_VRAM", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 shards Layer 1 PLE n-gram table into GPU VRAM with 4 GiB headroom fallback; default 0)" },
+    .{ .name = "XPU_PLE_ASYNC", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 overlaps host PLE staging with GPU Layer 0 + marked chunk lookaheads on the double-buffered async gather; default 0)" },
     .{ .name = "XPU_MOE_ISHARD", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 shards Qwen4-35B routed MoE experts along intermediate width I=512->256/rank on TP=2; default 0)" },
     .{ .name = "XPU_L0_GRAPH", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 replays Flash Next passes of 1 to 16 rows from recorded Level Zero command lists at tp 1, or tp 2 with XPU_TP_SPIN=1, with XPU_KV_INT8=1 and XPU_FAST_CTRL=1; default 0)" },
     .{ .name = "XPU_MULTISLOT", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next shared verify of up to 6 streams of 8 rows (48 rows) in one pass with pointer-table multi-slot kernels, replays it from recorded Level Zero lists with XPU_L0_GRAPH=1, and drafts DFlash-2 streams with one host wait; default 0)" },
