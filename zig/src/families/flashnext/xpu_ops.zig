@@ -558,8 +558,9 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
         if (complete_max > ld.index_top) {
             const sargs = .{ t.iq, kv.pooled, kv.pooled_s.?, pos0_i, t.sc, nb_max, rows_i };
             if (t.prefill) |kp| {
-                const g = qsaScoresXmxGrid(t.rows, complete_max);
-                try d.launch(kp.scores, .{ .x = g[0], .y = g[1] }, sargs);
+                const g = if (r.pf_qsa4 > 0) .{ @as(u32, @intCast((t.rows + 15) / 16)), @as(u32, @intCast((complete_max + 127) / 128)) } else qsaScoresXmxGrid(t.rows, complete_max);
+                const kicker = if (r.pf_qsa4 > 0) &kp.scores_v2 else &kp.scores;
+                try d.launch(kicker.*, .{ .x = g[0], .y = g[1] }, sargs);
             } else {
                 try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, sargs);
             }
@@ -572,7 +573,8 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
                 const u = r.acts[rk].attn_union.?;
                 const tiles = attnTile8Count(t.rows);
                 try d.launch(kp.union8, .{ .x = tiles }, .{ t.ids, t.nkr, t.spr, pos0_i, rows_i, u.ids, u.mask, u.cnt });
-                try d.launch(kp.tile8, .{ .x = tiles, .y = @intCast(shp.nkv) }, .{
+                const tk8 = pfQsa4Tile8Kernel(kp, r.pf_qsa4) orelse kp.tile8;
+                try d.launch(tk8, .{ .x = tiles, .y = @intCast(shp.nkv) }, .{
                     t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, u.ids, u.mask, u.cnt, t.p, t.ag, pos0_i, @as(i32, 0), rows_i, nq_i, nkv_i, pw_i,
                 });
                 return;
@@ -666,7 +668,8 @@ pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usiz
         const nkv_i: i32 = @intCast(shp.nkv);
         const pw_i: i32 = @intCast(shp.attn_pw);
         const u = a.attn_union.?;
-        try d.launch(kp.tile8, .{ .x = attnTile8Count(rows), .y = @intCast(shp.nkv) }, .{
+        const tk8 = pfQsa4Tile8Kernel(kp, r.pf_qsa4) orelse kp.tile8;
+        try d.launch(tk8, .{ .x = attnTile8Count(rows), .y = @intCast(shp.nkv) }, .{
             a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, u.ids, u.mask, u.cnt, a.proj, a.agated, pos0_i, @as(i32, 1), rows_i, nq_i, nkv_i, pw_i,
         });
         try linearF32(d, lw.out, a.agated, out_f32, rows);
@@ -683,7 +686,8 @@ pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usiz
             const nkv_i: i32 = @intCast(shp.nkv);
             const pw_i: i32 = @intCast(shp.attn_pw);
             const u = a.attn_union.?;
-            try d.launch(kp.tile8, .{ .x = attnTile8Count(dense_rows), .y = @intCast(shp.nkv) }, .{
+            const tk8_d = pfQsa4Tile8Kernel(kp, r.pf_qsa4) orelse kp.tile8;
+            try d.launch(tk8_d, .{ .x = attnTile8Count(dense_rows), .y = @intCast(shp.nkv) }, .{
                 a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, u.ids, u.mask, u.cnt, a.proj, a.agated, pos0_i, @as(i32, 1), dense_i, nq_i, nkv_i, pw_i,
             });
             r0 = dense_rows;

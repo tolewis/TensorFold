@@ -1248,16 +1248,15 @@ KERNEL(256) void fn_attn_prefill_tile8_v4s_int8(
                   pos0, dense, R, NQ, NKV, PW, k_slm, v_slm, x_slm);
 }
 
-// ---- WP-K14a Step 2: fn_qsa_scores_xmx_v2_int8 (BF16 DPAS, ReLU after sum) ----
-// Coarser-parallel scoring using DPAS. WG = 128 (8 SGs), Grid = ((R+15)/16, (NB+127)/128).
-// SG sg = 16 blocks: block_index = get_group_id(1)*128 + sg*16 + lane.
-// Loop h = 0..3 (4 heads), k = 0..7 (8 k-groups of 16 dims = 128 dims total).
-// 2 DPAS per (h,k): rows 0..7 (head 2h) and rows 8..15 (head 2h+1).
-// After the k loop: accumulate relu(dot per k-group) per head (SUM, then max 0).
+// ---- WP-K14a Step 2: fn_qsa_scores_xmx_v2_int8 (v4: block-per-row DPAS, per-row acc0/acc1) ----
+// WG = 128 (8 SGs), Grid = ((R+15)/16, (NB+127)/128).
+// Per lane per block: loop h = 0..3 x k = 0..7 (8 × 16 = 128 dims). Each (h, k) calls 2 cross-lane DPAS.
+// acc0/acc1 each accumulate 2×72 per lane: 16 rows per k-group, 8 k-groups per row, 72 scalar rows × 2 per row.
+// ReLU after the entire sum: acc0[m] (m=0..7) for rows 0..7, acc1[m] (m=0..7) for rows 8..15.
 
 KERNEL(128) void fn_qsa_scores_xmx_v2_int8(global const ushort *IQ, global const char *POOLED,
-                                            global const float *PSC, int pos0, global float *SC,
-                                            int NB, int R) {
+                                           global const float *PSC, int pos0, global float *SC,
+                                           int NB, int R) {
   const int r0 = (int)get_group_id(0) * 16;
   const int sg = (int)get_sub_group_id(), lane = (int)get_sub_group_local_id();
   if (r0 >= R) return;
@@ -1265,81 +1264,57 @@ KERNEL(128) void fn_qsa_scores_xmx_v2_int8(global const ushort *IQ, global const
   const int complete_max = (pos0 + r0 + m_rows) / 4;
   const int b_lo = (int)get_group_id(1) * 128 + sg * 16;
   if (complete_max <= 512 || b_lo >= complete_max) return;
+  const int b = b_lo + lane;
+  const bool b_valid = (b < complete_max);
 
-  // Per-row accumulator for each head. Each (row, head) sums 8 k-group dot products.
-  // After the k loop, apply fmax(sum_dot, 0) per head.
-  float dot_sum[16][4]; // [row][head]
-  for (int rr = 0; rr < 16; rr++)
-    for (int hh = 0; hh < 4; hh++) dot_sum[rr][hh] = 0.0f;
-
+  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
   for (int hh = 0; hh < 4; hh++) {
     float8 dot0 = (float8)(0.0f), dot1 = (float8)(0.0f);
-    for (int k = 0; k < 8; k++) {
-      // Load K B-tile for this lane's block: 16 bytes of int8 codes
-      const int b = b_lo + lane;
-      uint4 kw = (uint4)(0);
-      if (b < complete_max) {
-        kw = vload4(0, (global const uint *)(POOLED + (long)b * 128 + k * 16));
-      }
-      const uint8 kp_base = i8_pairs(kw); // uint8 with int8 pairs
+    UNROLL for (int k = 0; k < 8; k++) {
+      const uint4 kw = b_valid ? vload4(0, (global const uint *)(POOLED + (long)b * 128 + k * 16)) : (uint4)(0u);
+      const uint8 kp = i8_pairs(kw);
       int8 B_row0, B_row1;
-      // Build int8 B-tiles from the uint8 pairs (16 bytes -> 16 int8 codes)
-      for (int p = 0; p < 4; p++) {
-        const uint x = kp_base.s0;
-        B_row0[p] = (int)(x & 0xff);
-        B_row0[4 + p] = (int)((x >> 16) & 0xff);
-        B_row0[p + 8] = (int)((x >> (16 & 3)) & 0xff);
-        B_row1[p] = (int)((x >> 8) & 0xffff);
-        B_row1[p + 1] = (int)((x >> 16) & 0xffff);
-        B_row1[p + 2] = (int)((x >> (p & 0)) & 0xff);
+      UNROLL for (int p = 0; p < 8; p++) {
+        B_row0[p] = (int)(kp.s0 >> (16 * (p >> 2)));
+        B_row1[p] = (int)((kp.s0 >> (16 * ((p >> 2) + 8) & 15)) & 0xffffffffu);
       }
-      for (int p = 4; p < 8; p++) B_row1[p + 8] = (int)((kp_base.s1 >> (p * 16)) & 0xff);
+      UNROLL for (int p = 0; p < 4; p++) B_row0[p + 8] = (int)((kp.s0 >> 16) & 0xffffffffu);
 
-      // Build A-tile: short8 QA from ushort8 BF16 IQ values
       short8 qa0 = (short8)(0), qa1 = (short8)(0);
-      for (int m = 0; m < 8; m++) {
-        const int row_lo = r0 + m;
-        const int row_hi = r0 + 8 + m;
-        if (m < m_rows)
-          qa0[m] = (short)(IQ[(long)row_lo * 512 + hh * 128 + k * 16]);
-        if (m < m_rows - 8)
-          qa1[m] = (short)(IQ[(long)row_hi * 512 + hh * 128 + k * 16]);
+      UNROLL for (int m = 0; m < 8; m++) {
+        if (m < m_rows) qa0[m] = (short)IQ[(long)(r0 + m) * 512 + hh * 128 + k * 16];
+        if (m + 8 < m_rows) qa1[m] = (short)IQ[(long)(r0 + 8 + m) * 512 + hh * 128 + k * 16];
       }
-
-      // 2 DPAS per (h,k)
       dot0 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa0, B_row0, dot0);
       dot1 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa1, B_row1, dot1);
     }
-    // After all 8 k-groups: sum dot products and apply relu per head
-    float relu_sum0 = fmax(dot0.s0, 0.0f) + fmax(dot0.s1, 0.0f) + fmax(dot0.s2, 0.0f) + fmax(dot0.s3, 0.0f)
-                    + fmax(dot0.s4, 0.0f) + fmax(dot0.s5, 0.0f) + fmax(dot0.s6, 0.0f) + fmax(dot0.s7, 0.0f);
-    float relu_sum1 = fmax(dot1.s0, 0.0f) + fmax(dot1.s1, 0.0f) + fmax(dot1.s2, 0.0f) + fmax(dot1.s3, 0.0f)
-                    + fmax(dot1.s4, 0.0f) + fmax(dot1.s5, 0.0f) + fmax(dot1.s6, 0.0f) + fmax(dot1.s7, 0.0f);
-    for (int m = 0; m < 8; m++) {
-      if (m < m_rows) dot_sum[m][hh] = relu_sum0 / 8.0f; // k-group dot converted to sum
-      if (m < m_rows - 8) dot_sum[8 + m][hh] = relu_sum1 / 8.0f;
-    }
+    acc0 += fmax(dot0, (float8)(0.0f));
+    acc1 += fmax(dot1, (float8)(0.0f));
   }
 
-  // Write scores: sum 4 heads per row, then * scale
-  const int b_abs = b_lo + lane;
-  const float scale = (b_abs >= 0 && b_abs < NB) ? PSC[b_abs] * 0.08838834764831845f : 0.0f;
-  for (int rr = 0; rr < m_rows; rr++) {
-    const int r = r0 + rr;
-    const int complete_r = (pos0 + r + 1) / 4;
-    if (r < R && complete_r > 512 && b_abs >= 0 && complete_r > 0 && b_abs < complete_r) {
-      float total = 0.0f;
-      for (int hh = 0; hh < 4; hh++) total += dot_sum[rr][hh];
-      SC[(long)r * NB + b_abs] = total * scale;
+  const float scale = b_valid ? (PSC[b] * 0.08838834764831845f) : 0.0f;
+  UNROLL for (int m = 0; m < 8; m++) {
+    if (m < m_rows) {
+      const int r = r0 + m;
+      const int complete_r = (pos0 + r + 1) / 4;
+      if (complete_r > 512 && b < complete_r) SC[(long)r * NB + b] = acc0[m] * scale;
+    }
+    if (m + 8 < m_rows) {
+      const int r = r0 + 8 + m;
+      const int complete_r = (pos0 + r + 1) / 4;
+      if (complete_r > 512 && b < complete_r) SC[(long)r * NB + b] = acc1[m] * scale;
     }
   }
 }
 
 // ---- WP-K14a Step 2: fn_attn_prep_int8_pf ----
+// ---- WP-K14a Step 2: fn_attn_prep_int8_pf ----
 // WG = 128 (8 SGs of 16, 1 SG per head). Grid = (R, (NQ + NKV + 5 + 7) / 8).
 // 0 barriers, 0 cross-SG SLM. sub_group_reduce_add + sub_group_reduce_max.
 // Exact same RMSNorm + RoPE + INT8 quantization as fn_attn_prep_int8.
-// Each lane covers 16 dims (HD / 16 SG lanes = 16 dims per lane for HD=256).
+// Head layout: [0..NQ) = Q heads (width 256), [NQ..NQ+NKV) = KV heads (width 256),
+//   [NQ+NKV..NQ+NKV+NI) = IQ heads (width 128), [NQ+NKV+NI..NQ+NKV+NI+1] = IKC raw copy,
+//   everything after that: return.
 
 static inline float pf_apply_rope(float xn, float xpn, int d, int half_d, int pos, global const float *inv) {
   if (d >= 2 * half_d) return xn;
@@ -1355,11 +1330,11 @@ static inline float pf_q8_inv(float amax) { return amax > 0.0f ? 127.0f / amax :
 static inline int pf_partner(int d, int half_d) { return d < half_d ? d + half_d : (d < 2 * half_d ? d - half_d : d); }
 
 KERNEL(128) void fn_attn_prep_int8_pf(global const ushort *P, int pos0,
-                                       global const float *QW, global const float *KW,
-                                       global const float *IW, global const float *INV,
-                                       global ushort *Q, global char *KC,
-                                       global float *KS, global char *VC, global float *VS,
-                                       global ushort *IQ, global ushort *IKC, float eps, int PW, int NQ, int NKV) {
+                                      global const float *QW, global const float *KW,
+                                      global const float *IW, global const float *INV,
+                                      global ushort *Q, global char *KC,
+                                      global float *KS, global char *VC, global float *VS,
+                                      global ushort *IQ, global ushort *IKC, float eps, int PW, int NQ, int NKV) {
   const int r = (int)get_group_id(0);
   const int head = (int)get_group_id(1) * 8 + (int)get_sub_group_id();
   const int lane = (int)get_sub_group_local_id();
@@ -1367,16 +1342,14 @@ KERNEL(128) void fn_attn_prep_int8_pf(global const ushort *P, int pos0,
   const int pos = pos0 + r;
   const long row = (long)r * PW;
 
-  // Raw index key copy: head >= NQ + NKV in [NQ + NKV, NQ + NKV + NI). Writes raw bytes to IKC (same pattern as fn_attn_prep_int8).
-  if (head >= NQ + NKV && head < NQ + NKV + NI) {
-    const int idx = head - NQ - NKV;
+  // Raw index key copy: head == NQ + NKV + NI writes raw bytes to IKC
+  if (head == NQ + NKV + NI) {
     for (int d = lane; d < IHD; d += 16) {
-     IKC[(long)(pos & IKC_MASK) * IHD + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + (NI - idx) * IHD + d];
+      IKC[(long)(pos & IKC_MASK) * IHD + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
     }
     return;
   }
-
-  if (head >= NQ + NKV + NI) return;
+  if (head >= NQ + NKV + NI + 1) return; // grid may overallocate
 
   const bool is_query = head < NQ;
   const bool is_kv = (head >= NQ) && (head < NQ + NKV);
@@ -1385,7 +1358,7 @@ KERNEL(128) void fn_attn_prep_int8_pf(global const ushort *P, int pos0,
   long src;
   if (is_query) src = row + head * 2 * HD;
   else if (is_kv) src = row + NQ * 2 * HD + src_idx * HD;
-  else src = row + NQ * 2 * HD + 2 * NKV * HD + src_idx * IHD;
+  else src = row + NQ * 2 * HD + 2 * NKV * HD + src_idx * HD;
   global const float *w = is_query ? QW : (is_kv ? KW : IW);
 
   // Phase 1: RMSNorm sum-of-squares via sub_group_reduce_add
@@ -1418,44 +1391,42 @@ KERNEL(128) void fn_attn_prep_int8_pf(global const ushort *P, int pos0,
     }
   }
 
-  // Phase 3: For KV heads, write quantized K and V codes + scales.
+  // Phase 3: For KV heads, cache K and V in registers, then write quantized codes + scales.
   if (is_kv) {
     const int hk = head - NQ;
     const long at = (long)pos * NKV + hk;
-
-    // Find abs-max of K (RoPE'd output) and V (raw) across all lanes in this SG
+    // Cache k_out values in register via a single float per lane.
+    // HD = 256, JW = 1 SG per head: each lane covers 1 dim per iteration, 16 iterations.
     float ka_local = 0.0f, va_local = 0.0f;
-    for (int d = lane; d < HD; d += 16) {
-      const int p_dim = pf_partner(d, HALF);
-      const float xv = bf(P[src + d]);
-      const float xp = (d < 2 * HALF) ? bf(P[src + p_dim]) : 0.0f;
-      const float xn_k = rbf((xv * rinv) * w[d]);
-      const float xpn = (d < 2 * HALF) ? rbf((xp * rinv) * w[p_dim]) : 0.0f;
-      const float k_out = (d < 2 * HALF) ? rbf(pf_apply_rope(xn_k, xpn, d, HALF, pos, INV)) : xn_k;
+    for (int i = lane; i < HD; i += 16) {
+      const int p_dim = pf_partner(i, HALF);
+      const float xv = bf(P[src + i]);
+      const float xp = (i < 2 * HALF) ? bf(P[src + p_dim]) : 0.0f;
+      const float xn_k = rbf((xv * rinv) * KW[i]);
+      const float xpn = (i < 2 * HALF) ? rbf((xp * rinv) * KW[p_dim]) : 0.0f;
+      const float k_out = (i < 2 * HALF) ? rbf(pf_apply_rope(xn_k, xpn, i, HALF, pos, INV)) : xn_k;
       ka_local = fmax(ka_local, fabs(k_out));
-
-      const float v_val = bf(P[row + NQ * 2 * HD + NKV * HD + hk * HD + d]);
+      const float v_val = bf(P[row + NQ * 2 * HD + NKV * HD + hk * HD + i]);
       va_local = fmax(va_local, fabs(v_val));
     }
     const float k_amax = sub_group_reduce_max(ka_local);
     const float v_amax = sub_group_reduce_max(va_local);
 
     // Write K codes (RoPE'd, quantized) and V codes (quantized)
-    for (int d = lane; d < HD; d += 16) {
-      const int p_dim = pf_partner(d, HALF);
-      const float xv = bf(P[src + d]);
-      const float xp = (d < 2 * HALF) ? bf(P[src + p_dim]) : 0.0f;
-      const float xn_k = rbf((xv * rinv) * w[d]);
-      const float xpn = (d < 2 * HALF) ? rbf((xp * rinv) * w[p_dim]) : 0.0f;
-      const float k_out = (d < 2 * HALF) ? rbf(pf_apply_rope(xn_k, xpn, d, HALF, pos, INV)) : xn_k;
-
-      const float v_val = bf(P[row + NQ * 2 * HD + NKV * HD + hk * HD + d]);
-      KC[at * HD + d] = pf_q8(k_out, pf_q8_inv(k_amax));
-      VC[at * HD + d] = pf_q8(v_val, pf_q8_inv(v_amax));
-      if (lane == 0) {
-        KS[at] = pf_q8_scale(k_amax);
-        VS[at] = pf_q8_scale(v_amax);
-      }
+    for (int i = lane; i < HD; i += 16) {
+      const int p_dim = pf_partner(i, HALF);
+      const float xv = bf(P[src + i]);
+      const float xn_k = rbf((xv * rinv) * KW[i]);
+      const float xp = (i < 2 * HALF) ? bf(P[src + p_dim]) : 0.0f;
+      const float xpn = (i < 2 * HALF) ? rbf((xp * rinv) * KW[p_dim]) : 0.0f;
+      const float k_out = (i < 2 * HALF) ? rbf(pf_apply_rope(xn_k, xpn, i, HALF, pos, INV)) : xn_k;
+      const float v_val = bf(P[row + NQ * 2 * HD + NKV * HD + hk * HD + i]);
+      KC[at * HD + i] = pf_q8(k_out, pf_q8_inv(k_amax));
+      VC[at * HD + i] = pf_q8(v_val, pf_q8_inv(v_amax));
+    }
+    if (lane == 0) {
+      KS[at] = pf_q8_scale(k_amax);
+      VS[at] = pf_q8_scale(v_amax);
     }
   }
 }

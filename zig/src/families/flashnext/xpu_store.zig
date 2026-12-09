@@ -572,6 +572,7 @@ pub const AttnPrefillKernels = struct {
     tile8: ze.H, // fn_attn_prefill_tile8_int8: 8 rows x 8 query heads a work-group
     tile8_v4: ze.H, // fn_attn_prefill_tile8_v4_int8: 1-barrier double-buffered (WP-K14a)
     tile8_v4s: ze.H, // fn_attn_prefill_tile8_v4s_int8: 1-barrier double-buffered + pv_split (WP-K14a)
+    prep_pf: ze.H, // fn_attn_prep_int8_pf: no-barrier prep (WP-K14a)
 };
 
 /// Work-group size of every fn_attn_prefill.cl kernel: 16 sub-groups.
@@ -944,9 +945,13 @@ pub const Dev = struct {
         d.kf_attnprefill = .{
             .gqa8 = try d.loadK(m, "fn_attn_prefill_gqa8_int8", attn_prefill_wg),
             .scores = try d.loadK(m, "fn_qsa_scores_xmx_int8", attn_prefill_wg),
+            .scores_v2 = try d.loadK(m, "fn_qsa_scores_xmx_v2_int8", 128),
             .topk512 = try d.loadK(m, "fn_qsa_topk512_select", attn_prefill_wg),
             .union8 = try d.loadK(m, "fn_qsa_tile8_union", attn_prefill_wg),
             .tile8 = try d.loadK(m, "fn_attn_prefill_tile8_int8", attn_prefill_wg),
+            .tile8_v4 = try d.loadK(m, "fn_attn_prefill_tile8_v4_int8", attn_prefill_wg),
+            .tile8_v4s = try d.loadK(m, "fn_attn_prefill_tile8_v4s_int8", attn_prefill_wg),
+            .prep_pf = try d.loadK(m, "fn_attn_prep_int8_pf", 128),
         };
     }
 
