@@ -984,3 +984,265 @@ KERNEL(256) void fn_qsa_topk512_select(global const float *restrict SC, int pos0
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 }
+
+// ---- WP-K14a: QSA v4 1-barrier double-buffered 256B block-IO tile8 attention ----
+#define QSA4_KT 2048
+#define QSA4_VT 2048
+#define QSA4_XT 2048
+
+INLINE void qsa4_tile8_body(
+    const int pv_split,
+    global const ushort *Q, global const char *KC, global const float *KS,
+    global const char *VC, global const float *VS, global const int *U_IDS,
+    global const uchar *U_MASK, global const int *U_CNT,
+    global const ushort *P, global ushort *AG,
+    int pos0, int dense, int R, int NQ, int NKV, int PW,
+    local uint *k_slm, local uint *v_slm, local float *x_slm) {
+  const int qt = (int)get_num_groups(0) - 1 - (int)get_group_id(0);
+  const int hk = (int)get_group_id(1);
+  const int sg = (int)get_sub_group_id();
+  const int lane = (int)get_sub_group_local_id();
+  const int GQA = NQ / NKV;
+  const int r0 = qt * 8, nr = min(8, R - r0);
+  if (nr <= 0) return;
+  const int first = pos0 + r0, kmax = first + nr - 1;
+  const uint inv_rows = (0xFFu << nr) & 0xFFu;
+  const int h = sg >> 1, dh = sg & 1, qh = hk * GQA + h;
+  const int vh = sg >> 3, vp = sg & 7;
+  const bool hvalid = (h < GQA);
+  global const int *uid = U_IDS + (long)qt * UW;
+  global const uchar *umk = U_MASK + (long)qt * UW;
+  const int ucnt = dense ? 0 : U_CNT[qt];
+  const int nt = dense ? (kmax + 16) / 16 : (ucnt + 3) / 4;
+
+  short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
+  short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
+  if (hvalid) {
+    #define QSA4_LD_Q(QR) if ((QR) < nr) { \
+      const ushort8 _qv = intel_sub_group_block_read_us8(Q + ((long)(r0 + (QR)) * NQ + qh) * 256 + dh * 128); \
+      q0.s##QR = (short)_qv.s0; q1.s##QR = (short)_qv.s1; q2.s##QR = (short)_qv.s2; q3.s##QR = (short)_qv.s3; \
+      q4.s##QR = (short)_qv.s4; q5.s##QR = (short)_qv.s5; q6.s##QR = (short)_qv.s6; q7.s##QR = (short)_qv.s7; \
+    }
+    QSA4_LD_Q(0) QSA4_LD_Q(1) QSA4_LD_Q(2) QSA4_LD_Q(3)
+    QSA4_LD_Q(4) QSA4_LD_Q(5) QSA4_LD_Q(6) QSA4_LD_Q(7)
+    #undef QSA4_LD_Q
+  }
+
+  uint gw = 0u, gw_nxt = 0u;
+  uchar mw = 0, mw_nxt = 0;
+  if (!dense && ucnt > 0) {
+    gw_nxt = intel_sub_group_block_read((global const uint *)uid);
+    mw_nxt = intel_sub_group_block_read_uc(umk);
+  }
+  #define QSA4_TILE(J, TOK, AM) { \
+    const int _j = (J); \
+    int _pos = -1; \
+    uint _m = 0u; \
+    if (dense) { \
+      _pos = _j * 16 + lane; \
+      _m = 0xFFu; \
+    } else { \
+      if ((_j & 3) == 0) { \
+        gw = gw_nxt; mw = mw_nxt; \
+        const int _n = _j * 4 + 16; \
+        if (_n < ucnt) { \
+          gw_nxt = intel_sub_group_block_read((global const uint *)uid + _n); \
+          mw_nxt = intel_sub_group_block_read_uc(umk + _n); \
+        } \
+      } \
+      const uint _ix = (uint)(((_j & 3) << 2) + (lane >> 2)); \
+      const uint _g = intel_sub_group_shuffle(gw, _ix); \
+      const uint _mr = (uint)intel_sub_group_shuffle(mw, _ix); \
+      if (_j * 4 + (lane >> 2) < ucnt) { \
+        _pos = (int)(_g << 2) + (lane & 3); \
+        _m = _mr; \
+      } \
+    } \
+    if (_pos > kmax) _pos = -1; \
+    const int _qmin = max(_pos - first, 0); \
+    _m = _pos < 0 ? 0u : (_m & (0xFFu << _qmin) & ((1u << nr) - 1u)); \
+    AM = _m; \
+    TOK = _m != 0u ? _pos : -1; \
+  }
+
+  const long kv_tok = (long)NKV * 256;
+  global const char *kc = KC + (long)hk * 256 + sg * 16;
+  global const char *vc = VC + (long)hk * 256 + vh * 128;
+  uint4 kr8 = (uint4)(0u);
+  uchar8 va8 = (uchar8)(0), vb8 = (uchar8)(0);
+
+  #define QSA4_LOAD_K(TL) { \
+    if ((TL) >= 0) kr8 = vload4(0, (global const uint *)(kc + (long)(TL) * kv_tok)); \
+  }
+  #define QSA4_LOAD_V(TL) { \
+    const int _ta = sub_group_broadcast((TL), 2 * vp); \
+    const int _tb = sub_group_broadcast((TL), 2 * vp + 1); \
+    va8 = (_ta >= 0) ? intel_sub_group_block_read_uc8((global const uchar *)(vc + (long)_ta * kv_tok)) : (uchar8)(0); \
+    vb8 = (_tb >= 0) ? intel_sub_group_block_read_uc8((global const uchar *)(vc + (long)_tb * kv_tok)) : (uchar8)(0); \
+  }
+  #define QSA4_STORE_K(B) { \
+    intel_sub_group_block_write8(k_slm + (B) * QSA4_KT + sg * 128, \
+        as_uint8(intel_convert_bfloat1616_as_ushort16(convert_float16(as_char16(kr8))))); \
+  }
+  #define QSA4_STORE_V(B) { \
+    local uint *_vs = v_slm + (B) * QSA4_VT + vh * 1024 + vp * 16; \
+    const ushort8 _a = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(va8))); \
+    const ushort8 _b = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(vb8))); \
+    intel_sub_group_block_write(_vs +   0, as_uint((ushort2)(_a.s0, _b.s0))); \
+    intel_sub_group_block_write(_vs + 128, as_uint((ushort2)(_a.s1, _b.s1))); \
+    intel_sub_group_block_write(_vs + 256, as_uint((ushort2)(_a.s2, _b.s2))); \
+    intel_sub_group_block_write(_vs + 384, as_uint((ushort2)(_a.s3, _b.s3))); \
+    intel_sub_group_block_write(_vs + 512, as_uint((ushort2)(_a.s4, _b.s4))); \
+    intel_sub_group_block_write(_vs + 640, as_uint((ushort2)(_a.s5, _b.s5))); \
+    intel_sub_group_block_write(_vs + 768, as_uint((ushort2)(_a.s6, _b.s6))); \
+    intel_sub_group_block_write(_vs + 896, as_uint((ushort2)(_a.s7, _b.s7))); \
+  }
+  #define QSA4_KS(TL) (((TL) >= 0) ? (KS[(long)(TL) * NKV + hk] * (LOG2E / 16.0f)) : 0.0f)
+  #define QSA4_VS(TL) (((TL) >= 0) ? VS[(long)(TL) * NKV + hk] : 0.0f)
+
+  float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+  float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+  float8 lp = (float8)(0.0f);
+  float8 m_max = (float8)(-1e29f);
+
+  if (nt > 0) {
+    int t0, t1, t2, t3;
+    uint am0, am1, am2, am3;
+    QSA4_TILE(0, t0, am0);
+    QSA4_TILE(1, t1, am1);
+    QSA4_TILE(2, t2, am2);
+    QSA4_TILE(3, t3, am3);
+    QSA4_LOAD_K(t0); QSA4_STORE_K(0);
+    QSA4_LOAD_K(t1); QSA4_STORE_K(1);
+    QSA4_LOAD_V(t0); QSA4_STORE_V(0);
+    QSA4_LOAD_K(t2);
+    QSA4_LOAD_V(t1);
+    float ks0 = QSA4_KS(t0), ks1 = QSA4_KS(t1), ks2 = QSA4_KS(t2), ks3 = QSA4_KS(t3);
+    float vs0 = QSA4_VS(t0), vs1 = QSA4_VS(t1), vs2 = QSA4_VS(t2), vs3 = QSA4_VS(t3);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    local const uint *kqp = k_slm + 1024 * dh;
+    local const uint *vqp = v_slm + 1024 * dh;
+    local uint *xwp = (local uint *)(x_slm + sg * 128);
+    local const uint *xrp = (local const uint *)(x_slm + (sg ^ 1) * 128);
+
+    for (int i = 0; i < nt; ++i) {
+      const int cur = i & 1;
+      float8 sc = (float8)(0.0f);
+      if (hvalid) {
+        local const uint *kb = kqp + cur * QSA4_KT;
+        #define QSA4_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
+        QSA4_QK(0) QSA4_QK(1) QSA4_QK(2) QSA4_QK(3) QSA4_QK(4) QSA4_QK(5) QSA4_QK(6) QSA4_QK(7)
+        #undef QSA4_QK
+        intel_sub_group_block_write8(xwp + cur * QSA4_XT, as_uint8(sc));
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      QSA4_STORE_K(cur);
+      QSA4_LOAD_K(t3);
+      QSA4_STORE_V(cur ^ 1);
+      QSA4_LOAD_V(t2);
+      if (hvalid) {
+        sc += as_float8(intel_sub_group_block_read8(xrp + cur * QSA4_XT));
+        sc *= ks0;
+        if (!dense || sub_group_ballot((am0 | inv_rows) != 0xFFu).x != 0u) {
+          #define QSA4_MSK(RR) sc.s##RR = ((am0 >> (RR)) & 1u) ? sc.s##RR : -1e30f;
+          QSA4_MSK(0) QSA4_MSK(1) QSA4_MSK(2) QSA4_MSK(3)
+          QSA4_MSK(4) QSA4_MSK(5) QSA4_MSK(6) QSA4_MSK(7)
+          #undef QSA4_MSK
+        }
+        const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                        (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+        if (sub_group_ballot(inc != 0).x != 0u) {
+          float8 nm;
+          nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+          nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+          nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+          nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+          const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
+          m_max = nm;
+          o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+          o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+          lp *= al;
+        }
+        const float8 p = native_exp2(sc - m_max);
+        lp += p;
+        const float8 pv = p * vs0;
+        const ushort8 phi_u = intel_convert_bfloat168_as_ushort8(pv);
+        const short8 phi = as_short8(phi_u);
+        local const uint *vb = vqp + cur * QSA4_VT;
+        if (pv_split) {
+          const float8 phi_f = (float8)(bf(phi_u.s0), bf(phi_u.s1), bf(phi_u.s2), bf(phi_u.s3),
+                                        bf(phi_u.s4), bf(phi_u.s5), bf(phi_u.s6), bf(phi_u.s7));
+          const short8 plo = as_short8(intel_convert_bfloat168_as_ushort8(pv - phi_f));
+          #define QSA4_PVS(N) { \
+            const int8 _vb = as_int8(intel_sub_group_block_read8(vb + 128 * N)); \
+            o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(phi, _vb, o##N); \
+            o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(plo, _vb, o##N); \
+          }
+          QSA4_PVS(0) QSA4_PVS(1) QSA4_PVS(2) QSA4_PVS(3) QSA4_PVS(4) QSA4_PVS(5) QSA4_PVS(6) QSA4_PVS(7)
+          #undef QSA4_PVS
+        } else {
+          #define QSA4_PV(N) o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(phi, as_int8(intel_sub_group_block_read8(vb + 128 * N)), o##N);
+          QSA4_PV(0) QSA4_PV(1) QSA4_PV(2) QSA4_PV(3) QSA4_PV(4) QSA4_PV(5) QSA4_PV(6) QSA4_PV(7)
+          #undef QSA4_PV
+        }
+      }
+      am0 = am1; am1 = am2; am2 = am3;
+      t2 = t3;
+      QSA4_TILE(i + 4, t3, am3);
+      ks0 = ks1; ks1 = ks2; ks2 = ks3; ks3 = QSA4_KS(t3);
+      vs0 = vs1; vs1 = vs2; vs2 = vs3; vs3 = QSA4_VS(t3);
+    }
+  }
+  #undef QSA4_VS
+  #undef QSA4_KS
+  #undef QSA4_STORE_V
+  #undef QSA4_STORE_K
+  #undef QSA4_LOAD_V
+  #undef QSA4_LOAD_K
+  #undef QSA4_TILE
+
+  if (hvalid) {
+    #define QSA4_ST(QR) if ((QR) < nr) { \
+      const float _lt = sub_group_reduce_add(lp.s##QR); \
+      const float _inv = _lt > 0.0f ? (1.0f / _lt) : 0.0f; \
+      const long _r = r0 + (QR); \
+      const ushort8 _g = intel_sub_group_block_read_us8(P + _r * PW + qh * 512 + 256 + dh * 128); \
+      const ushort8 _out = (ushort8)( \
+        to_bf(rbf(o0.s##QR * _inv) * tf_sigmoid(bf(_g.s0))), to_bf(rbf(o1.s##QR * _inv) * tf_sigmoid(bf(_g.s1))), \
+        to_bf(rbf(o2.s##QR * _inv) * tf_sigmoid(bf(_g.s2))), to_bf(rbf(o3.s##QR * _inv) * tf_sigmoid(bf(_g.s3))), \
+        to_bf(rbf(o4.s##QR * _inv) * tf_sigmoid(bf(_g.s4))), to_bf(rbf(o5.s##QR * _inv) * tf_sigmoid(bf(_g.s5))), \
+        to_bf(rbf(o6.s##QR * _inv) * tf_sigmoid(bf(_g.s6))), to_bf(rbf(o7.s##QR * _inv) * tf_sigmoid(bf(_g.s7)))); \
+      intel_sub_group_block_write_us8(AG + (_r * NQ + qh) * 256 + dh * 128, _out); \
+    }
+    QSA4_ST(0) QSA4_ST(1) QSA4_ST(2) QSA4_ST(3)
+    QSA4_ST(4) QSA4_ST(5) QSA4_ST(6) QSA4_ST(7)
+    #undef QSA4_ST
+  }
+}
+
+KERNEL(256) void fn_attn_prefill_tile8_v4_int8(
+    global const ushort *Q, global const char *KC, global const float *KS,
+    global const char *VC, global const float *VS, global const int *U_IDS,
+    global const uchar *U_MASK, global const int *U_CNT,
+    global const ushort *P, global ushort *AG, int pos0, int dense, int R,
+    int NQ, int NKV, int PW) {
+  local uint k_slm[2 * QSA4_KT];
+  local uint v_slm[2 * QSA4_VT];
+  local float x_slm[2 * QSA4_XT];
+  qsa4_tile8_body(0, Q, KC, KS, VC, VS, U_IDS, U_MASK, U_CNT, P, AG,
+                  pos0, dense, R, NQ, NKV, PW, k_slm, v_slm, x_slm);
+}
+
+KERNEL(256) void fn_attn_prefill_tile8_v4s_int8(
+    global const ushort *Q, global const char *KC, global const float *KS,
+    global const char *VC, global const float *VS, global const int *U_IDS,
+    global const uchar *U_MASK, global const int *U_CNT,
+    global const ushort *P, global ushort *AG, int pos0, int dense, int R,
+    int NQ, int NKV, int PW) {
+  local uint k_slm[2 * QSA4_KT];
+  local uint v_slm[2 * QSA4_VT];
+  local float x_slm[2 * QSA4_XT];
+  qsa4_tile8_body(1, Q, KC, KS, VC, VS, U_IDS, U_MASK, U_CNT, P, AG,
+                  pos0, dense, R, NQ, NKV, PW, k_slm, v_slm, x_slm);
+}
