@@ -999,7 +999,7 @@ pub const Runner = struct {
         var ple_slot: ?ple_async.Match = null;
         if (!r.ple_vram_on and !graph_rec and rows > 16) if (r.ple_async) |pa| {
             const ple_dims = r.shp.ms.dims;
-            if (pa.findPrefetched(@intFromPtr(s), pos0, @intCast(ids[0]), @intCast(ids[rows - 1]), rows * ple_dims)) |m| {
+            if (pa.findPrefetched(@intFromPtr(s), pos0, ple_async.hashChunk(&s.history, ids), rows * ple_dims)) |m| {
                 advanceHistory(&s.history, ids);
                 ple_slot = m;
             } else {

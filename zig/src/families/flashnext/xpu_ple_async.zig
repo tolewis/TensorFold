@@ -19,13 +19,20 @@ pub const Job = struct {
     ids: []const i64 = &.{},
     out: []u16 = &.{},
     pos0: u64 = 0,
-    first_tok: i64 = 0,
-    last_tok: i64 = 0,
+    content_hash: u64 = 0,
     seq_ptr: u64 = 0,
     gen: u64 = 0,
 };
 
 pub const Match = struct { slot: usize, gen: u64 };
+
+/// Collision-free identity digest of `(history, tokens)` so stale or cross-prompt slabs can never falsely match.
+pub fn hashChunk(history: []const i64, tokens: []const u32) u64 {
+    var hasher = std.hash.Wyhash.init(0x504c455f4153594e);
+    hasher.update(std.mem.sliceAsBytes(history));
+    hasher.update(std.mem.sliceAsBytes(tokens));
+    return hasher.final();
+}
 
 pub const PleAsync = struct {
     io: std.Io,
@@ -35,6 +42,7 @@ pub const PleAsync = struct {
     ngram: *const ple.Ngram,
     slots: [2]Slot = .{ .{}, .{} },
     scratch: [2][]i64 = .{ &.{}, &.{} },
+    busy_slot: ?usize = null,
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .{ .raw = false },
     generation: u64 = 0,
@@ -62,12 +70,12 @@ pub const PleAsync = struct {
     }
 
     /// Stage a job on `slot_idx` using precomputed `ids` (copied into private scratch under lock).
-    pub fn start(self: *PleAsync, slot_idx: usize, ids: []const i64, out: []u16, pos0: u64, first_tok: i64, last_tok: i64, seq_ptr: u64) !u64 {
+    pub fn start(self: *PleAsync, slot_idx: usize, ids: []const i64, out: []u16, pos0: u64, content_hash: u64, seq_ptr: u64) !u64 {
         if (slot_idx > 1) return error.InvalidSlot;
         const s = &self.slots[slot_idx];
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (s.state == .pending) self.done_cond.waitUncancelable(self.io, &self.mutex);
+        while (s.state == .pending or self.busy_slot == slot_idx) self.done_cond.waitUncancelable(self.io, &self.mutex);
         if (ids.len > self.scratch[slot_idx].len) return error.UnexpectedTensor;
         if (ids.ptr != self.scratch[slot_idx].ptr) @memcpy(self.scratch[slot_idx][0..ids.len], ids);
         self.generation += 1;
@@ -75,8 +83,7 @@ pub const PleAsync = struct {
             .ids = self.scratch[slot_idx][0..ids.len],
             .out = out,
             .pos0 = pos0,
-            .first_tok = first_tok,
-            .last_tok = last_tok,
+            .content_hash = content_hash,
             .seq_ptr = seq_ptr,
             .gen = self.generation,
         };
@@ -92,10 +99,11 @@ pub const PleAsync = struct {
         if (slot_idx > 1) return error.InvalidSlot;
         const ids_n = tokens.len * h.heads;
         if (ids_n > self.scratch[slot_idx].len) return error.UnexpectedTensor;
+        const ch = hashChunk(history, tokens);
         const s = &self.slots[slot_idx];
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (s.state == .pending) self.done_cond.waitUncancelable(self.io, &self.mutex);
+        while (s.state == .pending or self.busy_slot == slot_idx) self.done_cond.waitUncancelable(self.io, &self.mutex);
         const dst = self.scratch[slot_idx][0..ids_n];
         try ple.computeIds(h, history, tokens, dst);
         self.generation += 1;
@@ -103,8 +111,7 @@ pub const PleAsync = struct {
             .ids = dst,
             .out = out,
             .pos0 = pos0,
-            .first_tok = @intCast(tokens[0]),
-            .last_tok = @intCast(tokens[tokens.len - 1]),
+            .content_hash = ch,
             .seq_ptr = seq_ptr,
             .gen = self.generation,
         };
@@ -115,15 +122,16 @@ pub const PleAsync = struct {
         return s.gen;
     }
 
-    /// Non-blocking check: if either slot holds a pending or ready prefetched job matching this chunk's identity,
-    /// return its `(slot, gen)` so the caller can await it at Layer 1 without restarting gather.
-    pub fn findPrefetched(self: *PleAsync, seq_ptr: u64, pos0: u64, first_tok: i64, last_tok: i64, rows_dim: usize) ?Match {
+    /// Non-blocking check: if either slot holds a pending or ready prefetched job matching this chunk's full
+    /// `(seq_ptr, pos0, hash(history, tokens), rows_dim)` identity, return its `(slot, gen)` so the caller can
+    /// await it at Layer 1 without restarting gather.
+    pub fn findPrefetched(self: *PleAsync, seq_ptr: u64, pos0: u64, content_hash: u64, rows_dim: usize) ?Match {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (&self.slots, 0..) |*s, i| {
             if (s.state != .pending and s.state != .ready) continue;
             const j = s.job;
-            if (j.seq_ptr == seq_ptr and j.pos0 == pos0 and j.first_tok == first_tok and j.last_tok == last_tok and j.out.len == rows_dim) {
+            if (j.seq_ptr == seq_ptr and j.pos0 == pos0 and j.content_hash == content_hash and j.out.len == rows_dim) {
                 return .{ .slot = i, .gen = s.gen };
             }
         }
@@ -136,7 +144,7 @@ pub const PleAsync = struct {
         const s = &self.slots[slot_idx];
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (s.state == .pending and s.gen == gen) self.done_cond.waitUncancelable(self.io, &self.mutex);
+        while ((s.state == .pending and s.gen == gen) or self.busy_slot == slot_idx) self.done_cond.waitUncancelable(self.io, &self.mutex);
         if (s.gen != gen) return error.NotStarted;
         if (s.state == .failed) {
             const err = s.err orelse error.PleFillFailed;
@@ -169,10 +177,11 @@ pub const PleAsync = struct {
         self.discardPending();
     }
 
+    /// Invalidate all queued/ready prefetches and drain any in-flight `fillIds` so neither `scratch` nor any host
+    /// PLE slab is touched by the worker after this returns.
     pub fn discardPending(self: *PleAsync) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        // Wait any currently running fill? No — just bump generation so in-flight worker won't mark ready.
         self.generation += 1;
         for (&self.slots) |*s| {
             s.state = .idle;
@@ -180,6 +189,7 @@ pub const PleAsync = struct {
             s.err = null;
             s.gen = self.generation;
         }
+        while (self.busy_slot != null) self.done_cond.waitUncancelable(self.io, &self.mutex);
         self.done_cond.broadcast(self.io);
     }
 
@@ -202,24 +212,24 @@ pub const PleAsync = struct {
             const j = s.job;
             const job_gen = s.gen;
             const ngram = self.ngram;
+            self.busy_slot = i;
             self.mutex.unlock(self.io);
             const res = ngram.fillIds(j.ids, j.out);
             self.mutex.lockUncancelable(self.io);
+            self.busy_slot = null;
             if (self.stopping.load(.acquire)) {
                 s.state = .idle;
+                self.done_cond.broadcast(self.io);
                 self.mutex.unlock(self.io);
                 return;
             }
-            if (s.state != .pending or s.gen != job_gen) {
-                self.work_cond.signal(self.io);
-                continue;
-            }
-            if (res) |_| s.state = .ready else |e| {
-                s.state = .failed;
-                s.err = e;
+            if (s.state == .pending and s.gen == job_gen) {
+                if (res) |_| s.state = .ready else |e| {
+                    s.state = .failed;
+                    s.err = e;
+                }
             }
             self.done_cond.broadcast(self.io);
-            self.work_cond.signal(self.io);
         }
         self.mutex.unlock(self.io);
     }

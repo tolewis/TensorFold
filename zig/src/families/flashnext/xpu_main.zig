@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("usage: xpu-flashnext MODEL_DIR (--bench=N | IDS_FILE) [STEPS]\n", .{});
         return;
     }
-    const steps: usize = if (argv.len > 3) try std.fmt.parseInt(usize, argv[3], 10) else 32;
+    const steps: usize = @max(if (argv.len > 3) try std.fmt.parseInt(usize, argv[3], 10) else 32, 1);
     const env = @import("sys").environment;
     try env.checkScope(.xpu, env.Process{});
     const tp: usize = try env.read(u32, "XPU_TP", 4);
@@ -159,13 +159,20 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize, root_copie
     for (lens, 0..) |target_n, idx| {
         std.debug.print("\n=== Bench prompt_len={d} ===\n", .{target_n});
         e.draftPromptLen(target_n);
+        e.r.devs[0].profReset();
         var t = prev_n;
+        var span_plain_sec: f64 = 0;
         while (t + step_cap < target_n) {
             const n = @min(step_cap, target_n - t);
+            const next_n = @min(step_cap, target_n - (t + n));
+            e.r.ple_next_tokens = if (next_n > 16) ids[t + n .. t + n + next_n] else null;
+            defer e.r.ple_next_tokens = null;
             const tp0 = eng.nowSec();
             try e.r.forwardPass(ids[t .. t + n], true, .none, if (e.r.has_mtp) save_dsts else null);
             e.m.pos = e.r.cur.pos;
-            cum_plain_sec += eng.nowSec() - tp0;
+            const dt = eng.nowSec() - tp0;
+            cum_plain_sec += dt;
+            span_plain_sec += dt;
             if (e.r.has_mtp) {
                 const tm0 = eng.nowSec();
                 _ = try e.r.forwardMtp(ids[t + 1 .. t + 1 + n], save_dsts, t, false, false);
@@ -178,6 +185,8 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize, root_copie
         try e.r.forwardPass(ids[t..target_n], true, .last, if (e.r.has_mtp) save_dsts else null);
         e.m.pos = e.r.cur.pos;
         const dt_last_plain = eng.nowSec() - tp0;
+        span_plain_sec += dt_last_plain;
+        e.r.devs[0].profReport("prefill", span_plain_sec * 1e3, 1);
 
         var dt_last_mtp: f64 = 0;
         if (e.r.has_mtp and t + 1 < target_n) {
@@ -246,6 +255,9 @@ fn prefillPlain(e: *Engine, prompt_ids: []const u32) !void {
     while (t < prompt_ids.len) {
         const n = @min(step, prompt_ids.len - t);
         const last = (t + n == prompt_ids.len);
+        const next_n = @min(step, prompt_ids.len - (t + n));
+        e.r.ple_next_tokens = if (next_n > 16) prompt_ids[t + n .. t + n + next_n] else null;
+        defer e.r.ple_next_tokens = null;
         try e.r.forwardPass(prompt_ids[t .. t + n], true, if (last) .last else .none, null);
         e.m.pos = e.r.cur.pos;
         t += n;

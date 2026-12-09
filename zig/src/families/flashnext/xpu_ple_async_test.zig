@@ -112,10 +112,15 @@ test "wp-k14f: PleAsync double-buffered worker bit-exact with sync rows + prefet
     const g0 = try pa.startFromTokens(0, ng.hash, &hist0, &c0, &slab0, 0, 0x1234);
     const g1 = try pa.startFromTokens(1, ng.hash, &hist1, &c1, &slab1, 4, 0x1234);
 
-    // Non-matching tag misses; exact tag hits slot 1
-    try std.testing.expect(pa.findPrefetched(0x9999, 4, 50, 80, 4 * dims) == null);
-    try std.testing.expect(pa.findPrefetched(0x1234, 5, 50, 80, 4 * dims) == null);
-    const m1 = pa.findPrefetched(0x1234, 4, 50, 80, 4 * dims) orelse return error.TestUnexpectedResult;
+    // Non-matching tag/hash misses (including different history or middle token with same first/last); exact hits slot 1
+    const h1 = ple_async.hashChunk(&hist1, &c1);
+    const bad_hist = [_]i64{ 99, 40 };
+    const bad_mid = [_]u32{ 50, 999, 70, 80 };
+    try std.testing.expect(pa.findPrefetched(0x9999, 4, h1, 4 * dims) == null);
+    try std.testing.expect(pa.findPrefetched(0x1234, 5, h1, 4 * dims) == null);
+    try std.testing.expect(pa.findPrefetched(0x1234, 4, ple_async.hashChunk(&bad_hist, &c1), 4 * dims) == null);
+    try std.testing.expect(pa.findPrefetched(0x1234, 4, ple_async.hashChunk(&hist1, &bad_mid), 4 * dims) == null);
+    const m1 = pa.findPrefetched(0x1234, 4, h1, 4 * dims) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 1), m1.slot);
     try std.testing.expectEqual(g1, m1.gen);
 
@@ -124,8 +129,9 @@ test "wp-k14f: PleAsync double-buffered worker bit-exact with sync rows + prefet
     try std.testing.expectEqualSlices(u16, &ref0, got0);
     try std.testing.expectEqualSlices(u16, &ref1, got1);
 
-    // Discard invalidates pending/ready prefetches
+    // Discard drains any active worker fill and invalidates pending/ready prefetches
     _ = try pa.startFromTokens(0, ng.hash, &hist0, &c0, &slab0, 0, 0x1234);
     pa.discardPending();
-    try std.testing.expect(pa.findPrefetched(0x1234, 0, 10, 40, 4 * dims) == null);
+    try std.testing.expect(pa.findPrefetched(0x1234, 0, ple_async.hashChunk(&hist0, &c0), 4 * dims) == null);
+    try std.testing.expect(pa.busy_slot == null);
 }

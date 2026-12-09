@@ -529,7 +529,7 @@ pub const Ngram = struct {
             const loc = try g.hash.locate(ids[i]);
             // WP-K14f: prefetch the next lookup's first cache lines: the gather walks a 12 GiB
             // random-ish access pattern, and constant-distance hints cut the DRAM miss stalls.
-            if (i + pf_dist < ids.len) {
+            if (i + pf_dist < hi) {
                 const plocs = try g.hash.locate(ids[i + pf_dist]);
                 @prefetch(&g.w[plocs.shard][plocs.local * (dh / 8) * 4], .{ .rw = .read, .locality = 0, .cache = .data });
                 @prefetch(&g.s[plocs.shard][plocs.local * (dh / 32) * 2], .{ .rw = .read, .locality = 0, .cache = .data });
