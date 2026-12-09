@@ -539,15 +539,16 @@ pub const PrefillV2W8 = struct {
     layout: @import("xpu_prefill.zig").V2Layout = undefined,
 };
 
-/// WP-K14d V3 direct-build W4A8 QMM kernels of `zig/kernels/xpu/flashnext/fn_qmm_v3.cl` (flashnext_qmmv3 / flashnext35_qmmv3, 256 GRF). Two tile shapes per mode and fn_router_dpas_v2.
+/// WP-K14d V3 direct-build W4A8 QMM kernels of `zig/kernels/xpu/flashnext/fn_qmm_v3.cl` (flashnext_qmmv3 / flashnext35_qmmv3, 256 GRF).
 pub const Qmmv3Kernels = struct {
-    fn_qmm_bf16_w4a8_v3_256x128: ze.H,
-    fn_qmm_f32_w4a8_v3_256x128: ze.H,
-    fn_qmm_bf16_w4a8_v3_128x256: ze.H,
-    fn_qmm_f32_w4a8_v3_128x256: ze.H,
-    fn_qmm_bf16_w4a8_v3_128x128: ze.H,
-    fn_qmm_f32_w4a8_v3_128x128: ze.H,
-    fn_router_dpas_v2: ze.H,
+    mode: u8,
+    bf16_256x128: ze.H,
+    f32_256x128: ze.H,
+    bf16_128x256: ze.H,
+    f32_128x256: ze.H,
+    bf16_128x128: ze.H,
+    f32_128x128: ze.H,
+    router_v2: ze.H,
 };
 
 pub const GdnSubKernels = struct {
@@ -890,18 +891,18 @@ pub const Dev = struct {
         };
     }
 
-    /// Load the WP-K14d V3 direct-build W4A8 QMM kernels (XPU_PF_QMM4=1) from fn_qmm_v3.cl (flashnext35_qmmv3 / flashnext_qmmv3, 256 GRF) into `d.kf_qmmv3`.
-    pub fn loadQmmv3(d: *Dev, variant: Variant) !void {
+    /// Load the WP-K14d V3 direct-build W4A8 QMM kernels (XPU_PF_QMM4=1|2|3) from fn_qmm_v3.cl (256 GRF) into `d.kf_qmmv3`.
+    pub fn loadQmmv3(d: *Dev, variant: Variant, mode: u8) !void {
         const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35_qmmv3 else &kbin.flashnext_qmmv3);
-        const wg: u32 = 256;
         d.kf_qmmv3 = .{
-            .fn_qmm_bf16_w4a8_v3_256x128 = try d.loadK(m, "fn_qmm_bf16_w4a8_v3_256x128", wg),
-            .fn_qmm_f32_w4a8_v3_256x128 = try d.loadK(m, "fn_qmm_f32_w4a8_v3_256x128", wg),
-            .fn_qmm_bf16_w4a8_v3_128x256 = try d.loadK(m, "fn_qmm_bf16_w4a8_v3_128x256", wg),
-            .fn_qmm_f32_w4a8_v3_128x256 = try d.loadK(m, "fn_qmm_f32_w4a8_v3_128x256", wg),
-            .fn_qmm_bf16_w4a8_v3_128x128 = try d.loadK(m, "fn_qmm_bf16_w4a8_v3_128x128", wg),
-            .fn_qmm_f32_w4a8_v3_128x128 = try d.loadK(m, "fn_qmm_f32_w4a8_v3_128x128", wg),
-            .fn_router_dpas_v2 = try d.loadK(m, "fn_router_dpas_v2", wg),
+            .mode = mode,
+            .bf16_256x128 = try d.loadK(m, "fn_qmm_bf16_w4a8_v3_256x128", 256),
+            .f32_256x128 = try d.loadK(m, "fn_qmm_f32_w4a8_v3_256x128", 256),
+            .bf16_128x256 = try d.loadK(m, "fn_qmm_bf16_w4a8_v3_128x256", 256),
+            .f32_128x256 = try d.loadK(m, "fn_qmm_f32_w4a8_v3_128x256", 256),
+            .bf16_128x128 = try d.loadK(m, "fn_qmm_bf16_w4a8_v3_128x128", 128),
+            .f32_128x128 = try d.loadK(m, "fn_qmm_f32_w4a8_v3_128x128", 128),
+            .router_v2 = try d.loadK(m, "fn_router_dpas_v2", 256),
         };
     }
 

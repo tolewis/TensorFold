@@ -298,10 +298,11 @@ pub const Runner = struct {
         }
     }
 
-    /// WP-K14d V3: loads the direct-build W4A8 QMM kernels (XPU_PF_QMM4=1) on every rank.
-    pub fn loadQmmv3(r: *Runner) !void {
+    /// WP-K14d V3: loads the direct-build W4A8 QMM kernels (XPU_PF_QMM4=1|2|3) on every rank.
+    pub fn loadQmmv3(r: *Runner, mode: u8) !void {
+        if (mode == 0) return;
         for (0..r.tp) |rk| {
-            try r.devs[rk].loadQmmv3(r.shp.ms.variant());
+            try r.devs[rk].loadQmmv3(r.shp.ms.variant(), mode);
             r.gpus[rk] = r.devs[rk].g;
         }
     }
