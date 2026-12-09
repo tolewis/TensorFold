@@ -127,48 +127,54 @@ INLINE int8 q4_g16(global const ushort *V, int tg0, int g0, int ng) {
 // Per 32-row half h of NB rows: n_u = min(4, NB - 4h) rows. The prologue computes the CT DPAS of u = 0 into d_cur.
 // Each u = 1..3 issues all CT DPAS of u into d_nxt before u's fma on d_cur runs, then d_cur = d_nxt rotates at
 // the end of each half, so u + 1's DPAS overlaps u's fma. Same acc[c_][4h + u_] map as W8_KLOOP (fn_prefill_fast.cl).
-#define W8_KLOOP_PIPE(acc, NB, CT, ng, WP, SP, TGB, XQ, XS, K, MS, m0)                            \
-  {                                                                                                  \
-    uint4 wn_[CT];                                                                                   \
-    ushort sn_[CT];                                                                                    \
-    int8 bq_[CT];                                                                                      \
-    float ws_[CT];                                                                                      \
-    int8 d_cur[CT], d_nxt[CT];                                                                            \
-    __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++) {                            \
-      wn_[c_] = q4_w(WP(c_), TGB(c_));                                                                     \
-      sn_[c_] = q4_s(SP(c_), TGB(c_));                                                                     \
-    }                                                                                                  \
-    __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++) {                            \
-      bq_[c_] = q4_i8(wn_[c_]);                                                                           \
-      ws_[c_] = bf(sn_[c_]);                                                                              \
-    }                                                                                                  \
-    __attribute__((opencl_unroll_hint(1))) for (int g_ = 0; g_ < (ng); g_++) {                           \
-      for (int h_ = 0; h_ < ((NB) + 3) / 4; h_++) {                                                           \
-        const int n_u = min(4, (NB) - 4 * h_);                                                                  \
-        (void)n_u;                                                                                                  \
-        ushort ab_[32];                                                                                     \
-        q8_rows(XQ, K, MS, g_, (m0) + 16 * h_, ab_);                                                           \
-        /* prologue: u = 0, all CT DPAS into d_cur */                                                         \
-        __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++) {                            \
-          d_cur[c_] = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, ab_)), bq_[c_], (int8)(0)); \
-        }                                                                                                  \
-        __attribute__((opencl_unroll_hint)) for (int u_ = 1; u_ < 4; u_++) {                                \
-          const int k_ = 4 * h_ + u_;                                                                              \
-          if (k_ >= (NB)) break;                                                                                   \
-          /* u's 8-row A rows: all CT DPAS into d_nxt, then u's fma on cur + next row into d_nxt */               \
-          const short8 ap_ = as_short8(vload8(0, ab_ + 16 * u_));                                                    \
-          const float8 sx_ = vload8(0, (XS) + (long)g_ * (MS) + (m0) + 8 * k_);  \
-          __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++) {                              \
-            const int8 d_ = intel_sub_group_i8_i8_matrix_mad_k32(ap_, bq_[c_], (int8)(0));            \
-            acc[c_][k_] = fma(convert_float8(d_), sx_ * ws_[c_], acc[c_][k_]); \
-          }                                                                                              \
-        }                                                                                                    \
-        /* d_cur = d_nxt rotate at the end of each half */                                                         \
-        __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++) {                              \
-          d_cur[c_] = d_nxt[c_];                                                                                   \
-        }                                                                                                  \
-      }                                                                                                        \
-    }                                                                                                              \
+#define W8_KLOOP_PIPE(acc, NB, CT, ng, WP, SP, TGB, XQ, XS, K, MS, m0)                                               \
+  {                                                                                                                  \
+    __attribute__((opencl_unroll_hint(1))) for (int g_ = 0; g_ < (ng); g_++) {                                       \
+      int8 bq_[CT];                                                                                                  \
+      float ws_[CT];                                                                                                 \
+      __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++) {                                        \
+        bq_[c_] = q4_i8(q4_w(WP(c_), TGB(c_) + g_));                                                                 \
+        ws_[c_] = bf(q4_s(SP(c_), TGB(c_) + g_));                                                                    \
+      }                                                                                                              \
+      __attribute__((opencl_unroll_hint)) for (int h_ = 0; h_ < ((NB) + 3) / 4; h_++) {                              \
+        const int n_u_ = ((NB) - 4 * h_) < 4 ? ((NB) - 4 * h_) : 4;                                                  \
+        ushort ab_[32];                                                                                              \
+        q8_rows(XQ, K, MS, g_, (m0) + 32 * h_, ab_);                                                                 \
+        if ((CT) <= 2) {                                                                                             \
+          int8 d_cur_[CT];                                                                                           \
+          {                                                                                                          \
+            const short8 a0_ = as_short8(vload8(0, ab_));                                                            \
+            __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++)                                    \
+              d_cur_[c_] = intel_sub_group_i8_i8_matrix_mad_k32(a0_, bq_[c_], (int8)(0));                            \
+          }                                                                                                          \
+          __attribute__((opencl_unroll_hint)) for (int u_ = 0; u_ < n_u_; u_++) {                                    \
+            const int k_ = 4 * h_ + u_;                                                                              \
+            int8 d_nxt_[CT];                                                                                         \
+            if (u_ + 1 < n_u_) {                                                                                     \
+              const short8 an_ = as_short8(vload8(0, ab_ + 8 * (u_ + 1)));                                           \
+              __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++)                                  \
+                d_nxt_[c_] = intel_sub_group_i8_i8_matrix_mad_k32(an_, bq_[c_], (int8)(0));                          \
+            }                                                                                                        \
+            const float8 sx_ = vload8(0, (XS) + (long)g_ * (MS) + (m0) + 8 * k_);                                    \
+            __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++)                                    \
+              acc[c_][k_] = fma(convert_float8(d_cur_[c_]), sx_ * ws_[c_], acc[c_][k_]);                              \
+            if (u_ + 1 < n_u_) {                                                                                     \
+              __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++) d_cur_[c_] = d_nxt_[c_];         \
+            }                                                                                                        \
+          }                                                                                                          \
+        } else {                                                                                                     \
+          __attribute__((opencl_unroll_hint)) for (int u_ = 0; u_ < n_u_; u_++) {                                    \
+            const int k_ = 4 * h_ + u_;                                                                              \
+            const short8 a_ = as_short8(vload8(0, ab_ + 8 * u_));                                                    \
+            const float8 sx_ = vload8(0, (XS) + (long)g_ * (MS) + (m0) + 8 * k_);                                    \
+            __attribute__((opencl_unroll_hint)) for (int c_ = 0; c_ < (CT); c_++) {                                  \
+              const int8 d_ = intel_sub_group_i8_i8_matrix_mad_k32(a_, bq_[c_], (int8)(0));                          \
+              acc[c_][k_] = fma(convert_float8(d_), sx_ * ws_[c_], acc[c_][k_]);                                     \
+            }                                                                                                        \
+          }                                                                                                          \
+        }                                                                                                            \
+      }                                                                                                              \
+    }                                                                                                                \
   }
 
 // W8_BIAS (bf16 DPAS of the split xsum tiles against BP and SP, 16 groups at a time): fn_prefill_fast.cl W8_BIAS
@@ -247,7 +253,7 @@ INLINE int8 q4_g16(global const ushort *V, int tg0, int g0, int ng) {
                      : (lane_ == 2 ? h8_ : to_bf(8.0f * xsum_ - bf(h8_)))); \
       AB[Q8_XB((prow), (cg) >> 4, (MS)) + (long)lane_ * (MS) * 16 + ((cg) & 15)] = v_; \
     } \
-    AS[(long)(cg) * (MS) + (prow)] = sx_; \
+    if (lane_ == 0) AS[(long)(cg) * (MS) + (prow)] = sx_; \
   }
 
 // Kernel 1 + 2 shared prelude: routed gate + up weights (gate = c 0..1, up = c 2..3) and same tile pair layout as
@@ -288,10 +294,6 @@ KERNEL(256) void fn_moe_up_w4a8_v3_128x128(global const uchar *AQ, global const 
                      p0 + j0 + j, cg, QAQ, QAS, QAB, ms, FN_MOE_W, ka, kb)
     }
   }
-  // Coalesced AS: W8_Q8_ROW writes AS[cg * ms + p0 + j0 + r] one float per row (scalar store per lane);
-  // Intel DPAS block_write coalesces the 8-row block (lane 0) when the full 32-row tile fills (nblk = 4).
-  if (lane == 0)
-    intel_sub_group_block_write((global uint *)(QAS + (long)cg * ms + p0 + j0), (uint)0);
 }
 #undef TGBU
 
@@ -311,7 +313,7 @@ KERNEL(256) void fn_moe_up_w4a8_v3_64x256(global const uchar *PQ, global const f
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
   const int j0 = (sg & 1) * 32, vrows = min(32, m - j0);
   if (vrows <= 0) return;
-  const int cg = (int)((get_group_id(0) * 8 + sg) >> 1);
+  const int cg = (int)get_group_id(0) * 8 + (sg >> 1);
   if (cg >= FN_MOE_GROUPS) return;
   const int nblk = (vrows + 7) >> 3;
   W8_ACC(4, 4)
@@ -326,9 +328,6 @@ KERNEL(256) void fn_moe_up_w4a8_v3_64x256(global const uchar *PQ, global const f
         W8_Q8_ROW(bf(swiglu(acc[0][k][r], acc[2][k][r])), bf(swiglu(acc[1][k][r], acc[3][k][r])),
                      p0 + j0 + j, cg, AQ, AS, AB, ms, FN_MOE_W, ka, kb)
     }
-  }
-  if (lane == 0) {
-    intel_sub_group_block_write((global uint *)(AS + (long)cg * ms + p0 + j0), (uint)0);
   }
 }
 
@@ -396,17 +395,18 @@ KERNEL(256) void fn_moe_down_w4a8_v3(global const uchar *AQ, global const float 
 // fn_moe_up_dpas_fast. AS coalesced: W8_Q8_ROW + vstore8 when the tile fills (lane 0).
 #define TGBS(c) ((2 * cg + ((c) & 1)) * FN_D_GROUPS)
 KERNEL(256) void fn_moe_sh_up_w4a8_q8_v2(global const uchar *XQ, global const float *XS, global const ushort *XB,
-                                          int ms, int Ka,
+                                          int ms,
                                           global const uint *GW, global const ushort *GS, global const ushort *GB,
                                           global const uint *UW, global const ushort *US, global const ushort *UB,
-                                          global uchar *AQ, global float *AS, global ushort *AB, int sh_w, int R) {
+                                          int sh_w, int R, global uchar *AQ, global float *AS, global ushort *AB,
+                                          int ms_a) {
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
   const int m0 = (int)get_group_id(1) * 128 + (sg & 3) * 32, vrows = min(32, R - m0);
   const int cg = (int)get_group_id(0) * 4 + (sg >> 2);
   if (vrows <= 0 || cg >= (sh_w >> 5)) return;
   const int nblk = (vrows + 7) >> 3;
   W8_ACC(4, 4)
-  W8_TILE32(acc, 4, FN_D_GROUPS, GU_W, GU_S, GU_B, TGBS, XQ, XS, XB, Ka, ms, m0)
+  W8_TILE32(acc, 4, FN_D_GROUPS, GU_W, GU_S, GU_B, TGBS, XQ, XS, XB, FN_D, ms, m0)
 #undef TGBS
   const int ka = Q8_SLOT_K(2 * lane), kb = Q8_SLOT_K(2 * lane + 1);
   __attribute__((opencl_unroll_hint)) for (int k = 0; k < 4; k++) {
@@ -414,11 +414,9 @@ KERNEL(256) void fn_moe_sh_up_w4a8_q8_v2(global const uchar *XQ, global const fl
       const int j = k * 8 + r;
       if (j < vrows)
         W8_Q8_ROW(bf(swiglu(acc[0][k][r], acc[2][k][r])), bf(swiglu(acc[1][k][r], acc[3][k][r])),
-                     m0 + j, cg, AQ, AS, AB, m0 + j, (int)sh_w, ka, kb)
+                     m0 + j, cg, AQ, AS, AB, ms_a, sh_w, ka, kb)
     }
   }
-  if (lane == 0)
-    intel_sub_group_block_write((global uint *)(AS + (long)cg * (int)sh_w + m0), (uint)0);
 }
 #undef GU_W
 #undef GU_S

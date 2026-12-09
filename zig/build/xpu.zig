@@ -18,7 +18,7 @@ fn zeModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
 pub fn rowsGrf(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "rows_") or std.mem.eql(u8, name, "tp")) return true;
     if (!std.mem.startsWith(u8, name, "flashnext")) return false;
-    if (std.mem.endsWith(u8, name, "_moev3") or std.mem.endsWith(u8, name, "_moev3_35")) return false;
+    if (std.mem.endsWith(u8, name, "_moev3") or std.mem.endsWith(u8, name, "_moev3_35") or std.mem.endsWith(u8, name, "_moev3_35_is2")) return false;
     return !std.mem.endsWith(u8, name, "_prefillfast") and !std.mem.endsWith(u8, name, "_prefillfast_is2") and !std.mem.endsWith(u8, name, "_gdnchunk") and !std.mem.eql(u8, name, "flashnext_attnprefill");
 }
 

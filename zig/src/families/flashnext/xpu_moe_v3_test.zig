@@ -1,40 +1,33 @@
 const std = @import("std");
-const xpu_images = @import("xpu_flashnext_kernels");
+const ld = @import("xpu_load.zig");
+const pf = @import("xpu_prefill.zig");
 
-/// fn_moe_glue128 compact128 EXP_GRP128 layout: uint2 entries sized [GLUE_GROUP_ROWS / 128 + GLUE_MAX_GROUP]
-/// contiguous tiles. A GLUE_GROUP_ROWS row chunk covers 128 pairs per expert.
-const GLUE_GROUP_ROWS = 128; // EXP_GRP128 tile height (128 pairs per tile)
-const GLUE_HEADER_BYTES = 8; // uint2 entry = 8 bytes
-
-test "xpu_images: flashnext_moe_glue128 constant is present in the binary module" {
-    // The new M1 image constant must exist at 128 GRF (fn_moe_glue128.cl kernel module).
-    try std.testing.expect(xpu_images.flashnext_moe_glue128.len > 0);
+test "wp-k14e: moeGroups128 bounds 128-pair expert tiles" {
+    // 8192 rows * topk 8 = 65536 pairs over 256 experts -> at most 256 + 65536/128 = 768 tiles
+    try std.testing.expectEqual(@as(u32, 768), ld.moeGroups128(8192, 8, 256));
+    // 125B: 8192 rows * topk 10 = 81920 pairs over 512 experts -> 512 + 81920/128 = 1152 tiles
+    try std.testing.expectEqual(@as(u32, 1152), ld.moeGroups128(8192, 10, 512));
+    // Small rows: bounded by pairs (2 rows * 8 = 16 < 256)
+    try std.testing.expectEqual(@as(u32, 16), ld.moeGroups128(2, 8, 256));
 }
 
-test "xpu_images: flashnext_moe_glue128_35 constant is present at 128 GRF" {
-    try std.testing.expect(xpu_images.flashnext_moe_glue128_35.len > 0);
+test "wp-k14e: moeGatherV2X covers 8 pairs per work-group" {
+    try std.testing.expectEqual(@as(u32, 8192), ld.moeGatherV2X(8192, 8, 256));
+    try std.testing.expectEqual(@as(u32, 1), ld.moeGatherV2X(1, 8, 256));
+    try std.testing.expectEqual(@as(u32, 2), ld.moeGatherV2X(2, 8, 256));
+    try std.testing.expectEqual(@as(u32, 667), ld.moeGatherV2X(667, 8, 256));
 }
 
-test "xpu_images: EXP_GRP128 uint2 entry storage is sized for 128 pair groups" {
-    // The EXP_GRP128 constant in xpu_state.zig is [chunk_cap * 10] i32 = chunk_cap * 10 * 4 bytes.
-    // Each tile in a W8_BIAS4_TBS row block covers NBLK_R4 * ROW_TILE entries = 8 rows * 16 groups = 128 pairs.
-    // One EXP_GRP128 tile = 128 pairs (compact128 layout). For a chunk of 128 rows: 128 rows / 128 rows-per-tile
-    // = 1 tile + the per-group overhead (group_entry_offset member), stored as [chunk_cap * 10] i32 = 40 * 4 = 160 bytes.
-    // The W8_BIAS4_TBS reads rows 0..127 across NBLK_R4 = 4 stock tile blocks x 2d_block_write_16b_8r16x1c (16 columns each).
-    const chunk_cap = 128;
-    const expected_i32 = chunk_cap * 10; // xpu_state.zig: [chunk_cap * 10] i32
-    // Sanity: 128 rows per tile * 10 bytes per EXP_GRP128 entry = 1280 bytes, well under 160-byte chunk.
-    try std.testing.expect(expected_i32 * 4 >= GLUE_GROUP_ROWS * GLUE_HEADER_BYTES / 10 + 4);
-}
+test "wp-k14e: shared SwiGLU Q8 (sq) fits inside dead aq buffer without aliasing moe_down or dq" {
+    // 35B TP=1 (shared W8Layout inside moe_down)
+    const l35 = pf.W8Layout.initDown(2048, 512, 8192, 8, 8192, 8192 * 8 * 2048 * 4, 2);
+    const sq35: pf.Q8 = .{ .ms = l35.ms_d, .k = 512 };
+    try std.testing.expect(sq35.bytes() <= l35.aq.bytes());
+    try std.testing.expect(l35.aq_off >= 8192 * 8 * 2048 * 2); // past BF16 MOE_DOWN
+    try std.testing.expect(l35.aq_off + sq35.bytes() <= l35.dq_off); // before dq (x)
 
-test "xpu_images: EXP_GRP128 tile count per 128-row chunk" {
-    // fn_moe_glue128 W8_BIAS4_TBS kernel: one work-group covers GLUE_GROUP_ROWS = 128 pairs.
-    // EXP_GRP128 entries per chunk = chunk_cap * 10 stores (each i32 slot holds 1 expert = 1 entry).
-    // The rf_stack layout in fp_stack.zig computes: n_exp_groups = max_groups + groups_threshold + groups_over.
-    // For chunk_cap = 128: (2048 - 128 + 2 * max_chunks + 1) / 128 = (2048 + 2600 + 1) / 128 ≈ 36 tiles.
-    // xpu_state.zig stores [chunk_cap * 10] = 1280 bytes = 1280 i32 slots = 256 EXP_GRP128 tiles (16 bytes each).
-    const chunk_cap = 128;
-    const max_chunks = 2;
-    const glue_tiles = (2048 - chunk_cap + 2 * max_chunks + 1) / GLUE_GROUP_ROWS; // (2048 + 4 + 1) / 128 = 16.
-    try std.testing.expect(glue_tiles <= chunk_cap / 10 + 1); // bounded by [chunk_cap * 10] array
+    // 35B TP=2 ISHARD=2 (own W8Layout, moe_w=256, sh_w=512)
+    const l35_is2 = pf.W8Layout.initDown(2048, 256, 8192, 8, 8192, 8192 * 8 * 2048 * 4, 4);
+    try std.testing.expect(sq35.bytes() <= l35_is2.aq.bytes());
+    try std.testing.expect(l35_is2.aq_off + sq35.bytes() <= l35_is2.dq_off);
 }

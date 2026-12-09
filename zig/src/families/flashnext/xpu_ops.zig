@@ -773,7 +773,11 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     } else {
         try d.launch(if (kf_ctrl) |f| f.route_topk else d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
         if (rows > 16) if (d.kf_prefill) |kp| {
-            try d.launch(kp.moe_compact64, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
+            const use_c128 = if (d.kf_moev3) |mv|
+                (mv.mode == 1 and d.kf_v2 == null and kp.w8 != null and kp.w8.?.layout.denseFits(rows, shp.ms.dims))
+            else
+                false;
+            try d.launch(if (use_c128) d.kf_moev3.?.compact128 else kp.moe_compact64, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
             return moePrefill(d, a, lw, shp, kp, rows, out_f32);
         };
         const compact = if (kf_ctrl != null and rows <= 16) kf_ctrl.?.moe_compact else d.k.moe_compact;
@@ -898,6 +902,45 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
         const x = from_mq orelse try quantDense(d, w, a.mixed, rows, shp.ms.dims);
         const gq = q8Ptrs(w.base.?, l.gq_off, l.gq);
         const aq = q8Ptrs(w.base.?, l.aq_off, l.aq);
+        if (d.kf_moev3) |mv| if (v2 == null) {
+            try d.launch(mv.gather_q8_v2, .{ .x = ld.moeGatherV2X(rows, shp.ms.topk, shp.local_e) }, .{
+                x.q, x.s, x.b, x.ms, a.active, a.n_act, gq.q, gq.s, gq.b, gq.ms,
+            });
+            if (mv.mode == 1) {
+                const groups128 = ld.moeGroups128(rows, shp.ms.topk, shp.local_e);
+                try d.launch(mv.up_128x128, .{ .x = @intCast(((shp.local_moe_w / 32) + 3) / 4), .y = groups128 }, .{
+                    gq.q, gq.s, gq.b, gq.ms, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, aq.q, aq.s, aq.b,
+                });
+                try d.launch(mv.down_v3, .{ .x = @intCast(shp.ms.dims / 256), .y = groups128 }, .{
+                    aq.q, aq.s, aq.b, aq.ms, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+                });
+            } else {
+                try d.launch(mv.up_64x256, .{ .x = @intCast(((shp.local_moe_w / 32) + 7) / 8), .y = groups }, .{
+                    gq.q, gq.s, gq.b, gq.ms, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, aq.q, aq.s, aq.b,
+                });
+                try d.launch(w.moe_down, .{ .x = pf.moeDownW8X(shp.ms.dims), .y = groups }, .{
+                    aq.q, aq.s, aq.b, aq.ms, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+                });
+            }
+            const sq_meta: pf.Q8 = .{ .ms = l.ms_d, .k = shp.sh_w };
+            if (has_sh and l.denseFits(rows, shp.sh_w) and sq_meta.bytes() <= l.aq.bytes()) {
+                // aq is dead after routed down and never overlaps a.moe_down or x (dq_off); reuse l.aq_off for sq
+                const sq = q8Ptrs(w.base.?, l.aq_off, sq_meta);
+                try d.launch(mv.sh_up_q8_v2, .{ .x = @intCast(((shp.sh_w / 32) + 3) / 4), .y = @intCast((rows + 127) / 128) }, .{
+                    x.q, x.s, x.b, x.ms, sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, sh_w_i, r_i, sq.q, sq.s, sq.b, sq.ms,
+                });
+                try linearW8Q(d, w, lw.shared_down, sq, a.sh_out, rows, true);
+            } else if (has_sh) {
+                try d.launch(w.sh_up, .{ .x = pf.moeUpW8X(shp.sh_w), .y = pf.rowTiles(rows) }, .{
+                    x.q, x.s, x.b, x.ms, sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, sh_w_i, r_i,
+                });
+                try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
+            }
+            try d.launch(if (f32_down) mv.combine_f32_128 else mv.combine_bf16_128, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
+                a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(has_sh)), r_i,
+            });
+            return;
+        }
         try d.launch(w.gather_q8, .{ .x = pairs }, .{ x.q, x.s, x.b, x.ms, a.active, a.n_act, gq.q, gq.s, gq.b, gq.ms });
         if (v2) |v| {
             // XPU_PREFILL_V2=1: wider routed tiles, the shared SwiGLU quantized in its gate + up, the combine through

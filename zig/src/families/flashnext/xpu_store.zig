@@ -499,6 +499,30 @@ pub const PrefillW8 = struct {
     layout: @import("xpu_prefill.zig").W8Layout = undefined,
 };
 
+/// XPU_PF_MOE4=1|2 (WP-K14e) MoE prefill kernels: 128-GRF glue (`fn_moe_glue128.cl`) + 256-GRF v3 W4A8 GEMMs
+/// (`fn_moe_v3.cl`). Mode 1 runs 128-pair compact/up_128x128/down_v3; mode 2 runs 64-pair compact64/up_64x256/stock down.
+pub const MoeV3Kernels = struct {
+    mode: u8,
+    compact128: ze.H,
+    gather_q8_v2: ze.H,
+    combine_bf16_128: ze.H,
+    combine_f32_128: ze.H,
+    up_128x128: ze.H,
+    up_64x256: ze.H,
+    down_v3: ze.H,
+    sh_up_q8_v2: ze.H,
+};
+
+pub fn moeGroups128(rows: usize, k_top: usize, local_e: usize) u32 {
+    const pairs = rows * @min(k_top, local_e);
+    return @intCast(@min(pairs, local_e + pairs / 128));
+}
+
+pub fn moeGatherV2X(rows: usize, k_top: usize, local_e: usize) u32 {
+    const pairs = rows * @min(k_top, local_e);
+    return @intCast((pairs + 7) / 8);
+}
+
 /// XPU_GDN_CHUNK=1 chunked-WY Gated DeltaNet prefill from `fn_gdn_chunk.cl` (image flashnext_gdnchunk /
 /// flashnext35_gdnchunk): `prep` builds W, U, QKc and the decays of every (chunk, value head), `scan` walks the chunks.
 pub const GdnChunkKernels = struct {
@@ -668,6 +692,7 @@ pub const Dev = struct {
     kf_vf: ?VerifyFuseKernels = null, // set by loadVerifyFuse (XPU_VERIFY_FUSE=1): fused verify router + route, down + combine, HC up-mix
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
     kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1|2): Q4 projections on rows > 16
+    kf_moev3: ?MoeV3Kernels = null, // set by loadMoeV3 (XPU_PF_MOE4=1|2): 128-GRF glue + 256-GRF MoE v3 GEMMs
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
     kf_v2: ?PrefillV2Kernels = null, // set by loadPrefillV2 (XPU_PREFILL_V2=1): wider prefill tiles and fused epilogues
     kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention + XMX scores
@@ -925,6 +950,28 @@ pub const Dev = struct {
             };
         }
         d.kf_v2 = v;
+    }
+
+    /// Load the XPU_PF_MOE4=1|2 images (`fn_moe_glue128.cl` at 128 GRF + `fn_moe_v3.cl` at 256 GRF) into `d.kf_moev3`.
+    pub fn loadMoeV3(d: *Dev, variant: Variant, moe_ishard: bool, mode: u8) !void {
+        const is35 = variant == .qwen4_35b;
+        const is2 = is35 and moe_ishard;
+        const mg = try d.g.module(if (is35) &kbin.flashnext_moe_glue128_35 else &kbin.flashnext_moe_glue128);
+        const mv = try d.g.module(if (is35)
+            (if (is2) &kbin.flashnext_moev3_35_is2 else &kbin.flashnext_moev3_35)
+        else
+            &kbin.flashnext_moev3);
+        d.kf_moev3 = .{
+            .mode = mode,
+            .compact128 = try d.loadK(mg, "fn_moe_compact128", 256),
+            .gather_q8_v2 = try d.loadK(mg, "fn_moe_gather_q8_v2", 256),
+            .combine_bf16_128 = try d.loadK(mg, "fn_moe_combine_bf16_128", 128),
+            .combine_f32_128 = try d.loadK(mg, "fn_moe_combine_f32_128", 128),
+            .up_128x128 = try d.loadK(mv, "fn_moe_up_w4a8_v3_128x128", 256),
+            .up_64x256 = try d.loadK(mv, "fn_moe_up_w4a8_v3_64x256", 256),
+            .down_v3 = try d.loadK(mv, "fn_moe_down_w4a8_v3", 256),
+            .sh_up_q8_v2 = try d.loadK(mv, "fn_moe_sh_up_w4a8_q8_v2", 256),
+        };
     }
 
     /// Load the XPU_ATTN_PREFILL=1 image (`fn_attn_prefill.cl`, both shapes, 5 kernels) into `d.kf_attnprefill`.

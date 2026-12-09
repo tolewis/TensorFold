@@ -148,6 +148,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_PREFILL_V2", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next prefill v2 kernels: 256 x 256 W4A8 tiles, wider MoE tiles, fused int8 epilogues and 4-row HC norm with XPU_FAST_PREFILL=2 and XPU_FAST_CTRL=1, 512-row GDN sub-ranges with XPU_GDN_CHUNK=1; default 0)" },
     .{ .name = "XPU_GDN_CHUNK", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next Gated DeltaNet prefill of 64 rows or more on the chunked-WY DPAS kernels; default 0)" },
     .{ .name = "XPU_ATTN_PREFILL", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next int8 GQA-8 attention of more than 16 rows on the one-pass prefill kernel; default 0)" },
+    .{ .name = "XPU_PF_MOE4", .scope = .xpu, .kind = .u32, .only = &.{ 0, 1, 2 }, .forms = "0 (off), 1 (128-pair compact/up_128x128/down_v3 + 128-GRF glue + sh_up_q8_v2), 2 (64-pair up_64x256 + 128-GRF glue + sh_up_q8_v2); default 0" },
     .{ .name = "XPU_TP_SPIN", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs Flash Next TP=2 AllReduces of up to 16 rows on the event-free peer-store spin kernel; default 0)" },
     .{ .name = "XPU_TP_HC_FUSE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 fuses Flash Next TP=2 spin AllReduce with 4-stream HC writeback and RMSNorm; requires XPU_TP_SPIN=1 and tp 2; default 0)" },
     .{ .name = "XPU_PLE_VRAM", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 shards Layer 1 PLE n-gram table into GPU VRAM with 4 GiB headroom fallback; default 0)" },
