@@ -69,6 +69,8 @@ pub const Options = struct {
     tp_hc_fuse: bool = false,
     /// XPU_PLE_VRAM=1: shard Layer 1 PLE n-gram table into GPU VRAM (falls back to host RAM if < 4 GiB headroom).
     ple_vram: bool = false,
+    /// XPU_PLE_ASYNC=1: overlap the host PLE gather with Layer 0 via the double-buffered async staging.
+    ple_async: bool = false,
     /// XPU_MOE_ISHARD=1: shard Qwen4-35B routed MoE experts along intermediate width I=512->256/rank on TP=2.
     moe_ishard: bool = false,
     /// XPU_L0_GRAPH=1: replay 1..16-row passes from recorded Level Zero regular command lists (xpu_graph.zig); needs
@@ -166,6 +168,10 @@ pub const Engine = struct {
         if (o.tp_hc_fuse) runner.loadTpHcFuse();
         runner.pf_qsa4 = fwd.ops.pfQsa4Mode(o.pf_qsa4);
         if (o.ple_vram) _ = try runner.loadPleVram();
+        if (o.ple_async) runner.loadPleAsync() catch |err| {
+            runner.deinit();
+            return err;
+        };
         if (o.l0_graph) runner.loadGraph() catch |err| {
             runner.deinit();
             return err;
@@ -270,6 +276,7 @@ pub const Engine = struct {
 
     /// The PLE table location for the startup banner: "vram" (XPU_PLE_VRAM=1 active) or "host".
     pub fn pleName(e: *const Engine) []const u8 {
+        if (e.r.ple_async != null) return "host-async";
         return if (e.r.ple_vram_on) "vram" else "host";
     }
 
@@ -428,6 +435,7 @@ pub const Engine = struct {
     }
 
     pub fn reset(e: *Engine) !void {
+        if (e.r.ple_async) |pa| pa.discardPending();
         try e.r.resetSeq(e.r.cur);
         e.m.pos = 0;
     }
@@ -542,6 +550,9 @@ pub const Engine = struct {
         while (t < to) {
             const n = @min(step, to - t);
             const last = (t + n == prompt.len);
+            const next_n = @min(step, to - (t + n));
+            e.r.ple_next_tokens = if (next_n > 16) prompt[t + n .. t + n + next_n] else null;
+            defer e.r.ple_next_tokens = null;
             try e.r.forwardPass(prompt[t .. t + n], true, if (last) .last else .none, if (e.r.has_mtp) save_dsts else null);
             e.m.pos = e.r.cur.pos;
             const absorb = if (last) n - 1 else n;

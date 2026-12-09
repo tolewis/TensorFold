@@ -3,6 +3,10 @@ const std = @import("std");
 const core = @import("core");
 const host_pool = @import("host_pool.zig");
 
+comptime {
+    @setEvalBranchQuota(100_000);
+}
+
 const golden: u64 = 0x9E3779B97F4A7C15;
 const mix1: u64 = 0xBF58476D1CE4E5B9;
 const mix2: u64 = 0x94D049BB133111EB;
@@ -20,6 +24,8 @@ fn f32FromBf16(b: []const u8, i: usize) f32 {
 }
 
 const NibV = @Vector(8, f32);
+/// The WP-K14f software-prefetch distance used by fill() to hide random 4-KiB DRAM misses across the 12 GiB mmap.
+pub const pf_dist: usize = 4;
 
 inline fn nibbleVec(word: u32) NibV {
     return .{
@@ -52,7 +58,8 @@ pub fn dequantRow(weight: []const u8, scales: []const u8, biases: []const u8, di
             const raw = nibbleVec(word) * svec + bvec;
             const dst = g * 32 + i * 8;
             if (w_scale == 1.0) {
-                inline for (0..8) |j| out[dst + j] = toBf16(raw[j]);
+                const b8 = toBf16Vec8(raw);
+                inline for (0..8) |j| out[dst + j] = b8[j];
             } else {
                 inline for (0..8) |j| {
                     const rb = toBf16(raw[j]);
@@ -62,6 +69,25 @@ pub fn dequantRow(weight: []const u8, scales: []const u8, biases: []const u8, di
         }
     }
 }
+
+/// Eight f32 values rounded to bf16 bits at once: the same arithmetic as `core.bf16_round.bits`, so it is
+/// bit-exact (ties to even, NaN stays NaN with the top payload bit, overflow reaches Inf).
+pub fn toBf16Vec8(v: @Vector(8, f32)) [8]u16 {
+    const u: @Vector(8, u32) = @bitCast(v);
+    const rounded = (u +% @as(@Vector(8, u32), @splat(0x7FFF)) +% ((u >> @as(@Vector(8, u32), @splat(16))) & @as(@Vector(8, u32), @splat(1)))) >> @splat(16);
+    const nan_val = (u >> @as(@Vector(8, u32), @splat(16))) | @as(@Vector(8, u32), @splat(0x0040));
+    const nan_mask = (u & @as(@Vector(8, u32), @splat(0x7FFFFFFF))) > @as(@Vector(8, u32), @splat(0x7F800000));
+    const res: @Vector(8, u16) = @truncate(@select(u32, nan_mask, nan_val, rounded));
+    var out: [8]u16 = undefined;
+    inline for (0..8) |j| out[j] = res[j];
+    return out;
+}
+
+/// Two rounds going the other way: software-prefetch hint bytes for the locators three reads ahead.
+pub fn locateFast(h: Hash, row: i64) !struct { shard: usize, local: usize } {
+    return try h.locate(row);
+}
+
 
 pub const Hash = struct {
     n: usize,
@@ -110,7 +136,7 @@ pub const Hash = struct {
             acc += base + @as(i64, @intFromBool(i < extra));
         }
         h.starts[args.shards] = acc;
-        const half: u64 = @max(1, (((1 << 63) - 1) / @max(args.vocab, 1)) / 2);
+        const half: u64 = @max(1, (((@as(u64, 1) << 63) - 1) / @max(args.vocab, 1)) / 2);
         const seed = args.seed +% prime_step *% @as(u64, @intCast(args.ple_index));
         for (0..args.ngram) |i| {
             const mixed = splitmix64(seed +% golden *% @as(u64, @intCast(i + 1)));
@@ -139,9 +165,11 @@ fn splitmix64(value: u64) u64 {
 }
 
 fn isPrime(value: u64) bool {
+    comptime { @setEvalBranchQuota(10_000); }
     if (value < 2) return false;
     if (value % 2 == 0) return value == 2;
     var d: u64 = 3;
+    // Two branches per div pass, so the comptime evaluator stays inside the branch quota.
     while (d <= value / d) : (d += 2) if (value % d == 0) return false;
     return true;
 }
@@ -328,6 +356,39 @@ fn hostRamAvailableBytes(io: std.Io, gpa: std.mem.Allocator) u64 {
     return 0;
 }
 
+/// WP-K14f: compute the n-gram IDs for a token run deterministically, without touching history: same IDs as
+/// `rows` produces (per-token `lastIds` over the advanced window), so the async worker never mutates `history`
+/// and the caller advances it synchronously with the exact same result.
+pub fn computeIds(h: Hash, history: []const i64, tokens: []const u32, out_ids: []i64) !void {
+    const heads = h.heads;
+    const hlen = history.len;
+    if (hlen != h.n - 1 or out_ids.len != tokens.len * heads) return error.UnexpectedTensor;
+    var win: [max_n]i64 = undefined;
+    @memcpy(win[0..hlen], history);
+    for (tokens, 0..) |token, t| {
+        try lastIds(h, win[0..hlen], @intCast(token), out_ids[t * heads ..][0..heads]);
+        for (0..hlen - 1) |i| win[i] = win[i + 1];
+        win[hlen - 1] = @intCast(token);
+    }
+}
+
+/// WP-K14f: same IDs as `rows`, but advances `history` in place exactly as `rows` does (bit-identical):
+/// per-token `lastIds` over the rolled window, then the window's tail back into `history`. Lets the
+/// worker own its own ids copy while the caller advances shared state with the same result.
+pub fn computeIdsAndAdvance(h: Hash, history: []i64, tokens: []const u32, out_ids: []i64) !void {
+    const heads = h.heads;
+    const hlen = history.len;
+    if (hlen != h.n - 1 or out_ids.len != tokens.len * heads) return error.UnexpectedTensor;
+    var win: [max_n]i64 = undefined;
+    @memcpy(win[0..hlen], history);
+    for (tokens, 0..) |token, t| {
+        try lastIds(h, win[0..hlen], @intCast(token), out_ids[t * heads ..][0..heads]);
+        for (0..hlen - 1) |i| win[i] = win[i + 1];
+        win[hlen - 1] = @intCast(token);
+    }
+    @memcpy(history, win[0..hlen]);
+}
+
 pub const Ngram = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -466,6 +527,14 @@ pub const Ngram = struct {
         const dh = g.hash.dh;
         for (lo..hi) |i| {
             const loc = try g.hash.locate(ids[i]);
+            // WP-K14f: prefetch the next lookup's first cache lines: the gather walks a 12 GiB
+            // random-ish access pattern, and constant-distance hints cut the DRAM miss stalls.
+            if (i + pf_dist < ids.len) {
+                const plocs = try g.hash.locate(ids[i + pf_dist]);
+                @prefetch(&g.w[plocs.shard][plocs.local * (dh / 8) * 4], .{ .rw = .read, .locality = 0, .cache = .data });
+                @prefetch(&g.s[plocs.shard][plocs.local * (dh / 32) * 2], .{ .rw = .read, .locality = 0, .cache = .data });
+                @prefetch(&g.b[plocs.shard][plocs.local * (dh / 32) * 2], .{ .rw = .read, .locality = 0, .cache = .data });
+            }
             const row = out[i * dh ..][0..dh];
             try dequantRow(g.w[loc.shard], g.s[loc.shard], g.b[loc.shard], dh, loc.local, g.scale, row);
         }
@@ -556,5 +625,20 @@ pub const Ngram = struct {
             const split: Split = .{ .g = g, .ids = ids, .out = out, .per = (items + n_threads - 1) / n_threads };
             try g.pool.?.run(n_threads, .{ .ctx = &split, .run = Split.part });
         }
+    }
+
+
+    /// WP-K14f: gather host PLE rows for precomputed IDs with caller-supplied scratch (no heap allocation),
+    /// matching rows' thread count via the shared pool so a worker's gather runs in parallel.
+    pub fn fillIds(g: *const Ngram, ids: []const i64, out: []u16) !void {
+        const dh = g.hash.dh;
+        if (out.len < ids.len * dh) return error.UnexpectedTensor;
+        const n_threads = @min(host_pool.max_parts, ids.len / 4);
+        if (n_threads <= 1 or g.pool == null) {
+            try g.fill(ids, out, 0, ids.len);
+            return;
+        }
+        const split: Split = .{ .g = g, .ids = ids, .out = out, .per = (ids.len + n_threads - 1) / n_threads };
+        try g.pool.?.run(n_threads, .{ .ctx = &split, .run = Split.part });
     }
 };

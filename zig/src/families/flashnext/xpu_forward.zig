@@ -4,6 +4,7 @@ const ze = @import("ze");
 const tp_mod = @import("xpu_tp");
 const kbin = @import("xpu_flashnext_kernels");
 const ple = @import("xpu_ple.zig");
+const ple_async = @import("xpu_ple_async.zig");
 pub const ple_vram = @import("xpu_ple_vram.zig");
 const ld = @import("xpu_load.zig");
 pub const st = @import("xpu_state.zig");
@@ -70,6 +71,12 @@ pub const Runner = struct {
     // --drafter on TP > 1: 2 ping-pong sets of device-scope events ([0] rank 0's draft rows ready, [rk] rank rk done)
     df_evs: [2][max_tp]ze.H = .{ @splat(null), @splat(null) },
     df_ev_slot: u1 = 0,
+    // XPU_PLE_ASYNC=1: overlapped double-buffered host PLE staging (xpu_ple_async.zig). Slot 0 writes host_ple,
+    // slot 1 writes ple_async_b. Chunk t's Layer 1 H2D copy kicks off chunk t+1 into the alternate slot so host
+    // gather overlaps completely with Layers 1..39.
+    ple_async: ?*ple_async.PleAsync = null,
+    ple_async_b: []u16 = &.{},
+    ple_next_tokens: ?[]const u32 = null,
     df2_async: bool = false, // XPU_DF2_ASYNC=1: zero-sync commit/absorb/propose pipelining + batched multi-stream submit
     // WP-K11b XPU_DF2_TP_TOPK=1: per-rank top-16 staging for peer ranks (1..tp)
     df_rk_topk: [max_tp]?DfRankTopk = @splat(null),
@@ -198,6 +205,22 @@ pub const Runner = struct {
         return r;
     }
 
+    /// XPU_PLE_ASYNC=1: starts the double-buffered async host PLE worker and allocates the second pinned slab.
+    pub fn loadPleAsync(r: *Runner) !void {
+        if (r.ple_vram_on or r.ple_async != null) return;
+        const d = r.shp.ms.dims;
+        const second = try st.allocHostSlice(u16, &r.devs[0], r.gpus[0..r.tp], r.chunk_cap * d);
+        errdefer st.freeHostSlice(u16, &r.devs[0], r.gpus[0..r.tp], second);
+        const pa = try r.gpa.create(ple_async.PleAsync);
+        errdefer r.gpa.destroy(pa);
+        pa.* = try ple_async.PleAsync.init(r.gpa, r.io, &r.ngram, r.chunk_cap * ple.max_heads);
+        errdefer pa.deinit(r.gpa);
+        try pa.spawnWorker();
+        r.ple_async = pa;
+        r.ple_async_b = second;
+        std.log.info("flashnext-xpu: XPU_PLE_ASYNC=1: overlapped double-buffered host PLE staging ({d}-row slabs)", .{r.chunk_cap});
+    }
+
     /// XPU_PLE_VRAM=1: upload sharded PLE tables to GPU VRAM if free VRAM permits (with 4 GiB headroom).
     /// Falls back cleanly to host RAM PLE (and starts host warm) if free VRAM is insufficient.
     pub fn loadPleVram(r: *Runner) !bool {
@@ -237,6 +260,11 @@ pub const Runner = struct {
 
     pub fn deinit(r: *Runner) void {
         r.syncAll() catch {};
+        if (r.ple_async) |pa| {
+            pa.deinit(r.gpa); // stops the worker and frees both scratch slices
+            r.gpa.destroy(pa);
+        }
+        if (r.ple_async_b.len > 0) st.freeHostSlice(u16, &r.devs[0], r.gpus[0..r.tp], r.ple_async_b);
         r.graphs.deinit(r.graphDropper()); // regular lists before the context goes
         r.ms_graphs.deinit(r.graphDropper());
         for (0..r.tp) |rk| st.freeGdnChunk(&r.devs[rk], &r.acts[rk]);
@@ -966,6 +994,20 @@ pub const Runner = struct {
     fn passBody(r: *Runner, s: *Seq, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque, df_taps: ?*anyopaque, df_row0: usize, pos0: usize, comptime graph_rec: bool) !void {
         const rows = ids.len;
         const fuse_hc = r.tp_hc_fuse and rows > 1 and r.comm.spinHcNormEligible(rows, r.shp.ms.dims);
+        // XPU_PLE_ASYNC=1: check if chunk t was prefetched during chunk t-1's Layers 1..39; else kick off slot 0
+        // before Embed + Layer 0 so host PLE gather overlaps with GPU Layer 0. Decode (rows <= 16) stays inline.
+        var ple_slot: ?ple_async.Match = null;
+        if (!r.ple_vram_on and !graph_rec and rows > 16) if (r.ple_async) |pa| {
+            const ple_dims = r.shp.ms.dims;
+            if (pa.findPrefetched(@intFromPtr(s), pos0, @intCast(ids[0]), @intCast(ids[rows - 1]), rows * ple_dims)) |m| {
+                advanceHistory(&s.history, ids);
+                ple_slot = m;
+            } else {
+                const gen = try pa.startFromTokens(0, r.ngram.hash, &s.history, ids, r.host_ple[0 .. rows * ple_dims], pos0, @intFromPtr(s));
+                advanceHistory(&s.history, ids);
+                ple_slot = .{ .slot = 0, .gen = gen };
+            }
+        };
         // Stage token IDs into USM & queue async DMA + Embed + ALL of Layer 0 BEFORE host PLE gather!
         if (!graph_rec) for (ids, 0..) |tok, i| {
             r.host_ids[i] = @intCast(tok);
@@ -1044,10 +1086,25 @@ pub const Runner = struct {
             try ple_vram.gatherLinear(r.devs[0..r.tp], r.gpus[0..r.tp], r.lists[0..r.tp], r.acts[0..r.tp], r.ple_vram_tables[0..r.tp], &r.comm, r.ngram.hash.heads, r.shp.ms.dims, rows);
             for (0..r.tp) |rk| try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
         } else {
-            if (!graph_rec) try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * r.shp.ms.dims]);
-            for (0..r.tp) |rk| {
-                try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * r.shp.ms.dims * 2);
-                try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
+            const ple_dims = r.shp.ms.dims;
+            if (ple_slot) |m| {
+                const pa = r.ple_async.?;
+                const slab = try pa.awaitAndConsume(m.slot, m.gen);
+                for (0..r.tp) |rk| {
+                    try r.devs[rk].copy(r.acts[rk].ple_emb, slab.ptr, rows * ple_dims * 2);
+                    try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
+                }
+                if (r.ple_next_tokens) |next_toks| if (next_toks.len > 16) {
+                    const alt: usize = 1 - m.slot;
+                    const alt_buf = if (alt == 0) r.host_ple else r.ple_async_b;
+                    _ = try pa.startFromTokens(alt, r.ngram.hash, &s.history, next_toks, alt_buf[0 .. next_toks.len * ple_dims], pos0 + rows, @intFromPtr(s));
+                };
+            } else if (!graph_rec) {
+                try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * ple_dims]);
+                for (0..r.tp) |rk| {
+                    try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * ple_dims * 2);
+                    try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
+                }
             }
         }
 

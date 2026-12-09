@@ -605,6 +605,12 @@ pub fn allocHostSlice(comptime T: type, d0: *Dev, gpus: []ze.Gpu, count: usize) 
     return slice;
 }
 
+/// The matching free for `allocHostSlice`: release the pinned host allocation back to the driver.
+pub fn freeHostSlice(comptime T: type, d0: *Dev, gpus: []ze.Gpu, slice: []T) void {
+    _ = gpus;
+    if (slice.len > 0) d0.g.free(@ptrCast(slice.ptr));
+}
+
 fn arenaOff(base: *anyopaque, offset: usize) *anyopaque {
     return @ptrFromInt(@intFromPtr(base) + offset);
 }

@@ -149,6 +149,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
     const tp_hc_fuse: bool = try settings.read(bool, "XPU_TP_HC_FUSE", false);
     const ple_vram: bool = try settings.read(bool, "XPU_PLE_VRAM", false);
+    const ple_async: bool = try settings.read(bool, "XPU_PLE_ASYNC", false);
     const moe_ishard: bool = try settings.read(bool, "XPU_MOE_ISHARD", false);
     const l0_graph: bool = try settings.read(bool, "XPU_L0_GRAPH", false);
     const multislot: bool = try settings.read(bool, "XPU_MULTISLOT", false);
@@ -190,6 +191,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .tp_spin = tp_spin,
         .tp_hc_fuse = tp_hc_fuse,
         .ple_vram = ple_vram,
+        .ple_async = ple_async,
         .moe_ishard = moe_ishard,
         .l0_graph = l0_graph,
         .multislot = multislot,
