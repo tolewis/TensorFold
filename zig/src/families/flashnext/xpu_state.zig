@@ -669,7 +669,7 @@ pub fn newSeq(r: *Runner) !*Seq {
 pub fn freeSeq(r: *Runner, s: *Seq) void {
     if (s == &r.own) return;
     if (r.cur == s) r.cur = &r.own;
-    r.syncAll() catch {};
+    r.flushDeferred() catch {};
     // XPU_L0_GRAPH=1: the passes recorded on this stream point at the buffers freed below
     r.graphs.invalidateSeq(@intFromPtr(s), r.graphDropper());
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
@@ -706,7 +706,7 @@ pub fn bind(r: *Runner, s: *Seq) void {
 }
 
 pub fn resetSeq(r: *Runner, s: *Seq) !void {
-    try r.syncAll();
+    try r.flushDeferred();
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
     for (0..r.tp) |rk| {
@@ -875,7 +875,7 @@ pub fn snapBytes(r: *const Runner, at: u32) u64 {
 pub fn snapSave(r: *Runner, at: u32) !*Snap {
     const s = r.cur;
     if (s.pos != at or s.win_open) return error.SnapshotOutOfStep;
-    try r.syncAll();
+    try r.flushDeferred();
     const sn = try r.gpa.create(Snap);
     errdefer r.gpa.destroy(sn);
     sn.* = .{ .at = at, .history = s.history };
@@ -1033,7 +1033,7 @@ fn snapSaveHost(r: *Runner, sn: *Snap, s: *Seq, at: u32, conv_b: usize, st_b: us
 
 pub fn snapRestore(r: *Runner, sn: *const Snap) !void {
     const s = r.cur;
-    try r.syncAll();
+    try r.flushDeferred();
     if (r.host_cache) return snapRestoreHost(r, sn, s);
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;

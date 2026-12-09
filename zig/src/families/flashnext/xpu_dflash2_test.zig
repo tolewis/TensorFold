@@ -2,7 +2,10 @@
 //! quantizer and its DPAS tile packing, the context ring's cursors, and host mirrors of the kernels' tap, grouped
 //! conv, attention mask and chunked softmax, top 16 and selector walk against independent references.
 const std = @import("std");
+const ze = @import("ze");
 const ld = @import("xpu_load.zig");
+const store = @import("xpu_store.zig");
+const fwd = @import("xpu_forward.zig");
 const df2 = @import("xpu_dflash2.zig");
 const t = std.testing;
 const bfVal = df2.bfVal;
@@ -660,4 +663,464 @@ test "dflash2: RoPE inverse frequencies match HF's default rope at theta 1e7" {
     try t.expectEqual(@as(f32, 1.0), inv[0]);
     try t.expectApproxEqRel(@as(f32, @floatCast(1.0 / std.math.pow(f64, 1e7, 126.0 / 128.0))), inv[63], 1e-6);
     for (1..64) |i| try t.expect(inv[i] < inv[i - 1]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// WP-K13b host mirrors: fn_df2_block_attn_xmx, vectorized fn_df2_conv, and async pipelining / imm_dirty invariants.
+
+fn xmxKeyMask(u: usize, first: usize, nctx: usize, nk: usize, committed: usize, block: usize, window: usize, causal: bool) u32 {
+    if (u >= nk) return 0;
+    if (u < nctx) {
+        const kpos: i64 = @intCast(first + u);
+        const cpos: i64 = @intCast(committed);
+        const win: i64 = @intCast(window);
+        const mb: i64 = @min(@as(i64, @intCast(block)) - 1, (kpos - cpos) + (win - 1));
+        if (mb < 0) return 0;
+        return (@as(u32, 2) << @intCast(mb)) - 1;
+    }
+    var m: u32 = (@as(u32, 1) << @intCast(block)) - 1;
+    if (causal) {
+        const b = u - nctx;
+        m &= ~((@as(u32, 1) << @intCast(b)) - 1);
+    }
+    return m;
+}
+
+/// Exact host mirror of `fn_df2_block_attn_xmx` (single-pass 128-GRF XMX DPAS, 16-key double-buffered tiles,
+/// two 64-dim halves combined via x_slm, base-2 online softmax with BF16 P weights, direct BF16 store).
+fn blockAttnXmxMirror(
+    qb: []const u16, // [rows, 2048] bf16
+    kb: []const u16, // [rows, 256] bf16
+    vb: []const u16, // [rows, 256] bf16
+    rk: []const u16, // [ring, 256] bf16
+    rv: []const u16, // [ring, 256] bf16
+    out: []u16, // [rows, 2048] bf16
+    out_f32: []f32, // [rows, 2048] f32 (pre-BF16-round for tight numeric inspection)
+    committed: usize,
+    first: usize,
+    ctx_end: usize,
+    ring: usize,
+    window: usize,
+    block: usize,
+    causal: bool,
+) void {
+    const scale: f32 = 0.12751743074;
+    const nctx = if (ctx_end > first) ctx_end - first else 0;
+    const nk = nctx + block;
+    const n_tiles = (nk + 15) >> 4;
+    const ring_mask: usize = if ((ring & (ring - 1)) == 0) ring - 1 else 0;
+
+    if (n_tiles == 0) {
+        @memset(out[0 .. block * D], 0);
+        @memset(out_f32[0 .. block * D], 0);
+        return;
+    }
+
+    for (0..2) |kv| {
+        for (0..8) |gqa_h| {
+            const hq = kv * 8 + gqa_h;
+            var o: [8][128]f32 = @splat(@splat(0));
+            var lp: [8][16]f32 = @splat(@splat(0));
+            var m_max: [8]f32 = @splat(-1e29);
+
+            for (0..n_tiles) |ti| {
+                // Stage 16-key K and V tiles from ring (u < nctx) or block (u >= nctx)
+                var k_tile: [16][128]f32 = @splat(@splat(0));
+                var v_tile: [16][128]f32 = @splat(@splat(0));
+                for (0..16) |lane| {
+                    const u = (ti << 4) + lane;
+                    if (u < nk) {
+                        const src_k = if (u < nctx) blk: {
+                            const pos = first + u;
+                            const slot = if (ring_mask != 0) (pos & ring_mask) else (pos % ring);
+                            break :blk rk[slot * 256 + kv * 128 ..][0..128];
+                        } else kb[(u - nctx) * 256 + kv * 128 ..][0..128];
+                        const src_v = if (u < nctx) blk: {
+                            const pos = first + u;
+                            const slot = if (ring_mask != 0) (pos & ring_mask) else (pos % ring);
+                            break :blk rv[slot * 256 + kv * 128 ..][0..128];
+                        } else vb[(u - nctx) * 256 + kv * 128 ..][0..128];
+                        for (0..128) |d| {
+                            k_tile[lane][d] = bfVal(src_k[d]);
+                            v_tile[lane][d] = bfVal(src_v[d]);
+                        }
+                    }
+                }
+
+                // QK DPAS split across dh=0 (dims 0..63) and dh=1 (dims 64..127), combined via x_slm
+                var sc: [8][16]f32 = @splat(@splat(-1e30));
+                for (0..block) |r| {
+                    const qrow = qb[r * D + hq * 128 ..][0..128];
+                    for (0..16) |lane| {
+                        var s0: f32 = 0;
+                        var s1: f32 = 0;
+                        for (0..64) |d| s0 = @mulAdd(f32, bfVal(qrow[d]), k_tile[lane][d], s0);
+                        for (64..128) |d| s1 = @mulAdd(f32, bfVal(qrow[d]), k_tile[lane][d], s1);
+                        sc[r][lane] = (s0 + s1) * scale;
+                    }
+                }
+
+                // Exact sliding-window + causal bitmask
+                for (0..16) |lane| {
+                    const am = xmxKeyMask((ti << 4) + lane, first, nctx, nk, committed, block, window, causal);
+                    for (0..block) |r| {
+                        if (((am >> @intCast(r)) & 1) == 0) sc[r][lane] = -1e30;
+                    }
+                }
+
+                // Online base-2 softmax update + BF16-rounded P * V DPAS
+                for (0..block) |r| {
+                    var tmax: f32 = m_max[r];
+                    for (0..16) |lane| tmax = @max(tmax, sc[r][lane]);
+                    if (tmax > m_max[r]) {
+                        const al = std.math.exp2(m_max[r] - tmax);
+                        m_max[r] = tmax;
+                        for (0..128) |d| o[r][d] *= al;
+                        for (0..16) |lane| lp[r][lane] *= al;
+                    }
+                    var pb: [16]f32 = undefined;
+                    for (0..16) |lane| {
+                        const p = std.math.exp2(sc[r][lane] - m_max[r]);
+                        lp[r][lane] += p;
+                        pb[lane] = rbf(p); // BF16 A-operand to PV DPAS
+                    }
+                    for (0..128) |d| {
+                        var acc = o[r][d];
+                        for (0..16) |lane| acc = @mulAdd(f32, pb[lane], v_tile[lane][d], acc);
+                        o[r][d] = acc;
+                    }
+                }
+            }
+
+            for (0..block) |r| {
+                var lr: f32 = 0;
+                for (0..16) |lane| lr += lp[r][lane];
+                const inv: f32 = if (lr > 0) 1.0 / lr else 0;
+                for (0..128) |d| {
+                    const v = o[r][d] * inv;
+                    out_f32[r * D + hq * 128 + d] = v;
+                    out[r * D + hq * 128 + d] = toBf(v);
+                }
+            }
+        }
+    }
+}
+
+test "dflash2 mirror: fn_df2_block_attn_xmx matches fn_df2_attend + merge across rows, causal, ring wrap and nctx" {
+    var prng: std.Random.DefaultPrng = .init(1337);
+    const rng = prng.random();
+    const ring: usize = 1024;
+    const window: usize = 1024;
+    const max_rows: usize = 8;
+
+    const qb = try t.allocator.alloc(u16, max_rows * D);
+    defer t.allocator.free(qb);
+    const kb = try t.allocator.alloc(u16, max_rows * 256);
+    defer t.allocator.free(kb);
+    const vb = try t.allocator.alloc(u16, max_rows * 256);
+    defer t.allocator.free(vb);
+    const rk = try t.allocator.alloc(u16, ring * 256);
+    defer t.allocator.free(rk);
+    const rv = try t.allocator.alloc(u16, ring * 256);
+    defer t.allocator.free(rv);
+    const xmx_out = try t.allocator.alloc(u16, max_rows * D);
+    defer t.allocator.free(xmx_out);
+    const xmx_f32 = try t.allocator.alloc(f32, max_rows * D);
+    defer t.allocator.free(xmx_f32);
+    const ref_f32 = try t.allocator.alloc(f32, max_rows * D);
+    defer t.allocator.free(ref_f32);
+
+    gaussBf16(rng, qb, 0.35);
+    gaussBf16(rng, kb, 0.35);
+    gaussBf16(rng, vb, 0.25);
+    gaussBf16(rng, rk, 0.35);
+    gaussBf16(rng, rv, 0.25);
+
+    const Case = struct { rows: usize, nctx: usize, committed: usize, causal: bool };
+    const cases = [_]Case{
+        .{ .rows = 1, .nctx = 0, .committed = 0, .causal = true },
+        .{ .rows = 1, .nctx = 17, .committed = 1030, .causal = true }, // ring wrap: first=1013, 1013+17=1030 > 1024
+        .{ .rows = 1, .nctx = 1024, .committed = 1500, .causal = false }, // ring wrap + full window
+        .{ .rows = 4, .nctx = 0, .committed = 0, .causal = false },
+        .{ .rows = 4, .nctx = 17, .committed = 1030, .causal = true },
+        .{ .rows = 4, .nctx = 1024, .committed = 1600, .causal = true },
+        .{ .rows = 8, .nctx = 0, .committed = 0, .causal = true },
+        .{ .rows = 8, .nctx = 17, .committed = 1030, .causal = false },
+        .{ .rows = 8, .nctx = 1024, .committed = 1700, .causal = true },
+        .{ .rows = 8, .nctx = 1024, .committed = 1700, .causal = false },
+    };
+
+    const kbuf = try t.allocator.alloc([128]f32, 1024 + max_rows);
+    defer t.allocator.free(kbuf);
+    const vbuf = try t.allocator.alloc([128]f32, 1024 + max_rows);
+    defer t.allocator.free(vbuf);
+    var keys_ptr: [1024 + max_rows][]const f32 = undefined;
+    var vals_ptr: [1024 + max_rows][]const f32 = undefined;
+    var mask: [1024 + max_rows]bool = undefined;
+
+    for (cases) |c| {
+        const first = c.committed - c.nctx;
+        const nk = c.nctx + c.rows;
+        blockAttnXmxMirror(qb, kb, vb, rk, rv, xmx_out, xmx_f32, c.committed, first, c.committed, ring, window, c.rows, c.causal);
+
+        var max_abs: f64 = 0;
+        var ab: f64 = 0;
+        var aa: f64 = 0;
+        var bb: f64 = 0;
+
+        for (0..2) |kv| {
+            for (0..nk) |j| {
+                const src_k = if (j < c.nctx)
+                    rk[((first + j) % ring) * 256 + kv * 128 ..][0..128]
+                else
+                    kb[(j - c.nctx) * 256 + kv * 128 ..][0..128];
+                const src_v = if (j < c.nctx)
+                    rv[((first + j) % ring) * 256 + kv * 128 ..][0..128]
+                else
+                    vb[(j - c.nctx) * 256 + kv * 128 ..][0..128];
+                for (0..128) |d| {
+                    kbuf[j][d] = bfVal(src_k[d]);
+                    vbuf[j][d] = bfVal(src_v[d]);
+                }
+                keys_ptr[j] = &kbuf[j];
+                vals_ptr[j] = &vbuf[j];
+            }
+            for (0..c.rows) |qi| {
+                for (0..nk) |j| mask[j] = live(qi, j, c.nctx, first, c.committed, window, c.causal);
+                for (0..8) |gqa_h| {
+                    const hq = kv * 8 + gqa_h;
+                    var q_f32: [128]f32 = undefined;
+                    for (0..128) |d| q_f32[d] = bfVal(qb[qi * D + hq * 128 + d]);
+                    const ref_slice = ref_f32[qi * D + hq * 128 ..][0..128];
+                    attendMirror(&q_f32, keys_ptr[0..nk], vals_ptr[0..nk], mask[0..nk], ref_slice);
+                    const got_slice = xmx_f32[qi * D + hq * 128 ..][0..128];
+                    for (0..128) |d| {
+                        const g: f64 = got_slice[d];
+                        const r: f64 = ref_slice[d];
+                        max_abs = @max(max_abs, @abs(g - r));
+                        ab += g * r;
+                        aa += g * g;
+                        bb += r * r;
+                        // BF16 stored value matches rounded pre-store value bit-for-bit
+                        try t.expectEqual(toBf(got_slice[d]), xmx_out[qi * D + hq * 128 + d]);
+                    }
+                }
+            }
+        }
+        const cos = ab / @sqrt(aa * bb);
+        try t.expect(max_abs <= 1e-3);
+        try t.expect(cos >= 0.99999);
+    }
+}
+
+test "dflash2 mirror: vectorized fn_df2_conv matches scalar conv bit-for-bit" {
+    const rows = 8;
+    var prng: std.Random.DefaultPrng = .init(29);
+    const rng = prng.random();
+    const x = try t.allocator.alloc(f32, rows * D);
+    defer t.allocator.free(x);
+    var dyn: [rows * 512]f32 = undefined;
+    var base: [4 * D]f32 = undefined;
+    for (x) |*v| v.* = rbf(rng.floatNorm(f32));
+    for (&dyn) |*v| v.* = rbf(rng.floatNorm(f32) * 0.2);
+    for (&base) |*v| v.* = rbf(rng.floatNorm(f32) * 0.5);
+
+    for (0..2) |which| for (0..rows) |r| {
+        // 16 sub-groups x 128 channels = 2048; lane l holds channels sg*128 + k*16 + l (group sg*8 + k)
+        for (0..16) |sg| {
+            const b = sg * 128;
+            const g0 = sg * 8;
+            for (0..16) |lane| {
+                for (0..8) |k| {
+                    const c = b + k * 16 + lane;
+                    const g = g0 + k;
+                    const v0 = x[r * D + c];
+                    const k0 = base[(which * 2) * D + c];
+                    const dy0 = dyn[r * 512 + which * 256 + g];
+                    var o = rbf(k0 * v0);
+                    o = rbf(@mulAdd(f32, dy0, v0, o));
+                    if (r >= 1) {
+                        const v1 = x[(r - 1) * D + c];
+                        const k1 = base[(which * 2 + 1) * D + c];
+                        const dy1 = dyn[r * 512 + which * 256 + 128 + g];
+                        o = rbf(o + rbf(k1 * v1));
+                        o = rbf(@mulAdd(f32, dy1, v1, o));
+                    }
+                    try t.expectEqual(toBf(conv(x, &dyn, &base, which, r, c)), toBf(o));
+                }
+            }
+        }
+    };
+}
+
+test "dflash2: useXmxAttn guard checks flag, rows <= 8, and GQA-8 2-KV shape" {
+    var df: df2.Drafter = undefined;
+    df.cfg = .{
+        .hidden = 2048,
+        .inter = 6144,
+        .layers = 5,
+        .heads = 16,
+        .kv_heads = 2,
+        .head_dim = 128,
+        .vocab = 248320,
+        .window = 1024,
+        .block = 8,
+        .causal = true,
+        .mask_id = 248070,
+        .conv_k = 2,
+        .conv_g = 16,
+        .sel_rank = 256,
+        .sel_k = 16,
+        .ntaps = 5,
+        .taps = .{ 19, 23, 27, 31, 35, 0, 0, 0 },
+        .eps = 1e-6,
+        .theta = 1e7,
+        .out_mult = 1.0,
+        .softcap = 0.0,
+    };
+    df.xmx_attn_enabled = false;
+    try t.expect(!df.useXmxAttn(8));
+    df.xmx_attn_enabled = true;
+    try t.expect(!df.useXmxAttn(0));
+    try t.expect(df.useXmxAttn(1));
+    try t.expect(df.useXmxAttn(4));
+    try t.expect(df.useXmxAttn(8));
+    try t.expect(!df.useXmxAttn(9));
+    try t.expect(!df.useXmxAttn(16));
+    df.cfg.kv_heads = 4;
+    try t.expect(!df.useXmxAttn(8));
+}
+
+const AsyncFakeZe = struct {
+    var launches: usize = 0;
+    var copies: usize = 0;
+    var waits: usize = 0;
+    var ev_resets: usize = 0;
+
+    fn reset() void {
+        launches = 0;
+        copies = 0;
+        waits = 0;
+        ev_resets = 0;
+    }
+
+    fn setArg(_: ze.H, _: u32, _: usize, _: ?*const anyopaque) callconv(.c) u32 {
+        return 0;
+    }
+    fn launch(_: ze.H, _: ze.H, _: *const ze.GroupCount, _: ze.H, _: u32, _: ?[*]ze.H) callconv(.c) u32 {
+        launches += 1;
+        return 0;
+    }
+    fn copy(_: ze.H, _: ?*anyopaque, _: ?*const anyopaque, _: usize, _: ze.H, _: u32, _: ?[*]ze.H) callconv(.c) u32 {
+        copies += 1;
+        return 0;
+    }
+    fn hostSync(_: ze.H, _: u64) callconv(.c) u32 {
+        waits += 1;
+        return 0;
+    }
+    fn hostEvReset(_: ze.H) callconv(.c) u32 {
+        ev_resets += 1;
+        return 0;
+    }
+};
+
+test "dflash2 async: proposeWalkSubmit queues without sync, flushDeferred drains imm_dirty once, and collect isolates slots" {
+    AsyncFakeZe.reset();
+    var g: ze.Gpu = undefined;
+    g.owned = .{};
+    g.api.zeKernelSetArgumentValue = AsyncFakeZe.setArg;
+    g.api.zeCommandListAppendLaunchKernel = AsyncFakeZe.launch;
+    g.api.zeCommandListAppendMemoryCopy = AsyncFakeZe.copy;
+    g.api.zeCommandListHostSynchronize = AsyncFakeZe.hostSync;
+    g.api.zeEventHostReset = AsyncFakeZe.hostEvReset;
+
+    const imm0: ze.H = @ptrFromInt(0x100);
+    const imm1: ze.H = @ptrFromInt(0x200);
+    var r: fwd.Runner = undefined;
+    r.tp = 2;
+    r.gpus[0] = g;
+    r.gpus[1] = g;
+    r.lists = .{ imm0, imm1, null, null };
+    r.devs[0] = .{ .g = g, .list = imm0, .imm_list = imm0, .k = undefined };
+    r.devs[1] = .{ .g = g, .list = imm1, .imm_list = imm1, .k = undefined };
+    r.devs[0].kf_df2 = std.mem.zeroes(store.DFlash2Kernels);
+    r.devs[0].kf_df2.?.walk = @ptrFromInt(0x300);
+    r.comm = .{ .tp = 2, .max_bytes = 0, .step = 0, .spin_used = false };
+    r.df_evs = .{
+        .{ @ptrFromInt(0x400), @ptrFromInt(0x401), null, null },
+        .{ @ptrFromInt(0x410), @ptrFromInt(0x411), null, null },
+    };
+    r.df_ev_slot = 0;
+    r.df2_async = true;
+
+    var host_id: [df2.max_async_slots * df2.max_block]i32 = @splat(0);
+    var host_p: [df2.max_async_slots * df2.max_block]f32 = @splat(0);
+    var df: df2.Drafter = undefined;
+    df.vocab = 248320;
+    df.tv = @ptrFromInt(0x500);
+    df.ti = @ptrFromInt(0x510);
+    df.hid = @ptrFromInt(0x520);
+    df.pcb = @ptrFromInt(0x530);
+    df.scb = @ptrFromInt(0x540);
+    df.out_id = @ptrFromInt(0x550);
+    df.out_p = @ptrFromInt(0x560);
+    df.host_id = &host_id;
+    df.host_p = &host_p;
+    r.df = &df;
+
+    // 1. flushDeferred on clean ranks does zero host syncs
+    try r.flushDeferred();
+    try t.expectEqual(@as(usize, 0), AsyncFakeZe.waits);
+
+    // 2. Submitting 3 multi-stream proposals queues work with ZERO host syncs and marks imm_dirty
+    try df.proposeWalkSubmit(&r.devs[0], 11, 4, 0);
+    try df.proposeWalkSubmit(&r.devs[0], 22, 5, 1);
+    try df.proposeWalkSubmit(&r.devs[0], 33, 3, 31);
+    try t.expectEqual(@as(usize, 0), AsyncFakeZe.waits);
+    try t.expectEqual(@as(usize, 3), AsyncFakeZe.launches);
+    try t.expectEqual(@as(usize, 6), AsyncFakeZe.copies);
+    try t.expect(r.devs[0].imm_dirty);
+    try t.expect(!r.devs[1].imm_dirty);
+
+    // Simulate rank 1 also receiving deferred keepRows work
+    var dummy: [8]u8 = @splat(0);
+    try r.devs[1].copy(&dummy, &dummy, 8);
+    try t.expect(r.devs[1].imm_dirty);
+
+    // 3. ONE flushDeferred syncs both ranks once and clears imm_dirty on every rank
+    try r.dflashProposeSync();
+    try t.expectEqual(@as(usize, 2), AsyncFakeZe.waits); // 1 wait per rank
+    try t.expect(!r.devs[0].imm_dirty);
+    try t.expect(!r.devs[1].imm_dirty);
+
+    // 4. Second flushDeferred is a complete no-op
+    try r.flushDeferred();
+    try t.expectEqual(@as(usize, 2), AsyncFakeZe.waits);
+
+    // 5. Disjoint slot collection reads exact pinned host slices
+    for (0..4) |i| {
+        host_id[0 * df2.max_block + i] = @intCast(100 + i);
+        host_p[0 * df2.max_block + i] = 0.9 - @as(f32, @floatFromInt(i)) * 0.1;
+    }
+    for (0..3) |i| {
+        host_id[31 * df2.max_block + i] = @intCast(900 + i);
+        host_p[31 * df2.max_block + i] = 0.5 + @as(f32, @floatFromInt(i)) * 0.1;
+    }
+    var out0: [8]u32 = undefined;
+    var p0: [8]f64 = undefined;
+    var out31: [8]u32 = undefined;
+    var p31: [8]f64 = undefined;
+    try t.expectEqual(@as(usize, 4), r.dflashProposeCollect(0, 4, &out0, &p0));
+    try t.expectEqual(@as(usize, 3), r.dflashProposeCollect(31, 3, &out31, &p31));
+    try t.expectEqualSlices(u32, &.{ 100, 101, 102, 103 }, out0[0..4]);
+    try t.expectEqualSlices(u32, &.{ 900, 901, 902 }, out31[0..3]);
+    try t.expectApproxEqAbs(@as(f64, 0.9), p0[0], 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 0.7), p31[2], 1e-6);
+
+    // 6. Error recovery resets both ping-pong event sets and resets df_ev_slot to 0
+    r.df_ev_slot = 1;
+    r.dflashResetAllEvents();
+    try t.expectEqual(@as(u1, 0), r.df_ev_slot);
+    try t.expectEqual(@as(usize, 4), AsyncFakeZe.ev_resets); // 2 ping-pong sets x 2 ranks
 }

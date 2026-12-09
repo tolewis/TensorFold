@@ -54,6 +54,7 @@ pub fn Xpu(comptime S: type) type {
         const has_head = @hasDecl(S.Engine, "verifyRows");
         const has_probs = @hasDecl(S.Engine, "draftFirstProbs");
         const has_ddtree = @hasDecl(S.Engine, "ddtreeOn");
+        const has_df2_async = @hasDecl(S.Engine, "df2AsyncOn");
         const has_solo = @hasDecl(S, "soloRows");
         /// A stream's sequence, its held drafts, its last window's unkept rows and where that window started.
         pub const Lane = struct {
@@ -520,6 +521,11 @@ pub fn Xpu(comptime S: type) type {
             const self = of(ptr);
             if (comptime !has_head) return error.NoDraftHead;
             if (!self.drafting()) return error.NoDraftHead;
+            if (comptime has_df2_async) {
+                if (self.e.df2AsyncOn() and !self.ddtreeOn()) {
+                    return self.draftAsyncBatch(requests);
+                }
+            }
             for (requests) |r| {
                 const l = try self.bound(r.stream);
                 if (comptime has_ddtree) {
@@ -563,6 +569,51 @@ pub fn Xpu(comptime S: type) type {
                     else
                         try self.e.draftFirst(t, depth, &l.held);
                 }
+            }
+        }
+
+        /// `XPU_DF2_ASYNC=1`: pipelines all streams' `settle` (`keepRows` + `df.absorb`) and DFlash-2 proposals onto the
+        /// immediate command lists with ZERO intermediate host syncs, completes the batch behind ONE `draftFinish()`,
+        /// and collects all results from pinned host buffers.
+        fn draftAsyncBatch(self: *Self, requests: []const be.DraftRequest) !void {
+            if (comptime !has_df2_async) unreachable;
+            const batch_cap: usize = 32;
+            var offset: usize = 0;
+            while (offset < requests.len) {
+                const batch = requests[offset..@min(offset + batch_cap, requests.len)];
+                var lanes_out: [batch_cap]*Lane = undefined;
+                var nds: [batch_cap]usize = @splat(0);
+                var any_submitted = false;
+                errdefer if (any_submitted) self.e.dflashResetAllEvents();
+                for (batch, 0..) |r, slot| {
+                    const l = try self.bound(r.stream);
+                    try self.settle(l, if (r.rows) |path| path.len else null);
+                    if (r.position != self.e.m.pos + 1) return error.PositionMismatch;
+                    const depth = @min(r.depth, max_rows - 1);
+                    const nd = if (r.rows) |path| blk: {
+                        for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+                        break :blk try self.e.draftSubmitKept(r.follow[0..path.len], depth, slot);
+                    } else blk: {
+                        const first = r.first orelse return error.NoFirstToken;
+                        const t = switch (first) {
+                            .handle => |h| self.drawn[h % ring],
+                            .value => |v| v,
+                        };
+                        break :blk try self.e.draftSubmitFirst(t, depth, slot);
+                    };
+                    lanes_out[slot] = l;
+                    nds[slot] = nd;
+                    if (nd > 0) any_submitted = true;
+                }
+                if (any_submitted) try self.e.draftFinish();
+                for (batch, 0..) |_, slot| {
+                    const l = lanes_out[slot];
+                    l.held_n = if (nds[slot] > 0)
+                        self.e.draftCollect(slot, nds[slot], &l.held, &l.probs)
+                    else
+                        0;
+                }
+                offset += batch.len;
             }
         }
 

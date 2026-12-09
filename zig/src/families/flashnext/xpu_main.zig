@@ -42,6 +42,8 @@ pub fn main(init: std.process.Init) !void {
     const df2_fast: bool = try env.read(bool, "XPU_DF2_FAST", false);
     const df2_shortlist: bool = try env.read(bool, "XPU_DF2_SHORTLIST", false);
     const df2_tp_topk: bool = try env.read(bool, "XPU_DF2_TP_TOPK", false);
+    const df2_xmx_attn: bool = try env.read(bool, "XPU_DF2_XMX_ATTN", false);
+    const df2_async: bool = try env.read(bool, "XPU_DF2_ASYNC", false);
     const ddtree_on: bool = try env.read(bool, "XPU_DDTREE", false);
     const ddtree_temp: f64 = try env.read(f64, "XPU_DDTREE_TEMP", 1.0);
     const ddtree_cut: f64 = try env.read(f64, "XPU_DDTREE_CUT", 0.0);
@@ -86,6 +88,8 @@ pub fn main(init: std.process.Init) !void {
         .df2_fast = df2_fast,
         .df2_shortlist = df2_shortlist,
         .df2_tp_topk = df2_tp_topk,
+        .df2_xmx_attn = df2_xmx_attn,
+        .df2_async = df2_async,
         .ddtree = ddtree_on,
         .ddtree_temp = ddtree_temp,
         .ddtree_cut = ddtree_cut,

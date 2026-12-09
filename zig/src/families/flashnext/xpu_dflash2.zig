@@ -27,6 +27,8 @@ pub const kv_width: usize = 256; // kv_heads x head_dim: one K or V row of a tok
 pub const qkv_width: usize = 2560; // q 2048 | k 256 | v 256
 pub const q_heads: usize = 16;
 pub const max_block: usize = 16;
+/// Maximum concurrent async DFlash-2 proposal slots in one batched `draftFn` submission (`XPU_DF2_ASYNC=1`).
+pub const max_async_slots: usize = 32;
 /// fn_df2_attend: keys a work-group, floats a (row, head, chunk) partial.
 pub const attend_chunk: usize = 128;
 pub const part_floats: usize = 136;
@@ -261,6 +263,8 @@ pub const Drafter = struct {
     skip_below: usize = 0,
     shortlist_enabled: bool = false,
     tp_topk_enabled: bool = false,
+    xmx_attn_enabled: bool = false,
+    async_enabled: bool = false,
 
     /// Loads `dir` (config.json, model.safetensors) onto `d` for a target of `target_layers` layers, `dims` hidden
     /// and `vocab` tokens. Every matrix is quantized to Q4-G32 on the host.
@@ -494,20 +498,47 @@ pub const Drafter = struct {
         ss.cur.absorbed(pos0, n, lo);
     }
 
+    /// Whether `fn_df2_block_attn_xmx` applies for this block (`XPU_DF2_XMX_ATTN=1`, rows <= 8, 2 KV / 16 Q heads).
+    pub fn useXmxAttn(df: *const Drafter, rows: usize) bool {
+        return df.xmx_attn_enabled and rows > 0 and rows <= 8 and df.cfg.kv_heads == 2 and q_heads == 16;
+    }
+
     /// Up to `want` (at most block - 1) greedy drafts after `anchor` at position `committed`, with the target's embed
     /// `ew` and full-vocabulary LM head `head` (TP=1): none when the ring does not end at `committed`.
     pub fn propose(df: *Drafter, d: *Dev, ss: *SeqState, ew: ld.EmbedW, head: Q4, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
-        if (head.n != df.vocab) return 0;
-        const nd = try df.proposeHidden(d, ss, ew, anchor, committed, @min(want, @min(out.len, probs.len)));
+        const nd = try df.proposeSubmit(d, ss, ew, head, anchor, committed, @min(want, @min(out.len, probs.len)), 0);
+        if (nd == 0) return 0;
+        try d.sync();
+        return df.proposeCollect(0, nd, out, probs);
+    }
+
+    /// Non-blocking TP=1 proposal submission (`XPU_DF2_ASYNC=1`): queues embed -> trunk -> LM head -> top-16 ->
+    /// `fn_df2_walk` -> D2H copy into pinned host slot `slot` (`< max_async_slots`), with ZERO `d.sync()`.
+    /// Caller must synchronize `d` before calling `proposeCollect(slot, nd, out, probs)`.
+    pub fn proposeSubmit(df: *Drafter, d: *Dev, ss: *SeqState, ew: ld.EmbedW, head: Q4, anchor: u32, committed: usize, want: usize, slot: usize) !usize {
+        if (head.n != df.vocab or slot >= max_async_slots) return 0;
+        const nd = try df.proposeHidden(d, ss, ew, anchor, committed, want);
         if (nd == 0) return 0;
         if (df.isNarrow(ss)) {
             try df.proposeShortlistTp1Topk(d, head, nd);
             try df.proposeSelector(d, nd);
-            return df.proposeWalkFromTopk(d, anchor, nd, out, probs);
+            try df.proposeWalkSubmit(d, anchor, nd, slot);
+            return nd;
         }
         try ops.linearBf16(d, head, df.drafts(), df.logits, nd);
         try df.proposeSelector(d, nd);
-        return df.proposeFinish(d, anchor, nd, out, probs);
+        try df.proposeFinishSubmit(d, anchor, nd, slot);
+        return nd;
+    }
+
+    /// Pure host collection after GPU sync for a proposal submitted into `slot`.
+    pub fn proposeCollect(df: *const Drafter, slot: usize, nd: usize, out: []u32, probs: []f64) usize {
+        const base = slot * max_block;
+        for (0..nd) |i| {
+            out[i] = @intCast(df.host_id[base + i]);
+            probs[i] = df.host_p[base + i];
+        }
+        return nd;
     }
 
     /// WP-K11b TP=1 shortlist: projects `[0, 98304)` and `[248000, 248320)` in-place via `rowView`,
@@ -559,6 +590,8 @@ pub const Drafter = struct {
         const mask_i: i32 = @intCast(c.mask_id);
         const first = ss.cur.first(committed, c.window);
         const at: i32 = @intCast(committed);
+        const use_xmx = df.useXmxAttn(rows);
+        const xmx_ints = .{ at, @as(i32, @intCast(first)), at, @as(i32, @intCast(df.ring)), @as(i32, @intCast(c.window)), @as(i32, @intCast(rows)), @as(i32, @intFromBool(c.causal)) };
         if (d.kf_df2_fast) |kf| {
             if (ew.dense) {
                 try d.launch(kf.embed_norm_bf16, .{ .x = ri }, .{ ew.w, df.layers[0].in_ln, df.x, df.h, anchor_i, mask_i, eps });
@@ -575,8 +608,12 @@ pub const Drafter = struct {
                 try d.launch(kf.cproj_conv0, .{ .x = 8 }, .{ lw.a_dyn.w, lw.a_dyn.s, lw.a_dyn.b, df.h, lw.a_base, df.dyn, df.h2, @as(i32, @intCast(rows)) });
                 try ops.linearBf16(d, lw.qkv, df.h2, df.qkv, rows);
                 try d.launch(k.block_qkv, .{ .x = ri, .y = @intCast(q_heads + c.kv_heads) }, .{ df.qkv, lw.q_norm, lw.k_norm, df.inv_freq, df.qb, df.kb, df.vb, at, eps });
-                try d.launch(kf.attend_fast, .{ .x = @intCast(c.kv_heads), .y = ri, .z = @intCast(fast_chunks) }, .{ df.qb, df.kb, df.vb, df.ringK(ss, l), df.ringV(ss, l), df.ao, df.part } ++ fast_attend_ints);
-                if (fast_chunks > 1) try d.launch(k.attend_merge, .{ .x = q_heads, .y = ri }, .{ df.part, df.ao, @as(i32, @intCast(fast_chunks)) });
+                if (use_xmx) {
+                    try d.launch(k.block_attn_xmx, .{ .x = @intCast(c.kv_heads) }, .{ df.qb, df.kb, df.vb, df.ringK(ss, l), df.ringV(ss, l), df.ao } ++ xmx_ints);
+                } else {
+                    try d.launch(kf.attend_fast, .{ .x = @intCast(c.kv_heads), .y = ri, .z = @intCast(fast_chunks) }, .{ df.qb, df.kb, df.vb, df.ringK(ss, l), df.ringV(ss, l), df.ao, df.part } ++ fast_attend_ints);
+                    if (fast_chunks > 1) try d.launch(k.attend_merge, .{ .x = q_heads, .y = ri }, .{ df.part, df.ao, @as(i32, @intCast(fast_chunks)) });
+                }
                 try ops.linearBf16(d, lw.o, df.ao, df.o, rows);
                 try d.launch(kf.conv_res_norm, .{ .x = ri }, .{ df.o, df.dyn, lw.a_base, df.x, lw.post_ln, df.h, eps });
                 try d.launch(kf.cproj_conv0, .{ .x = 8 }, .{ lw.m_dyn.w, lw.m_dyn.s, lw.m_dyn.b, df.h, lw.m_base, df.dyn, df.h2, @as(i32, @intCast(rows)) });
@@ -601,21 +638,25 @@ pub const Drafter = struct {
             const next_norm = if (l + 1 < c.layers) df.layers[l + 1].in_ln else df.norm;
             // attention: conv prepare, q/k/v, attention, o, conv finish, residual
             try ops.linearBf16(d, lw.a_dyn, df.h, df.dyn, rows);
-            try d.launch(k.conv, .{ .x = ri, .y = span }, .{ df.h, df.dyn, lw.a_base, df.h2, @as(i32, 0) });
+            try d.launch(k.conv, .{ .x = ri }, .{ df.h, df.dyn, lw.a_base, df.h2, @as(i32, 0) });
             try ops.linearBf16(d, lw.qkv, df.h2, df.qkv, rows);
             try d.launch(k.block_qkv, .{ .x = ri, .y = @intCast(q_heads + c.kv_heads) }, .{ df.qkv, lw.q_norm, lw.k_norm, df.inv_freq, df.qb, df.kb, df.vb, at, eps });
-            try d.launch(k.attend, .{ .x = @intCast(c.kv_heads), .y = ri, .z = @intCast(chunks) }, .{ df.qb, df.kb, df.vb, df.ringK(ss, l), df.ringV(ss, l), df.part } ++ attend_ints);
-            try d.launch(k.attend_merge, .{ .x = q_heads, .y = ri }, .{ df.part, df.ao, @as(i32, @intCast(chunks)) });
+            if (use_xmx) {
+                try d.launch(k.block_attn_xmx, .{ .x = @intCast(c.kv_heads) }, .{ df.qb, df.kb, df.vb, df.ringK(ss, l), df.ringV(ss, l), df.ao } ++ xmx_ints);
+            } else {
+                try d.launch(k.attend, .{ .x = @intCast(c.kv_heads), .y = ri, .z = @intCast(chunks) }, .{ df.qb, df.kb, df.vb, df.ringK(ss, l), df.ringV(ss, l), df.part } ++ attend_ints);
+                try d.launch(k.attend_merge, .{ .x = q_heads, .y = ri }, .{ df.part, df.ao, @as(i32, @intCast(chunks)) });
+            }
             try ops.linearBf16(d, lw.o, df.ao, df.o, rows);
-            try d.launch(k.conv, .{ .x = ri, .y = span }, .{ df.o, df.dyn, lw.a_base, df.h2, @as(i32, 1) });
+            try d.launch(k.conv, .{ .x = ri }, .{ df.o, df.dyn, lw.a_base, df.h2, @as(i32, 1) });
             try d.launch(k.add_rmsnorm, .{ .x = ri }, .{ df.x, df.h2, lw.post_ln, df.h, eps });
             // MLP: conv prepare, gate | up, SiLU product, down, conv finish, residual (then the next layer's norm)
             try ops.linearBf16(d, lw.m_dyn, df.h, df.dyn, rows);
-            try d.launch(k.conv, .{ .x = ri, .y = span }, .{ df.h, df.dyn, lw.m_base, df.h2, @as(i32, 0) });
+            try d.launch(k.conv, .{ .x = ri }, .{ df.h, df.dyn, lw.m_base, df.h2, @as(i32, 0) });
             try ops.linearBf16(d, lw.gate_up, df.h2, df.gu, rows);
             try d.launch(k.silu_mul, .{ .x = ri, .y = @intCast(c.inter / 256) }, .{ df.gu, df.act, @as(i32, @intCast(c.inter)) });
             try ops.linearBf16(d, lw.down, df.act, df.o, rows);
-            try d.launch(k.conv, .{ .x = ri, .y = span }, .{ df.o, df.dyn, lw.m_base, df.h2, @as(i32, 1) });
+            try d.launch(k.conv, .{ .x = ri }, .{ df.o, df.dyn, lw.m_base, df.h2, @as(i32, 1) });
             try d.launch(k.add_rmsnorm, .{ .x = ri }, .{ df.x, df.h2, next_norm, df.h, eps });
         }
         return nd;
@@ -626,30 +667,39 @@ pub const Drafter = struct {
         try ops.linearBf16(d, df.hp, df.drafts(), df.hid, nd);
     }
 
-    /// With `df.tv` / `df.ti` already populated (`[nd, 16]`) and the selector's projection queued:
-    /// runs `fn_df2_walk` and reads back drafts and probabilities (syncs `d`).
-    pub fn proposeWalkFromTopk(df: *Drafter, d: *Dev, anchor: u32, nd: usize, out: []u32, probs: []f64) !usize {
+    /// Non-blocking walk + D2H copy into pinned host `slot` (NO `d.sync()`).
+    pub fn proposeWalkSubmit(df: *Drafter, d: *Dev, anchor: u32, nd: usize, slot: usize) !void {
         const k = d.kf_df2.?;
+        const base = slot * max_block;
         try d.launch(k.walk, .{ .x = 1 }, .{ df.tv, df.ti, df.hid, df.pcb, df.scb, @as(i32, @intCast(anchor)), @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), df.out_id, df.out_p });
-        try d.copy(df.host_id.ptr, df.out_id, nd * 4);
-        try d.copy(df.host_p.ptr, df.out_p, nd * 4);
-        try d.sync();
-        for (0..nd) |i| {
-            out[i] = @intCast(df.host_id[i]);
-            probs[i] = df.host_p[i];
-        }
-        return nd;
+        try d.copy(df.host_id[base..].ptr, df.out_id, nd * 4);
+        try d.copy(df.host_p[base..].ptr, df.out_p, nd * 4);
     }
 
-    /// With the full-vocabulary logits of the `nd` draft rows in `logits` and the selector's projection queued:
-    /// the top 16 of each row, the selector's walk, and the drafts and their probabilities read back (syncs `d`).
-    pub fn proposeFinish(df: *Drafter, d: *Dev, anchor: u32, nd: usize, out: []u32, probs: []f64) !usize {
+    /// Non-blocking top-16 + walk + D2H copy into pinned host `slot` (NO `d.sync()`).
+    pub fn proposeFinishSubmit(df: *Drafter, d: *Dev, anchor: u32, nd: usize, slot: usize) !void {
         const c = df.cfg;
         const k = d.kf_df2.?;
         const ndu: u32 = @intCast(nd);
         try d.launch(k.topk_1, .{ .x = topk_groups, .y = ndu }, .{ df.logits, @as(i32, @intCast(df.vocab)), @as(f32, @floatCast(c.out_mult)), @as(f32, @floatCast(c.softcap)), df.pv, df.pi });
         try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.tv, df.ti });
-        return df.proposeWalkFromTopk(d, anchor, nd, out, probs);
+        try df.proposeWalkSubmit(d, anchor, nd, slot);
+    }
+
+    /// With `df.tv` / `df.ti` already populated (`[nd, 16]`) and the selector's projection queued:
+    /// runs `fn_df2_walk` and reads back drafts and probabilities (syncs `d`).
+    pub fn proposeWalkFromTopk(df: *Drafter, d: *Dev, anchor: u32, nd: usize, out: []u32, probs: []f64) !usize {
+        try df.proposeWalkSubmit(d, anchor, nd, 0);
+        try d.sync();
+        return df.proposeCollect(0, nd, out, probs);
+    }
+
+    /// With the full-vocabulary logits of the `nd` draft rows in `logits` and the selector's projection queued:
+    /// the top 16 of each row, the selector's walk, and the drafts and their probabilities read back (syncs `d`).
+    pub fn proposeFinish(df: *Drafter, d: *Dev, anchor: u32, nd: usize, out: []u32, probs: []f64) !usize {
+        try df.proposeFinishSubmit(d, anchor, nd, 0);
+        try d.sync();
+        return df.proposeCollect(0, nd, out, probs);
     }
 
     /// XPU_DDTREE=1: with `df.tv` / `df.ti` already populated (`[nd, 16]`), runs `fn_df2_lattice`, reads `[nd, 16]`

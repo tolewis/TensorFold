@@ -156,6 +156,8 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_DF2_FAST", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the fused DFlash2 trunk and register-Q attention kernels in fn_df2_fast.cl; default 0)" },
     .{ .name = "XPU_DF2_SHORTLIST", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 narrows DFlash2 draft LM-head scoring to the Qwen4 shortlist with hysteresis auto-widening; default 0)" },
     .{ .name = "XPU_DF2_TP_TOPK", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 computes DFlash2 top-16 per TP rank and merges 896 B over P2P instead of gathering full shard logits; default 0)" },
+    .{ .name = "XPU_DF2_XMX_ATTN", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs single-pass 128-GRF XMX DPAS block attention fn_df2_block_attn_xmx for DFlash2 rows <= 8; default 0)" },
+    .{ .name = "XPU_DF2_ASYNC", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 pipelines DFlash2 commit/absorb/propose with single-sync batched submission and device event resets; default 0)" },
     .{ .name = "XPU_DFLASH2_TAP_MODE", .scope = .xpu, .kind = .word, .words = &.{ "mean", "mixed" }, .forms = "mean or mixed (the DFlash2 target taps: the mean of the four streams, or the next layer's attention input; default mixed)" },
     .{ .name = "XPU_DDTREE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 enables 7-node best-first DDTree speculative verification for Flash Next DFlash2; default 0)" },
     .{ .name = "XPU_DDTREE_TEMP", .scope = .xpu, .kind = .positive_real, .forms = "a positive finite softmax temperature for DDTree per-edge log-probabilities (default 1.0)" },

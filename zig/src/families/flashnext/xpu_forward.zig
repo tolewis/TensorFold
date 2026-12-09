@@ -65,8 +65,10 @@ pub const Runner = struct {
     gpu_sample: bool = false, // XPU_GPU_SAMPLE=1: sampled draws race on rank 0 (devs[0].kf_sample, acts[0].race); set by loadSample
     fuse_step: bool = false, // XPU_FUSE_STEP=1: fused GDN step and MoE step kernels (devs[rk].kf_gdnx, kf_fuse) on 1..16 rows; set by loadFuse
     df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (no MTP head); TP > 1 shards its LM head
-    // --drafter on TP > 1: device-scope events, [0] rank 0's draft rows are ready, [rk] rank rk's head slice is done
-    df_evs: [max_tp]ze.H = @splat(null),
+    // --drafter on TP > 1: 2 ping-pong sets of device-scope events ([0] rank 0's draft rows ready, [rk] rank rk done)
+    df_evs: [2][max_tp]ze.H = .{ @splat(null), @splat(null) },
+    df_ev_slot: u1 = 0,
+    df2_async: bool = false, // XPU_DF2_ASYNC=1: zero-sync commit/absorb/propose pipelining + batched multi-stream submit
     // WP-K11b XPU_DF2_TP_TOPK=1: per-rank top-16 staging for peer ranks (1..tp)
     df_rk_topk: [max_tp]?DfRankTopk = @splat(null),
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
@@ -370,18 +372,21 @@ pub const Runner = struct {
     /// --drafter: loads the DFlash2 drafter in `dir` onto rank 0 and gives every stream (`own` too) its ring.
     /// TP > 1: the drafter still runs on rank 0; its draft rows are resident on every rank, whose LM-head slices
     /// project them (dflashPropose), and a set of device-scope events orders the exchange without the host.
-    pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool, df2_fast: bool, df2_shortlist: bool, df2_tp_topk: bool) !void {
+    pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool, df2_fast: bool, df2_shortlist: bool, df2_tp_topk: bool, df2_xmx_attn: bool, df2_async: bool) !void {
         if (r.has_mtp) return error.DrafterWithMtp;
         const d0 = &r.devs[0];
         const df = try dflash2.Drafter.load(r.gpa, r.io, r.ngram.pool, d0, dir, r.shp.ms.dims, r.shp.ms.layers_n, vocab, r.chunk_cap, tap_mixed, r.tp > 1);
         errdefer r.gpa.destroy(df);
         df.shortlist_enabled = df2_shortlist;
         df.tp_topk_enabled = df2_tp_topk;
+        df.xmx_attn_enabled = df2_xmx_attn;
+        df.async_enabled = df2_async;
+        r.df2_async = df2_async;
         if (df2_fast) try d0.loadDFlash2Fast();
         if (r.tp > 1) try dflash2.tpCheck(vocab, r.tp, df.cfg.block);
         r.gpus[0] = d0.g;
-        df.host_id = try st.allocHostSlice(i32, d0, r.gpus[0..r.tp], dflash2.max_block);
-        df.host_p = try st.allocHostSlice(f32, d0, r.gpus[0..r.tp], dflash2.max_block);
+        df.host_id = try st.allocHostSlice(i32, d0, r.gpus[0..r.tp], dflash2.max_async_slots * dflash2.max_block);
+        df.host_p = try st.allocHostSlice(f32, d0, r.gpus[0..r.tp], dflash2.max_async_slots * dflash2.max_block);
         try df.initSeq(d0, &r.own.df);
         r.gpus[0] = d0.g;
         if (r.tp > 1) {
@@ -405,7 +410,9 @@ pub const Runner = struct {
                 }
             }
             for (0..r.tp) |rk| r.gpus[rk] = r.devs[rk].g;
-            try ze.Gpu.sharedEvents(r.gpus[0..r.tp], r.df_evs[0..r.tp]);
+            for (0..2) |slot_i| {
+                try ze.Gpu.sharedEvents(r.gpus[0..r.tp], r.df_evs[slot_i][0..r.tp]);
+            }
             for (0..r.tp) |rk| r.devs[rk].g = r.gpus[rk];
         }
         r.df = df;
@@ -422,13 +429,43 @@ pub const Runner = struct {
         try r.df.?.captureTap(&r.devs[rk], h, mixed, taps, rows, tap_idx, row0);
     }
 
+    /// Non-blocking DFlash2 proposal submission (`XPU_DF2_ASYNC=1`): queues embed -> trunk -> LM head -> top-16 ->
+    /// `fn_df2_walk` -> D2H copy into pinned host slot `slot` (`< max_async_slots`), with ZERO host sync.
+    /// Executes strictly in-order behind any deferred `keepRows` + `df.absorb` on the immediate command lists.
+    pub fn dflashProposeSubmit(r: *Runner, anchor: u32, committed: usize, want: usize, slot: usize) !usize {
+        const df = r.df orelse return 0;
+        try ops.checkIds(&.{anchor});
+        r.cur.df.widen.observe(anchor);
+        if (r.tp == 1) return df.proposeSubmit(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, want, slot);
+        return r.dflashProposeTpSubmit(df, anchor, committed, want, slot, true);
+    }
+
+    /// Completes all queued async DFlash2 proposals (and any deferred commits/absorbs) with ONE host sync.
+    pub fn dflashProposeSync(r: *Runner) !void {
+        try r.flushDeferred();
+    }
+
+    /// Pure host collection after `dflashProposeSync()` for a proposal submitted into `slot`.
+    pub fn dflashProposeCollect(r: *const Runner, slot: usize, nd: usize, out: []u32, probs: []f64) usize {
+        const df = r.df orelse return 0;
+        return df.proposeCollect(slot, nd, out, probs);
+    }
+
     /// Up to `want` DFlash2 drafts after `anchor` at the bound stream's position `committed`.
     pub fn dflashPropose(r: *Runner, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
         const df = r.df orelse return 0;
         try ops.checkIds(&.{anchor});
         r.cur.df.widen.observe(anchor);
-        if (r.tp == 1) return df.propose(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, want, out, probs);
-        return r.dflashProposeTp(df, anchor, committed, @min(want, @min(out.len, probs.len)), out, probs);
+        const w = @min(want, @min(out.len, probs.len));
+        if (r.tp == 1) return df.propose(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, w, out, probs);
+        if (r.df2_async) {
+            errdefer r.dflashResetAllEvents();
+            const nd = try r.dflashProposeTpSubmit(df, anchor, committed, w, 0, true);
+            if (nd == 0) return 0;
+            try r.dflashProposeSync();
+            return df.proposeCollect(0, nd, out, probs);
+        }
+        return r.dflashProposeTp(df, anchor, committed, w, out, probs);
     }
 
     /// XPU_DDTREE=1: proposes a best-first DDTree of up to `want` (<= 7) draft nodes after `anchor`.
@@ -466,23 +503,24 @@ pub const Runner = struct {
             }
         } else if (df.tp_topk_enabled) {
             defer r.dflashResetEvents();
-            try r.dflashProposeTpTopk(df, nd, df.isNarrow(&r.cur.df));
+            try r.dflashProposeTpTopk(df, nd, df.isNarrow(&r.cur.df), &r.df_evs[r.df_ev_slot]);
             have_topk = true;
         } else {
             defer r.dflashResetEvents();
+            const evs = &r.df_evs[r.df_ev_slot];
             const rows_b = nd * dflash2.hidden * 2;
-            try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, r.df_evs[0]));
+            try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, evs[0]));
             for (1..r.tp) |rk| {
                 const d = &r.devs[rk];
                 const a = &r.acts[rk];
-                try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+                try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, evs[0..1].ptr));
                 try d.copy(a.mixed, df.drafts(), rows_b);
                 try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, nd);
-                try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, r.df_evs[rk]));
+                try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, evs[rk]));
             }
             try ops.linearBf16(d0, r.weights[0].head, df.drafts(), r.acts[0].shard_logits, nd);
             try df.proposeSelector(d0, nd);
-            try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), r.df_evs[1..r.tp].ptr));
+            try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), evs[1..r.tp].ptr));
             const vp = r.shp.vocab_per;
             for (0..nd) |row| for (0..r.tp) |src_rk| {
                 const cp = dflash2.shardCopy(row, src_rk, vocab, vp);
@@ -509,9 +547,9 @@ pub const Runner = struct {
     }
 
     /// WP-K11b (`XPU_DF2_TP_TOPK=1`): each rank projects its LM-head slice (full or narrow shortlist), runs local
-    /// `topk_1_off` + `topk_2`, and signals `df_evs[rk]`. Rank 0 waits on `df_evs[1..tp]`, copies only `[nd, 16]`
+    /// `topk_1_off` + `topk_2`, and signals `evs[rk]`. Rank 0 waits on `evs[1..tp]`, copies only `[nd, 16]`
     /// `tv`/`ti` (896 B for nd=7, tp=2) into `merge_v`/`merge_i`, and merges into `df.tv`/`df.ti`.
-    fn dflashProposeTpTopk(r: *Runner, df: *dflash2.Drafter, nd: usize, narrow: bool) !void {
+    fn dflashProposeTpTopk(r: *Runner, df: *dflash2.Drafter, nd: usize, narrow: bool, evs: *[max_tp]ze.H) !void {
         const d0 = &r.devs[0];
         const c = df.cfg;
         const ndu: u32 = @intCast(nd);
@@ -520,13 +558,13 @@ pub const Runner = struct {
         const vp = r.shp.vocab_per;
         const use_narrow = narrow and dflash2.shortlist.tpShortlistSupported(vocab, r.tp);
         const rows_b = nd * dflash2.hidden * 2;
-        try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, r.df_evs[0]));
+        try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, evs[0]));
         for (1..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
             const tk = r.df_rk_topk[rk].?;
             const k = d.kf_df2.?;
-            try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+            try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, evs[0..1].ptr));
             try d.copy(a.mixed, df.drafts(), rows_b);
             const head_slice = if (use_narrow) blk: {
                 const sl = dflash2.shortlist.rankShortlistSlice(rk, vp).?;
@@ -539,7 +577,7 @@ pub const Runner = struct {
                 a.shard_logits, @as(i32, @intCast(n_cols)), @as(i32, @intCast(id_offset)), mult, softcap, tk.pv, tk.pi,
             });
             try d.launch(k.topk_2, .{ .x = ndu }, .{ tk.pv, tk.pi, tk.tv, tk.ti });
-            try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, r.df_evs[rk]));
+            try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, evs[rk]));
         }
         const head_slice0 = if (use_narrow) blk: {
             const sl = dflash2.shortlist.rankShortlistSlice(0, vp).?;
@@ -554,7 +592,7 @@ pub const Runner = struct {
         });
         try d0.launch(k0.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.mergeSourceV(0), df.mergeSourceI(0) });
         try df.proposeSelector(d0, nd);
-        try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), r.df_evs[1..r.tp].ptr));
+        try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), evs[1..r.tp].ptr));
         const tk_b = nd * dflash2.top_k * 4;
         for (1..r.tp) |rk| {
             const tk = r.df_rk_topk[rk].?;
@@ -566,48 +604,85 @@ pub const Runner = struct {
         });
     }
 
-    /// TP > 1 proposal with the full vocabulary: the drafter's layers on rank 0, then each rank projects the draft rows
-    /// on its LM-head slice, rank 0 gathers the slices into the drafter's [nd, vocab] logits and finishes. No host
-    /// round trip: rank 0 signals df_evs[0] after the layers, rank rk waits on it, copies the rows (P2P), projects
-    /// and signals df_evs[rk]; rank 0 waits on those before its gather. The events are reset after rank 0's readback.
-    fn dflashProposeTp(r: *Runner, df: *dflash2.Drafter, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
+    /// Non-blocking TP > 1 proposal submission: queues drafter layers on rank 0, signals `evs[0]`, peer ranks P2P-copy
+    /// `drafts()`, project their LM-head shards and signal `evs[rk]`, rank 0 projects its shard, waits on `evs[1..tp]`,
+    /// gathers/merges, and queues walk + D2H copy into pinned host `slot` with ZERO host sync.
+    /// When `device_reset` is true (`XPU_DF2_ASYNC=1`), rank 0 appends device-side `zeCommandListAppendEventReset`
+    /// after consuming peer results and flips `df_ev_slot` so back-to-back multi-stream proposals stay race-free.
+    fn dflashProposeTpSubmit(r: *Runner, df: *dflash2.Drafter, anchor: u32, committed: usize, want: usize, slot: usize, device_reset: bool) !usize {
+        if (slot >= dflash2.max_async_slots) return 0;
         const d0 = &r.devs[0];
         const nd = try df.proposeHidden(d0, &r.cur.df, r.weights[0].embed, anchor, committed, want);
         if (nd == 0) return 0;
-        defer r.dflashResetEvents();
+        const evs = &r.df_evs[r.df_ev_slot];
         if (df.tp_topk_enabled) {
-            try r.dflashProposeTpTopk(df, nd, df.isNarrow(&r.cur.df));
-            return df.proposeWalkFromTopk(d0, anchor, nd, out, probs);
+            try r.dflashProposeTpTopk(df, nd, df.isNarrow(&r.cur.df), evs);
+            if (device_reset) {
+                for (0..r.tp) |rk| try ze.check(d0.g.api.zeCommandListAppendEventReset(d0.list, evs[rk]));
+                d0.appended();
+                r.df_ev_slot ^= 1;
+            }
+            try df.proposeWalkSubmit(d0, anchor, nd, slot);
+            return nd;
         }
         const rows_b = nd * dflash2.hidden * 2;
-        try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, r.df_evs[0]));
+        try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, evs[0]));
         for (1..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
-            try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, r.df_evs[0..1].ptr));
+            try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, evs[0..1].ptr));
             try d.copy(a.mixed, df.drafts(), rows_b);
             try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, nd);
-            try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, r.df_evs[rk]));
+            try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, evs[rk]));
         }
         // rank 0's own slice and the selector's projection run while the other ranks project theirs
         try ops.linearBf16(d0, r.weights[0].head, df.drafts(), r.acts[0].shard_logits, nd);
         try df.proposeSelector(d0, nd);
-        try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), r.df_evs[1..r.tp].ptr));
+        try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), evs[1..r.tp].ptr));
         const vp = r.shp.vocab_per;
         for (0..nd) |row| for (0..r.tp) |src_rk| {
             const cp = dflash2.shardCopy(row, src_rk, vocab, vp);
             try d0.copy(off(df.logits, cp.dst), off(r.acts[src_rk].shard_logits, cp.src), cp.len);
         };
-        return df.proposeFinish(d0, anchor, nd, out, probs);
+        if (device_reset) {
+            for (0..r.tp) |rk| try ze.check(d0.g.api.zeCommandListAppendEventReset(d0.list, evs[rk]));
+            d0.appended();
+            r.df_ev_slot ^= 1;
+        }
+        try df.proposeFinishSubmit(d0, anchor, nd, slot);
+        return nd;
     }
 
-    /// Waits for every rank (the other ranks have nothing queued after their signal), then resets the draft events.
+    /// Synchronous TP > 1 proposal (stock path when `XPU_DF2_ASYNC=0`).
+    fn dflashProposeTp(r: *Runner, df: *dflash2.Drafter, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
+        const d0 = &r.devs[0];
+        const nd = try r.dflashProposeTpSubmit(df, anchor, committed, want, 0, false);
+        if (nd == 0) return 0;
+        defer r.dflashResetEvents();
+        try d0.sync();
+        return df.proposeCollect(0, nd, out, probs);
+    }
+
+    /// Waits for every rank (the other ranks have nothing queued after their signal), then resets the active draft events.
     fn dflashResetEvents(r: *Runner) void {
         for (1..r.tp) |rk| r.devs[rk].sync() catch {};
         r.devs[0].sync() catch {};
-        for (r.df_evs[0..r.tp]) |ev| if (ev != null) {
+        for (r.df_evs[r.df_ev_slot][0..r.tp]) |ev| if (ev != null) {
             ze.check(r.devs[0].g.api.zeEventHostReset(ev)) catch {};
         };
+    }
+
+    /// Error-recovery sync: waits for every rank and host-resets both ping-pong draft event sets.
+    pub fn dflashResetAllEvents(r: *Runner) void {
+        r.syncAll() catch {
+            for (0..r.tp) |rk| r.devs[rk].sync() catch {};
+        };
+        for (0..2) |slot_i| {
+            for (r.df_evs[slot_i][0..r.tp]) |ev| if (ev != null) {
+                ze.check(r.devs[0].g.api.zeEventHostReset(ev)) catch {};
+            };
+        }
+        r.df_ev_slot = 0;
     }
 
     /// XPU_TP_SPIN=1: decode and verify AllReduces (TP=2, up to 16 rows) run on the event-free spin kernel.
@@ -625,6 +700,14 @@ pub const Runner = struct {
     pub fn syncAll(r: *Runner) !void {
         try r.comm.syncAll(r.gpus[0..r.tp], r.lists[0..r.tp]);
         for (r.devs[0..r.tp]) |*d| d.imm_dirty = false;
+    }
+
+    /// Drains any pending immediate-list work across all ranks (`imm_dirty`). No-op when every rank is already clean.
+    pub fn flushDeferred(r: *Runner) !void {
+        for (r.devs[0..r.tp]) |*d| if (d.imm_dirty) {
+            try r.syncAll();
+            return;
+        };
     }
 
     pub const seqBytesPerRank = st.seqBytesPerRank;
@@ -721,10 +804,7 @@ pub const Runner = struct {
         };
         // the replay runs on each rank's regular queue: immediate work the pass reads (cache restores, window commits,
         // drafter absorbs) must be done first
-        for (r.devs[0..r.tp]) |*d| if (d.imm_dirty) {
-            try r.syncAll();
-            break;
-        };
+        try r.flushDeferred();
         for (ids, 0..) |tok, i| r.host_ids[i] = @intCast(tok);
         r.host_pos[0] = @intCast(pos0);
         if (r.ple_vram_on) {
@@ -742,7 +822,7 @@ pub const Runner = struct {
 
     /// Records the pass of `key` into one closed regular list a rank and adds it to the cache. Nothing runs.
     fn recordGraph(r: *Runner, s: *Seq, ids: []const u32, key: graph.Key, inplace: bool, logits_mode: LogitsMode, df_taps: ?*anyopaque, pos0: usize) ![max_tp]ze.H {
-        if (r.tp > 1) try r.syncAll(); // ensures comm.step == 0 so recorded ring slots start cleanly at 0
+        if (r.tp > 1) try r.syncAll() else try r.flushDeferred(); // ensures comm.step == 0 and drains deferred imm work
         var lists: [max_tp]ze.H = @splat(null);
         errdefer r.graphDropper().drop(lists);
         for (0..r.tp) |rk| {
@@ -1127,10 +1207,7 @@ pub const Runner = struct {
             r.graphs.deinit(r.graphDropper());
             return false;
         };
-        for (r.devs[0..r.tp]) |*d| if (d.imm_dirty) {
-            try r.syncAll();
-            break;
-        };
+        try r.flushDeferred();
         for (ids, 0..) |tok, i| r.host_ids[i] = @intCast(tok);
         r.host_pos[0] = @intCast(pos0);
         r.host_tree[0] = meta.*;
@@ -1146,7 +1223,7 @@ pub const Runner = struct {
     }
 
     fn recordGraphTree(r: *Runner, s: *Seq, ids: []const u32, meta: *const ddtree.TreeMeta, key: graph.Key, df_taps: ?*anyopaque, pos0: usize) ![max_tp]ze.H {
-        if (r.tp > 1) try r.syncAll();
+        if (r.tp > 1) try r.syncAll() else try r.flushDeferred();
         var lists: [max_tp]ze.H = @splat(null);
         errdefer r.graphDropper().drop(lists);
         for (0..r.tp) |rk| {
