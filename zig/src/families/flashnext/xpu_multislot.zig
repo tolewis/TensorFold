@@ -595,6 +595,7 @@ fn proposeTpSubmitSlot(r: *Runner, df: *dflash2.Drafter, ss: *dflash2.SeqState, 
         const use_narrow = df.isNarrow(ss) and dflash2.shortlist.tpShortlistSupported(vocab, r.tp);
         const tk1 = r.df_rk_topk[1].?;
         const k1 = d1.kf_df2.?;
+        ops.mixedDirty(d1);
         try d1.copy(r.acts[1].mixed, df.drafts(), nd * dflash2.hidden * 2);
         const head_slice1 = if (use_narrow) blk: {
             const sl = dflash2.shortlist.rankShortlistSlice(1, vp).?;
@@ -632,6 +633,7 @@ fn proposeTpSubmitSlot(r: *Runner, df: *dflash2.Drafter, ss: *dflash2.SeqState, 
         try df.proposeWalkSubmitSlot(d0, anchor, nd, slot);
         return nd;
     }
+    ops.mixedDirty(d1);
     try d1.copy(r.acts[1].mixed, df.drafts(), nd * dflash2.hidden * 2);
     try ops.linearBf16(d1, r.weights[1].head, r.acts[1].mixed, r.acts[1].shard_logits, nd);
     try ops.linearBf16(d0, r.weights[0].head, df.drafts(), r.acts[0].shard_logits, nd);

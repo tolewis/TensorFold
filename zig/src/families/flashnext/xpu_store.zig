@@ -525,6 +525,7 @@ pub const PrefillV2W8 = struct {
     moe_down: ze.H,
     sh_up_q8: ze.H,
     combine_inv: ze.H,
+    combine_inv_f32: ze.H,
     /// The buffer of `layout` (layout.total bytes), this rank's.
     base: ?*anyopaque = null,
     layout: @import("xpu_prefill.zig").V2Layout = undefined,
@@ -899,6 +900,7 @@ pub const Dev = struct {
                 .moe_down = try d.loadK(m, "fn_moe_down_w4a8_v2", pf.wg_moe_down_v2),
                 .sh_up_q8 = try d.loadK(m, "fn_moe_sh_up_w4a8_q8", pf.wg_w8),
                 .combine_inv = try d.loadK(m, "fn_moe_combine_inv_bf16", pf.wg_combine_inv),
+                .combine_inv_f32 = try d.loadK(m, "fn_moe_combine_inv_f32", pf.wg_combine_inv),
             };
         };
         if (d.kf_ctrl) |kc| {

@@ -1446,7 +1446,12 @@ KERNEL(32 * MU2_CG) void fn_moe_up_w4a8_v2(global const uchar *PQ, global const 
 KERNEL(256) void fn_moe_down_w4a8_v2(global const uchar *AQ, global const float *AS, global const ushort *AB, int ms,
                                      global const int *EXP_GRP, global const int *N_ACT,
                                      global const uint *DW, global const ushort *DS, global const ushort *DB,
-                                     global ushort *MOE_DOWN) {
+#if FN_MOE_ISHARD > 1
+                                     global float *MOE_DOWN
+#else
+                                     global ushort *MOE_DOWN
+#endif
+) {
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
   const int grp_idx = (int)get_group_id(1) * 2 + (sg >> 3);
   if (grp_idx >= N_ACT[0]) return;
@@ -1460,7 +1465,11 @@ KERNEL(256) void fn_moe_down_w4a8_v2(global const uchar *AQ, global const float 
     __attribute__((opencl_unroll_hint)) for (int k = 0; k < 8; k++) {
       __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
         const int j = k * 8 + r;
+#if FN_MOE_ISHARD > 1
+        if (j < m) MOE_DOWN[(long)(p0 + j) * FN_D + col] = acc[c][k][r];
+#else
         if (j < m) MOE_DOWN[(long)(p0 + j) * FN_D + col] = to_bf(acc[c][k][r]);
+#endif
       }
     }
   }
@@ -1531,6 +1540,40 @@ KERNEL(64) void fn_moe_combine_inv_bf16(global const ushort *MOE_DOWN, global co
   __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
     const float8 v = (float8)(bf(md[c].s0), bf(md[c].s1), bf(md[c].s2), bf(md[c].s3), bf(md[c].s4), bf(md[c].s5),
                               bf(md[c].s6), bf(md[c].s7));
+    if (live[c]) total = fma(v, (float8)(w[c]), total);
+  }
+  if (has_sh) {
+    const float8 sh = vload8(0, SH_OUT + (long)r * FN_D + col);
+    total = fma(sh, (float8)(WTS[(long)r * FN_SLOTS + FN_TOPK]), total);
+  }
+  vstore8(total, 0, OUT + (long)r * FN_D + col);
+}
+
+// MoE combine from FP32 routed outputs (FN_MOE_ISHARD > 1) through ROW_LIST: 8 columns a thread, identical FMA chain
+// to fn_moe_combine_f32 (ascending slot order, then shared expert) without BF16 truncation of half-width partials.
+KERNEL(64) void fn_moe_combine_inv_f32(global const float *MOE_DOWN, global const float *SH_OUT,
+                                       global const int *ACTIVE, global const int *ROW_LIST, global const float *WTS,
+                                       global float *OUT, int has_sh, int R) {
+  const int col = ((int)get_group_id(0) * 64 + (int)get_local_id(0)) * 8;
+  const int r = (int)get_group_id(1);
+  if (col >= FN_D || r >= R) return;
+  int pair[FN_TOPK];
+  bool live[FN_TOPK];
+  bool on = true;
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) pair[c] = ROW_LIST[(long)r * FN_SLOTS + c];
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    on = on && pair[c] >= 0;
+    live[c] = on;
+    if (!on) pair[c] = 0;
+  }
+  float w[FN_TOPK];
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    const int slot = (ACTIVE[pair[c]] >> 10) & 0xF;
+    w[c] = WTS[(long)r * FN_SLOTS + (live[c] ? slot : 0)];
+  }
+  float8 total = (float8)(0.0f);
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    const float8 v = vload8(0, MOE_DOWN + (long)pair[c] * FN_D + col);
     if (live[c]) total = fma(v, (float8)(w[c]), total);
   }
   if (has_sh) {

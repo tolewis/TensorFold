@@ -898,7 +898,7 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
                 });
                 try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
             }
-            try d.launch(v.combine_inv, .{ .x = pf.combineInvX(shp.ms.dims), .y = @intCast(rows) }, .{
+            try d.launch(if (f32_down) v.combine_inv_f32 else v.combine_inv, .{ .x = pf.combineInvX(shp.ms.dims), .y = @intCast(rows) }, .{
                 a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(has_sh)), r_i,
             });
             return;
