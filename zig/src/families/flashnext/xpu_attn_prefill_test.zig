@@ -1970,3 +1970,14 @@ test "xpu attn prefill QSA v3: dense-prefix split, 512-row tile sizing, and Phas
         try t.expectEqual(@max(sizes.ple_a, sizes.gdn_b), sizes.total());
     }
 }
+
+// ==== WP-K14a: QSA v4 tile8_v4 + scores_v2 + prep_pf parity tests ====
+
+test "WP-K14a QSA4 env" {
+    try t.expectEqual(ld.PF_QSA4_OFF, 0);
+    try t.expectEqual(ld.PF_QSA4_TILE8_V4, 1);
+    try t.expectEqual(ld.PF_QSA4_TILE8_V4S, 2);
+    try t.expectEqual(ld.QSA4_KT, 2048);
+    try t.expectEqual(ld.QSA4_VT, 2048);
+    try t.expectEqual(ld.QSA4_XT, 2048);
+}
