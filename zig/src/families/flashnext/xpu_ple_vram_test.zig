@@ -350,3 +350,42 @@ test "xpu_ple_vram: shardRange partitions 128 shards cleanly across TP=1, 2, 4" 
         try std.testing.expectEqual(@as(usize, 128), covered);
     }
 }
+
+test "xpu_ple_vram: vectorized dequantRow is bit-exact against scalar reference" {
+    const ple = @import("xpu_ple.zig");
+    const dims: usize = 2048;
+    const groups = dims / 32;
+    const words = dims / 8;
+    const tok: usize = 17;
+    const woff = tok * words * 4;
+    const soff = tok * groups * 2;
+    const wt = try std.testing.allocator.alloc(u8, woff + words * 4);
+    defer std.testing.allocator.free(wt);
+    const sc = try std.testing.allocator.alloc(u8, soff + groups * 2);
+    defer std.testing.allocator.free(sc);
+    const bi = try std.testing.allocator.alloc(u8, soff + groups * 2);
+    defer std.testing.allocator.free(bi);
+    const out = try std.testing.allocator.alloc(u16, dims);
+    defer std.testing.allocator.free(out);
+    var seed: u32 = 0x51a13d1;
+    for ([_][]u8{ wt, sc, bi }) |buf| for (buf) |*b| {
+        seed = seed *% 1664525 +% 1013904223;
+        b.* = @truncate(seed >> 8);
+    };
+    for ([_]f32{ 1.0, 0.5, 0.0625, 1.333 }) |w_scale| {
+        try ple.dequantRow(wt, sc, bi, dims, tok, w_scale, out);
+        for (0..groups) |g| {
+            const scale = @as(f32, @bitCast(@as(u32, std.mem.readInt(u16, sc[soff + g * 2 ..][0..2], .little)) << 16));
+            const bias = @as(f32, @bitCast(@as(u32, std.mem.readInt(u16, bi[soff + g * 2 ..][0..2], .little)) << 16));
+            for (0..4) |i| {
+                const word = std.mem.readInt(u32, wt[woff + (g * 4 + i) * 4 ..][0..4], .little);
+                for (0..8) |j| {
+                    const q: f32 = @floatFromInt((word >> @intCast(j * 4)) & 0xF);
+                    const raw = toBf16(q * scale + bias);
+                    const want = if (w_scale == 1.0) raw else toBf16(@as(f32, @bitCast(@as(u32, raw) << 16)) * w_scale);
+                    try std.testing.expectEqual(want, out[g * 32 + i * 8 + j]);
+                }
+            }
+        }
+    }
+}

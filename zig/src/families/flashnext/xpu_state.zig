@@ -102,8 +102,9 @@ pub const KvRefs = struct {
 };
 
 /// Rows of the int8 cache's indexer-key ring (row `pos & (ikc_ring - 1)`). One chunk writes at most `max_chunk_rows`
-/// (2048) rows and the pool reads back at most 3 more (the open block), so a live row is never overwritten.
-pub const ikc_ring: usize = 4096;
+/// (8192 with XPU_CHUNK=8192) rows and the pool reads back at most 3 more (the open block), so a live row is never
+/// overwritten (16384 rows x 128 bf16 = 4 MiB per attention layer).
+pub const ikc_ring: usize = 16384;
 
 comptime {
     std.debug.assert(ld.max_chunk_rows + index_ratio - 1 < ikc_ring);
@@ -359,6 +360,61 @@ pub const RankActs = struct {
     attn_union: ?AttnUnion = null,
     // XPU_DDTREE=1 tree verify scratch (see allocDdTree); null and 0 bytes when off
     ddtree: ?DdTreeScratch = null,
+    // WP-K13d1 shared phase arena: single 256-byte-aligned allocation overlapping strictly disjoint per-phase scratch
+    // (PLE A, GDN B, QSA C, MoE non-down D). Persistent buffers and `moe_down` (shared with W8Layout.dq) stay separate.
+    phase_arena: ?PhaseArena = null,
+};
+
+pub const PhaseArena = struct {
+    ptr: *anyopaque,
+    bytes: usize,
+};
+
+/// Aligned byte totals of the four strictly disjoint scratch phases inside `RankActs.phase_arena`.
+/// Note: `moe_down` is intentionally excluded because `XPU_FAST_PREFILL=2` (`W8Layout.shared`) stores dense `dq`
+/// scratch inside `moe_down`, which is live during PLE/GDN/QSA GEMMs.
+pub const PhaseSizes = struct {
+    ple_a: usize,
+    gdn_b: usize,
+    qsa_c: usize,
+    moe_d: usize,
+
+    pub const align_bytes: usize = 256;
+
+    inline fn al(bytes: usize) usize {
+        return std.mem.alignForward(usize, bytes, align_bytes);
+    }
+
+    pub fn field(shp: TpShape, chunk_cap: usize, nb_max: usize, mtp_fc_rows: usize, qsa_rows: usize) PhaseSizes {
+        const d = shp.ms.dims;
+        const w = shp.ms.wide;
+        const k = shp.ms.topk;
+        const sl = shp.ms.slots;
+        return .{
+            .ple_a = al(chunk_cap * d * 2) + al(chunk_cap * w * 2) + al(chunk_cap * d * 2) +
+                al(mtp_fc_rows * d * 2) + al(chunk_cap * streams * 4) + al(chunk_cap * w * 2),
+            .gdn_b = al(chunk_cap * shp.nk * 128 * 4) + al(chunk_cap * shp.nk * 128 * 4) +
+                al(chunk_cap * shp.nv * 128 * 4) + al(chunk_cap * shp.nv * 2 * 4) +
+                al(chunk_cap * shp.nv * 128 * 4) + al(chunk_cap * shp.gdn_vdim * 2),
+            .qsa_c = al(chunk_cap * shp.nq * head_dim * 2) + al(chunk_cap * index_heads * index_dim * 2) +
+                al(qsa_rows * nb_max * 4) + al(qsa_rows * index_idw * 4) + al(qsa_rows * 4) + al(qsa_rows * 4) +
+                al(qsa_rows * shp.nq * max_attn_slices * 4) + al(qsa_rows * shp.nq * max_attn_slices * 4) +
+                al(qsa_rows * shp.nq * max_attn_slices * head_dim * 4) + al(chunk_cap * shp.nq * head_dim * 2) +
+                al(chunk_cap * shp.attn_odim * 2),
+            .moe_d = al(chunk_cap * (shp.ms.experts_n + 1) * 4) + al(chunk_cap * sl * 4) + al(chunk_cap * sl * 4) +
+                al(chunk_cap * k * 4) + al(chunk_cap * k * 4) + al(chunk_cap * sl * 4) +
+                al(chunk_cap * k * shp.local_moe_w * 2) + al(chunk_cap * @max(shp.sh_w, 16) * 2) +
+                al(chunk_cap * d * 4),
+        };
+    }
+
+    pub fn total(s: PhaseSizes) usize {
+        return @max(s.ple_a, @max(s.gdn_b, @max(s.qsa_c, s.moe_d)));
+    }
+
+    pub fn sum(s: PhaseSizes) usize {
+        return s.ple_a + s.gdn_b + s.qsa_c + s.moe_d;
+    }
 };
 
 /// Scratch of XPU_DDTREE=1 (7-node best-first tree verify):
@@ -546,14 +602,77 @@ pub fn allocHostSlice(comptime T: type, d0: *Dev, gpus: []ze.Gpu, count: usize) 
     return slice;
 }
 
+fn arenaOff(base: *anyopaque, offset: usize) *anyopaque {
+    return @ptrFromInt(@intFromPtr(base) + offset);
+}
+
+fn takeArena(cur: *usize, bytes: usize) usize {
+    const at = cur.*;
+    cur.* = std.mem.alignForward(usize, at + bytes, PhaseSizes.align_bytes);
+    return at;
+}
+
 pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max: usize, draft_total: usize, has_mtp: bool) !RankActs {
     const max_pw = @max(shp.gdn_pw, shp.attn_pw);
     const mtp_fc_rows = streams * chunk_cap;
+    const dummy = try d.allocZero(4096);
+    const sizes = PhaseSizes.field(shp, chunk_cap, nb_max, mtp_fc_rows, attn_tile_rows);
+    const arena_total = sizes.total();
+    const arena = try d.allocZero(arena_total);
+
+    // Phase A: PLE (Layer 1, plus MTP post-layers)
+    var cur: usize = 0;
+    const off_ple_emb = takeArena(&cur, chunk_cap * shp.ms.dims * 2);
+    const off_ple_keys = takeArena(&cur, chunk_cap * shp.ms.wide * 2);
+    const off_ple_vals = takeArena(&cur, chunk_cap * shp.ms.dims * 2);
+    const off_ple_gated = takeArena(&cur, mtp_fc_rows * shp.ms.dims * 2);
+    const off_ple_pss = takeArena(&cur, chunk_cap * streams * 4);
+    const off_ple_nrow = takeArena(&cur, chunk_cap * shp.ms.wide * 2);
+    std.debug.assert(cur == sizes.ple_a and cur <= arena_total);
+
+    // Phase B: GDN layers
+    cur = 0;
+    const off_gq = takeArena(&cur, chunk_cap * shp.nk * 128 * 4);
+    const off_gk = takeArena(&cur, chunk_cap * shp.nk * 128 * 4);
+    const off_gv = takeArena(&cur, chunk_cap * shp.nv * 128 * 4);
+    const off_ggb = takeArena(&cur, chunk_cap * shp.nv * 2 * 4);
+    const off_ys = takeArena(&cur, chunk_cap * shp.nv * 128 * 4);
+    const off_gout = takeArena(&cur, chunk_cap * shp.gdn_vdim * 2);
+    std.debug.assert(cur == sizes.gdn_b and cur <= arena_total);
+
+    // Phase C: QSA attention layers
+    cur = 0;
+    const off_q = takeArena(&cur, chunk_cap * shp.nq * head_dim * 2);
+    const off_iq = takeArena(&cur, chunk_cap * index_heads * index_dim * 2);
+    const off_sc = takeArena(&cur, attn_tile_rows * nb_max * 4);
+    const off_ids = takeArena(&cur, attn_tile_rows * index_idw * 4);
+    const off_nkr = takeArena(&cur, attn_tile_rows * 4);
+    const off_spr = takeArena(&cur, attn_tile_rows * 4);
+    const off_pm = takeArena(&cur, attn_tile_rows * shp.nq * max_attn_slices * 4);
+    const off_pl = takeArena(&cur, attn_tile_rows * shp.nq * max_attn_slices * 4);
+    const off_po = takeArena(&cur, attn_tile_rows * shp.nq * max_attn_slices * head_dim * 4);
+    const off_ao = takeArena(&cur, chunk_cap * shp.nq * head_dim * 2);
+    const off_agated = takeArena(&cur, chunk_cap * shp.attn_odim * 2);
+    std.debug.assert(cur == sizes.qsa_c and cur <= arena_total);
+
+    // Phase D: MoE layers (excluding moe_down which stays separate because W8Layout.shared puts dense dq in it)
+    cur = 0;
+    const off_router_l = takeArena(&cur, chunk_cap * (shp.ms.experts_n + 1) * 4);
+    const off_picks = takeArena(&cur, chunk_cap * shp.ms.slots * 4);
+    const off_wts = takeArena(&cur, chunk_cap * shp.ms.slots * 4);
+    const off_active = takeArena(&cur, chunk_cap * shp.ms.topk * 4);
+    const off_exp_grp = takeArena(&cur, chunk_cap * shp.ms.topk * 4);
+    const off_row_list = takeArena(&cur, chunk_cap * shp.ms.slots * 4);
+    const off_moe_act = takeArena(&cur, chunk_cap * shp.ms.topk * shp.local_moe_w * 2);
+    const off_sh_act = takeArena(&cur, chunk_cap * @max(shp.sh_w, 16) * 2);
+    const off_sh_out = takeArena(&cur, chunk_cap * shp.ms.dims * 4);
+    std.debug.assert(cur == sizes.moe_d and cur <= arena_total);
+
     var a: RankActs = .{
         .ids = try d.allocZero(chunk_cap * 4),
-        .dummy = try d.allocZero(4096),
+        .dummy = dummy,
         .h = try d.allocZero(chunk_cap * shp.ms.wide * 2),
-        .prompt_streams = try d.allocZero(chunk_cap * shp.ms.wide * 2),
+        .prompt_streams = if (has_mtp) try d.allocZero(chunk_cap * shp.ms.wide * 2) else dummy,
         .norm = try d.allocZero(chunk_cap * shp.ms.wide * 2),
         .act = try d.allocZero(chunk_cap * shp.ms.low * 2),
         .inj = try d.allocZero(chunk_cap * streams * 2),
@@ -561,42 +680,43 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .branch = try d.allocZero(chunk_cap * shp.ms.dims * 4),
         .mtp_branch = try d.allocZero(chunk_cap * shp.ms.dims * 2),
         .proj = try d.allocZero(chunk_cap * max_pw * 2),
-        .ple_emb = try d.allocZero(chunk_cap * shp.ms.dims * 2),
-        .ple_keys = try d.allocZero(chunk_cap * shp.ms.wide * 2),
-        .ple_vals = try d.allocZero(chunk_cap * shp.ms.dims * 2),
-        .ple_gated = try d.allocZero(mtp_fc_rows * shp.ms.dims * 2),
-        .ple_pss = try d.allocZero(chunk_cap * streams * 4),
-        .ple_nrow = try d.allocZero(chunk_cap * shp.ms.wide * 2),
-        .gq = try d.allocZero(chunk_cap * shp.nk * 128 * 4),
-        .gk = try d.allocZero(chunk_cap * shp.nk * 128 * 4),
-        .gv = try d.allocZero(chunk_cap * shp.nv * 128 * 4),
-        .ggb = try d.allocZero(chunk_cap * shp.nv * 2 * 4),
-        .ys = try d.allocZero(chunk_cap * shp.nv * 128 * 4),
-        .gout = try d.allocZero(chunk_cap * shp.gdn_vdim * 2),
-        .q = try d.allocZero(chunk_cap * shp.nq * head_dim * 2),
-        .iq = try d.allocZero(chunk_cap * index_heads * index_dim * 2),
-        .qsa_sc = try d.allocZero(attn_tile_rows * nb_max * 4),
-        .qsa_ids = try d.allocZero(attn_tile_rows * index_idw * 4),
-        .qsa_nkr = try d.allocZero(attn_tile_rows * 4),
-        .qsa_spr = try d.allocZero(attn_tile_rows * 4),
-        .pm = try d.allocZero(attn_tile_rows * shp.nq * max_attn_slices * 4),
-        .pl = try d.allocZero(attn_tile_rows * shp.nq * max_attn_slices * 4),
-        .po = try d.allocZero(attn_tile_rows * shp.nq * max_attn_slices * head_dim * 4),
-        .ao = try d.allocZero(chunk_cap * shp.nq * head_dim * 2),
-        .agated = try d.allocZero(chunk_cap * shp.attn_odim * 2),
-        .router_l = try d.allocZero(chunk_cap * (shp.ms.experts_n + 1) * 4),
-        .picks = try d.allocZero(chunk_cap * shp.ms.slots * 4),
-        .wts = try d.allocZero(chunk_cap * shp.ms.slots * 4),
-        .active = try d.allocZero(chunk_cap * shp.ms.topk * 4),
-        .exp_grp = try d.allocZero(chunk_cap * shp.ms.topk * 4),
+        .ple_emb = arenaOff(arena, off_ple_emb),
+        .ple_keys = arenaOff(arena, off_ple_keys),
+        .ple_vals = arenaOff(arena, off_ple_vals),
+        .ple_gated = arenaOff(arena, off_ple_gated),
+        .ple_pss = arenaOff(arena, off_ple_pss),
+        .ple_nrow = arenaOff(arena, off_ple_nrow),
+        .gq = arenaOff(arena, off_gq),
+        .gk = arenaOff(arena, off_gk),
+        .gv = arenaOff(arena, off_gv),
+        .ggb = arenaOff(arena, off_ggb),
+        .ys = arenaOff(arena, off_ys),
+        .gout = arenaOff(arena, off_gout),
+        .q = arenaOff(arena, off_q),
+        .iq = arenaOff(arena, off_iq),
+        .qsa_sc = arenaOff(arena, off_sc),
+        .qsa_ids = arenaOff(arena, off_ids),
+        .qsa_nkr = arenaOff(arena, off_nkr),
+        .qsa_spr = arenaOff(arena, off_spr),
+        .pm = arenaOff(arena, off_pm),
+        .pl = arenaOff(arena, off_pl),
+        .po = arenaOff(arena, off_po),
+        .ao = arenaOff(arena, off_ao),
+        .agated = arenaOff(arena, off_agated),
+        .router_l = arenaOff(arena, off_router_l),
+        .picks = arenaOff(arena, off_picks),
+        .wts = arenaOff(arena, off_wts),
+        .active = arenaOff(arena, off_active),
+        .exp_grp = arenaOff(arena, off_exp_grp),
         .n_act = try d.allocZero(16),
-        .row_list = try d.allocZero(chunk_cap * shp.ms.slots * 4),
-        .moe_act = try d.allocZero(chunk_cap * shp.ms.topk * shp.local_moe_w * 2),
+        .row_list = arenaOff(arena, off_row_list),
+        .moe_act = arenaOff(arena, off_moe_act),
         .moe_down = try d.allocZero(moeDownBytes(shp.ms, chunk_cap)),
-        .sh_act = try d.allocZero(chunk_cap * @max(shp.sh_w, 16) * 2),
-        .sh_out = try d.allocZero(chunk_cap * shp.ms.dims * 4),
+        .sh_act = arenaOff(arena, off_sh_act),
+        .sh_out = arenaOff(arena, off_sh_out),
         // TP > 1: rank 0 reads every rank's shard over P2P, so the shards are uncompressed
         .shard_logits = if (shp.tp > 1) try d.allocZeroPeer(max_multi_rows * shp.vocab_per * 2) else try d.allocZero(max_multi_rows * shp.vocab_per * 2),
+        .phase_arena = .{ .ptr = arena, .bytes = arena_total },
     };
     if (has_mtp) {
         const sl = shp.draftSlice(rk, draft_total);

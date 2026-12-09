@@ -506,7 +506,7 @@ pub const Engine = struct {
         while (t < to) {
             const n = @min(step, to - t);
             const last = (t + n == prompt.len);
-            try e.r.forwardPass(prompt[t .. t + n], true, if (last) .last else .none, save_dsts);
+            try e.r.forwardPass(prompt[t .. t + n], true, if (last) .last else .none, if (e.r.has_mtp) save_dsts else null);
             e.m.pos = e.r.cur.pos;
             const absorb = if (last) n - 1 else n;
             if (absorb > 0 and e.r.has_mtp) {

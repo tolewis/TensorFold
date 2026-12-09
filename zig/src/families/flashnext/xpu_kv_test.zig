@@ -122,9 +122,24 @@ test "flashnext xpu int8 kv: stream and snapshot bytes at 128K are under 0.55x b
     const q8 = 11 * st.AttnBytes.seq(shp.nkv, long, true).total();
     try t.expect(q8 < 3 << 30);
     try t.expect(bf - q8 > (34 << 30) / 10);
-    // the ring: 1 MiB a layer whatever the context
-    try t.expectEqual(@as(usize, 1 << 20), st.AttnBytes.seq(shp.nkv, long, true).ik);
-    try t.expectEqual(@as(usize, 1 << 20), st.AttnBytes.seq(shp.nkv, 8, true).ik);
+    // the ring: 4 MiB a layer (16384 rows x 128 bf16) whatever the context
+    try t.expectEqual(@as(usize, 1 << 22), st.AttnBytes.seq(shp.nkv, long, true).ik);
+    try t.expectEqual(@as(usize, 1 << 22), st.AttnBytes.seq(shp.nkv, 8, true).ik);
+}
+
+test "flashnext xpu phase arena: 8192-row shared arena strictly beats unshared sum and stays 256B aligned" {
+    for ([_]usize{ 1, 2 }) |tp| {
+        const shp = try ld.TpShape.forTpShape(tp, .qwen4_35b);
+        const nb_max: usize = 262144 / ld.index_ratio;
+        const sizes = st.PhaseSizes.field(shp, ld.max_chunk_rows, nb_max, ld.streams * ld.max_chunk_rows, ld.attn_tile_rows);
+        try t.expectEqual(@as(usize, 0), sizes.ple_a % st.PhaseSizes.align_bytes);
+        try t.expectEqual(@as(usize, 0), sizes.gdn_b % st.PhaseSizes.align_bytes);
+        try t.expectEqual(@as(usize, 0), sizes.qsa_c % st.PhaseSizes.align_bytes);
+        try t.expectEqual(@as(usize, 0), sizes.moe_d % st.PhaseSizes.align_bytes);
+        try t.expect(sizes.total() < sizes.sum());
+        // At 8192 rows, sharing the 4 disjoint phases saves > 450 MiB/rank on TP=2 and > 600 MiB on TP=1
+        try t.expect(sizes.sum() - sizes.total() > (450 << 20));
+    }
 }
 
 test "flashnext xpu int8 kv: rows are 256-byte K/V heads and 128-byte pooled blocks with one f32 scale each" {
@@ -194,7 +209,7 @@ const RingModel = struct {
 };
 
 test "flashnext xpu int8 kv: the indexer-key ring pools the same blocks as a full cache through prefill, verify rollback and snapshot restore" {
-    const cap: usize = 40000;
+    const cap: usize = 160000;
     const full = try t.allocator.alloc(u64, cap);
     defer t.allocator.free(full);
     const pooled = try t.allocator.alloc(u64, cap / 4 + 1);
@@ -210,9 +225,9 @@ test "flashnext xpu int8 kv: the indexer-key ring pools the same blocks as a ful
     var snap_full: []u64 = &.{};
     defer if (snap_full.len > 0) t.allocator.free(snap_full);
     var steps: usize = 0;
-    while (m.pos + 2048 + 16 < cap) : (steps += 1) {
+    while (m.pos + ld.max_chunk_rows + 16 < cap) : (steps += 1) {
         switch (rng.uintLessThan(u8, 5)) {
-            // a prompt chunk of 1 to 2048 rows (ld.max_chunk_rows)
+            // a prompt chunk of 1 to ld.max_chunk_rows rows
             0 => {
                 const rows = 1 + rng.uintLessThan(usize, ld.max_chunk_rows);
                 try m.pass(rows);
