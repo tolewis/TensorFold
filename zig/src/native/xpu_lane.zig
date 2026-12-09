@@ -88,6 +88,12 @@ pub fn Xpu(comptime S: type) type {
         streams: u32 = 1,
         /// Measured at load (measure): window ms by width and one chained head step.
         costs: [max_rows]lanes.config.Cost = undefined,
+        /// Extrapolated shared-pass seed past max_rows when multiCap > max_rows (refined live via learn_row_costs).
+        shared_costs: [3]lanes.config.Cost = .{
+            .{ .width = 24, .ms = 16.0 },
+            .{ .width = 32, .ms = 19.0 },
+            .{ .width = 48, .ms = 25.0 },
+        },
         mtp_ms: f64 = 0,
         row_logits: []f32 = &.{},
         /// Context tokens a copy draft must match (copy-only engines and root-copy verify rows).
@@ -122,6 +128,14 @@ pub fn Xpu(comptime S: type) type {
             var ms: [max_rows]f64 = undefined;
             self.mtp_ms = try self.e.timeRounds(&ms);
             for (ms, 1..) |v, w| self.costs[w - 1] = .{ .width = @intCast(w), .ms = v };
+            // Seed shared_costs past 16 rows with the measured 8->16 slope (instead of extendCosts's 0->16 avg/row)
+            // so XPU_MULTISLOT=1 does not starve multi-stream rounds; learn_row_costs refines it live.
+            const slope = @min(@max((ms[15] - ms[7]) / 8.0, 0.15), 0.45);
+            self.shared_costs = .{
+                .{ .width = 24, .ms = ms[15] + slope * 8.0 },
+                .{ .width = 32, .ms = ms[15] + slope * 16.0 },
+                .{ .width = 48, .ms = ms[15] + slope * 32.0 },
+            };
             std.log.info("xpu: window ms by rows: 1 {d:.2}, 2 {d:.2}, 3 {d:.2}, 4 {d:.2}, 8 {d:.2}, 12 {d:.2}, 16 {d:.2}", .{ ms[0], ms[1], ms[2], ms[3], ms[7], ms[11], ms[15] });
             self.row_logits = try self.gpa.alloc(f32, max_multi_rows * self.e.vocab()); // a shared pass's rows
         }
@@ -155,6 +169,7 @@ pub fn Xpu(comptime S: type) type {
             if (!self.drafting()) return .{ .exact_width = 1, .gpu_tokens = false, .mtp = false, .speculate = false, .speculate_early = false, .max_streams = 1 };
             const fixed_block = if (comptime @hasDecl(S.Engine, "fixedDraftBlock")) S.Engine.fixedDraftBlock(self.e) else false;
             const max_drafts = if (comptime @hasDecl(S.Engine, "maxDrafts")) S.Engine.maxDrafts(self.e) else max_rows - 1;
+            const multi = self.multiCap() > max_rows;
             return .{
                 .exact_width = max_rows,
                 .gpu_tokens = false,
@@ -166,6 +181,8 @@ pub fn Xpu(comptime S: type) type {
                 .draft_probabilities = has_probs,
                 .plain_streams = if (has_probs) 16 else 0,
                 .window_costs = self.costs[0..max_rows],
+                .shared_costs = if (multi) self.shared_costs[0..] else &.{},
+                .learn_row_costs = multi,
                 .mtp_step_ms = self.mtp_ms,
                 .hidden_rows = self.streams > 1, // a round's windows of several streams, one after another
                 .batch_rows = if (@hasDecl(S.Engine, "verifyMulti")) @intCast(self.multiCap()) else max_rows * self.streams,
@@ -487,6 +504,39 @@ pub fn Xpu(comptime S: type) type {
                     sub_n += 1;
                 }
                 try e.verifyMulti(slots[0..sub_n], wins[0..sub_n]);
+                if (comptime @hasDecl(S.Engine, "raceSubmit")) if (e.gpuSampleOn() and sub_n > 1) {
+                    var all_race = true;
+                    for (windows[w0 .. w0 + sub_n]) |w| {
+                        const s = w.stream.sampling orelse {
+                            all_race = false;
+                            break;
+                        };
+                        if (!raceable(s)) {
+                            all_race = false;
+                            break;
+                        }
+                    }
+                    if (all_race) {
+                        var base_r: usize = 0;
+                        for (windows[w0 .. w0 + sub_n]) |w| {
+                            const rows = w.rows();
+                            const s = w.stream.sampling.?;
+                            try e.raceSubmit(base_r, w.positions[0..rows], s.seed, s.temperature);
+                            base_r += rows;
+                        }
+                        try e.raceFinish();
+                        var base_c: usize = 0;
+                        for (windows[w0 .. w0 + sub_n], out[w0 .. w0 + sub_n], 0..) |w, *o, i| {
+                            const rows = w.rows();
+                            try e.raceCollect(base_c, rows, o.sampled[0..rows]);
+                            @memcpy(o.drafts, ids[i][1..rows]);
+                            lns[i].pending = @intCast(rows);
+                            base_c += rows;
+                        }
+                        w0 += sub_n;
+                        continue;
+                    }
+                };
                 var base: usize = 0;
                 for (windows[w0 .. w0 + sub_n], out[w0 .. w0 + sub_n], 0..) |w, *o, i| {
                     const rows = w.rows();

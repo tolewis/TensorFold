@@ -282,6 +282,18 @@ pub const Engine = struct {
         try e.r.sampleRaceRows(base, positions, seed, temperature, out);
     }
 
+    pub fn raceSubmit(e: *Engine, base: usize, positions: []const u64, seed: u64, temperature: f64) !void {
+        try e.r.sampleRaceSubmit(base, positions, seed, temperature);
+    }
+
+    pub fn raceFinish(e: *Engine) !void {
+        try e.r.sampleRaceFinish();
+    }
+
+    pub fn raceCollect(e: *const Engine, base: usize, rows: usize, out: []u32) !void {
+        try e.r.sampleRaceCollect(base, rows, out);
+    }
+
     pub fn maxDrafts(e: *const Engine) u32 {
         if (e.r.df) |df| return @intCast(df.cfg.block - 1);
         return e.mtp_drafts;

@@ -426,8 +426,8 @@ pub const Runner = struct {
         try r.devs[0].loadSample();
         try st.allocSample(&r.devs[0], &r.acts[0]);
         r.gpus[0] = r.devs[0].g; // keep the module, kernel and buffer handles tracked in gpus[0].owned
-        r.host_race_pos = try st.allocHostSlice(u64, &r.devs[0], r.gpus[0..r.tp], max_verify_rows);
-        r.host_race_tok = try st.allocHostSlice(u32, &r.devs[0], r.gpus[0..r.tp], max_verify_rows);
+        r.host_race_pos = try st.allocHostSlice(u64, &r.devs[0], r.gpus[0..r.tp], ld.max_multi_rows);
+        r.host_race_tok = try st.allocHostSlice(u32, &r.devs[0], r.gpus[0..r.tp], ld.max_multi_rows);
         r.gpus[0] = r.devs[0].g;
         r.gpu_sample = true;
     }
@@ -1771,31 +1771,51 @@ pub const Runner = struct {
         }
     }
 
-    /// XPU_GPU_SAMPLE=1: one token for each logits row `base .. base + positions.len` of the last forward, drawn by the
-    /// keyed Gumbel race (fn_sample.cl) at `positions[r]` with `seed` and `temperature` (top_k 0, top_p 1, min_p 0).
-    /// Only the tokens come back to the host. A nonfinite logit in a row is error.NonfiniteLogits.
-    pub fn sampleRaceRows(r: *Runner, base: usize, positions: []const u64, seed: u64, temperature: f64, out: []u32) !void {
+    /// Non-blocking race sample submission for rows `base .. base + positions.len` into disjoint slot `[base..]`.
+    pub fn sampleRaceSubmit(r: *Runner, base: usize, positions: []const u64, seed: u64, temperature: f64) !void {
         const d0 = &r.devs[0];
         const a0 = &r.acts[0];
         const ks = d0.kf_sample orelse return error.GpuSampleOff;
         const sc = a0.race orelse return error.GpuSampleOff;
         const rows = positions.len;
-        if (rows == 0 or rows > max_verify_rows or out.len < rows or base + rows > r.last_rows) return error.WindowTooWide;
-        @memcpy(r.host_race_pos[0..rows], positions);
-        try d0.copy(sc.pos, r.host_race_pos.ptr, rows * 8);
+        if (rows == 0 or rows > max_verify_rows or base + rows > ld.max_multi_rows or base + rows > r.last_rows) return error.WindowTooWide;
+        @memcpy(r.host_race_pos[base .. base + rows], positions);
+        const pos_d = off(sc.pos, base * 8);
+        const part_off = base * ld.race_parts * 4;
+        const s_d = off(sc.s, part_off);
+        const k_d = off(sc.k, part_off);
+        const i_d = off(sc.i, part_off);
+        const tok_d = off(sc.tok, base * 4);
+        try d0.copy(pos_d, r.host_race_pos[base..].ptr, rows * 8);
         const inv_t: f32 = @floatCast(1.0 / @max(temperature, 1e-6)); // gpu_rule.rule's 1 / T
         try d0.launch(ks.race_part, .{ .x = ld.race_parts, .y = @intCast(rows) }, .{
-            a0.logits_bf16.?, a0.out_best.?,            sc.pos,                    sc.s,                            sc.k,  sc.i,
-            @as(i32, vocab),  @as(i32, @intCast(base)), @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), inv_t,
+            a0.logits_bf16.?, a0.out_best.?,            pos_d,                       s_d,                             k_d,   i_d,
+            @as(i32, vocab),  @as(i32, @intCast(base)), @as(u32, @truncate(seed)),   @as(u32, @truncate(seed >> 32)), inv_t,
         });
-        try d0.launch(ks.race_final, .{ .x = @intCast(rows) }, .{ sc.s, sc.k, sc.i, sc.tok });
-        try d0.copy(r.host_race_tok.ptr, sc.tok, rows * 4);
-        try d0.sync();
-        for (out[0..rows], r.host_race_tok[0..rows]) |*o, t| {
+        try d0.launch(ks.race_final, .{ .x = @intCast(rows) }, .{ s_d, k_d, i_d, tok_d });
+        try d0.copy(r.host_race_tok[base..].ptr, tok_d, rows * 4);
+    }
+
+    pub fn sampleRaceFinish(r: *Runner) !void {
+        try r.devs[0].sync();
+    }
+
+    pub fn sampleRaceCollect(r: *const Runner, base: usize, rows: usize, out: []u32) !void {
+        if (out.len < rows or base + rows > r.host_race_tok.len) return error.WindowTooWide;
+        for (out[0..rows], r.host_race_tok[base .. base + rows]) |*o, t| {
             if (t == race_none) return error.NonfiniteLogits;
             if (t >= vocab) return error.InvalidTokenId;
             o.* = t;
         }
+    }
+
+    /// XPU_GPU_SAMPLE=1: one token for each logits row `base .. base + positions.len` of the last forward, drawn by the
+    /// keyed Gumbel race (fn_sample.cl) at `positions[r]` with `seed` and `temperature` (top_k 0, top_p 1, min_p 0).
+    /// Only the tokens come back to the host. A nonfinite logit in a row is error.NonfiniteLogits.
+    pub fn sampleRaceRows(r: *Runner, base: usize, positions: []const u64, seed: u64, temperature: f64, out: []u32) !void {
+        try r.sampleRaceSubmit(base, positions, seed, temperature);
+        try r.sampleRaceFinish();
+        try r.sampleRaceCollect(base, positions.len, out);
     }
 
     pub fn fetchRowLogits(r: *Runner, out: []f32) !void {

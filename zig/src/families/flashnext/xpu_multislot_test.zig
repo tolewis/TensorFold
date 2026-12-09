@@ -281,13 +281,13 @@ test "multislot: graphKey uses max(pos0 + rows) KV bucket, scoreColumns, and Gra
     const lay_big = try ms.pack(&meta, &.{.{ .pos0 = 262140, .rows = 5 }});
     try t.expectEqual(@as(?ms.GraphKey, null), ms.graphKey(lay_big, false, false));
 
-    // LRU cache of capacity 16
+    // LRU cache of capacity GraphCache.capacity
     var cache: ms.GraphCache = .{};
     for (0..ms.GraphCache.capacity) |i| {
         const gk: ms.GraphKey = .{ .total = @intCast(i + 1), .slots = 2, .max_len = 8, .bucket = 1, .has_df_taps = true, .fuse_hc = true };
         try t.expectEqual(@as(?ms.GraphCache.Entry, null), cache.put(gk, fakeLists(i)));
     }
-    try t.expectEqual(@as(usize, 16), cache.len);
+    try t.expectEqual(ms.GraphCache.capacity, cache.len);
     // Touch entry 0 so entry 1 becomes LRU
     const k0: ms.GraphKey = .{ .total = 1, .slots = 2, .max_len = 8, .bucket = 1, .has_df_taps = true, .fuse_hc = true };
     const k1: ms.GraphKey = .{ .total = 2, .slots = 2, .max_len = 8, .bucket = 1, .has_df_taps = true, .fuse_hc = true };
@@ -301,7 +301,7 @@ test "multislot: graphKey uses max(pos0 + rows) KV bucket, scoreColumns, and Gra
     try t.expectEqual(fakeLists(0), cache.get(k0).?);
     var dropped: usize = 0;
     cache.deinit(DropCounter{ .n = &dropped });
-    try t.expectEqual(@as(usize, 16), dropped);
+    try t.expectEqual(ms.GraphCache.capacity, dropped);
     try t.expectEqual(@as(usize, 0), cache.len);
 }
 

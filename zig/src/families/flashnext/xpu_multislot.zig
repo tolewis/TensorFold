@@ -111,10 +111,17 @@ pub const GraphKey = struct {
     fuse_hc: bool,
 };
 
+/// Bucketed per-slot window grid height for recorded L0 graphs: 8 for windows <= 8 (all DFlash-2 depth<=7 rounds),
+/// else 16. Every per-slot kernel in fn_multislot.cl guards `r >= row_len[s]`, so bucketing eliminates graph-cache
+/// thrashing when shared draft allocation varies per-stream lengths across rounds.
+pub fn graphMaxLen(max_len: usize) usize {
+    return if (max_len <= 8) 8 else ld.max_verify_rows;
+}
+
 /// The key of a pass of layout `lay`, or null past the last KV bucket (the pass then runs on the immediate lists).
 pub fn graphKey(lay: Layout, has_df_taps: bool, fuse_hc: bool) ?GraphKey {
     const bucket = graph.kvBucket(lay.pos_end) orelse return null;
-    return .{ .total = @intCast(lay.total), .slots = @intCast(lay.slots), .max_len = @intCast(lay.max_len), .bucket = bucket, .has_df_taps = has_df_taps, .fuse_hc = fuse_hc };
+    return .{ .total = @intCast(lay.total), .slots = @intCast(lay.slots), .max_len = @intCast(graphMaxLen(lay.max_len)), .bucket = bucket, .has_df_taps = has_df_taps, .fuse_hc = fuse_hc };
 }
 
 /// The QSA score columns (grid y of fn_ms_qsa_scores_int8) of a pass: the recorded pass covers its whole KV bucket,
@@ -128,7 +135,7 @@ pub fn scoreColumns(pos_end: usize, bucket: ?u8, nb_max: usize) u32 {
 /// Recorded shared passes, at most `capacity`; the least recently used one goes first. The lists hold no stream's
 /// address (the table does), so freeing a stream leaves them valid.
 pub const GraphCache = struct {
-    pub const capacity: usize = 16;
+    pub const capacity: usize = 64;
     pub const Entry = struct { key: GraphKey, lists: [ld.max_tp]ze.H, last_used: u64 };
 
     entries: [capacity]Entry = undefined,
@@ -313,7 +320,7 @@ fn attnLayer(r: *Runner, rk: usize, lw: *const ld.LayerW, ai: usize, lay: Layout
     const nb_max = @max((r.max_len + ld.index_ratio - 1) / ld.index_ratio, 64);
     const nb_i: i32 = @intCast(nb_max);
     const s_u: u32 = @intCast(lay.slots);
-    const ml_u: u32 = @intCast(lay.max_len);
+    const ml_u: u32 = @intCast(if (bucket != null) graphMaxLen(lay.max_len) else lay.max_len);
     const t_u: u32 = @intCast(lay.total);
     const parts: u32 = @intCast(ld.qsa_parts);
     const inv = r.weights[rk].inv_freq;
@@ -324,7 +331,7 @@ fn attnLayer(r: *Runner, rk: usize, lw: *const ld.LayerW, ai: usize, lay: Layout
         a.q,    ms_buf, ms_buf, ms_buf,       ms_buf,       a.iq,         ms_buf,
         eps,    pw_i,   nq_i,   nkv_i,
     });
-    try d.launch(kms.qsa_pool, .{ .x = graph.poolGroups(lay.max_len), .z = s_u }, .{
+    try d.launch(kms.qsa_pool, .{ .x = graph.poolGroups(@intCast(ml_u)), .z = s_u }, .{
         ms_buf, ms_buf, ms_buf, ms_buf, ai_i, lw.ik_scale.?, inv, eps, @as(i32, 0),
     });
     const cols = scoreColumns(lay.pos_end, bucket, nb_max);

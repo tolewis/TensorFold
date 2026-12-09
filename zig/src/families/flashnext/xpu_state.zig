@@ -557,15 +557,17 @@ pub const Race = struct {
     tok: *anyopaque, // [16] u32 the drawn token (0xFFFFFFFF: a nonfinite logit)
 };
 
-/// Allocate the XPU_GPU_SAMPLE=1 race scratch of rank 0 (48 KiB of parts, the positions and the tokens).
+/// Allocate the XPU_GPU_SAMPLE=1 race scratch of rank 0 (sized for max_multi_rows=48 so shared verify batches all
+/// streams behind one host wait).
 pub fn allocSample(d: *Dev, a: *RankActs) !void {
-    const parts = max_verify_rows * ld.race_parts;
+    const cap = ld.max_multi_rows;
+    const parts = cap * ld.race_parts;
     a.race = .{
-        .pos = try d.allocZero(max_verify_rows * 8),
+        .pos = try d.allocZero(cap * 8),
         .s = try d.allocZero(parts * 4),
         .k = try d.allocZero(parts * 4),
         .i = try d.allocZero(parts * 4),
-        .tok = try d.allocZero(max_verify_rows * 4),
+        .tok = try d.allocZero(cap * 4),
     };
 }
 
