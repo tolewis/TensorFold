@@ -55,12 +55,14 @@ pub const Options = struct {
     prefill_v2: bool = false,
     /// XPU_ATTN_PREFILL=1: run the rows > 16 int8 GQA-8 attention on the one-pass prefill kernel (fn_attn_prefill.cl).
     attn_prefill: bool = false,
-    /// XPU_PF_QSA4: 0=off, 1=tile8_v4, 2=tile8_v4s (uses scores_v2 + prep_pf).
+    /// XPU_PF_QSA4: 0=off, 1=tile8_v4, 2=tile8_v4s, 3=prep_pf only.
     pf_qsa4: u32 = 0,
-    /// XPU_PF_HC4=1: 128-GRF HC prefill kernels (writeback_norm_pre8, down_pre128, upmix_pre128, act_q8_g32_v2).
+    /// XPU_PF_HC4=1: 128-GRF HC prefill kernels (down_pre128, upmix_pre128).
     hc_pf_hc4: bool = false,
     /// XPU_PF_QMM4=1|2|3: direct-build 256-GRF W4A8 QMM kernels (256x128, 128x256, 128x128) + fn_router_dpas_v2.
     pf_qmm4: u32 = 0,
+    /// XPU_PF_MOE4=1|2: 128-GRF MoE glue + 256-GRF v3 MoE W4A8 kernels (1=128x128/down_v3, 2=64x256/stock down).
+    pf_moe4: u32 = 0,
     /// XPU_TP_SPIN=1: TP=2 decode and verify AllReduces on the event-free peer-store spin kernel (tp.cl).
     tp_spin: bool = false,
     /// XPU_TP_HC_FUSE=1: fuse TP=2 spin AllReduce with HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and TP=2).
@@ -146,7 +148,14 @@ pub const Engine = struct {
             return err;
         };
         if (o.hc_pf_hc4) runner.loadHcPrefill() catch |err| {
+            runner.deinit();
+            return err;
+        };
         if (o.pf_qmm4 > 0) runner.loadQmmv3(@intCast(o.pf_qmm4)) catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.pf_moe4 > 0) runner.loadMoeV3(@intCast(o.pf_moe4)) catch |err| {
             runner.deinit();
             return err;
         };
@@ -700,6 +709,7 @@ test {
     _ = @import("xpu_fuse_test.zig");
     _ = @import("xpu_verify_fuse_test.zig");
     _ = @import("xpu_prefill_test.zig");
+    _ = @import("xpu_moe_v3_test.zig");
     _ = @import("xpu_gdn_chunk_test.zig");
     _ = @import("xpu_attn_prefill_test.zig");
     _ = @import("xpu_k10a_test.zig");

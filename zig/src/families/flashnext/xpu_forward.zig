@@ -75,8 +75,9 @@ pub const Runner = struct {
     df_rk_topk: [max_tp]?DfRankTopk = @splat(null),
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
     prefill_v2: bool = false, // XPU_PREFILL_V2=1: devs[rk].kf_v2 loaded; set by loadPrefillV2
-    pf_qsa4: u8 = 0, // XPU_PF_QSA4: 0=off, 1=tile8_v4+scores_v2+prep_pf, 2=tile8_v4s+scores_v2+prep_pf
+    pf_qsa4: u8 = 0, // XPU_PF_QSA4: 0=off, 1=tile8_v4+prep_pf, 2=tile8_v4s+prep_pf, 3=prep_pf only
     hc_pf_hc4: bool = false, // XPU_PF_HC4=1: rows > 16 HC prefill via fn_hc_prefill.cl 128-GRF (devs[rk].hc_kernels); set by loadHcPrefill
+    pf_moe4: u8 = 0, // XPU_PF_MOE4=1|2: 128-GRF MoE glue + 256-GRF v3 MoE W4A8 GEMMs; set by loadMoeV3
     gdn_chunk: bool = false, // XPU_GDN_CHUNK=1: >= 64-row GDN prefill on the chunked-WY kernels (devs[rk].kf_gdnchunk, acts[rk].gdn_chunk); set by loadGdnChunk
     gdn_fast: bool = false, // XPU_PF_GDN4=1: GDN4 full-chunk prefill (front_fast + prep_v3 + scan_v2 + norm_fast over the whole range, no 512-row sub-range split)
     tp_hc_fuse: bool = false, // XPU_TP_HC_FUSE=1: fused TP=2 spin AllReduce + HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and tp == 2)
@@ -318,6 +319,16 @@ pub const Runner = struct {
             r.gpus[rk] = r.devs[rk].g; // keep the module, kernel and buffer handles tracked in gpus[rk].owned
         }
         r.gdn_chunk = true;
+    }
+
+    /// XPU_PF_MOE4=1|2: loads the 128-GRF MoE glue and 256-GRF MoE v3 W4A8 kernels onto every rank.
+    pub fn loadMoeV3(r: *Runner, mode: u8) !void {
+        if (mode == 0) return;
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadMoeV3(r.shp.ms.variant(), r.shp.moe_ishard, mode);
+            r.gpus[rk] = r.devs[rk].g;
+        }
+        r.pf_moe4 = mode;
     }
 
     /// XPU_PREFILL_V2=1: loads the v2 prefill kernels on every rank (Dev.loadPrefillV2; call it after loadPrefillFast,

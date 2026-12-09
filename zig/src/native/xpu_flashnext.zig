@@ -145,6 +145,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const pf_qsa4: u32 = try settings.read(u32, "XPU_PF_QSA4", 0);
     const hc_pf_hc4: bool = try settings.read(bool, "XPU_PF_HC4", false);
     const pf_qmm4: u32 = try settings.read(u32, "XPU_PF_QMM4", 0);
+    const pf_moe4: u32 = try settings.read(u32, "XPU_PF_MOE4", 0);
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
     const tp_hc_fuse: bool = try settings.read(bool, "XPU_TP_HC_FUSE", false);
     const ple_vram: bool = try settings.read(bool, "XPU_PLE_VRAM", false);
@@ -185,6 +186,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .pf_qsa4 = pf_qsa4,
         .hc_pf_hc4 = hc_pf_hc4,
         .pf_qmm4 = pf_qmm4,
+        .pf_moe4 = pf_moe4,
         .tp_spin = tp_spin,
         .tp_hc_fuse = tp_hc_fuse,
         .ple_vram = ple_vram,

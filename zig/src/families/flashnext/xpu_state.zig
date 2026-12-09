@@ -665,7 +665,7 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
     const off_picks = takeArena(&cur, chunk_cap * shp.ms.slots * 4);
     const off_wts = takeArena(&cur, chunk_cap * shp.ms.slots * 4);
     const off_active = takeArena(&cur, chunk_cap * shp.ms.topk * 4);
-    const off_exp_grp = takeArena(&cur, chunk_cap * shp.ms.topk * 4);
+    const off_exp_grp = takeArena(&cur, @max(chunk_cap * shp.ms.topk * 4, (shp.ms.experts_n + (chunk_cap * shp.ms.topk + 127) / 128) * 8));
     const off_row_list = takeArena(&cur, chunk_cap * shp.ms.slots * 4);
     const off_moe_act = takeArena(&cur, chunk_cap * shp.ms.topk * shp.local_moe_w * 2);
     const off_sh_act = takeArena(&cur, chunk_cap * @max(shp.sh_w, 16) * 2);
