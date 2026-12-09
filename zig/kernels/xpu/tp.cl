@@ -167,7 +167,8 @@ KERNEL(256) void tp4_rs_f32(
 
 // ---------------------------------------------------------------------------------------------------------------
 // XPU_TP_SPIN=1: TP=2 FP32 AllReduce with no Level Zero events (peer store + device epoch flags).
-// One work-group of 256 per rank, at most TP_SPIN_MAX_N4 float4 (rows <= 16 of up to 2560: decode and verify).
+// One work-group of 256 per rank, at most TP_SPIN_MAX_N4 float4 (rows <= 48 of up to 2560: decode, verify and the
+// XPU_MULTISLOT=1 shared verify pass).
 //
 // Per rank: RECV [2][slot_n4] float4 (the peer writes it), FLAG (the peer's arrival epoch, written by the peer),
 // EPOCH (this rank's last finished epoch). All three are uncompressed and resident on both GPUs; FLAG and EPOCH
@@ -183,7 +184,7 @@ KERNEL(256) void tp4_rs_f32(
 // ep + 1 kernel, which its in-order list starts only after its ep kernel finished reading RECV[slot]. So no store of
 // ep + 2 can reach RECV[slot] while the peer still reads ep's data there. The reverse direction is the same proof.
 // A FLAG that is already ahead (>= ep + 1) still means the peer stored ep's data first (step 1 before step 2).
-#define TP_SPIN_MAX_N4 10240
+#define TP_SPIN_MAX_N4 30720
 #define TP_SPIN_WATCHDOG 50000000u
 
 KERNEL(256) void tp2_allreduce_f32_spin(
@@ -231,7 +232,7 @@ KERNEL(256) void tp2_allreduce_f32_spin(
 // XPU_TP_HC_FUSE=1: Fused TP=2 peer-store spin AllReduce + 4-stream HC writeback + stream RMSNorm.
 // Grid: (rows, 1, 1), WG = 256 (16 sub-groups of SIMD16). Each work-group owns one token row across all 4 HC streams.
 // Per-row independent flag/epoch words (stride 16 u32 = 64B cache line) allow arbitrary interleaving of rows=1..16
-// with zero ABA hazard and no host epoch argument (XPU_L0_GRAPH=1 safe).
+// with zero ABA hazard and no host epoch argument (XPU_L0_GRAPH=1 safe). Rows 1..48 (tp.zig SPIN_MAX_ROWS).
 KERNEL(256) void tp2_allreduce_hc_norm_spin(
     global const float *send,
     global float *peer_recv,

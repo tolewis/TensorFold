@@ -10,6 +10,7 @@ pub const st = @import("xpu_state.zig");
 pub const ops = @import("xpu_ops.zig");
 pub const dflash2 = @import("xpu_dflash2.zig");
 pub const graph = @import("xpu_graph.zig");
+pub const multislot = @import("xpu_multislot.zig");
 const ddtree = @import("xpu_ddtree.zig");
 const pf = @import("xpu_prefill.zig");
 pub const RankSeq = st.RankSeq;
@@ -86,6 +87,11 @@ pub const Runner = struct {
     l0_graph: bool = false,
     graphs: graph.GraphCache = .{},
     host_pos: []i32 = &.{}, // [1] the pass's pos0, copied to acts[rk].d_pos first in a recorded pass
+    // XPU_MULTISLOT=1: shared verify passes of up to 48 rows on the pointer-table kernels (xpu_multislot.zig)
+    multislot: bool = false,
+    host_ms: []multislot.Meta = &.{}, // [tp] pinned, rank rk's table, copied to acts[rk].d_ms first in a pass
+    ms_graphs: multislot.GraphCache = .{},
+    ms_graph_off: bool = false, // a recording failed: shared passes stay on the immediate lists
     // XPU_DDTREE=1: 7-node best-first tree speculative verification
     ddtree_on: bool = false,
     ddtree_temp: f32 = 1.0,
@@ -153,8 +159,8 @@ pub const Runner = struct {
         // Allocate shared USM host buffers for async DMA uploads & small token readbacks
         r.host_ids = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..tp], chunk_cap);
         r.host_ple = try st.allocHostSlice(u16, &r.devs[0], r.gpus[0..tp], chunk_cap * shp.ms.dims);
-        r.host_tok = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..tp], max_verify_rows);
-        r.host_best = try st.allocHostSlice(f32, &r.devs[0], r.gpus[0..tp], max_verify_rows * 4);
+        r.host_tok = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..tp], ld.max_multi_rows);
+        r.host_best = try st.allocHostSlice(f32, &r.devs[0], r.gpus[0..tp], ld.max_multi_rows * 4);
         r.host_topv = try st.allocHostSlice(f32, &r.devs[0], r.gpus[0..tp], 256 * 64);
         r.host_topi = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..tp], 256 * 64);
 
@@ -167,7 +173,7 @@ pub const Runner = struct {
         // Make shard_logits and shard_dlogits P2P-resident on Rank 0 for cross-GPU DMA gather!
         if (tp > 1) {
             for (1..tp) |rk| {
-                try r.devs[0].g.makeResident(r.acts[rk].shard_logits, max_verify_rows * shp.vocab_per * 2);
+                try r.devs[0].g.makeResident(r.acts[rk].shard_logits, ld.max_multi_rows * shp.vocab_per * 2);
                 if (r.has_mtp) {
                     const sl = shp.draftSlice(rk, r.draft_ids.len);
                     if (sl.len > 0) try r.devs[0].g.makeResident(r.acts[rk].shard_dlogits.?, sl.len * 2);
@@ -225,6 +231,7 @@ pub const Runner = struct {
     pub fn deinit(r: *Runner) void {
         r.syncAll() catch {};
         r.graphs.deinit(r.graphDropper()); // regular lists before the context goes
+        r.ms_graphs.deinit(r.graphDropper());
         for (0..r.tp) |rk| st.freeGdnChunk(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| st.freeDdTree(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| st.freePrefillW8(&r.devs[rk]);
@@ -326,6 +333,27 @@ pub const Runner = struct {
         r.l0_graph = true;
     }
 
+    /// XPU_MULTISLOT=1: loads the pointer-table images (fn_multislot.cl), each rank's device table and the pinned
+    /// host tables. Shared passes then take up to `multislot.max_rows` rows (multislot.usable lists the conditions).
+    pub fn loadMultiSlot(r: *Runner) !void {
+        const shape_35 = r.shp.ms.variant() == .qwen4_35b;
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadMultiSlot(shape_35);
+            if (r.acts[rk].d_ms == null) r.acts[rk].d_ms = try r.devs[rk].allocZero(@sizeOf(multislot.Meta));
+            r.gpus[rk] = r.devs[rk].g;
+        }
+        if (r.host_ms.len == 0) {
+            r.host_ms = try st.allocHostSlice(multislot.Meta, &r.devs[0], r.gpus[0..r.tp], r.tp);
+            r.gpus[0] = r.devs[0].g;
+        }
+        r.multislot = true;
+    }
+
+    /// The rows of one shared verify pass at most (the lane batches windows up to this).
+    pub fn multiCap(r: *const Runner) usize {
+        return if (multislot.usable(r)) multislot.max_rows else max_verify_rows;
+    }
+
     /// XPU_DDTREE=1: loads the DDTree images (`fn_ddtree.cl` + `fn_ddtree_gdn.cl`) and allocates per-rank
     /// tree scratch (`d_tree`, `tree_gdn_state`, `tree_scores`, `host_tree`). Requires int8 KV and DFlash-2.
     pub fn loadDdTree(r: *Runner, temp: f32, cut: f32) !void {
@@ -393,6 +421,8 @@ pub const Runner = struct {
         r.gpus[0] = d0.g;
         df.host_id = try st.allocHostSlice(i32, d0, r.gpus[0..r.tp], dflash2.max_block);
         df.host_p = try st.allocHostSlice(f32, d0, r.gpus[0..r.tp], dflash2.max_block);
+        df.host_id_ms = try st.allocHostSlice(i32, d0, r.gpus[0..r.tp], ld.max_multi_slots * dflash2.max_block);
+        df.host_p_ms = try st.allocHostSlice(f32, d0, r.gpus[0..r.tp], ld.max_multi_slots * dflash2.max_block);
         try df.initSeq(d0, &r.own.df);
         r.gpus[0] = d0.g;
         if (r.tp > 1) {

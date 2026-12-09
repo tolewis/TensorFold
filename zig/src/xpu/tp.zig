@@ -7,20 +7,22 @@ pub const RING_SLOTS = 4;
 pub const MAX_PIPE_STEPS = 256; // 64 layers * 2 collectives = 128 steps per forward; 256 leaves ample headroom
 /// Threshold above which 2-shot P2P ReduceScatter + DMA AllGather replaces 1-shot P2P AllReduce.
 pub const RS_THRESHOLD_BYTES: usize = 512 * 1024;
-/// XPU_TP_SPIN=1: the most floats one tp2_allreduce_f32_spin call reduces (TP_SPIN_MAX_N4 * 4 in tp.cl): 16 rows of
-/// up to 2560 (35B D=2048 and 125B D=2560), so every decode and verify call. Bigger calls (prompt chunks) keep the event path.
-pub const SPIN_MAX_F32: usize = 40960;
-pub const SPIN_MAX_ROWS: usize = 16;
+/// XPU_TP_SPIN=1: the most floats one tp2_allreduce_f32_spin call reduces (TP_SPIN_MAX_N4 * 4 in tp.cl): 48 rows of
+/// up to 2560 (35B D=2048 and 125B D=2560), so every decode and verify call, and the XPU_MULTISLOT=1 shared verify pass
+/// of up to 48 rows (6 streams of 8). Bigger calls (prompt chunks) keep the event path. The kernels take the row count
+/// and the slot stride as arguments, so only the receive buffers grow (2 x 480 KiB a rank each).
+pub const SPIN_MAX_ROWS: usize = 48;
+pub const SPIN_MAX_F32: usize = SPIN_MAX_ROWS * 2560;
 /// u32 words of a rank's spin flag buffer (each word on its own 64-byte cache line, stride 16 u32):
 /// - 0: 1-WG spin / barrierSpin arrival flag
 /// - 16: 1-WG spin / barrierSpin epoch
-/// - 32..287: per-row arrival flags for r = 0..15 (32 + r * 16)
-/// - 288..543: per-row epochs for r = 0..15 (288 + r * 16)
+/// - 32..799: per-row arrival flags for r = 0..47 (32 + r * 16)
+/// - 800..1567: per-row epochs for r = 0..47 (800 + r * 16)
 pub const SPIN_FLAG_AT: usize = 0;
 pub const SPIN_EPOCH_AT: usize = 16;
 pub const SPIN_ROW_FLAG_BASE: usize = 32;
-pub const SPIN_ROW_EPOCH_BASE: usize = 288;
-pub const SPIN_FLAG_WORDS: usize = 544;
+pub const SPIN_ROW_EPOCH_BASE: usize = SPIN_ROW_FLAG_BASE + SPIN_MAX_ROWS * 16;
+pub const SPIN_FLAG_WORDS: usize = SPIN_ROW_EPOCH_BASE + SPIN_MAX_ROWS * 16;
 
 /// True when an AllReduce of `count_f32` floats runs on the spin kernel: spin mode is on, TP=2, and the call fits.
 pub fn spinEligible(spin_mode: bool, tp: usize, count_f32: usize) bool {

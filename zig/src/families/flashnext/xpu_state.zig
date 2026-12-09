@@ -26,6 +26,7 @@ const ple_tail_n = ld.ple_tail_n;
 const gdn_taps = ld.gdn_taps;
 const max_tp = ld.max_tp;
 const max_verify_rows = ld.max_verify_rows;
+const max_multi_rows = ld.max_multi_rows;
 const attn_tile_rows = ld.attn_tile_rows;
 const Dev = ld.Dev;
 const TpShape = ld.TpShape;
@@ -332,16 +333,16 @@ pub const RankActs = struct {
     sh_act: *anyopaque, // [chunk_cap, sh_w] bf16
     sh_out: *anyopaque, // [chunk_cap, 2560] f32
     // Logits & Draft Head scratch
-    shard_logits: *anyopaque, // [max_verify_rows, vocab_per] bf16
+    shard_logits: *anyopaque, // [max_multi_rows, vocab_per] bf16
     shard_dlogits: ?*anyopaque = null, // [1, draft_len] bf16
     // Rank 0 full-vocab / draft-vocab buffers
-    logits_bf16: ?*anyopaque = null, // [max_verify_rows, vocab] bf16
+    logits_bf16: ?*anyopaque = null, // [max_multi_rows, vocab] bf16
     dlogits_bf16: ?*anyopaque = null, // [1, draft_ids.len] bf16
-    part_v: ?*anyopaque = null, // [max_verify_rows, 256] f32
-    part_i: ?*anyopaque = null, // [max_verify_rows, 256] i32
-    part_s: ?*anyopaque = null, // [max_verify_rows, 256] f32
-    out_tok: ?*anyopaque = null, // [max_verify_rows] i32
-    out_best: ?*anyopaque = null, // [max_verify_rows, 4] f32
+    part_v: ?*anyopaque = null, // [max_multi_rows, 256] f32
+    part_i: ?*anyopaque = null, // [max_multi_rows, 256] i32
+    part_s: ?*anyopaque = null, // [max_multi_rows, 256] f32
+    out_tok: ?*anyopaque = null, // [max_multi_rows] i32
+    out_best: ?*anyopaque = null, // [max_multi_rows, 4] f32
     top64_v: ?*anyopaque = null, // [256 * 64] f32
     top64_i: ?*anyopaque = null, // [256 * 64] i32
     row_f32: ?*anyopaque = null, // [vocab] f32
@@ -353,6 +354,7 @@ pub const RankActs = struct {
     gdn_chunk: ?GdnChunkScratch = null,
     // XPU_L0_GRAPH=1: the stream position a recorded pass's `_dpos` kernels read (one i32 in 64 bytes; Runner.loadGraph)
     d_pos: ?*anyopaque = null,
+    d_ms: ?*anyopaque = null, // XPU_MULTISLOT=1: the shared pass's MultiSlotMeta (xpu_multislot.zig), copied from host_ms
     // XPU_ATTN_PREFILL=1 block unions of one 64-row attention tile (see allocAttnPrefill); null when off
     attn_union: ?AttnUnion = null,
     // XPU_DDTREE=1 tree verify scratch (see allocDdTree); null and 0 bytes when off
@@ -586,22 +588,22 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .sh_act = try d.allocZero(chunk_cap * @max(shp.sh_w, 16) * 2),
         .sh_out = try d.allocZero(chunk_cap * shp.ms.dims * 4),
         // TP > 1: rank 0 reads every rank's shard over P2P, so the shards are uncompressed
-        .shard_logits = if (shp.tp > 1) try d.allocZeroPeer(max_verify_rows * shp.vocab_per * 2) else try d.allocZero(max_verify_rows * shp.vocab_per * 2),
+        .shard_logits = if (shp.tp > 1) try d.allocZeroPeer(max_multi_rows * shp.vocab_per * 2) else try d.allocZero(max_multi_rows * shp.vocab_per * 2),
     };
     if (has_mtp) {
         const sl = shp.draftSlice(rk, draft_total);
         a.shard_dlogits = if (shp.tp > 1) try d.allocZeroPeer(@max(sl.len * 2, 64)) else try d.allocZero(@max(sl.len * 2, 64));
     }
     if (rk == 0) {
-        a.logits_bf16 = if (shp.tp == 1) a.shard_logits else try d.allocZero(max_verify_rows * vocab * 2);
+        a.logits_bf16 = if (shp.tp == 1) a.shard_logits else try d.allocZero(max_multi_rows * vocab * 2);
         if (has_mtp) {
             a.dlogits_bf16 = if (shp.tp == 1) a.shard_dlogits else try d.allocZero(draft_total * 2);
         }
-        a.part_v = try d.allocZero(max_verify_rows * 256 * 4);
-        a.part_i = try d.allocZero(max_verify_rows * 256 * 4);
-        a.part_s = try d.allocZero(max_verify_rows * 256 * 4);
-        a.out_tok = try d.allocZero(max_verify_rows * 4);
-        a.out_best = try d.allocZero(max_verify_rows * 4 * 4);
+        a.part_v = try d.allocZero(max_multi_rows * 256 * 4);
+        a.part_i = try d.allocZero(max_multi_rows * 256 * 4);
+        a.part_s = try d.allocZero(max_multi_rows * 256 * 4);
+        a.out_tok = try d.allocZero(max_multi_rows * 4);
+        a.out_best = try d.allocZero(max_multi_rows * 4 * 4);
         a.top64_v = try d.allocZero(256 * 64 * 4);
         a.top64_i = try d.allocZero(256 * 64 * 4);
         a.row_f32 = try d.allocZero(vocab * 4);

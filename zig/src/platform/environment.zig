@@ -152,6 +152,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_PLE_VRAM", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 shards Layer 1 PLE n-gram table into GPU VRAM with 4 GiB headroom fallback; default 0)" },
     .{ .name = "XPU_MOE_ISHARD", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 shards Qwen4-35B routed MoE experts along intermediate width I=512->256/rank on TP=2; default 0)" },
     .{ .name = "XPU_L0_GRAPH", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 replays Flash Next passes of 1 to 16 rows from recorded Level Zero command lists at tp 1, or tp 2 with XPU_TP_SPIN=1, with XPU_KV_INT8=1 and XPU_FAST_CTRL=1; default 0)" },
+    .{ .name = "XPU_MULTISLOT", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the Flash Next shared verify of up to 6 streams of 8 rows (48 rows) in one pass with pointer-table multi-slot kernels, replays it from recorded Level Zero lists with XPU_L0_GRAPH=1, and drafts DFlash-2 streams with one host wait; default 0)" },
     .{ .name = "XPU_GPU_SAMPLE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 draws Flash Next sampled rows with top_k 0, top_p 1 and min_p 0 on the GPU; default 0)" },
     .{ .name = "XPU_DRAFTER", .scope = .xpu, .kind = .path, .forms = "a DFlash2 drafter folder without control characters (Flash Next drafts with it instead of MTP)" },
     .{ .name = "XPU_DF2_FAST", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the fused DFlash2 trunk and register-Q attention kernels in fn_df2_fast.cl; default 0)" },

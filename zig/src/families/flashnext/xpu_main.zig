@@ -38,6 +38,7 @@ pub fn main(init: std.process.Init) !void {
     const ple_vram: bool = try env.read(bool, "XPU_PLE_VRAM", false);
     const moe_ishard: bool = try env.read(bool, "XPU_MOE_ISHARD", false);
     const l0_graph: bool = try env.read(bool, "XPU_L0_GRAPH", false);
+    const multislot: bool = try env.read(bool, "XPU_MULTISLOT", false);
     const drafter: ?[]const u8 = try env.path("XPU_DRAFTER", @import("sys").getenv("XPU_DRAFTER"));
     const tap_mixed = (try env.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
     const df2_fast: bool = try env.read(bool, "XPU_DF2_FAST", false);
@@ -83,6 +84,7 @@ pub fn main(init: std.process.Init) !void {
         .ple_vram = ple_vram,
         .moe_ishard = moe_ishard,
         .l0_graph = l0_graph,
+        .multislot = multislot,
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,
         .df2_fast = df2_fast,
