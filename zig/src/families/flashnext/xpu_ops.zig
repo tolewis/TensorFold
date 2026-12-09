@@ -477,11 +477,20 @@ fn qsaPrep(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, p: *anyopaque, 
         return;
     }
     if (r.kv_int8) {
-        try d.launch(d.kf_kv.?.attn_prep_int8, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
+        const prep_args = .{
             p,      pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, inv,
             q,      kv.kc,  kv.kc_s.?,    kv.vc,        kv.vc_s.?,    iq,
             kv.ikc, eps,    pw_i,         nq_i,         nkv_i,
-        });
+        };
+        if (r.pf_qsa4 > 0 and m > 16) {
+            if (d.kf_attnprefill) |kp| {
+                try d.launch(kp.prep_pf, .{ .x = @intCast(m), .y = @intCast((shp.nq + shp.nkv + 5 + 7) / 8) }, prep_args);
+            } else {
+                try d.launch(d.kf_kv.?.attn_prep_int8, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, prep_args);
+            }
+        } else {
+            try d.launch(d.kf_kv.?.attn_prep_int8, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, prep_args);
+        }
         if (pool_groups > 0) {
             try d.launch(d.kf_kv.?.qsa_pool_int8, .{ .x = @intCast(pool_groups) }, .{
                 kv.ikc, kv.pooled, kv.pooled_s.?, pos0_i, lw.ik_scale.?, inv, eps, m_i,
@@ -558,9 +567,12 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
         if (complete_max > ld.index_top) {
             const sargs = .{ t.iq, kv.pooled, kv.pooled_s.?, pos0_i, t.sc, nb_max, rows_i };
             if (t.prefill) |kp| {
-                const g = if (r.pf_qsa4 > 0) .{ @as(u32, @intCast((t.rows + 15) / 16)), @as(u32, @intCast((complete_max + 127) / 128)) } else qsaScoresXmxGrid(t.rows, complete_max);
-                const kicker = if (r.pf_qsa4 > 0) &kp.scores_v2 else &kp.scores;
-                try d.launch(kicker.*, .{ .x = g[0], .y = g[1] }, sargs);
+                if (r.pf_qsa4 > 0) {
+                    try d.launch(kp.scores_v2, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 127) / 128) }, sargs);
+                } else {
+                    const g = qsaScoresXmxGrid(t.rows, complete_max);
+                    try d.launch(kp.scores, .{ .x = g[0], .y = g[1] }, sargs);
+                }
             } else {
                 try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, sargs);
             }

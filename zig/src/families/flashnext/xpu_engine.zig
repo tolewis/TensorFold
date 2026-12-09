@@ -143,6 +143,7 @@ pub const Engine = struct {
             return err;
         };
         if (o.tp_hc_fuse) runner.loadTpHcFuse();
+        runner.pf_qsa4 = fwd.ops.pfQsa4Mode(o.pf_qsa4);
         if (o.ple_vram) _ = try runner.loadPleVram();
         if (o.l0_graph) runner.loadGraph() catch |err| {
             runner.deinit();

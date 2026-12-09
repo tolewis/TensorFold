@@ -141,6 +141,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const gdn_chunk: bool = try settings.read(bool, "XPU_GDN_CHUNK", false);
     const prefill_v2: bool = try settings.read(bool, "XPU_PREFILL_V2", false);
     const attn_prefill: bool = try settings.read(bool, "XPU_ATTN_PREFILL", false);
+    const pf_qsa4: u32 = try settings.read(u32, "XPU_PF_QSA4", 0);
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
     const tp_hc_fuse: bool = try settings.read(bool, "XPU_TP_HC_FUSE", false);
     const ple_vram: bool = try settings.read(bool, "XPU_PLE_VRAM", false);
@@ -177,6 +178,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .gdn_chunk = gdn_chunk,
         .prefill_v2 = prefill_v2,
         .attn_prefill = attn_prefill,
+        .pf_qsa4 = pf_qsa4,
         .tp_spin = tp_spin,
         .tp_hc_fuse = tp_hc_fuse,
         .ple_vram = ple_vram,

@@ -1272,21 +1272,15 @@ KERNEL(128) void fn_qsa_scores_xmx_v2_int8(global const ushort *IQ, global const
     float8 dot0 = (float8)(0.0f), dot1 = (float8)(0.0f);
     UNROLL for (int k = 0; k < 8; k++) {
       const uint4 kw = b_valid ? vload4(0, (global const uint *)(POOLED + (long)b * 128 + k * 16)) : (uint4)(0u);
-      const uint8 kp = i8_pairs(kw);
-      int8 B_row0, B_row1;
-      UNROLL for (int p = 0; p < 8; p++) {
-        B_row0[p] = (int)(kp.s0 >> (16 * (p >> 2)));
-        B_row1[p] = (int)((kp.s0 >> (16 * ((p >> 2) + 8) & 15)) & 0xffffffffu);
-      }
-      UNROLL for (int p = 0; p < 4; p++) B_row0[p + 8] = (int)((kp.s0 >> 16) & 0xffffffffu);
+      const int8 bw = as_int8(i8_pairs(kw));
 
       short8 qa0 = (short8)(0), qa1 = (short8)(0);
       UNROLL for (int m = 0; m < 8; m++) {
-        if (m < m_rows) qa0[m] = (short)IQ[(long)(r0 + m) * 512 + hh * 128 + k * 16];
-        if (m + 8 < m_rows) qa1[m] = (short)IQ[(long)(r0 + 8 + m) * 512 + hh * 128 + k * 16];
+        if (m < m_rows) qa0[m] = (short)IQ[(long)(r0 + m) * 512 + hh * 128 + k * 16 + lane];
+        if (m + 8 < m_rows) qa1[m] = (short)IQ[(long)(r0 + 8 + m) * 512 + hh * 128 + k * 16 + lane];
       }
-      dot0 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa0, B_row0, dot0);
-      dot1 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa1, B_row1, dot1);
+      dot0 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa0, bw, dot0);
+      dot1 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa1, bw, dot1);
     }
     acc0 += fmax(dot0, (float8)(0.0f));
     acc1 += fmax(dot1, (float8)(0.0f));
@@ -1358,7 +1352,7 @@ KERNEL(128) void fn_attn_prep_int8_pf(global const ushort *P, int pos0,
   long src;
   if (is_query) src = row + head * 2 * HD;
   else if (is_kv) src = row + NQ * 2 * HD + src_idx * HD;
-  else src = row + NQ * 2 * HD + 2 * NKV * HD + src_idx * HD;
+  else src = row + NQ * 2 * HD + 2 * NKV * HD + src_idx * IHD;
   global const float *w = is_query ? QW : (is_kv ? KW : IW);
 
   // Phase 1: RMSNorm sum-of-squares via sub_group_reduce_add
@@ -1370,59 +1364,52 @@ KERNEL(128) void fn_attn_prep_int8_pf(global const ushort *P, int pos0,
   const float tot = sub_group_reduce_add(sq_partial);
   const float rinv = rsqrt(tot / (float)width + eps);
 
-  // Phase 2: Per-dim output (RMSNorm * weight, then RoPE for query/ikc heads)
-  for (int d = lane; d < width; d += 16) {
-    const float x = bf(P[src + d]);
-    const float xn = rbf((x * rinv) * w[d]);
-    float out;
-    if (is_query || !is_kv) {
-      // RoPE (query and IKC heads)
+  // Phase 2: Per-dim output for Q and IQ heads (RMSNorm + RoPE).
+  if (!is_kv) {
+    for (int d = lane; d < width; d += 16) {
+      const float x = bf(P[src + d]);
+      const float xn = rbf((x * rinv) * w[d]);
       const int p_dim = pf_partner(d, HALF);
       const float xp = (d < 2 * HALF) ? bf(P[src + p_dim]) : 0.0f;
       const float xpn = rbf((xp * rinv) * w[p_dim]);
-      out = (d < 2 * HALF) ? rbf(pf_apply_rope(xn, xpn, d, HALF, pos, INV)) : xn;
-    } else {
-      out = xn; // KV head: K codes written below
+      const float out = (d < 2 * HALF) ? rbf(pf_apply_rope(xn, xpn, d, HALF, pos, INV)) : xn;
+      if (is_query) {
+        Q[((long)r * NQ + head) * HD + d] = to_bf(out);
+      } else {
+        IQ[((long)r * NI + src_idx) * IHD + d] = to_bf(out);
+      }
     }
-    if (is_query) {
-      Q[((long)r * NQ + head) * HD + d] = to_bf(out);
-    } else if (!is_kv) {
-      IQ[((long)r * NI + src_idx) * IHD + d] = to_bf(out);
-    }
+    return;
   }
 
-  // Phase 3: For KV heads, cache K and V in registers, then write quantized codes + scales.
-  if (is_kv) {
+  // Phase 3: For KV heads, compute K/V once into registers, reduce abs-max, write quantized codes + scales.
+  {
     const int hk = head - NQ;
     const long at = (long)pos * NKV + hk;
-    // Cache k_out values in register via a single float per lane.
-    // HD = 256, JW = 1 SG per head: each lane covers 1 dim per iteration, 16 iterations.
+    float k_buf[16], v_buf[16];
     float ka_local = 0.0f, va_local = 0.0f;
-    for (int i = lane; i < HD; i += 16) {
-      const int p_dim = pf_partner(i, HALF);
+    UNROLL for (int t = 0; t < 16; t++) {
+      const int i = t * 16 + lane;
       const float xv = bf(P[src + i]);
-      const float xp = (i < 2 * HALF) ? bf(P[src + p_dim]) : 0.0f;
       const float xn_k = rbf((xv * rinv) * KW[i]);
-      const float xpn = (i < 2 * HALF) ? rbf((xp * rinv) * KW[p_dim]) : 0.0f;
+      const int p_dim = pf_partner(i, HALF);
+      const float xp = (i < 2 * HALF) ? bf(P[src + p_dim]) : 0.0f;
+      const float xpn = rbf((xp * rinv) * KW[p_dim]);
       const float k_out = (i < 2 * HALF) ? rbf(pf_apply_rope(xn_k, xpn, i, HALF, pos, INV)) : xn_k;
-      ka_local = fmax(ka_local, fabs(k_out));
       const float v_val = bf(P[row + NQ * 2 * HD + NKV * HD + hk * HD + i]);
+      k_buf[t] = k_out;
+      v_buf[t] = v_val;
+      ka_local = fmax(ka_local, fabs(k_out));
       va_local = fmax(va_local, fabs(v_val));
     }
     const float k_amax = sub_group_reduce_max(ka_local);
     const float v_amax = sub_group_reduce_max(va_local);
-
-    // Write K codes (RoPE'd, quantized) and V codes (quantized)
-    for (int i = lane; i < HD; i += 16) {
-      const int p_dim = pf_partner(i, HALF);
-      const float xv = bf(P[src + i]);
-      const float xn_k = rbf((xv * rinv) * KW[i]);
-      const float xp = (i < 2 * HALF) ? bf(P[src + p_dim]) : 0.0f;
-      const float xpn = (i < 2 * HALF) ? rbf((xp * rinv) * KW[p_dim]) : 0.0f;
-      const float k_out = (i < 2 * HALF) ? rbf(pf_apply_rope(xn_k, xpn, i, HALF, pos, INV)) : xn_k;
-      const float v_val = bf(P[row + NQ * 2 * HD + NKV * HD + hk * HD + i]);
-      KC[at * HD + i] = pf_q8(k_out, pf_q8_inv(k_amax));
-      VC[at * HD + i] = pf_q8(v_val, pf_q8_inv(v_amax));
+    const float k_inv = pf_q8_inv(k_amax);
+    const float v_inv = pf_q8_inv(v_amax);
+    UNROLL for (int t = 0; t < 16; t++) {
+      const int i = t * 16 + lane;
+      KC[at * HD + i] = pf_q8(k_buf[t], k_inv);
+      VC[at * HD + i] = pf_q8(v_buf[t], v_inv);
     }
     if (lane == 0) {
       KS[at] = pf_q8_scale(k_amax);
