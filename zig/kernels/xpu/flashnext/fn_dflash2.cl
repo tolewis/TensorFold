@@ -9,6 +9,8 @@
 // selector rank 256, top 16 candidates, a block of at most 16 rows.
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 
@@ -129,23 +131,28 @@ KERNEL(256) void fn_df2_add_rmsnorm(global ushort *X, global const ushort *A, gl
 // ---------------------------------------------------------------------------------------------------------------
 // GroupedDynamicCausalConv over the block rows: Y[r][c] = sum over taps o of base[which][o][c] * X[r - o][c], then the
 // addcmul of DYN[r][which][o][c / 16] * X[r - o][c] (rows before the block are zero). BASE [2, 2, 2048], DYN [rows, 512].
-// Grid (rows, 2048 / 256).
+// Grid (rows, 1), WG 256 (16 sub-groups x 128 channels = 2048; each lane holds 8 channels across 8 groups).
 KERNEL(256) void fn_df2_conv(global const ushort *X, global const ushort *DYN, global const ushort *BASE, global ushort *Y,
                              int which) {
   const int r = get_group_id(0);
-  const int c = get_group_id(1) * 256 + get_local_id(0);
-  const int g = c / DF_CONV_G;
-  float o = 0.0f;
-  for (int t = 0; t < DF_TAPS; t++) {
-    if (r >= t) {
-      const float v = bf(X[(r - t) * DF_D + c]);
-      const float k = bf(BASE[(which * DF_TAPS + t) * DF_D + c]);
-      o = rbf(o + rbf(k * v));
-      const float dy = bf(DYN[r * DF_DYN + which * (DF_TAPS * DF_GROUPS) + t * DF_GROUPS + g]);
-      o = rbf(fma(dy, v, o));
-    }
+  const int sg = get_sub_group_id();
+  const int b = sg * 128;
+  const int g0 = sg * 8;
+  const long dyn_row = (long)r * DF_DYN + which * (DF_TAPS * DF_GROUPS) + g0;
+  const long base_side = (long)(which * DF_TAPS) * DF_D + b;
+  const float8 v0 = bf8(intel_sub_group_block_read_us8(X + (long)r * DF_D + b));
+  const float8 k0 = bf8(intel_sub_group_block_read_us8(BASE + base_side));
+  const float8 dy0 = bf8(vload8(0, DYN + dyn_row));
+  float8 o = rbf8(k0 * v0);
+  o = rbf8(fma(dy0, v0, o));
+  if (r >= 1) {
+    const float8 v1 = bf8(intel_sub_group_block_read_us8(X + (long)(r - 1) * DF_D + b));
+    const float8 k1 = bf8(intel_sub_group_block_read_us8(BASE + base_side + DF_D));
+    const float8 dy1 = bf8(vload8(0, DYN + dyn_row + DF_GROUPS));
+    o = rbf8(o + rbf8(k1 * v1));
+    o = rbf8(fma(dy1, v1, o));
   }
-  Y[r * DF_D + c] = to_bf(o);
+  intel_sub_group_block_write_us8(Y + (long)r * DF_D + b, to_bf8(o));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -313,6 +320,243 @@ KERNEL(16) void fn_df2_attend_merge(global const float *PART, global ushort *OUT
   }
   const float8 v = den > 0.0f ? acc / den : (float8)(0.0f);
   vstore8(to_bf8(v), 0, OUT + qi * DF_D + h * DF_HD + lane * 8);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// WP-K13b (XPU_DF2_XMX_ATTN=1): Single-pass 128-GRF XMX BF16 DPAS sliding-window block attention.
+// Eliminates fn_df2_attend_merge and cuts KV bandwidth by 8x vs scalar fn_df2_attend.
+// Geometry: DF_NH = 16, DF_KVH = 2 (DF_GQA = 8), DF_HD = 128, block <= 8.
+// Grid: (2 KV heads, 1, 1), WG: 256 (16 sub-groups = 8 GQA query heads x 2 D-halves of 64 dims).
+//   - Compute: gqa_h = sg >> 1 (0..7), dh = sg & 1 (0 or 1); q0..q3 (16 GRFs) and o0..o3 (32 GRFs) stay in registers.
+//   - Staging: SGs 0..7 stage K (16 dims x 16 keys), SGs 8..15 stage V (2 keys x 128 dims) in a 1-barrier
+//     double-buffered SLM pipeline (k_slm 8 KiB + v_slm 8 KiB + x_slm 16 KiB = 32 KiB total).
+#define DF_XMX_KT 1024
+#define DF_XMX_VT 1024
+#define DF_XMX_XT 2048
+
+static inline global const ushort *df_xmx_kv_row(int u, int first, int nctx, int ring, int ring_mask, int kv,
+                                                 global const ushort *ctx_buf, global const ushort *blk_buf) {
+  if (u < nctx) {
+    const int pos = first + u;
+    const long slot = (long)(ring_mask ? (pos & ring_mask) : (pos % ring));
+    return ctx_buf + slot * DF_KV + kv * DF_HD;
+  }
+  return blk_buf + (long)(u - nctx) * DF_KV + kv * DF_HD;
+}
+
+// Bit r (0 <= r < block) of the returned mask is 1 iff key u is live for query row r.
+// Context key u < nctx (pos = first + u): live iff (committed + r) - (first + u) < window.
+// Block key u >= nctx (b = u - nctx): live iff !causal || b <= r.
+static inline uint df_xmx_key_mask(int u, int first, int nctx, int nk, int committed, int block, int window,
+                                   int causal) {
+  if (u >= nk) return 0u;
+  if (u < nctx) {
+    const int kpos = first + u;
+    const int mb = min(block - 1, (kpos - committed) + (window - 1));
+    return (mb >= 0) ? ((2u << mb) - 1u) : 0u;
+  }
+  uint m = (1u << block) - 1u;
+  if (causal != 0) {
+    const int b = u - nctx;
+    m &= ~((1u << b) - 1u);
+  }
+  return m;
+}
+
+KERNEL(256) void fn_df2_block_attn_xmx(global const ushort *QB, global const ushort *KB, global const ushort *VB,
+                                       global const ushort *RK, global const ushort *RV, global ushort *OUT,
+                                       int committed, int first, int ctx_end, int ring, int window, int block,
+                                       int causal) {
+  local uint k_slm[2 * DF_XMX_KT] __attribute__((aligned(64)));  // 8 KiB
+  local uint v_slm[2 * DF_XMX_VT] __attribute__((aligned(64)));  // 8 KiB
+  local float x_slm[2 * DF_XMX_XT] __attribute__((aligned(64))); // 16 KiB
+
+  const int kv = get_group_id(0);
+  const int sg = get_sub_group_id();
+  const int lane = get_sub_group_local_id();
+  const int gqa_h = sg >> 1;
+  const int dh = sg & 1;
+  const int hq = kv * DF_GQA + gqa_h;
+
+  const int nctx = ctx_end > first ? ctx_end - first : 0;
+  const int nk = nctx + block;
+  const int n_tiles = (nk + 15) >> 4;
+
+  if (n_tiles <= 0) {
+    for (int r = 0; r < block; r++) {
+      intel_sub_group_block_write_us4(OUT + (long)r * DF_D + hq * DF_HD + dh * 64, (ushort4)(0));
+    }
+    return;
+  }
+
+  // Load Q[0..block-1, hq, dh*64..dh*64+63] into DPAS A operands q0..q3 (raw BF16; DF_SCALE applied in FP32).
+  short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
+#define DF_LOAD_Q(R)                                                                                                   \
+  if ((R) < block) {                                                                                                   \
+    const ushort4 _qv = intel_sub_group_block_read_us4(QB + (long)(R) * DF_D + hq * DF_HD + dh * 64);                  \
+    q0.s##R = (short)_qv.s0;                                                                                           \
+    q1.s##R = (short)_qv.s1;                                                                                           \
+    q2.s##R = (short)_qv.s2;                                                                                           \
+    q3.s##R = (short)_qv.s3;                                                                                           \
+  }
+  DF_LOAD_Q(0) DF_LOAD_Q(1) DF_LOAD_Q(2) DF_LOAD_Q(3)
+  DF_LOAD_Q(4) DF_LOAD_Q(5) DF_LOAD_Q(6) DF_LOAD_Q(7)
+#undef DF_LOAD_Q
+
+  const int ring_mask = ((ring & (ring - 1)) == 0) ? (ring - 1) : 0;
+  uint4 st0 = (uint4)(0u), st1 = (uint4)(0u);
+  const int vp = sg - 8;
+
+#define DF_LOAD_K(TI)                                                                                                  \
+  {                                                                                                                    \
+    const int _u = ((TI) << 4) + lane;                                                                                 \
+    if (_u < nk) {                                                                                                     \
+      global const ushort *_kp = df_xmx_kv_row(_u, first, nctx, ring, ring_mask, kv, RK, KB);                          \
+      const uint8 _kr = vload8(0, (global const uint *)(_kp + sg * 16));                                               \
+      st0 = _kr.lo;                                                                                                    \
+      st1 = _kr.hi;                                                                                                    \
+    } else {                                                                                                           \
+      st0 = (uint4)(0u);                                                                                               \
+      st1 = (uint4)(0u);                                                                                               \
+    }                                                                                                                  \
+  }
+#define DF_STORE_K(BUF)                                                                                                \
+  { intel_sub_group_block_write8(k_slm + (BUF) * DF_XMX_KT + sg * 128, (uint8)(st0, st1)); }
+#define DF_LOAD_V(TI)                                                                                                  \
+  {                                                                                                                    \
+    const int _ua = ((TI) << 4) + (vp << 1);                                                                           \
+    const int _ub = _ua + 1;                                                                                           \
+    const ushort8 _va =                                                                                                \
+        (_ua < nk) ? intel_sub_group_block_read_us8(df_xmx_kv_row(_ua, first, nctx, ring, ring_mask, kv, RV, VB))      \
+                   : (ushort8)(0);                                                                                     \
+    const ushort8 _vb =                                                                                                \
+        (_ub < nk) ? intel_sub_group_block_read_us8(df_xmx_kv_row(_ub, first, nctx, ring, ring_mask, kv, RV, VB))      \
+                   : (ushort8)(0);                                                                                     \
+    st0 = as_uint4(_va);                                                                                               \
+    st1 = as_uint4(_vb);                                                                                               \
+  }
+#define DF_STORE_V(BUF)                                                                                                \
+  {                                                                                                                    \
+    local uint *_vs = v_slm + (BUF) * DF_XMX_VT + vp * 16;                                                             \
+    const ushort8 _va = as_ushort8(st0);                                                                               \
+    const ushort8 _vb = as_ushort8(st1);                                                                               \
+    intel_sub_group_block_write(_vs + 0, as_uint((ushort2)(_va.s0, _vb.s0)));                                          \
+    intel_sub_group_block_write(_vs + 128, as_uint((ushort2)(_va.s1, _vb.s1)));                                        \
+    intel_sub_group_block_write(_vs + 256, as_uint((ushort2)(_va.s2, _vb.s2)));                                        \
+    intel_sub_group_block_write(_vs + 384, as_uint((ushort2)(_va.s3, _vb.s3)));                                        \
+    intel_sub_group_block_write(_vs + 512, as_uint((ushort2)(_va.s4, _vb.s4)));                                        \
+    intel_sub_group_block_write(_vs + 640, as_uint((ushort2)(_va.s5, _vb.s5)));                                        \
+    intel_sub_group_block_write(_vs + 768, as_uint((ushort2)(_va.s6, _vb.s6)));                                        \
+    intel_sub_group_block_write(_vs + 896, as_uint((ushort2)(_va.s7, _vb.s7)));                                        \
+  }
+
+  // Prologue: K(0), K(1), V(0) into SLM; K(2) and V(1) in flight.
+  if (sg < 8) {
+    DF_LOAD_K(0)
+    DF_STORE_K(0)
+    if (1 < n_tiles) {
+      DF_LOAD_K(1)
+      DF_STORE_K(1)
+    }
+    if (2 < n_tiles) {
+      DF_LOAD_K(2)
+    }
+  } else {
+    DF_LOAD_V(0)
+    DF_STORE_V(0)
+    if (1 < n_tiles) {
+      DF_LOAD_V(1)
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const uint inv_rows = (0xFFu << block) & 0xFFu;
+  float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+  float8 lp = (float8)(0.0f);
+  float8 m_max = (float8)(-1e29f);
+
+  local const uint *kqp = k_slm + dh * 512;
+  local const uint *vqp = v_slm + dh * 512;
+  local uint *xwp = (local uint *)(x_slm + sg * 128);
+  local const uint *xrp = (local const uint *)(x_slm + (sg ^ 1) * 128);
+
+  #pragma unroll 1
+  for (int ti = 0; ti < n_tiles; ti++) {
+    const int cur = ti & 1;
+    local const uint *kb = kqp + cur * DF_XMX_KT;
+    float8 sc = (float8)(0.0f);
+    sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q0, as_int8(intel_sub_group_block_read8(kb + 0)), sc);
+    sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q1, as_int8(intel_sub_group_block_read8(kb + 128)), sc);
+    sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q2, as_int8(intel_sub_group_block_read8(kb + 256)), sc);
+    sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q3, as_int8(intel_sub_group_block_read8(kb + 384)), sc);
+    intel_sub_group_block_write8(xwp + cur * DF_XMX_XT, as_uint8(sc));
+
+    // Tile ti: partial QK scores visible and k_slm[cur] reads complete.
+    // Tile ti-1: v_slm[cur^1] reads and x_slm[cur^1] reads complete.
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg < 8) {
+      if (ti + 2 < n_tiles) DF_STORE_K(cur)
+      if (ti + 3 < n_tiles) DF_LOAD_K(ti + 3)
+    } else {
+      if (ti + 1 < n_tiles) DF_STORE_V(cur ^ 1)
+      if (ti + 2 < n_tiles) DF_LOAD_V(ti + 2)
+    }
+
+    sc = (sc + as_float8(intel_sub_group_block_read8(xrp + cur * DF_XMX_XT))) * DF_SCALE;
+    const uint am = df_xmx_key_mask((ti << 4) + lane, first, nctx, nk, committed, block, window, causal);
+    if (sub_group_ballot((am | inv_rows) != 0xFFu).x != 0u) {
+#define DF_MASK_ROW(R) sc.s##R = ((am >> (R)) & 1u) ? sc.s##R : -1e30f;
+      DF_MASK_ROW(0) DF_MASK_ROW(1) DF_MASK_ROW(2) DF_MASK_ROW(3)
+      DF_MASK_ROW(4) DF_MASK_ROW(5) DF_MASK_ROW(6) DF_MASK_ROW(7)
+#undef DF_MASK_ROW
+    }
+    const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                    (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+    if (sub_group_ballot(inc != 0).x != 0u) {
+      float8 nm;
+      nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0));
+      nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+      nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2));
+      nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+      nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4));
+      nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+      nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6));
+      nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+      const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
+      m_max = nm;
+      o0 *= al;
+      o1 *= al;
+      o2 *= al;
+      o3 *= al;
+      lp *= al;
+    }
+    const float8 p = native_exp2(sc - m_max);
+    lp += p;
+    const short8 pb = as_short8(to_bf8(p));
+    local const uint *vb = vqp + cur * DF_XMX_VT;
+    o0 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(intel_sub_group_block_read8(vb + 0)), o0);
+    o1 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(intel_sub_group_block_read8(vb + 128)), o1);
+    o2 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(intel_sub_group_block_read8(vb + 256)), o2);
+    o3 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(intel_sub_group_block_read8(vb + 384)), o3);
+  }
+#undef DF_STORE_V
+#undef DF_LOAD_V
+#undef DF_STORE_K
+#undef DF_LOAD_K
+
+  // Direct BF16 write to OUT[0..block-1, hq, dh*64..dh*64+63] (eliminates fn_df2_attend_merge).
+#define DF_STORE_OUT(R)                                                                                                \
+  if ((R) < block) {                                                                                                   \
+    const float _lr = sub_group_reduce_add(lp.s##R);                                                                   \
+    const float _inv = (_lr > 0.0f) ? (1.0f / _lr) : 0.0f;                                                             \
+    const ushort4 _out4 = (ushort4)(to_bf(o0.s##R * _inv), to_bf(o1.s##R * _inv), to_bf(o2.s##R * _inv),               \
+                                    to_bf(o3.s##R * _inv));                                                            \
+    intel_sub_group_block_write_us4(OUT + (long)(R) * DF_D + hq * DF_HD + dh * 64, _out4);                             \
+  }
+  DF_STORE_OUT(0) DF_STORE_OUT(1) DF_STORE_OUT(2) DF_STORE_OUT(3)
+  DF_STORE_OUT(4) DF_STORE_OUT(5) DF_STORE_OUT(6) DF_STORE_OUT(7)
+#undef DF_STORE_OUT
 }
 
 // ---------------------------------------------------------------------------------------------------------------

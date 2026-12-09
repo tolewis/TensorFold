@@ -72,6 +72,10 @@ pub const Options = struct {
     df2_shortlist: bool = false,
     /// XPU_DF2_TP_TOPK=1: per-rank DFlash2 top-16 + P2P merge on TP > 1.
     df2_tp_topk: bool = false,
+    /// XPU_DF2_XMX_ATTN=1: 128-GRF XMX DPAS single-pass DFlash2 block attention (`fn_df2_block_attn_xmx`).
+    df2_xmx_attn: bool = false,
+    /// XPU_DF2_ASYNC=1: async commit/absorb/propose pipelining and batched multi-stream DFlash2 drafting.
+    df2_async: bool = false,
     /// XPU_DDTREE=1: 7-node best-first DDTree speculative verification (requires XPU_KV_INT8=1 and DFlash2).
     ddtree: bool = false,
     ddtree_temp: f64 = 1.0,
@@ -149,7 +153,7 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
-        if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed, o.df2_fast, o.df2_shortlist, o.df2_tp_topk) catch |err| {
+        if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed, o.df2_fast, o.df2_shortlist, o.df2_tp_topk, o.df2_xmx_attn, o.df2_async) catch |err| {
             std.log.err("the DFlash2 drafter in {s} did not load: {s}", .{ dd, @errorName(err) });
             runner.deinit();
             return err;
@@ -287,10 +291,45 @@ pub const Engine = struct {
         return if (e.r.df != null) "dflash2" else if (e.r.has_mtp) "mtp" else "none";
     }
 
+    pub fn df2AsyncOn(e: *const Engine) bool {
+        return e.r.df != null and e.r.df2_async;
+    }
+
+    pub fn flushDeferred(e: *Engine) !void {
+        try e.r.flushDeferred();
+    }
+
+    pub fn dflashResetAllEvents(e: *Engine) void {
+        e.r.dflashResetAllEvents();
+    }
+
     /// Up to `depth` DFlash2 drafts after `anchor`, the token at the bound stream's position.
     fn dflashDrafts(e: *Engine, anchor: u32, depth: u32, out: []u32, probs: []f64) !usize {
         const room = e.r.cur.cap -| (@as(usize, e.m.pos) + 1);
         return e.r.dflashPropose(anchor, e.m.pos, @min(@as(usize, depth), room), out, probs);
+    }
+
+    /// Non-blocking DFlash2 proposal submission into `slot` (`< max_async_slots`), NO host sync.
+    pub fn draftSubmitFirst(e: *Engine, first: u32, depth: u32, slot: usize) !usize {
+        if (e.r.df == null) return 0;
+        const room = e.r.cur.cap -| (@as(usize, e.m.pos) + 1);
+        return e.r.dflashProposeSubmit(first, e.m.pos, @min(@as(usize, depth), room), slot);
+    }
+
+    /// Non-blocking DFlash2 proposal submission after kept rows into `slot` (`< max_async_slots`), NO host sync.
+    pub fn draftSubmitKept(e: *Engine, follow: []const u32, depth: u32, slot: usize) !usize {
+        if (e.r.df == null or follow.len == 0) return 0;
+        return e.draftSubmitFirst(follow[follow.len - 1], depth, slot);
+    }
+
+    /// Completes all queued async DFlash2 proposals with ONE host sync.
+    pub fn draftFinish(e: *Engine) !void {
+        try e.r.dflashProposeSync();
+    }
+
+    /// Pure host collection after `draftFinish()` for `slot`.
+    pub fn draftCollect(e: *const Engine, slot: usize, nd: usize, out: []u32, probs: []f64) usize {
+        return e.r.dflashProposeCollect(slot, nd, out, probs);
     }
 
     pub fn deinit(e: *Engine) void {

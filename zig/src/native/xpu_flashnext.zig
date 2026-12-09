@@ -150,6 +150,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const df2_fast: bool = try settings.read(bool, "XPU_DF2_FAST", false);
     const df2_shortlist: bool = try settings.read(bool, "XPU_DF2_SHORTLIST", false);
     const df2_tp_topk: bool = try settings.read(bool, "XPU_DF2_TP_TOPK", false);
+    const df2_xmx_attn: bool = try settings.read(bool, "XPU_DF2_XMX_ATTN", false);
+    const df2_async: bool = try settings.read(bool, "XPU_DF2_ASYNC", false);
     const root_copies: bool = try settings.read(bool, "XPU_ROOT_COPIES", false);
     const copy_match: i64 = try settings.read(i64, "XPU_COPY_MATCH", if (root_copies) 4 else 8);
     const ddtree_on: bool = try settings.read(bool, "XPU_DDTREE", false);
@@ -185,6 +187,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .df2_fast = df2_fast,
         .df2_shortlist = df2_shortlist,
         .df2_tp_topk = df2_tp_topk,
+        .df2_xmx_attn = df2_xmx_attn,
+        .df2_async = df2_async,
         .ddtree = ddtree_on,
         .ddtree_temp = ddtree_temp,
         .ddtree_cut = ddtree_cut,
