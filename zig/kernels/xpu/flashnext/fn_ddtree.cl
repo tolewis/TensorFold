@@ -21,7 +21,7 @@
 
 #define DF_TOPK 16
 #define DF_RANK 512
-#define IKC_MASK 4095
+#define IKC_MASK 16383
 #define SPLIT 32
 #define CHUNK 8
 #define LOG2E 1.4426950408889634f

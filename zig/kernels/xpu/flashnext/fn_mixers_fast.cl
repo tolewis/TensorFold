@@ -7,8 +7,8 @@
 // Cache formats (head_dim 256, index_dim 128, one symmetric scale a head a position):
 //   KC, VC      [cap, NKV, 256] int8 codes, KS, VS [cap, NKV] f32 scales (value = code * scale)
 //   POOLED      [(cap + 3) / 4, 128] int8 codes, PS [(cap + 3) / 4] f32 scales
-//   IKC         a 4096-row ring of raw bf16 indexer keys: row `pos & 4095`. The pool reads at most 2051 rows back
-//               (a 2048-row chunk and the 3-row tail of the open block), so the ring never overwrites a live row.
+//   IKC         a 16384-row ring of raw bf16 indexer keys: row `pos & 16383`. The pool reads at most 8195 rows back
+//               (an 8192-row chunk and the 3-row tail of the open block), so the ring never overwrites a live row.
 // The code rule is attention_fast.cl's: scale = amax / 127, code = rint(x * 127 / amax) clamped to [-127, 127], and
 // every code is zero when amax is zero.
 //
@@ -21,7 +21,7 @@
 #define UNROLL __attribute__((opencl_unroll_hint))
 
 #define LOG2E 1.4426950408889634f
-#define IKC_MASK 4095
+#define IKC_MASK 16383
 #define SPLIT 32 // keys a slice: at most 65 slices since NKR <= 2051
 #define CHUNK 8  // keys a work-group stages in SLM at once
 

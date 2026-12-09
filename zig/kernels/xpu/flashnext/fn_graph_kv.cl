@@ -28,7 +28,7 @@
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 #define UNROLL __attribute__((opencl_unroll_hint))
 
-#define IKC_MASK 4095
+#define IKC_MASK 16383
 
 #ifndef FN_GRAPH_CTRL // the attention-prep image
 

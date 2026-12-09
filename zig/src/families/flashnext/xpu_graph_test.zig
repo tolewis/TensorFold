@@ -270,7 +270,8 @@ test "l0 graph: each _dpos kernel and helper matches fn_mixers_fast.cl and fn_ct
         try t.expectEqualStrings(try helperText(mix, h), try helperText(g[0..split], h));
     inline for (.{ "qsa_order_key", "qsa_bin", "qsa_hist_add", "qsa_chunk_of" }) |h|
         try t.expectEqualStrings(try helperText(ctl, h), try helperText(g[split..], h));
-    inline for (.{ "#define IKC_MASK 4095\n", "#define UNROLL __attribute__((opencl_unroll_hint))\n" }) |line| {
+    const ikc_mask_line = std.fmt.comptimePrint("#define IKC_MASK {d}\n", .{@import("xpu_state.zig").ikc_ring - 1});
+    inline for (.{ ikc_mask_line, "#define UNROLL __attribute__((opencl_unroll_hint))\n" }) |line| {
         try t.expect(std.mem.indexOf(u8, mix, line) != null);
         try t.expect(std.mem.indexOf(u8, g, line) != null);
     }
