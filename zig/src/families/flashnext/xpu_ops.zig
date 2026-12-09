@@ -395,11 +395,12 @@ pub fn attnPrefill(d: *const Dev, kv_int8: bool, nq: usize, nkv: usize, rows: us
     return k;
 }
 
-/// XPU_PF_QSA4: 0 = off, 1 = tile8_v4, 2 = tile8_v4s.
+/// XPU_PF_QSA4: 0 = off, 1 = tile8_v4 + prep_pf, 2 = tile8_v4s + prep_pf, 3 = prep_pf only.
 pub fn pfQsa4Mode(pf_qsa4_raw: u32) u8 {
     return switch (pf_qsa4_raw) {
         1 => ld.PF_QSA4_TILE8_V4,
         2 => ld.PF_QSA4_TILE8_V4S,
+        3 => 3,
         else => ld.PF_QSA4_OFF,
     };
 }
@@ -568,12 +569,8 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
         if (complete_max > ld.index_top) {
             const sargs = .{ t.iq, kv.pooled, kv.pooled_s.?, pos0_i, t.sc, nb_max, rows_i };
             if (t.prefill) |kp| {
-                if (r.pf_qsa4 > 0) {
-                    try d.launch(kp.scores_v2, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 127) / 128) }, sargs);
-                } else {
-                    const g = qsaScoresXmxGrid(t.rows, complete_max);
-                    try d.launch(kp.scores, .{ .x = g[0], .y = g[1] }, sargs);
-                }
+                const g = qsaScoresXmxGrid(t.rows, complete_max);
+                try d.launch(kp.scores, .{ .x = g[0], .y = g[1] }, sargs);
             } else {
                 try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, sargs);
             }

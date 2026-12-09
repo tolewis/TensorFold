@@ -1073,7 +1073,7 @@ INLINE void qsa4_tile8_body(
   uchar8 va8 = (uchar8)(0), vb8 = (uchar8)(0);
 
   #define QSA4_LOAD_K(TL) { \
-    if ((TL) >= 0) kr8 = vload4(0, (global const uint *)(kc + (long)(TL) * kv_tok)); \
+    kr8 = ((TL) >= 0) ? vload4(0, (global const uint *)(kc + (long)(TL) * kv_tok)) : (uint4)(0u); \
   }
   #define QSA4_LOAD_V(TL) { \
     const int _ta = sub_group_broadcast((TL), 2 * vp); \
