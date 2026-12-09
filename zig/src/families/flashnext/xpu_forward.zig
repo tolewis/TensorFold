@@ -75,6 +75,7 @@ pub const Runner = struct {
     df_rk_topk: [max_tp]?DfRankTopk = @splat(null),
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
     prefill_v2: bool = false, // XPU_PREFILL_V2=1: devs[rk].kf_v2 loaded; set by loadPrefillV2
+    hc_pf_hc4: bool = false, // XPU_PF_HC4=1: rows > 16 HC prefill via fn_hc_prefill.cl 128-GRF (devs[rk].hc_kernels); set by loadHcPrefill
     gdn_chunk: bool = false, // XPU_GDN_CHUNK=1: >= 64-row GDN prefill on the chunked-WY kernels (devs[rk].kf_gdnchunk, acts[rk].gdn_chunk); set by loadGdnChunk
     tp_hc_fuse: bool = false, // XPU_TP_HC_FUSE=1: fused TP=2 spin AllReduce + HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and tp == 2)
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
@@ -340,6 +341,16 @@ pub const Runner = struct {
             try st.allocAttnPrefill(&r.devs[rk], &r.acts[rk]);
             r.gpus[rk] = r.devs[rk].g; // keep the module, kernel and buffer handles tracked in gpus[rk].owned
         }
+    }
+
+    /// XPU_PF_HC4=1: loads the 128-GRF HC prefill kernels from `fn_hc_prefill.cl` (images flashnext_hcprefill /
+    /// flashnext35_hcprefill) onto every rank. Call after loadPrefillFast so the image exists for the readout.
+    pub fn loadHcPrefill(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadHcPrefill(r.shp.ms.variant());
+            r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
+        }
+        r.hc_pf_hc4 = true;
     }
 
     /// XPU_L0_GRAPH=1: loads the `_dpos` images (fn_graph_kv.cl), the device position and a regular queue on every

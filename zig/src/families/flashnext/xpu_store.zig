@@ -563,6 +563,18 @@ pub fn gdnChunkCount(rows: usize) usize {
 /// XPU_ATTN_PREFILL=1 prefill attention over the int8 K/V cache from `fn_attn_prefill.cl` (image
 /// flashnext_attnprefill, shape-free, 256 GRF): replaces fn_qsa_scores_int8 and fn_attn_sparse_gqa8_int8 +
 /// fn_attn_merge_gate on rows > 16.
+/// XPU_PF_HC4=1: the 128-GRF HC prefill kernels from `fn_hc_prefill.cl` (image flashnext_hcprefill / flashnext35_hcprefill).
+pub const HcPrefillKernels = struct {
+    upmix: ze.H, // fn_hc_upmix_pre128: the W4A16 up-mix on raw BF16 ACT (32 KiB SLM, 16 SGs).
+    down: ze.H, // fn_hc_down_pre128: the W4A8 hyper-connection down on quantized NORM (CT=1 NB=4, 8 SGs).
+    writeback_norm: ze.H, // fn_hc_writeback_norm_pre8: 8-row writeback + norm (1 barrier / 1 BR read).
+    act_q8: ze.H, // fn_act_q8_g32_v2: the 8-SG W4A8 G32 quantizer (16 GRF per row).
+    module: ze.H, // the image module supplying all four.
+    hcd_tiles: usize, // FN_HCD_SGS the image was compiled for (9 for 35B, 11 for 125B).
+    wg_down: u32, // 128.
+    wg_upmix: u32, // 256.
+};
+
 pub const AttnPrefillKernels = struct {
     gqa8: ze.H, // fn_attn_prefill_gqa8_int8: one row a work-group (tiles of fewer than 8 rows)
     scores: ze.H, // fn_qsa_scores_xmx_int8: the indexer scores on bf16 DPAS
@@ -671,6 +683,7 @@ pub const Dev = struct {
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
     kf_v2: ?PrefillV2Kernels = null, // set by loadPrefillV2 (XPU_PREFILL_V2=1): wider prefill tiles and fused epilogues
     kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention + XMX scores
+    hc_kernels: ?HcPrefillKernels = null, // set by loadHcPrefill (XPU_PF_HC4=1): 128-GRF hc prefill (fn_hc_upmix_pre128 + fn_hc_down_pre128 + fn_hc_writeback_norm_pre8)
     prof: Prof = .{},
 
     pub fn initFromGpu(g: ze.Gpu, variant: Variant, kv_int8: bool, moe_ishard: bool) !Dev {
@@ -936,6 +949,22 @@ pub const Dev = struct {
             .topk512 = try d.loadK(m, "fn_qsa_topk512_select", attn_prefill_wg),
             .union8 = try d.loadK(m, "fn_qsa_tile8_union", attn_prefill_wg),
             .tile8 = try d.loadK(m, "fn_attn_prefill_tile8_int8", attn_prefill_wg),
+        };
+    }
+
+    /// XPU_PF_HC4=1: the 128-GRF HC prefill kernels from fn_hc_prefill.cl (images flashnext_hcprefill / flashnext35_hcprefill).
+    pub fn loadHcPrefill(d: *Dev, variant: Variant) !void {
+        const is35 = variant == .qwen4_35b;
+        const m = try d.g.module(if (is35) &kbin.flashnext35_hcprefill else &kbin.flashnext_hcprefill);
+        d.hc_kernels = .{
+            .upmix = try d.loadK(m, "fn_hc_upmix_pre128", 256),
+            .down = try d.loadK(m, "fn_hc_down_pre128", 128),
+            .writeback_norm = try d.loadK(m, "fn_hc_writeback_norm_pre8", 256),
+            .act_q8 = try d.loadK(m, "fn_act_q8_g32_v2", 128),
+            .module = m,
+            .hcd_tiles = if (is35) 9 else 11,
+            .wg_down = 128,
+            .wg_upmix = 256,
         };
     }
 
