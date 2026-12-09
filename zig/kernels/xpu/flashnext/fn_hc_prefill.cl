@@ -137,21 +137,33 @@ KERNEL(256) void fn_hc_upmix_pre128(global const ushort *ACT, global const ushor
 
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  // Phase 2: sum the four staged SIG terms against the NORM columns in ascending s order and write the tile.
+  // Phase 2: SG remaps to 8-row slice s (rows m0 + s*8 .. +7), reads all 4 streams of NORM (prefetched in Phase 0),
+  // sums rbf(g_st * bf(h_st)) in exact s=0..3 order (NO second sigmoid — Phase 1 already applied bsig) and writes MIXED.
+  ushort h0[8], h1[8], h2[8], h3[8];
+  intel_sub_group_2d_block_read_16b_8r16x1c((global void *)NORM, hnb, R, hnb, (int2)(0 * FN_D + nb_h * 16, m0 + r_base), h0);
+  intel_sub_group_2d_block_read_16b_8r16x1c((global void *)NORM, hnb, R, hnb, (int2)(1 * FN_D + nb_h * 16, m0 + r_base), h1);
+  intel_sub_group_2d_block_read_16b_8r16x1c((global void *)NORM, hnb, R, hnb, (int2)(2 * FN_D + nb_h * 16, m0 + r_base), h2);
+  intel_sub_group_2d_block_read_16b_8r16x1c((global void *)NORM, hnb, R, hnb, (int2)(3 * FN_D + nb_h * 16, m0 + r_base), h3);
+  const float8 g0 = as_float8(intel_sub_group_block_read8((const local uint *)&sig_slm[0][n_loc][s][0]));
+  const float8 g1 = as_float8(intel_sub_group_block_read8((const local uint *)&sig_slm[1][n_loc][s][0]));
+  const float8 g2 = as_float8(intel_sub_group_block_read8((const local uint *)&sig_slm[2][n_loc][s][0]));
+  const float8 g3 = as_float8(intel_sub_group_block_read8((const local uint *)&sig_slm[3][n_loc][s][0]));
+  ushort ob[8];
   __attribute__((opencl_unroll_hint)) for (int j = 0; j < 8; j++) {
-    const int row = m0 + r_base + j;
-    if (row >= R) break;
-    const float g0 = sig_slm[0][n_loc][0][j];
-    const float g1 = sig_slm[1][n_loc][1][j];
-    const float g2 = sig_slm[2][n_loc][2][j];
-    const float g3 = sig_slm[3][n_loc][3][j];
-    float total = 0.0f;
-    for (int st = 0; st < 4; st++) {
-      const float gs = st == 0 ? g0 : (st == 1 ? g1 : (st == 2 ? g2 : g3));
-      const float hg = bf(NORM[(long)row * FN_WIDE + st * FN_D + nb_h * 16 + lane]);
-      total = total + hcu_term(gs, hg);
+    float total = rbf(g0[j] * bf(h0[j]));
+    total += rbf(g1[j] * bf(h1[j]));
+    total += rbf(g2[j] * bf(h2[j]));
+    total += rbf(g3[j] * bf(h3[j]));
+    ob[j] = to_bf(total * 0.25f);
+  }
+  const int mb = FN_D * 2;
+  if (m0 + r_base + 8 <= R) {
+    intel_sub_group_2d_block_write_16b_8r16x1c((global void *)MIXED, mb, R, mb, (int2)(nb_h * 16, m0 + r_base), ob);
+  } else {
+    __attribute__((opencl_unroll_hint)) for (int j = 0; j < 8; j++) {
+      const int row = m0 + r_base + j;
+      if (row < R) MIXED[(long)row * FN_D + nb_h * 16 + lane] = ob[j];
     }
-    MIXED[(long)row * FN_D + nb_h * 16 + lane] = to_bf(total * 0.25f);
   }
 }
 
@@ -199,6 +211,195 @@ KERNEL(128) void fn_act_q8_g32_v2(global const ushort *X, global uchar *XQ, glob
   intel_sub_group_block_write_us8(xb + ps, tl);
   intel_sub_group_block_write_us8(xb + 2 * ps, t8h);
   intel_sub_group_block_write_us8(xb + 3 * ps, t8l);
+}
+
+// Copy of fn_prefill_fast.cl q4 quad helpers (needed by fn_hc_down_pre128, this file builds standalone).
+INLINE uint4 q4_w(global const uint *W, int tg) { return intel_sub_group_block_read4(W + (long)tg * 64); }
+INLINE ushort q4_s(global const ushort *S, int tg) { return intel_sub_group_block_read_us(S + (long)tg * 16); }
+INLINE int8 q4_m8(uint4 w) {
+  const uint M = 0x0F0F0F0Fu, A = 0x78787878u, X = 0x80808080u;
+  int8 b;
+  b.s0 = as_int(((w.s0 & M) + A) ^ X);
+  b.s1 = as_int((((w.s0 >> 4) & M) + A) ^ X);
+  b.s2 = as_int(((w.s1 & M) + A) ^ X);
+  b.s3 = as_int((((w.s1 >> 4) & M) + A) ^ X);
+  b.s4 = as_int(((w.s2 & M) + A) ^ X);
+  b.s5 = as_int((((w.s2 >> 4) & M) + A) ^ X);
+  b.s6 = as_int(((w.s3 & M) + A) ^ X);
+  b.s7 = as_int((((w.s3 >> 4) & M) + A) ^ X);
+  return b;
+}
+INLINE int8 q4_g16(global const ushort *V, int tg0, int g0, int ng) {
+  if (g0 + 16 <= ng) {
+    const int4 lo = as_int4(intel_sub_group_block_read_us8(V + (long)tg0 * 16));
+    const int4 hi = as_int4(intel_sub_group_block_read_us8(V + (long)(tg0 + 8) * 16));
+    return (int8)(lo, hi);
+  }
+  const int n = ng - g0;
+  uint8 v = (uint8)(0);
+  __attribute__((opencl_unroll_hint)) for (int i = 0; i < 8; i++) {
+    const uint e = 2 * i < n ? (uint)intel_sub_group_block_read_us(V + (long)(tg0 + 2 * i) * 16) : 0u;
+    const uint o = 2 * i + 1 < n ? (uint)intel_sub_group_block_read_us(V + (long)(tg0 + 2 * i + 1) * 16) : 0u;
+    v[i] = e | (o << 16);
+  }
+  return as_int8(v);
+}
+INLINE void q8_rows(global const uchar *XQ, int K, int MS, int g, int y, private ushort *ab) {
+  intel_sub_group_2d_block_read_16b_32r16x1c((global void *)XQ, K, MS, K, (int2)(g * 16, y), ab);
+}
+INLINE void hcd_store(float sum, int r, int col, global ushort *ACT, global ushort *INJ, int has_inj) {
+  const float y = rbf(rbf(sum) * 0.25f);
+  if (col < FN_LOW) ACT[(long)r * FN_LOW + col] = to_bf(bsilu(y));
+  else if (has_inj) INJ[(long)r * 4 + (col - FN_LOW)] = to_bf(2.0f * bsig(y));
+}
+
+#define FP_W8_ACC(CT, NB) float8 acc[CT][NB]; \
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < (CT); c++) \
+    __attribute__((opencl_unroll_hint)) for (int k = 0; k < (NB); k++) acc[c][k] = (float8)(0.0f);
+
+// fn_hc_down_pre128 bias pass: adds the group-constant scale+bias terms (xb × bracket) from split xsum. CT=1.
+#define FP_SPL__ a0_, a1_, a2_, a3_ are the split-xsum tiles of the XB row-block k_
+
+// fn_hc_down_pre128: the W4A8 hyper-connection down on quantized NORM (K = FN_WIDE, one 16-col tile per sub-group).
+// Grid: (ceil(ceil(N / 16) / 8), ceil(R / 32)), WG = 128 (8 SGs). Each SG owns one tile nb = get_group_id(0) * 8 +
+// sg (TGB = nb * FN_WIDE_GROUPS), 4 float8 accumulators -> 16 GRFs, 128-GRF 0 B spill.
+KERNEL(128) void fn_hc_down_pre128(global const uchar *XQ, global const float *XS, global const ushort *XB, int ms,
+                                   global const uint *W, global const ushort *S, global const ushort *B,
+                                   global ushort *ACT, global ushort *INJ, int R, int N, int has_inj) {
+  const int sg = (int)get_sub_group_id(), lane = get_sub_group_local_id();
+  const int m0 = (int)get_group_id(1) * 32, vrows = min(32, R - m0);
+  const int groups = FN_WIDE_GROUPS, nbt = (N + 15) >> 4, nb = (int)get_group_id(0) * 8 + sg;
+  if (nb >= nbt || vrows <= 0) return;
+
+  FP_W8_ACC(1, 4)
+
+  // W8_BIAS (NB = 4 blocks, CT = 1): xsum scale s + bias b per group (bf16 DPAS on the split xsum tiles of XB).
+  {
+    const int gtn_ = (groups + 15) >> 4;
+    const long q_ = (long)ms * 16;
+    for (int gt_ = 0; gt_ < gtn_; gt_++) {
+      const int g0_ = gt_ * 16;
+      const short8 ok_ = (short8)(g0_ + lane < groups ? -1 : 0);
+      const int8 bb_ = q4_g16(B, (long)nb * groups + g0_, g0_, groups);
+      const int8 bs_ = q4_g16(S, (long)nb * groups + g0_, g0_, groups);
+      global const ushort *xg_ = XB + Q8_XB((m0), gt_, (ms));
+      for (int k_ = 0; k_ < 4; k_++) {
+        if (m0 + k_ * 8 < ms) {
+          const global ushort *x_ = xg_ + k_ * 128;
+          const short8 a0_ = select((short8)(0), as_short8(intel_sub_group_block_read_us8(x_)), ok_);
+          const short8 a1_ = select((short8)(0), as_short8(intel_sub_group_block_read_us8(x_ + q_)), ok_);
+          const short8 a2_ = select((short8)(0), as_short8(intel_sub_group_block_read_us8(x_ + 2 * q_)), ok_);
+          const short8 a3_ = select((short8)(0), as_short8(intel_sub_group_block_read_us8(x_ + 3 * q_)), ok_);
+          float8 t_ = intel_sub_group_bf16_bf16_matrix_mad_k16(a0_, bb_, (float8)(0.0f));
+          t_ = intel_sub_group_bf16_bf16_matrix_mad_k16(a1_, bb_, t_);
+          t_ = intel_sub_group_bf16_bf16_matrix_mad_k16(a2_, bs_, t_);
+          acc[0][k_] += intel_sub_group_bf16_bf16_matrix_mad_k16(a3_, bs_, t_);
+        }
+      }
+    }
+  }
+
+  // W8_KLOOP (NB = 4 blocks, CT = 1): per-group int8 DPAS of the quantized XQ against the q4_i8-packed W, then acc
+  // = fma(d, sx s, acc). groups = FN_WIDE_GROUPS (256 or 320).
+  for (int g_ = 0; g_ < groups; g_++) {
+    const uint4 wn_ = intel_sub_group_block_read4(W + (long)(nb * groups + g_) * 64);
+    const int8 bq_ = q4_m8(wn_);
+    const ushort q4kv_ = intel_sub_group_block_read_us(S + (long)(nb * groups + g_) * 16);
+    const float8 ws_ = (float8)(bf(q4kv_));
+    ushort ab_[32];
+    q8_rows(XQ, FN_WIDE, ms, g_, m0, ab_);
+    __attribute__((opencl_unroll_hint)) for (int u_ = 0; u_ < 4; u_++) {
+      const int k_ = u_;
+      const short8 a_ = as_short8(vload8(0, ab_ + 8 * u_));
+      const float8 sx_ = (m0 + 8 * k_ < ms) ? vload8(0, XS + (long)g_ * ms + m0 + 8 * k_) : (float8)(0.0f);
+      const int8 d_ = intel_sub_group_i8_i8_matrix_mad_k32(a_, bq_, (int8)(0));
+      acc[0][k_] = fma(convert_float8(d_), sx_ * ws_, acc[0][k_]);
+    }
+  }
+
+  const int col = nb * 16 + lane;
+  if (col < N && col < FN_LOW + 4) {
+    __attribute__((opencl_unroll_hint)) for (int k = 0; k < 4; k++)
+      __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
+        const int j = k * 8 + r;
+        if (j < vrows) hcd_store(acc[0][k][r], m0 + j, col, ACT, INJ, has_inj);
+      }
+  }
+}
+
+#if FN_D > 2048
+#define HC8_TAIL 1
+#else
+#define HC8_TAIL 0
+#endif
+
+// fn_hc_writeback_norm_pre8: 8-row HC writeback + norm. Grid: (ceil(R / 8), 1), WG = 256 (16 SGs, lid 0..255).
+// Each WG handles 8 rows, reads BR[r] once per row, updates H[r, 0..3], combined reduction red[2][4][16], writes
+// NORM[r, 0..3] with vstore4. 128-GRF, 0 B spill.
+KERNEL(256) void fn_hc_writeback_norm_pre8(global ushort *restrict H, global const float *restrict BR,
+                                           global const ushort *restrict INJ, global const float *restrict SCALE,
+                                           global ushort *restrict NORM, float eps, int has_br, int R) {
+  local float red[2][4][16];
+  const int lid = (int)get_local_id(0), sg = (int)get_sub_group_id(), lane = (int)get_sub_group_local_id();
+  const int r0 = (int)get_group_id(0) * 8, r_end = min(R, r0 + 8);
+  for (int r = r0; r < r_end; r++) {
+    const int buf = r & 1;
+    float4 b0 = (float4)(0.0f), b1 = (float4)(0.0f);
+#if HC8_TAIL
+    float2 b2 = (float2)(0.0f);
+#endif
+    if (has_br) {
+      global const float *brow = BR + (long)r * FN_D;
+      const float4 rb0 = vload4(lid, brow), rb1 = vload4(256 + lid, brow);
+      b0 = (float4)(rbf(rb0.s0), rbf(rb0.s1), rbf(rb0.s2), rbf(rb0.s3));
+      b1 = (float4)(rbf(rb1.s0), rbf(rb1.s1), rbf(rb1.s2), rbf(rb1.s3));
+#if HC8_TAIL
+      const float2 rb2 = vload2(lid, brow + 2048);
+      b2 = (float2)(rbf(rb2.s0), rbf(rb2.s1));
+#endif
+    }
+    float4 hv0[4], hv1[4];
+#if HC8_TAIL
+    float2 hv2[4];
+#endif
+    __attribute__((opencl_unroll_hint)) for (int s = 0; s < 4; s++) {
+      global ushort *hrow = H + (long)r * FN_WIDE + (long)s * FN_D;
+      const ushort4 h0 = vload4(lid, hrow), h1 = vload4(256 + lid, hrow);
+      hv0[s] = (float4)(bf(h0.s0), bf(h0.s1), bf(h0.s2), bf(h0.s3));
+      hv1[s] = (float4)(bf(h1.s0), bf(h1.s1), bf(h1.s2), bf(h1.s3));
+#if HC8_TAIL
+      const ushort2 h2b = vload2(lid, H + (long)r * FN_WIDE + (long)s * FN_D + 2048); hv2[s] = (float2)(bf(h2b.s0), bf(h2b.s1));
+#endif
+      if (has_br) {
+        const float inj_v = 0.0f + 0.0f * (float)lane;
+        const float4 v0 = fma(b0, (float4)(inj_v), hv0[s]);
+        const float4 v1 = fma(b1, (float4)(inj_v), hv1[s]);
+        hv0[s] = (float4)(rbf(v0.s0), rbf(v0.s1), rbf(v0.s2), rbf(v0.s3));
+        hv1[s] = (float4)(rbf(v1.s0), rbf(v1.s1), rbf(v1.s2), rbf(v1.s3));
+        vstore4((ushort4)(to_bf(hv0[s].s0), to_bf(hv0[s].s1), to_bf(hv0[s].s2), to_bf(hv0[s].s3)), lid, hrow);
+        vstore4((ushort4)(to_bf(hv1[s].s0), to_bf(hv1[s].s1), to_bf(hv1[s].s2), to_bf(hv1[s].s3)), 256 + lid, hrow);
+      }
+      float ss = 0.0f;
+      ss = fma(hv0[s].s0, hv0[s].s0, ss); ss = fma(hv0[s].s1, hv0[s].s1, ss);
+      ss = fma(hv0[s].s2, hv0[s].s2, ss); ss = fma(hv0[s].s3, hv0[s].s3, ss);
+      ss = fma(hv1[s].s0, hv1[s].s0, ss); ss = fma(hv1[s].s1, hv1[s].s1, ss);
+      ss = fma(hv1[s].s2, hv1[s].s2, ss); ss = fma(hv1[s].s3, hv1[s].s3, ss);
+      const float ssum = sub_group_reduce_add(ss);
+      if (lane == 0) red[buf][s][sg] = ssum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    __attribute__((opencl_unroll_hint(1))) for (int s = 0; s < 4; s++) {
+      float tot = 0.0f;
+      __attribute__((opencl_unroll_hint)) for (int i = 0; i < 16; i++) tot += red[buf][s][i];
+      const float rinv = rsqrt(tot / (float)FN_D + eps);
+      global const float *srow = SCALE + (long)s * FN_D;
+      global ushort *nrow = NORM + (long)r * FN_WIDE + (long)s * FN_D;
+      const float4 n0 = (hv0[s] * rinv) * vload4(lid, srow);
+      const float4 n1 = (hv1[s] * rinv) * vload4(256 + lid, srow);
+      vstore4((ushort4)(to_bf(n0.s0), to_bf(n0.s1), to_bf(n0.s2), to_bf(n0.s3)), lid, nrow);
+      vstore4((ushort4)(to_bf(n1.s0), to_bf(n1.s1), to_bf(n1.s2), to_bf(n1.s3)), 256 + lid, nrow);
+    }
+  }
 }
 
 #endif
