@@ -394,6 +394,24 @@ pub fn attnPrefill(d: *const Dev, kv_int8: bool, nq: usize, nkv: usize, rows: us
     return k;
 }
 
+/// XPU_PF_QSA4: 0 = off, 1 = tile8_v4, 2 = tile8_v4s.
+pub fn pfQsa4Mode(pf_qsa4_raw: u32) u8 {
+    return switch (pf_qsa4_raw) {
+        1 => ld.PF_QSA4_TILE8_V4,
+        2 => ld.PF_QSA4_TILE8_V4S,
+        else => ld.PF_QSA4_OFF,
+    };
+}
+
+/// Returns the attention kernel handle for the current QSA4 mode, or null to use the standard tile8.
+pub fn pfQsa4Tile8Kernel(k: ld.AttnPrefillKernels, mode: u8) ?ze.H {
+    return switch (mode) {
+        ld.PF_QSA4_TILE8_V4 => k.tile8_v4,
+        ld.PF_QSA4_TILE8_V4S => k.tile8_v4s,
+        else => null,
+    };
+}
+
 /// The prefill kernel's shards: 8 query heads a KV head, the M = 8 of its DPAS.
 pub fn attnPrefillShape(nq: usize, nkv: usize) bool {
     return useGqa8(nq, nkv) and nq / nkv == 8;

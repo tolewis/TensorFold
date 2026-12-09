@@ -566,13 +566,24 @@ pub fn gdnChunkCount(rows: usize) usize {
 pub const AttnPrefillKernels = struct {
     gqa8: ze.H, // fn_attn_prefill_gqa8_int8: one row a work-group (tiles of fewer than 8 rows)
     scores: ze.H, // fn_qsa_scores_xmx_int8: the indexer scores on bf16 DPAS
+    scores_v2: ze.H, // fn_qsa_scores_xmx_v2_int8: coarse-parallel DPAS scoring (WP-K14a)
     topk512: ze.H, // fn_qsa_topk512_select: single-launch 100% SLM top-512 block selector (WP-K13d1 QSA v3)
     union8: ze.H, // fn_qsa_tile8_union: the selected blocks of 8 rows as one ordered list with row masks
     tile8: ze.H, // fn_attn_prefill_tile8_int8: 8 rows x 8 query heads a work-group
+    tile8_v4: ze.H, // fn_attn_prefill_tile8_v4_int8: 1-barrier double-buffered (WP-K14a)
+    tile8_v4s: ze.H, // fn_attn_prefill_tile8_v4s_int8: 1-barrier double-buffered + pv_split (WP-K14a)
 };
 
 /// Work-group size of every fn_attn_prefill.cl kernel: 16 sub-groups.
 pub const attn_prefill_wg: u32 = 256;
+/// XPU_PF_QSA4=0: off; 1: tile8_v4 + scores_v2 + prep_pf; 2: tile8_v4s + scores_v2 + prep_pf.
+pub const PF_QSA4_OFF: u8 = 0;
+pub const PF_QSA4_TILE8_V4: u8 = 1;
+pub const PF_QSA4_TILE8_V4S: u8 = 2;
+// QSA v4 SLM sizes per buffer slot (matching #define in fn_attn_prefill.cl)
+pub const QSA4_KT: u32 = 2048;
+pub const QSA4_VT: u32 = 2048;
+pub const QSA4_XT: u32 = 2048;
 /// Rows of one fn_attn_prefill_tile8_int8 / fn_qsa_tile8_union work-group (the M = 8 of its DPAS).
 pub const attn_tile8_rows: usize = 8;
 /// Block slots of one 8-row union (UW in fn_attn_prefill.cl): 8 rows x (512 selected blocks and the open block).

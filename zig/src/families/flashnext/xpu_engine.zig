@@ -53,6 +53,8 @@ pub const Options = struct {
     prefill_v2: bool = false,
     /// XPU_ATTN_PREFILL=1: run the rows > 16 int8 GQA-8 attention on the one-pass prefill kernel (fn_attn_prefill.cl).
     attn_prefill: bool = false,
+    /// XPU_PF_QSA4: 0=off, 1=tile8_v4, 2=tile8_v4s (uses scores_v2 + prep_pf).
+    pf_qsa4: u32 = 0,
     /// XPU_TP_SPIN=1: TP=2 decode and verify AllReduces on the event-free peer-store spin kernel (tp.cl).
     tp_spin: bool = false,
     /// XPU_TP_HC_FUSE=1: fuse TP=2 spin AllReduce with HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and TP=2).
