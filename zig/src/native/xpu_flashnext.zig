@@ -247,14 +247,16 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
 
     const drafted = facts.exact_width > 1;
     const variant = engine.r.shp.ms.name();
-    h.startup = try std.fmt.allocPrint(
+    const vram_gib = @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30);
+    const ple_gib = @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30);
+    const p1 = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, gdn_chunk={s}, prefill_v2={s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, ple={s}, moe_shard={s}, l0_graph={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s); mtp={}, draft={s}, mtp_depth={d}, mtp_conf={d:.2}, kv={s}, q4={s}, prefill={s}, ctrl={s}, fuse={s}, verify_fuse={s}, gdn_chunk={s}, prefill_v2={s}",
         .{
             variant,
             tp,
-            @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),
-            @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30),
+            vram_gib,
+            ple_gib,
             window,
             if (!drafted) ", plain decode" else if (engine.r.df != null) ", DFlash2 drafts on" else ", MTP drafts on",
             h.backend.streams,
@@ -267,22 +269,32 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             engine.prefillName(),
             engine.ctrlName(),
             engine.fuseName(),
+            engine.verifyFuseName(),
             engine.gdnChunkName(),
             engine.prefillV2Name(),
+        },
+    );
+    defer gpa.free(p1);
+    h.startup = try std.fmt.allocPrint(
+        gpa,
+        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, ple={s}, moe_shard={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        .{
+            p1,
             engine.attnPrefillName(),
             engine.tpSpinName(),
             engine.tpHcFuseName(),
             engine.pleName(),
             engine.moeShardName(),
             engine.l0GraphName(),
+            if (multislot) "on" else "off",
             engine.sampleName(),
             engine.cacheName(),
             if (root_copies) "on" else "off",
             copy_match,
             chunks.busy,
             chunks.solo,
-            @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),
-            @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30),
+            vram_gib,
+            ple_gib,
             h.backend.streams,
         },
     );

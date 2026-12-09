@@ -352,7 +352,6 @@ test "xpu_ple_vram: shardRange partitions 128 shards cleanly across TP=1, 2, 4" 
 }
 
 test "xpu_ple_vram: vectorized dequantRow is bit-exact against scalar reference" {
-    const ple = @import("xpu_ple.zig");
     const dims: usize = 2048;
     const groups = dims / 32;
     const words = dims / 8;
