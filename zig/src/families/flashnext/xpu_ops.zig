@@ -220,6 +220,17 @@ fn hcReadoutPost(d: *Dev, a: *RankActs, hc: HcW, rows: usize, nq: ?Q8Ptrs) !void
                 v.mixed_ptr = a.mixed;
                 return;
             };
+            if (d.hc_kernels) |hck| {
+                const nbt = (hc.n_down + 15) / 16;
+                const y32: u32 = @intCast((rows + 31) / 32);
+                try d.launch(hck.down, .{ .x = @intCast((nbt + 7) / 8), .y = y32 }, .{
+                    xn.q, xn.s, xn.b, xn.ms, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj,
+                });
+                try d.launch(hck.upmix, .{ .x = @intCast(hc.up.n / 256), .y = y32 }, .{
+                    a.act, a.norm, hc.up.w.?, hc.up.s.?, hc.up.b.?, a.mixed, r_i,
+                });
+                return;
+            }
             try d.launch(w8.hc_down, .{ .x = pf.hcDownX(hc.n_down, kp.hcd_tiles), .y = pf.rowTiles(rows) }, .{
                 xn.q, xn.s, xn.b, xn.ms, hc.down.w.?, hc.down.s.?, hc.down.b.?, a.act, a.inj, r_i, ndn_i, hc.has_inj,
             });

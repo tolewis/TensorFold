@@ -36,6 +36,7 @@ pub fn main(init: std.process.Init) !void {
     const prefill_v2: bool = try env.read(bool, "XPU_PREFILL_V2", false);
     const attn_prefill: bool = try env.read(bool, "XPU_ATTN_PREFILL", false);
     const pf_qsa4: u32 = try env.read(u32, "XPU_PF_QSA4", 0);
+    const hc_pf_hc4: bool = try env.read(bool, "XPU_PF_HC4", false);
     const tp_spin: bool = try env.read(bool, "XPU_TP_SPIN", false);
     const tp_hc_fuse: bool = try env.read(bool, "XPU_TP_HC_FUSE", false);
     const ple_vram: bool = try env.read(bool, "XPU_PLE_VRAM", false);
@@ -87,6 +88,7 @@ pub fn main(init: std.process.Init) !void {
         .prefill_v2 = prefill_v2,
         .attn_prefill = attn_prefill,
         .pf_qsa4 = pf_qsa4,
+        .hc_pf_hc4 = hc_pf_hc4,
         .tp_spin = tp_spin,
         .tp_hc_fuse = tp_hc_fuse,
         .ple_vram = ple_vram,
