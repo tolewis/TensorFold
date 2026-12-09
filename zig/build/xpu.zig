@@ -18,6 +18,7 @@ fn zeModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
 pub fn rowsGrf(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "rows_") or std.mem.eql(u8, name, "tp")) return true;
     if (!std.mem.startsWith(u8, name, "flashnext")) return false;
+    if (std.mem.endsWith(u8, name, "_moev3") or std.mem.endsWith(u8, name, "_moev3_35")) return false;
     return !std.mem.endsWith(u8, name, "_prefillfast") and !std.mem.endsWith(u8, name, "_prefillfast_is2") and !std.mem.endsWith(u8, name, "_gdnchunk") and !std.mem.eql(u8, name, "flashnext_attnprefill");
 }
 
@@ -78,6 +79,12 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "flashnext_prefillfast", "zig/kernels/xpu/flashnext/fn_prefill_fast.cl", " -DFN_SHAPE=125 -cl-mad-enable" },
         .{ "flashnext35_prefillfast", "zig/kernels/xpu/flashnext/fn_prefill_fast.cl", " -DFN_SHAPE=35 -cl-mad-enable" },
         .{ "flashnext35_prefillfast_is2", "zig/kernels/xpu/flashnext/fn_prefill_fast.cl", " -DFN_SHAPE=35 -DFN_MOE_ISHARD=2 -cl-mad-enable" },
+        // XPU_PF_MOE4 (WP-K14e): 256-GRF MoE GEMMs; both shapes + ISHARD=2 variant.
+        .{ "flashnext_moe_glue128", "zig/kernels/xpu/flashnext/fn_moe_glue128.cl", " -I zig/kernels/xpu/flashnext -cl-mad-enable" },
+        .{ "flashnext_moe_glue128_35", "zig/kernels/xpu/flashnext/fn_moe_glue128.cl", " -DFN_SHAPE=35 -I zig/kernels/xpu/flashnext -cl-mad-enable" },
+        .{ "flashnext_moev3", "zig/kernels/xpu/flashnext/fn_moe_v3.cl", " -cl-mad-enable" },
+        .{ "flashnext_moev3_35", "zig/kernels/xpu/flashnext/fn_moe_v3.cl", " -DFN_SHAPE=35 -cl-mad-enable" },
+        .{ "flashnext_moev3_35_is2", "zig/kernels/xpu/flashnext/fn_moe_v3.cl", " -DFN_SHAPE=35 -DFN_MOE_ISHARD=2 -cl-mad-enable" },
         // XPU_GDN_CHUNK=1: the chunked-WY Gated DeltaNet prefill (bf16 DPAS, f32 state), contraction allowed, GRF 256
         .{ "flashnext_gdnchunk", "zig/kernels/xpu/flashnext/fn_gdn_chunk.cl", " -DFN_SHAPE=125 -cl-mad-enable" },
         .{ "flashnext35_gdnchunk", "zig/kernels/xpu/flashnext/fn_gdn_chunk.cl", " -DFN_SHAPE=35 -cl-mad-enable" },
@@ -113,7 +120,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         c.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s} -I zig/kernels/xpu/qwen27", .{ if (rowsGrf(k[0])) opts_rows else opts, k[2] }), "-output_no_suffix", "-output", k[0], "-out_dir" });
         c.setCwd(b.path("."));
         c.addFileInput(b.path("zig/kernels/xpu/gemma4/attn_rows_g4.cl"));
-        for ([_][]const u8{ "flashnext.cl", "fn_dpas.cl", "fn_mixers.cl", "fn_moe_head.cl", "fn_mixers_fast.cl", "fn_q4_fast.cl", "fn_ctrl_fast.cl", "fn_sample.cl", "fn_dflash2.cl", "fn_df2_fast.cl", "fn_fuse_fast.cl", "fn_verify_fuse.cl", "fn_gdn_exact.cl", "fn_prefill_fast.cl", "fn_gdn_chunk.cl", "fn_gdn_sub.cl", "fn_attn_prefill.cl", "fn_graph_kv.cl", "fn_ddtree.cl", "fn_ddtree_gdn.cl", "fn_multislot.cl" }) |part| c.addFileInput(b.path(b.fmt("zig/kernels/xpu/flashnext/{s}", .{part})));
+        for ([_][]const u8{ "flashnext.cl", "fn_dpas.cl", "fn_mixers.cl", "fn_moe_head.cl", "fn_mixers_fast.cl", "fn_q4_fast.cl", "fn_ctrl_fast.cl", "fn_sample.cl", "fn_dflash2.cl", "fn_df2_fast.cl", "fn_fuse_fast.cl", "fn_verify_fuse.cl", "fn_gdn_exact.cl", "fn_prefill_fast.cl", "fn_gdn_chunk.cl", "fn_gdn_sub.cl", "fn_attn_prefill.cl", "fn_graph_kv.cl", "fn_ddtree.cl", "fn_ddtree_gdn.cl", "fn_multislot.cl", "fn_moe_glue128.cl", "fn_moe_v3.cl" }) |part| c.addFileInput(b.path(b.fmt("zig/kernels/xpu/flashnext/{s}", .{part})));
         for ([_][]const u8{ "glue.cl", "glue_attn.cl", "glue_quant.cl", "shape.h" }) |part| c.addFileInput(b.path(b.fmt("zig/kernels/xpu/qwen27/{s}", .{part})));
         const dir = c.addOutputDirectoryArg(b.fmt("ocloc-{s}", .{k[0]}));
         _ = files.addCopyFile(dir.path(b, b.fmt("{s}.bin", .{k[0]})), b.fmt("{s}.bin", .{k[0]}));
@@ -200,6 +207,11 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const flashnext_gdnexact align(8) = @embedFile("flashnext_gdnexact.bin").*;
         \\pub const flashnext35_gdnexact align(8) = @embedFile("flashnext35_gdnexact.bin").*;
         \\pub const flashnext_prefillfast align(8) = @embedFile("flashnext_prefillfast.bin").*;
+        \\pub const flashnext_moe_glue128 align(8) = @embedFile("flashnext_moe_glue128.bin").*;
+        \\pub const flashnext_moe_glue128_35 align(8) = @embedFile("flashnext_moe_glue128_35.bin").*;
+        \\pub const flashnext_moev3 align(8) = @embedFile("flashnext_moev3.bin").*;
+        \\pub const flashnext_moev3_35 align(8) = @embedFile("flashnext_moev3_35.bin").*;
+        \\pub const flashnext_moev3_35_is2 align(8) = @embedFile("flashnext_moev3_35_is2.bin").*;
         \\pub const flashnext35_prefillfast align(8) = @embedFile("flashnext35_prefillfast.bin").*;
         \\pub const flashnext35_prefillfast_is2 align(8) = @embedFile("flashnext35_prefillfast_is2.bin").*;
         \\pub const flashnext_gdnchunk align(8) = @embedFile("flashnext_gdnchunk.bin").*;

@@ -685,6 +685,7 @@ test {
     _ = @import("xpu_fuse_test.zig");
     _ = @import("xpu_verify_fuse_test.zig");
     _ = @import("xpu_prefill_test.zig");
+    _ = @import("xpu_moe_v3_test.zig");
     _ = @import("xpu_gdn_chunk_test.zig");
     _ = @import("xpu_attn_prefill_test.zig");
     _ = @import("xpu_k10a_test.zig");
