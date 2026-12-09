@@ -1099,8 +1099,10 @@ pub const Runner = struct {
                     const alt_buf = if (alt == 0) r.host_ple else r.ple_async_b;
                     _ = try pa.startFromTokens(alt, r.ngram.hash, &s.history, next_toks, alt_buf[0 .. next_toks.len * ple_dims], pos0 + rows, @intFromPtr(s));
                 };
-            } else if (!graph_rec) {
-                try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * ple_dims]);
+            } else {
+                // During L0 graph recording (`graph_rec == true`), `graphPass` already staged `r.host_ple`,
+                // but the recorded command list MUST still record the H2D copy and `pleRank`!
+                if (!graph_rec) try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * ple_dims]);
                 for (0..r.tp) |rk| {
                     try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * ple_dims * 2);
                     try r.pleRank(rk, &r.weights[rk].layers[1], &s.ranks[rk], rows, inplace);
