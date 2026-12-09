@@ -603,6 +603,124 @@ INLINE uint8 read_b(const local uint *src) { return intel_sub_group_block_read8(
 // H tiles (no sub-group reads them after the first barrier); barrier. state_in and state_out are [NV, 128 V, 128 K]
 // f32 like fn_gdn_rows and may alias. ys_out [rows, NV, 128].
 #define SCAN_VC 32 // V columns of a work-group
+KERNEL(128) void fn_gdn_chunk_scan(global const float *qn, global const float *kn, global const ushort *WT,
+                                   global const float *UT, global const ushort *QKT, global const float *DV,
+                                   global const float *state_in, global float *state_out, int rows,
+                                   global float *ys_out, int NK, int NV) {
+  local uint hb[2 * 8 * 256]; // [half][K tile][hi, lo][p * 16 + lane]
+  local uint db[2 * 4 * 256]; // [half][j tile][hi, lo][p * 16 + lane]
+  const int vt = get_group_id(0), hv = get_group_id(1);
+  const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int hk = hv / (NV / NK), v0 = vt * SCAN_VC;
+  const long qs = (long)NK * DK;
+  // H[k][v] = state[hv][v][k]: the lane's V rows v0 + 16 u + lane, K columns 16 sg .. 16 sg + 15
+  const long sat = (long)hv * DK * DK + (long)(v0 + lane) * DK + sg * 16;
+  float8 h0[2], h1[2];
+  UNROLL for (int u = 0; u < 2; u++) {
+    h0[u] = vload8(0, state_in + sat + u * 16 * DK);
+    h1[u] = vload8(0, state_in + sat + u * 16 * DK + 8);
+    pack_h(h0[u], h1[u], hb + (u * 8 + sg) * 256);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const int nc = (rows + CK - 1) / CK;
+  for (int c = 0; c < nc; c++) {
+    const int r0 = c * CK, m = min(CK, rows - r0);
+    const long ch = (long)c * NV + hv;
+    global const float *qh = qn + ((long)r0 * NK + hk) * DK;
+    global const float *kh = kn + ((long)r0 * NK + hk) * DK;
+    global const float *dv = DV + ch * DV_CH;
+
+    // 1. Delta rows 8 sg + r = U - W H and the first part of Y, (gamma . Q) H, from the same H tiles.
+    float8 acc[2] = {0.0f, 0.0f}, y[2] = {0.0f, 0.0f};
+    {
+      const float8 gq = vload8(0, dv + sg * 8); // gamma of rows 8 sg .. 8 sg + 7
+      const global ushort *wt = WT + ch * WT_CH + sg * 8 * 256;
+      __attribute__((opencl_unroll_hint(2))) for (int kc = 0; kc < 8; kc++) {
+        const ushort8 wh = intel_sub_group_block_read_us8(wt + kc * 256);
+        const ushort8 wl = intel_sub_group_block_read_us8(wt + kc * 256 + 128);
+        ushort8 ah, al; // rows past m load row m - 1: their Y rows are not stored
+        UNROLL for (int r = 0; r < 8; r++) {
+          const float x = gq[r] * ld16(qh + min(sg * 8 + r, m - 1) * qs + kc * 16);
+          ah[r] = to_bf(x);
+          al[r] = lo_bf(x, ah[r]);
+        }
+        UNROLL for (int u = 0; u < 2; u++) {
+          const uint8 bh = read_b(hb + (u * 8 + kc) * 256), bl = read_b(hb + (u * 8 + kc) * 256 + 128);
+          acc[u] = DPAS3(wh, wl, bh, bl, acc[u]);
+          y[u] = DPAS3(ah, al, bh, bl, y[u]);
+        }
+      }
+    }
+    UNROLL for (int u = 0; u < 2; u++) {
+      float8 dl;
+      UNROLL for (int r = 0; r < 8; r++)
+        dl[r] = ld16(UT + ch * UT_CH + (long)(sg * 8 + r) * DK + v0 + u * 16) - acc[u][r];
+      // rows 8 sg .. 8 sg + 7 are pairs (sg & 1) * 4 .. + 3 of j tile sg / 2
+      local uint *d = db + (u * 4 + (sg >> 1)) * 256;
+      UNROLL for (int p = 0; p < 4; p++) {
+        d[((sg & 1) * 4 + p) * 16 + lane] = hi2(dl[2 * p], dl[2 * p + 1]);
+        d[128 + ((sg & 1) * 4 + p) * 16 + lane] = lo2(dl[2 * p], dl[2 * p + 1]);
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 2. Y rows 8 sg + r += QKc Delta (Delta rows j <= 8 sg + 7: j tiles 0 .. sg / 2).
+    for (int jj = 0; jj <= sg / 2; jj++) {
+      const global ushort *qt = QKT + ch * QKT_CH + (sg * 4 + jj) * 256;
+      const ushort8 ah = intel_sub_group_block_read_us8(qt), al = intel_sub_group_block_read_us8(qt + 128);
+      UNROLL for (int u = 0; u < 2; u++) {
+        const local uint *d = db + (u * 4 + jj) * 256;
+        y[u] = DPAS3(ah, al, read_b(d), read_b(d + 128), y[u]);
+      }
+    }
+    UNROLL for (int r = 0; r < 8; r++) {
+      const int i = sg * 8 + r;
+      if (i < m) {
+        UNROLL for (int u = 0; u < 2; u++) st16(ys_out + ((long)(r0 + i) * NV + hv) * DK + v0 + u * 16, rbf(y[u][r]));
+      }
+    }
+
+    // 3. H rows 16 sg + 8 w + r = gamma_63 H + (D[63][.] . K)^T Delta: A[r][lane] = D[63][j] K[j][16 sg + 8 w + r]
+    // (D[63][j] = 0 for j >= m, where row m - 1 is loaded).
+    const float gc = dv[CK - 1];
+    float8 hn0[2], hn1[2];
+    UNROLL for (int u = 0; u < 2; u++) {
+      hn0[u] = h0[u] * gc;
+      hn1[u] = h1[u] * gc;
+    }
+    for (int jj = 0; jj < 4; jj++) {
+      const int j = jj * 16 + lane;
+      const float de = dv[CK + j];
+      const float16 kx = vload16(0, kh + min(j, m - 1) * qs + sg * 16);
+      ushort8 a0h, a0l, a1h, a1l;
+      UNROLL for (int r = 0; r < 8; r++) {
+        const float x0 = de * kx[r], x1 = de * kx[8 + r];
+        a0h[r] = to_bf(x0);
+        a0l[r] = lo_bf(x0, a0h[r]);
+        a1h[r] = to_bf(x1);
+        a1l[r] = lo_bf(x1, a1h[r]);
+      }
+      UNROLL for (int u = 0; u < 2; u++) {
+        const local uint *d = db + (u * 4 + jj) * 256;
+        const uint8 bh = read_b(d), bl = read_b(d + 128);
+        hn0[u] = DPAS3(a0h, a0l, bh, bl, hn0[u]);
+        hn1[u] = DPAS3(a1h, a1l, bh, bl, hn1[u]);
+      }
+    }
+    UNROLL for (int u = 0; u < 2; u++) {
+      h0[u] = hn0[u];
+      h1[u] = hn1[u];
+      pack_h(h0[u], h1[u], hb + (u * 8 + sg) * 256);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  UNROLL for (int u = 0; u < 2; u++) {
+    vstore8(h0[u], 0, state_out + sat + u * 16 * DK);
+    vstore8(h1[u], 0, state_out + sat + u * 16 * DK + 8);
+  }
+}
+
 KERNEL(128) void fn_gdn_chunk_prep_v3(global const float *qn, global const float *kn, global const float *v,
                                    global const float *gb, global ushort *WT, global float *UT, global ushort *QKT,
                                    global float *DV, int rows, int NK, int NV) {
@@ -619,15 +737,15 @@ KERNEL(128) void fn_gdn_chunk_prep_v3(global const float *qn, global const float
   global const float *vh = v + ((long)r0 * NV + hv) * DK; // chunk row i at vh + i * vs
   global float *dv = DV + ch * DV_CH;
 
-  local ushort KhlH[CK * DK], KhlL[CK * DK];  // hi/lo half words: [j * DK + kd]
+  local ushort KhlH[CK * DK], KhlL[CK * DK];  // (j row, kd) hi/lo split words, one coalesced lane each
   for (int j = sg; j < CK; j += 8) {
     const long krow_j = min(j, m - 1) * qs;
-    UNROLL for (int kd = 0; kd < DK; kd += 2) {
-      const float x0 = ld16(kh + krow_j + kd), x1 = ld16(kh + krow_j + kd + 1);
-      const uint hi = hi2(x0, x1);
-      KhlH[j * DK + kd] = hi2h(hi);
-      KhlL[j * DK + kd] = lo2h(hi);
-      (void)kd;
+    UNROLL for (int kd = lane; kd < DK; kd += 16) {
+      const float x0 = ld16(kh + krow_j + kd);
+      const ushort h0 = to_bf(x0);
+      const int base = j * DK + kd;
+      KhlH[base] = h0;
+      KhlL[base] = lo_bf(x0, h0);
     }
   }
 
@@ -801,7 +919,8 @@ KERNEL(128) void fn_gdn_chunk_prep_v3(global const float *qn, global const float
       bh[pp] = hi2(x0, x1);                                                                                            \
       bl[pp] = lo2(x0, x1);                                                                                            \
     }                                                                                                                  \
-    acc = DPAS(ah, bh, DPAS(al, bh, acc)); /* lo_bf(V) == 0 exactly: V is an on-grid bf16 value */                   \
+    acc = isu ? DPAS(ah, bh, DPAS(al, bh, acc)) /* lo_bf(V) == 0: V is an on-grid bf16 value */                     \
+              : DPAS3(ah, al, bh, bl, acc); \
   }
           W5_STEP(0, acc0)
           W5_STEP(1, acc1)
