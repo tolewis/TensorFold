@@ -420,9 +420,17 @@ pub fn qsaScoresXmxGrid(rows: usize, complete_max: usize) [2]u32 {
 }
 
 /// A chunk at `pos0` whose last row has at most 2051 keys: every row is dense (fn_qsa_select would keep all its keys),
-/// so the prefill kernel runs once on the whole chunk without the scores, the select or the 64-row tiles.
+/// so the prefill kernel runs once on the whole chunk without the scores, the select or the sparse tiles.
 pub fn attnPrefillDense(pos0: usize, rows: usize) bool {
     return pos0 + rows <= ld.attn_dense_keys;
+}
+
+/// For a chunk that crosses the dense/sparse boundary (`pos0 < 2051` and `pos0 + rows > 2051`), return the dense
+/// prefix row count `2051 - pos0` when it is wide enough for a dense `tile8` launch (`>= 8` rows), else `0`.
+pub fn attnPrefillDensePrefix(pos0: usize, rows: usize) usize {
+    if (pos0 >= ld.attn_dense_keys or pos0 + rows <= ld.attn_dense_keys) return 0;
+    const dense_rows = ld.attn_dense_keys - pos0;
+    return if (attnTile8(dense_rows)) dense_rows else 0;
 }
 
 /// Write `m` rows at `pos0` into a layer's caches: Q, K/V and the indexer keys from the projection `p`, then pool the
@@ -538,8 +546,9 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
                 try d.launch(d.kf_kv.?.qsa_scores_int8, .{ .x = @intCast((t.rows + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, sargs);
             }
         }
-        try qsaSelect(d, &r.acts[rk], t.sc, t.pos0, t.rows, t.ids, t.nkr, t.spr, nb_max);
         if (t.prefill) |kp| {
+            // WP-K13d1 QSA v3: single-launch 100% SLM top-512 block selector handles up to 512 rows/tile.
+            try d.launch(kp.topk512, .{ .x = @intCast(t.rows) }, .{ t.sc, pos0_i, t.ids, t.nkr, t.spr, nb_max });
             if (attnTile8(t.rows)) {
                 // the 8-row block unions, then each key read once for the 8 rows x 8 query heads of a work-group
                 const u = r.acts[rk].attn_union.?;
@@ -555,6 +564,7 @@ fn qsaAttend(r: *Runner, rk: usize, kv: KvRefs, t: QsaTile) !void {
             });
             return;
         }
+        try qsaSelect(d, &r.acts[rk], t.sc, t.pos0, t.rows, t.ids, t.nkr, t.spr, nb_max);
         const args = .{ t.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, t.ids, t.nkr, t.spr, t.pm, t.pl, t.po, ns_i, nq_i, nkv_i };
         if (useGqa8(shp.nq, shp.nkv)) {
             try d.launch(d.kf_kv.?.attn_sparse_gqa8_int8, .{ .x = @intCast(ns), .y = @intCast(shp.nkv), .z = @intCast(t.rows) }, args);
@@ -646,10 +656,27 @@ pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: usiz
     };
 
     var r0: usize = 0;
-    while (r0 < rows) : (r0 += attn_tile_rows) {
+    if (prefill) |kp| {
+        const dense_rows = attnPrefillDensePrefix(pos0, rows);
+        if (dense_rows > 0) {
+            const pos0_i: i32 = @intCast(pos0);
+            const dense_i: i32 = @intCast(dense_rows);
+            const nq_i: i32 = @intCast(shp.nq);
+            const nkv_i: i32 = @intCast(shp.nkv);
+            const pw_i: i32 = @intCast(shp.attn_pw);
+            const u = a.attn_union.?;
+            try d.launch(kp.tile8, .{ .x = attnTile8Count(dense_rows), .y = @intCast(shp.nkv) }, .{
+                a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, u.ids, u.mask, u.cnt, a.proj, a.agated, pos0_i, @as(i32, 1), dense_i, nq_i, nkv_i, pw_i,
+            });
+            r0 = dense_rows;
+        }
+    }
+
+    const tile_rows = if (prefill != null) ld.qsaSelRows(r.chunk_cap) else attn_tile_rows;
+    while (r0 < rows) : (r0 += tile_rows) {
         try qsaAttend(r, rk, kv, .{
             .pos0 = pos0 + r0,
-            .rows = @min(attn_tile_rows, rows - r0),
+            .rows = @min(tile_rows, rows - r0),
             .p = off(a.proj, r0 * shp.attn_pw * 2),
             .q = off(a.q, r0 * shp.nq * head_dim * 2),
             .iq = off(a.iq, r0 * index_heads * index_dim * 2),

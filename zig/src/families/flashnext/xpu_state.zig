@@ -390,6 +390,7 @@ pub const PhaseSizes = struct {
         const w = shp.ms.wide;
         const k = shp.ms.topk;
         const sl = shp.ms.slots;
+        const qsa_sel_rows = @max(qsa_rows, @min(chunk_cap, ld.attn_tile_rows_prefill));
         return .{
             .ple_a = al(chunk_cap * d * 2) + al(chunk_cap * w * 2) + al(chunk_cap * d * 2) +
                 al(mtp_fc_rows * d * 2) + al(chunk_cap * streams * 4) + al(chunk_cap * w * 2),
@@ -397,7 +398,7 @@ pub const PhaseSizes = struct {
                 al(chunk_cap * shp.nv * 128 * 4) + al(chunk_cap * shp.nv * 2 * 4) +
                 al(chunk_cap * shp.nv * 128 * 4) + al(chunk_cap * shp.gdn_vdim * 2),
             .qsa_c = al(chunk_cap * shp.nq * head_dim * 2) + al(chunk_cap * index_heads * index_dim * 2) +
-                al(qsa_rows * nb_max * 4) + al(qsa_rows * index_idw * 4) + al(qsa_rows * 4) + al(qsa_rows * 4) +
+                al(qsa_sel_rows * nb_max * 4) + al(qsa_sel_rows * index_idw * 4) + al(qsa_sel_rows * 4) + al(qsa_sel_rows * 4) +
                 al(qsa_rows * shp.nq * max_attn_slices * 4) + al(qsa_rows * shp.nq * max_attn_slices * 4) +
                 al(qsa_rows * shp.nq * max_attn_slices * head_dim * 4) + al(chunk_cap * shp.nq * head_dim * 2) +
                 al(chunk_cap * shp.attn_odim * 2),
@@ -450,13 +451,13 @@ pub fn freeDdTree(d: *Dev, a: *RankActs) void {
 }
 
 /// Scratch of the XPU_ATTN_PREFILL=1 sparse tiles: fn_qsa_tile8_union writes it, fn_attn_prefill_tile8_int8 reads it.
-/// One slot per 8-row tile of an `attn_tile_rows`-row attention tile.
+/// One slot per 8-row tile of an `attn_tile_rows_prefill`-row attention tile (64 tiles = 1.3 MiB).
 pub const AttnUnion = struct {
-    ids: *anyopaque, // [8, 4104] i32 union block ids, ascending
-    mask: *anyopaque, // [8, 4104] u8: bit q = row q of the tile keeps the block
-    cnt: *anyopaque, // [8] i32 union sizes
+    ids: *anyopaque, // [64, 4104] i32 union block ids, ascending
+    mask: *anyopaque, // [64, 4104] u8: bit q = row q of the tile keeps the block
+    cnt: *anyopaque, // [64] i32 union sizes
 
-    pub const tiles = attn_tile_rows / ld.attn_tile8_rows;
+    pub const tiles = ld.attn_tile_rows_prefill / ld.attn_tile8_rows;
 };
 
 /// Allocate the XPU_ATTN_PREFILL=1 union scratch of one rank (165 KiB).
@@ -642,14 +643,15 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
     const off_gout = takeArena(&cur, chunk_cap * shp.gdn_vdim * 2);
     std.debug.assert(cur == sizes.gdn_b and cur <= arena_total);
 
-    // Phase C: QSA attention layers
+    // Phase C: QSA attention layers (qsa_sc/ids/nkr/spr sized for 512-row QSA v3 tiles; pm/pl/po stay 64 rows)
+    const qsa_sel_rows = ld.qsaSelRows(chunk_cap);
     cur = 0;
     const off_q = takeArena(&cur, chunk_cap * shp.nq * head_dim * 2);
     const off_iq = takeArena(&cur, chunk_cap * index_heads * index_dim * 2);
-    const off_sc = takeArena(&cur, attn_tile_rows * nb_max * 4);
-    const off_ids = takeArena(&cur, attn_tile_rows * index_idw * 4);
-    const off_nkr = takeArena(&cur, attn_tile_rows * 4);
-    const off_spr = takeArena(&cur, attn_tile_rows * 4);
+    const off_sc = takeArena(&cur, qsa_sel_rows * nb_max * 4);
+    const off_ids = takeArena(&cur, qsa_sel_rows * index_idw * 4);
+    const off_nkr = takeArena(&cur, qsa_sel_rows * 4);
+    const off_spr = takeArena(&cur, qsa_sel_rows * 4);
     const off_pm = takeArena(&cur, attn_tile_rows * shp.nq * max_attn_slices * 4);
     const off_pl = takeArena(&cur, attn_tile_rows * shp.nq * max_attn_slices * 4);
     const off_po = takeArena(&cur, attn_tile_rows * shp.nq * max_attn_slices * head_dim * 4);

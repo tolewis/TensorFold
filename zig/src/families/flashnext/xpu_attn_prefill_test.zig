@@ -19,6 +19,7 @@ const std = @import("std");
 const t = std.testing;
 const ld = @import("xpu_load.zig");
 const ops = @import("xpu_ops.zig");
+const st = @import("xpu_state.zig");
 
 const head_dim = ld.head_dim;
 const idw = ld.index_idw;
@@ -1643,5 +1644,329 @@ test "xpu attn prefill: tile8 sparse tiles (128K overlapping unions, the 2020 bo
         report8(c.tag, &d, x);
         std.debug.print("  largest union {d} blocks\n", .{largest});
         try t.expect(x.within());
+    }
+}
+
+// ---- WP-K13d1 QSA v3: CPU mirror of fn_qsa_topk512_select + dense-prefix split + PhaseArena sizing ----
+
+fn qsa512Key(v: f32) u32 {
+    const bits: u32 = @bitCast(v);
+    return if ((bits & 0x80000000) != 0) ~bits else (bits | 0x80000000);
+}
+
+fn qsa512Bin(key: u32) u32 {
+    return if ((key & 0x80000000) != 0) ((key >> 20) & 0x7FF) else 0;
+}
+
+/// Exact reference top-512 block selector (descending qsa512Key, tie-break ascending block id, output sorted ascending).
+fn qsaTopk512Ref(gpa: std.mem.Allocator, row: []const f32, pos0: usize, r: usize, ids_out: []i32, nkr_out: *i32, spr_out: *i32) !void {
+    const end = pos0 + r + 1;
+    const comp = end / 4;
+    if (comp <= 512) {
+        nkr_out.* = @intCast(end);
+        spr_out.* = 0;
+        return;
+    }
+    const Pair = struct { key: u32, g: usize };
+    const pairs = try gpa.alloc(Pair, comp);
+    defer gpa.free(pairs);
+    for (0..comp) |g| pairs[g] = .{ .key = qsa512Key(row[g]), .g = g };
+    std.mem.sort(Pair, pairs, {}, struct {
+        fn less(_: void, a: Pair, b: Pair) bool {
+            return if (a.key != b.key) a.key > b.key else a.g < b.g;
+        }
+    }.less);
+    var top: [512]usize = undefined;
+    for (0..512) |i| top[i] = pairs[i].g;
+    std.mem.sort(usize, &top, {}, std.sort.asc(usize));
+    for (top, 0..) |b, j| {
+        ids_out[4 * j + 0] = @intCast(4 * b + 0);
+        ids_out[4 * j + 1] = @intCast(4 * b + 1);
+        ids_out[4 * j + 2] = @intCast(4 * b + 2);
+        ids_out[4 * j + 3] = @intCast(4 * b + 3);
+    }
+    const tail = end - 4 * comp;
+    for (0..tail) |k| ids_out[2048 + k] = @intCast(4 * comp + k);
+    nkr_out.* = @intCast(2048 + tail);
+    spr_out.* = 1;
+}
+
+/// Exact CPU mirror of `fn_qsa_topk512_select` (Pass 0 11-bit coarse hist, fast path SLM radix + bitonic tie/output
+/// sort, fallback path DRAM radix + ordered emission, including `win_bin == 0` 11+11+10-bit path).
+fn qsaTopk512Mirror(row: []const f32, pos0: usize, r: usize, ids_out: []i32, nkr_out: *i32, spr_out: *i32) bool {
+    const end = pos0 + r + 1;
+    const comp = end / 4;
+    if (comp <= 512) {
+        nkr_out.* = @intCast(end);
+        spr_out.* = 0;
+        return false;
+    }
+    const tail = end - 4 * comp;
+    for (0..tail) |k| ids_out[2048 + k] = @intCast(4 * comp + k);
+    nkr_out.* = @intCast(2048 + tail);
+    spr_out.* = 1;
+
+    var hist: [2048]u32 = @splat(0);
+    for (0..comp) |g| hist[qsa512Bin(qsa512Key(row[g]))] += 1;
+    var win_bin: u32 = 0;
+    var thresh_hi: u32 = 0;
+    var rem_need: u32 = 512;
+    var hi_total: u32 = 0;
+    {
+        var cur: u32 = 0;
+        var bi: usize = 2048;
+        while (bi > 0) {
+            bi -= 1;
+            const c = hist[bi];
+            if (cur < 512 and cur + c >= 512) {
+                win_bin = @intCast(bi);
+                thresh_hi = if (win_bin > 0) ((0x800 | win_bin) << 20) else 0;
+                rem_need = if (win_bin > 0) (512 - cur) else 512;
+                hi_total = cur + c;
+                break;
+            }
+            cur += c;
+        }
+    }
+
+    const pass_n: usize = if (win_bin > 0) 2 else 3;
+    if (hi_total <= 2048) {
+        var cand_keys: [2048]u32 = undefined;
+        var cand_g: [2048]i32 = undefined;
+        var nc: usize = 0;
+        for (0..comp) |g| {
+            const k = qsa512Key(row[g]);
+            if (k >= thresh_hi) {
+                cand_keys[nc] = k;
+                cand_g[nc] = @intCast(g);
+                nc += 1;
+            }
+        }
+        var cur_prefix = thresh_hi;
+        var need = rem_need;
+        for (0..pass_n) |pass| {
+            const wide11 = (pass_n == 3 and pass < 2);
+            const shift: u5 = if (pass_n == 2) (if (pass == 0) 10 else 0) else (if (pass == 0) 21 else if (pass == 1) 10 else 0);
+            const pmask: u32 = if (pass_n == 2) (if (pass == 0) 0xFFF00000 else 0xFFFFFC00) else (if (pass == 0) 0 else if (pass == 1) 0xFFE00000 else 0xFFFFFC00);
+            const bmask: u32 = if (wide11) 0x7FF else 0x3FF;
+            const nbins: usize = if (wide11) 2048 else 1024;
+            @memset(hist[0..nbins], 0);
+            for (0..nc) |i| {
+                const k = cand_keys[i];
+                if ((k & pmask) == cur_prefix) hist[(k >> shift) & bmask] += 1;
+            }
+            var cur: u32 = 0;
+            var bi: usize = nbins;
+            while (bi > 0) {
+                bi -= 1;
+                const c = hist[bi];
+                if (cur < need and cur + c >= need) {
+                    cur_prefix |= (@as(u32, @intCast(bi)) << shift);
+                    need -= cur;
+                    break;
+                }
+                cur += c;
+            }
+        }
+        var n_gt: usize = 0;
+        var n_eq: usize = 0;
+        for (0..nc) |i| {
+            if (cand_keys[i] > cur_prefix) {
+                hist[n_gt] = @intCast(cand_g[i]);
+                n_gt += 1;
+            } else if (cand_keys[i] == cur_prefix) {
+                hist[2047 - n_eq] = @intCast(cand_g[i]);
+                n_eq += 1;
+            }
+        }
+        const need_eq = 512 - n_gt;
+        if (need_eq > 0) {
+            if (n_eq <= need_eq) {
+                for (0..n_eq) |i| hist[n_gt + i] = hist[2047 - i];
+            } else {
+                var n_pow2: usize = 512;
+                if (n_eq > 512) n_pow2 = 1024;
+                if (n_eq > 1024) n_pow2 = 2048;
+                for (0..n_pow2) |i| cand_g[i] = if (i < n_eq) @intCast(hist[2047 - i]) else 0x7FFFFFFF;
+                var k: usize = 2;
+                while (k <= n_pow2) : (k <<= 1) {
+                    var j: usize = k >> 1;
+                    while (j > 0) : (j >>= 1) {
+                        for (0..(n_pow2 >> 1)) |p| {
+                            const lo = p & (j - 1);
+                            const idx1 = ((p - lo) << 1) + lo;
+                            const idx2 = idx1 + j;
+                            const asc = (idx1 & k) == 0;
+                            if ((cand_g[idx1] > cand_g[idx2]) == asc) std.mem.swap(i32, &cand_g[idx1], &cand_g[idx2]);
+                        }
+                    }
+                }
+                for (0..need_eq) |i| hist[n_gt + i] = @intCast(cand_g[i]);
+            }
+        }
+        var k: usize = 2;
+        while (k <= 512) : (k <<= 1) {
+            var j: usize = k >> 1;
+            while (j > 0) : (j >>= 1) {
+                for (0..256) |p| {
+                    const lo = p & (j - 1);
+                    const idx1 = ((p - lo) << 1) + lo;
+                    const idx2 = idx1 + j;
+                    const asc = (idx1 & k) == 0;
+                    if ((hist[idx1] > hist[idx2]) == asc) std.mem.swap(u32, &hist[idx1], &hist[idx2]);
+                }
+            }
+        }
+        for (0..512) |j| {
+            const b: i32 = @intCast(hist[j]);
+            ids_out[4 * j + 0] = 4 * b + 0;
+            ids_out[4 * j + 1] = 4 * b + 1;
+            ids_out[4 * j + 2] = 4 * b + 2;
+            ids_out[4 * j + 3] = 4 * b + 3;
+        }
+        return true; // fast path
+    }
+
+    // Fallback path
+    var cur_prefix = thresh_hi;
+    var need = rem_need;
+    for (0..pass_n) |pass| {
+        const wide11 = (pass_n == 3 and pass < 2);
+        const shift: u5 = if (pass_n == 2) (if (pass == 0) 10 else 0) else (if (pass == 0) 21 else if (pass == 1) 10 else 0);
+        const pmask: u32 = if (pass_n == 2) (if (pass == 0) 0xFFF00000 else 0xFFFFFC00) else (if (pass == 0) 0 else if (pass == 1) 0xFFE00000 else 0xFFFFFC00);
+        const bmask: u32 = if (wide11) 0x7FF else 0x3FF;
+        const nbins: usize = if (wide11) 2048 else 1024;
+        @memset(hist[0..nbins], 0);
+        for (0..comp) |g| {
+            const k = qsa512Key(row[g]);
+            if ((k & pmask) == cur_prefix) hist[(k >> shift) & bmask] += 1;
+        }
+        var cur: u32 = 0;
+        var bi: usize = nbins;
+        while (bi > 0) {
+            bi -= 1;
+            const c = hist[bi];
+            if (cur < need and cur + c >= need) {
+                cur_prefix |= (@as(u32, @intCast(bi)) << shift);
+                need -= cur;
+                break;
+            }
+            cur += c;
+        }
+    }
+    var n_gt: u32 = 0;
+    for (0..comp) |g| if (qsa512Key(row[g]) > cur_prefix) { n_gt += 1; };
+    const need_eq: u32 = 512 - n_gt;
+    var run_out: usize = 0;
+    var run_eq: u32 = 0;
+    for (0..comp) |g| {
+        if (run_out >= 512) break;
+        const k = qsa512Key(row[g]);
+        const is_gt = k > cur_prefix;
+        const is_eq = k == cur_prefix;
+        if (is_gt or (is_eq and run_eq < need_eq)) {
+            const b: i32 = @intCast(g);
+            ids_out[4 * run_out + 0] = 4 * b + 0;
+            ids_out[4 * run_out + 1] = 4 * b + 1;
+            ids_out[4 * run_out + 2] = 4 * b + 2;
+            ids_out[4 * run_out + 3] = 4 * b + 3;
+            run_out += 1;
+        }
+        if (is_eq) run_eq += 1;
+    }
+    return false; // fallback path
+}
+
+test "xpu attn prefill QSA v3: fn_qsa_topk512_select mirror bit-exact across fast, fallback, ties, negatives, and 256K" {
+    const gpa = t.allocator;
+    var rng: Rng = .{ .s = 0x512_0a3b };
+    const Case = struct {
+        pos0: usize,
+        r: usize,
+        kind: enum { dense, sparse_fast, sparse_fallback_pos, all_zero, all_neg, mixed_zero_cut, tie_fast, tie_fallback, large_256k },
+        expect_fast: bool,
+    };
+    const cases = [_]Case{
+        .{ .pos0 = 2040, .r = 7, .kind = .dense, .expect_fast = false }, // end=2048 -> comp=512 (dense)
+        .{ .pos0 = 2040, .r = 11, .kind = .sparse_fast, .expect_fast = true }, // end=2052 -> comp=513 (sparse!)
+        .{ .pos0 = 32768, .r = 3, .kind = .sparse_fast, .expect_fast = true }, // 32K, tail=0
+        .{ .pos0 = 32768, .r = 2, .kind = .sparse_fast, .expect_fast = true }, // 32K, tail=3
+        .{ .pos0 = 32768, .r = 1, .kind = .sparse_fallback_pos, .expect_fast = false }, // >2048 in same positive bin
+        .{ .pos0 = 16384, .r = 0, .kind = .all_zero, .expect_fast = false }, // all +0.0f (win_bin=0 fallback)
+        .{ .pos0 = 6000, .r = 1, .kind = .all_neg, .expect_fast = true }, // all negative, comp=1500 <= 2048 (win_bin=0 fast!)
+        .{ .pos0 = 16384, .r = 2, .kind = .mixed_zero_cut, .expect_fast = false }, // 400 pos + rest 0.0/-1.0 (win_bin=0 fallback!)
+        .{ .pos0 = 12000, .r = 0, .kind = .tie_fast, .expect_fast = true }, // 300 strict + 900 equal at cutoff (fast bitonic tie-break)
+        .{ .pos0 = 20000, .r = 3, .kind = .tie_fallback, .expect_fast = false }, // 300 strict + 3000 equal at cutoff (fallback tie-break)
+        .{ .pos0 = 262140, .r = 3, .kind = .large_256k, .expect_fast = true }, // full 256K (comp=65536)
+    };
+    for (cases) |c| {
+        const end = c.pos0 + c.r + 1;
+        const comp = end / 4;
+        const sc = try gpa.alloc(f32, @max(comp, 1));
+        defer gpa.free(sc);
+        switch (c.kind) {
+            .dense, .sparse_fast, .large_256k => for (sc) |*v| {
+                v.* = @max(0.0, rng.normal() * 3.0 + 1.0);
+            },
+            .sparse_fallback_pos => for (sc, 0..) |*v, i| {
+                v.* = if (i % 2 == 0) 1.0 + @as(f32, @floatFromInt(i & 1023)) * 1e-4 else rng.uniform(0.0, 0.5);
+            },
+            .all_zero => @memset(sc, 0.0),
+            .all_neg => for (sc, 0..) |*v, i| {
+                v.* = if (i == 17) -std.math.inf(f32) else -rng.uniform(0.01, 50.0);
+            },
+            .mixed_zero_cut => for (sc, 0..) |*v, i| {
+                v.* = if (i % 10 == 0 and i < 4000) rng.uniform(0.5, 10.0) else if (i % 3 == 0) 0.0 else -rng.uniform(0.1, 5.0);
+            },
+            .tie_fast => for (sc, 0..) |*v, i| {
+                v.* = if (i < 300) 5.0 + @as(f32, @floatFromInt(i)) * 1e-3 else if (i < 1200) 2.5 else 0.1;
+            },
+            .tie_fallback => for (sc, 0..) |*v, i| {
+                v.* = if (i < 300) 5.0 + @as(f32, @floatFromInt(i)) * 1e-3 else if (i < 3300) 2.5 else 0.1;
+            },
+        }
+        var ref_ids: [idw]i32 = @splat(-7);
+        var got_ids: [idw]i32 = @splat(-7);
+        var ref_nkr: i32 = -1;
+        var got_nkr: i32 = -1;
+        var ref_spr: i32 = -1;
+        var got_spr: i32 = -1;
+        try qsaTopk512Ref(gpa, sc, c.pos0, c.r, &ref_ids, &ref_nkr, &ref_spr);
+        const used_fast = qsaTopk512Mirror(sc, c.pos0, c.r, &got_ids, &got_nkr, &got_spr);
+        try t.expectEqual(c.expect_fast, used_fast);
+        try t.expectEqual(ref_nkr, got_nkr);
+        try t.expectEqual(ref_spr, got_spr);
+        if (ref_spr == 1) {
+            const n: usize = @intCast(ref_nkr);
+            try t.expectEqualSlices(i32, ref_ids[0..n], got_ids[0..n]);
+        }
+    }
+}
+
+test "xpu attn prefill QSA v3: dense-prefix split, 512-row tile sizing, and PhaseArena fit with zero extra VRAM" {
+    // Dense-prefix split cases
+    try t.expectEqual(@as(usize, 0), ops.attnPrefillDensePrefix(0, 2048)); // wholly dense -> handled by attnPrefillDense
+    try t.expectEqual(@as(usize, 0), ops.attnPrefillDensePrefix(0, 2051)); // wholly dense
+    try t.expectEqual(@as(usize, 2051), ops.attnPrefillDensePrefix(0, 8192)); // chunk-0 split!
+    try t.expectEqual(@as(usize, 1051), ops.attnPrefillDensePrefix(1000, 4096)); // mid-boundary split
+    try t.expectEqual(@as(usize, 11), ops.attnPrefillDensePrefix(2040, 64)); // >= 8 dense rows
+    try t.expectEqual(@as(usize, 0), ops.attnPrefillDensePrefix(2044, 64)); // 7 dense rows < 8 -> stay in sparse tile
+    try t.expectEqual(@as(usize, 0), ops.attnPrefillDensePrefix(2051, 8192)); // already sparse
+
+    // 512-row QSA v3 sizing & AttnUnion
+    try t.expectEqual(@as(usize, 512), ld.attn_tile_rows_prefill);
+    try t.expectEqual(@as(usize, 64), st.AttnUnion.tiles);
+    try t.expectEqual(@as(usize, 512), ld.qsaSelRows(8192));
+    try t.expectEqual(@as(usize, 512), ld.qsaSelRows(512));
+    try t.expectEqual(@as(usize, 256), ld.qsaSelRows(256));
+    try t.expectEqual(@as(usize, 64), ld.qsaSelRows(32));
+
+    // PhaseArena: qsa_c with 512-row qsa_sc/ids/nkr/spr stays <= @max(ple_a, gdn_b) at 8192 rows / 256K (zero extra VRAM!)
+    for ([_]usize{ 1, 2 }) |tp| {
+        const shp = try ld.TpShape.forTpShape(tp, .qwen4_35b);
+        const nb_max: usize = 262144 / ld.index_ratio;
+        const sizes = st.PhaseSizes.field(shp, ld.max_chunk_rows, nb_max, ld.streams * ld.max_chunk_rows, ld.attn_tile_rows);
+        try t.expect(sizes.qsa_c <= sizes.ple_a);
+        try t.expectEqual(@max(sizes.ple_a, sizes.gdn_b), sizes.total());
     }
 }

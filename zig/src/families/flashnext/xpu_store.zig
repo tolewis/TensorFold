@@ -153,6 +153,13 @@ pub const default_solo_rows: usize = 2048;
 /// Maximum prefill chunk width (`XPU_CHUNK` / `XPU_CHUNK_SOLO` up to 8192 rows via the shared `RankActs.phase_arena`).
 pub const max_chunk_rows: usize = 8192;
 pub const attn_tile_rows: usize = 64;
+/// WP-K13d1 QSA v3: sparse prefill tile width under `XPU_ATTN_PREFILL=1` (`fn_qsa_topk512_select` + 64-tile `AttnUnion`).
+pub const attn_tile_rows_prefill: usize = 512;
+
+/// Number of QSA score/select scratch rows held in `PhaseArena` Phase C for a given `chunk_cap`.
+pub fn qsaSelRows(chunk_cap: usize) usize {
+    return @max(attn_tile_rows, @min(chunk_cap, attn_tile_rows_prefill));
+}
 
 pub const Tensor = core.safetensors.Tensor;
 
@@ -559,6 +566,7 @@ pub fn gdnChunkCount(rows: usize) usize {
 pub const AttnPrefillKernels = struct {
     gqa8: ze.H, // fn_attn_prefill_gqa8_int8: one row a work-group (tiles of fewer than 8 rows)
     scores: ze.H, // fn_qsa_scores_xmx_int8: the indexer scores on bf16 DPAS
+    topk512: ze.H, // fn_qsa_topk512_select: single-launch 100% SLM top-512 block selector (WP-K13d1 QSA v3)
     union8: ze.H, // fn_qsa_tile8_union: the selected blocks of 8 rows as one ordered list with row masks
     tile8: ze.H, // fn_attn_prefill_tile8_int8: 8 rows x 8 query heads a work-group
 };
@@ -919,12 +927,13 @@ pub const Dev = struct {
         d.kf_v2 = v;
     }
 
-    /// Load the XPU_ATTN_PREFILL=1 image (`fn_attn_prefill.cl`, both shapes, 4 kernels) into `d.kf_attnprefill`.
+    /// Load the XPU_ATTN_PREFILL=1 image (`fn_attn_prefill.cl`, both shapes, 5 kernels) into `d.kf_attnprefill`.
     pub fn loadAttnPrefill(d: *Dev) !void {
         const m = try d.g.module(&kbin.flashnext_attnprefill);
         d.kf_attnprefill = .{
             .gqa8 = try d.loadK(m, "fn_attn_prefill_gqa8_int8", attn_prefill_wg),
             .scores = try d.loadK(m, "fn_qsa_scores_xmx_int8", attn_prefill_wg),
+            .topk512 = try d.loadK(m, "fn_qsa_topk512_select", attn_prefill_wg),
             .union8 = try d.loadK(m, "fn_qsa_tile8_union", attn_prefill_wg),
             .tile8 = try d.loadK(m, "fn_attn_prefill_tile8_int8", attn_prefill_wg),
         };
