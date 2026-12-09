@@ -147,6 +147,24 @@ fn linearW8Q(d: *Dev, w8: ld.PrefillW8, q: Q4, p: Q8Ptrs, y: *anyopaque, rows: u
         });
         return;
     };
+    // WP-K14d V3: XPU_PF_QMM4 mode 1/2/3 runs the direct-build 256-GRF kernels (256x128, 128x256, 128x128).
+    if (d.kf_qmmv3) |k| if (pf.qmmV3Fits(k.mode, rows, q.n)) {
+        const kern = if (f32_out) switch (k.mode) {
+            1 => k.f32_256x128,
+            2 => k.f32_128x256,
+            3 => k.f32_128x128,
+            else => unreachable,
+        } else switch (k.mode) {
+            1 => k.bf16_256x128,
+            2 => k.bf16_128x256,
+            3 => k.bf16_128x128,
+            else => unreachable,
+        };
+        try d.launch(kern, .{ .x = pf.qmmV3TileX(k.mode, q.n), .y = pf.qmmV3TileY(k.mode, rows) }, .{
+            q.w.?, q.s.?, q.b.?, p.q, p.s, p.b, p.ms, @as(i32, @intCast(q.k)), @as(i32, @intCast(q.n)), @as(i32, @intCast(rows)), y,
+        });
+        return;
+    };
     const big = rows > 64;
     const kern = if (f32_out) (if (big) w8.qmm_f32 else w8.qmm_f32_64) else (if (big) w8.qmm_bf16 else w8.qmm_bf16_64);
     try d.launch(kern, .{ .x = pf.qmmW8X(q.n), .y = pf.qmmW8Y(rows) }, .{
@@ -824,6 +842,8 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         }
     } else if (rows <= 16) {
         try d.launch(d.k.router_1, .{ .x = @intCast((shp.ms.experts_n + 1 + 15) / 16), .y = @intCast(rows) }, .{ a.mixed, lw.router, a.router_l });
+    } else if (d.kf_qmmv3) |kq| {
+        try d.launch(kq.router_v2, .{ .x = pf.routerV2X(shp.ms.experts_n), .y = pf.routerV2Y(rows) }, .{ a.mixed, lw.router, a.router_l, r_i });
     } else {
         try d.launch(d.k.router_mm, .{ .x = @intCast((shp.ms.experts_n + 1 + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ a.mixed, lw.router, a.router_l, r_i });
     }
