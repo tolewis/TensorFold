@@ -181,14 +181,13 @@ KERNEL(256) void fn_moe_gather_q8_v2(global const uchar *XQ, global const float 
   const int nt = FN_D_GROUPS >> 4;
   __attribute__((opencl_unroll_hint(1))) for (int idx = (lid >> 4); idx < 4 * nt; idx += 16) {
     const int t = idx / nt, gt = idx % nt;
-    const long td_in = (long)t * ms_in * 16, gb0 = (long)gt * 4 * ms_out * 16;
+    const long td_in = (long)t * ms_in * 16, td_out = (long)t * ms_out * 16;
+    const long gb0 = (long)gt * 4 * ms_out * 16 + td_out;
     if (full) {
-      // 128 contiguous ushorts = rows p0 .. p0 + 7 x 16 columns of one XB group tile (lane l owns elements 8 l e).
+      // block_write_us8: v[k] of lane lands at ptr[k * 16 + lane], the XB element layout (row stride 16).
       ushort8 v = (ushort8)(0);
-      for (int e = 0; e < 8; e++) {
-        const int el = (lid & 15) * 8 + e;
-        v[e] = *(global const ushort *)(XB + Q8_XB(r_slm[el >> 4], gt, ms_in) + td_in + (el & 15));
-      }
+      const int lane = (int)get_sub_group_local_id();
+      for (int k = 0; k < 8; k++) v[k] = *(global const ushort *)(XB + Q8_XB(r_slm[k], gt, ms_in) + td_in + lane);
       intel_sub_group_block_write_us8(GB + gb0 + (long)p0 * 16, v);
     } else {
       for (int k = 0; k < 8 && k < n_pairs - p0; k++) {
