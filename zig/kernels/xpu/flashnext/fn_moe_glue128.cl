@@ -153,13 +153,16 @@ KERNEL(256) void fn_moe_gather_q8_v2(global const uchar *XQ, global const float 
   if (lid < 8 && p0 + lid < n_pairs) r_slm[lid] = (ACTIVE[p0 + lid] >> 14) & 0x3FFF;
   const bool full = p0 + 8 <= n_pairs;
   barrier(CLK_LOCAL_MEM_FENCE);
-  // GQ: pair j copied by threads j * 32 .. j * 32 + 31 of the group, 16 B per lane striding over FN_D bytes.
+  // GQ: pair j copied by threads j * 32 .. j * 32 + 31 of the group; pairs past N_ACT[1] in a partial tail
+  // work-group are skipped entirely, so no write escapes the initialized rows.
   {
     const int j = lid >> 5, t = lid & 31;
-    const int row = (full || j < n_pairs - p0) ? r_slm[j] : 0;
-    global const uint4 *src = (global const uint4 *)(XQ + (long)row * FN_D);
-    global uint4 *dst = (global uint4 *)(GQ + (long)(p0 + j) * FN_D);
-    for (int i = t; i < FN_D / 16; i += 32) dst[i] = src[i];
+    if (full || j < n_pairs - p0) {
+      const int row = (full || j < n_pairs - p0) ? r_slm[j] : 0;
+      global const uint4 *src = (global const uint4 *)(XQ + (long)row * FN_D);
+      global uint4 *dst = (global uint4 *)(GQ + (long)(p0 + j) * FN_D);
+      for (int i = t; i < FN_D / 16; i += 32) dst[i] = src[i];
+    }
   }
   // GS: the 8 rows of group g are consecutive in the pair scratch, but g rows are ms_out apart: one float8 store
   // per thread at GS[g * ms_out + p0] when the full 8-row block exists (one 32 B line per lane group), scalar.
@@ -173,18 +176,25 @@ KERNEL(256) void fn_moe_gather_q8_v2(global const uchar *XQ, global const float 
         GS[(long)lid * ms_out + p0 + k] = XS[(long)lid * ms_in + r_slm[k]];
     }
   }
-  // GB: each (part, group tile, row) slice is 16 lanes wide, one ushorts per lane.
+  // GB: each subgroup owns one (part, 16-group tile) slice (t, gt). A full block is the same 128 contiguous
+  // ushorts of XB (rows p0 .. p0 + 7 x 16 columns), so one block write per slice; the tail WG copies rows scalar.
   const int nt = FN_D_GROUPS >> 4;
-  const int lane16 = lid & 15;
-  for (int t = 0; t < 4; t++) {
-    const long td_in = (long)t * ms_in * 16, td_out = (long)t * ms_out * 16;
-    for (int gt = 0; gt < nt; gt++) {
-      const long gb0 = (long)gt * 4 * ms_out * 16 + td_out;
-      for (int k = 0; k < 8; k++) {
-        if (!full && k >= n_pairs - p0) break;
-        const int row = (full || k < n_pairs - p0) ? r_slm[k] : 0;
-        global const ushort *src = XB + Q8_XB(row, gt, ms_in) + lane16;
-        global ushort *dst = GB + gb0 + (long)(p0 + k) * 16 + lane16;
+  __attribute__((opencl_unroll_hint(1))) for (int idx = (lid >> 4); idx < 4 * nt; idx += 16) {
+    const int t = idx / nt, gt = idx % nt;
+    const long td_in = (long)t * ms_in * 16, gb0 = (long)gt * 4 * ms_out * 16;
+    if (full) {
+      // 128 contiguous ushorts = rows p0 .. p0 + 7 x 16 columns of one XB group tile (lane l owns elements 8 l e).
+      ushort8 v = (ushort8)(0);
+      for (int e = 0; e < 8; e++) {
+        const int el = (lid & 15) * 8 + e;
+        v[e] = *(global const ushort *)(XB + Q8_XB(r_slm[el >> 4], gt, ms_in) + td_in + (el & 15));
+      }
+      intel_sub_group_block_write_us8(GB + gb0 + (long)p0 * 16, v);
+    } else {
+      for (int k = 0; k < 8 && k < n_pairs - p0; k++) {
+        const int col = (int)get_sub_group_local_id();
+        global const ushort *src = XB + Q8_XB(r_slm[k], gt, ms_in) + td_in + col;
+        global ushort *dst = GB + gb0 + (long)(p0 + k) * 16 + col;
         dst[0] = src[0];
       }
     }
@@ -197,7 +207,7 @@ KERNEL(256) void fn_moe_gather_q8_v2(global const uchar *XQ, global const float 
 KERNEL(128) void fn_moe_combine_bf16_128(global const ushort *MOE_DOWN, global const float *SH_OUT,
                                         global const int *ACTIVE, global const int *ROW_LIST, global const float *WTS,
                                         global float *OUT, int has_sh, int R) {
-  const int col = ((int)get_group_id(0) * 256 + (int)get_local_id(0)) * 2;
+  const int col = (int)get_group_id(0) * 256 + (int)get_local_id(0) * 2;
   const int r = (int)get_group_id(1);
   if (col >= FN_D || r >= R) return;
   int pair[FN_TOPK];
@@ -234,7 +244,7 @@ KERNEL(128) void fn_moe_combine_bf16_128(global const ushort *MOE_DOWN, global c
 KERNEL(128) void fn_moe_combine_f32_128(global const float *MOE_DOWN, global const float *SH_OUT,
                                        global const int *ACTIVE, global const int *ROW_LIST, global const float *WTS,
                                        global float *OUT, int has_sh, int R) {
-  const int col = ((int)get_group_id(0) * 256 + (int)get_local_id(0)) * 2;
+  const int col = (int)get_group_id(0) * 256 + (int)get_local_id(0) * 2;
   const int r = (int)get_group_id(1);
   if (col >= FN_D || r >= R) return;
   int pair[FN_TOPK];
