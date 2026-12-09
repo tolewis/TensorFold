@@ -392,6 +392,30 @@ pub fn fuseWgDownCombine1(k: usize) u32 {
     return @intCast(16 * 4 * (k + 1));
 }
 
+/// XPU_VERIFY_FUSE=1 verify critical-path kernels from `fn_verify_fuse.cl` (image flashnext_verifyfuse /
+/// flashnext35_verifyfuse[_is2], 128 GRF, SIMD16, 0 B spill): the router + route in one launch (1..16 rows), the routed
+/// down + shared down + combine in one launch and the HC up-mix on DPAS (2..16 rows).
+pub const VerifyFuseKernels = struct {
+    router_route: ze.H,
+    down_combine: ze.H,
+    hc_upmix: ze.H,
+};
+
+/// Work-group sizes of the verify fusion kernels (their reqd_work_group_size).
+pub const vf_wg_router_route: u32 = 512;
+pub const vf_wg_down_combine: u32 = 256;
+pub const vf_wg_hc_upmix: u32 = 64;
+
+/// Router work-groups of fn_vf_router_route_mr: one a 16-column tile of the experts plus the shared-expert gate.
+pub fn vfRouterTiles(n_experts: usize) u32 {
+    return @intCast((n_experts + 1 + 15) / 16);
+}
+
+/// Work-groups of fn_vf_moe_down_combine_mr and fn_vf_hc_upmix_mr_dpas: one a 16-column tile of D.
+pub fn vfDownTiles(d_model: usize) u32 {
+    return @intCast(d_model / 16);
+}
+
 /// XPU_FUSE_STEP=1 fused Gated DeltaNet step from `fn_gdn_exact.cl` (image flashnext_gdnexact / flashnext35_gdnexact):
 /// front + recurrence + norm (+ the conv window shift) in one launch, bit-exact with the stock kernels.
 pub const GdnExactKernels = struct {
@@ -565,6 +589,7 @@ pub const Dev = struct {
     kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
     kf_df2_fast: ?DFlash2FastKernels = null, // set by loadDFlash2Fast (`XPU_DF2_FAST=1`)
     kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
+    kf_vf: ?VerifyFuseKernels = null, // set by loadVerifyFuse (XPU_VERIFY_FUSE=1): fused verify router + route, down + combine, HC up-mix
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
     kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1|2): Q4 projections on rows > 16
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
@@ -715,6 +740,21 @@ pub const Dev = struct {
             .step_1 = try d.loadK(mg, "fn_gdn_step_1_exact", @intCast(256 * ratio)),
             .step_mr = try d.loadK(mg, "fn_gdn_step_mr_exact", @intCast(256 * ratio)),
             .ratio = ratio,
+        };
+    }
+
+    /// Load the XPU_VERIFY_FUSE=1 image for `variant` into `d.kf_vf`.
+    pub fn loadVerifyFuse(d: *Dev, variant: Variant, moe_ishard: bool) !void {
+        const is35 = variant == .qwen4_35b;
+        const is2 = is35 and moe_ishard;
+        const m = try d.g.module(if (is35)
+            (if (is2) &kbin.flashnext35_verifyfuse_is2 else &kbin.flashnext35_verifyfuse)
+        else
+            &kbin.flashnext_verifyfuse);
+        d.kf_vf = .{
+            .router_route = try d.loadK(m, "fn_vf_router_route_mr", vf_wg_router_route),
+            .down_combine = try d.loadK(m, "fn_vf_moe_down_combine_mr", vf_wg_down_combine),
+            .hc_upmix = try d.loadK(m, "fn_vf_hc_upmix_mr_dpas", vf_wg_hc_upmix),
         };
     }
 

@@ -144,7 +144,8 @@ pub fn hcReadoutPostNorm(d: *Dev, a: *RankActs, hc: HcW, rows: usize) !void {
             try d.launch(kf.hc_upmix_1, .{ .x = q4f.hcUpmixTiles(hc.up.n) }, up_args);
         } else {
             try d.launch(kf.hc_down_mr, .{ .x = q4f.hcDownTiles(hc.n_down) }, down_args ++ .{r_i});
-            try d.launch(kf.hc_upmix_mr, .{ .x = q4f.hcUpmixTiles(hc.up.n) }, up_args ++ .{r_i});
+            const upmix = if (d.kf_vf) |kv| kv.hc_upmix else kf.hc_upmix_mr; // XPU_VERIFY_FUSE=1: same args, same bits
+            try d.launch(upmix, .{ .x = q4f.hcUpmixTiles(hc.up.n) }, up_args ++ .{r_i});
         }
         return;
     };
@@ -570,6 +571,23 @@ pub fn moePlan(rows: usize, fast: bool, fuse: bool, shared: bool) MoePlan {
     return .{ .fused_route = fused_route, .up_all = up_all, .down_combine = up_all and rows == 1 };
 }
 
+/// XPU_VERIFY_FUSE=1 (fn_verify_fuse.cl) on the fast Q4 math: the router and the route in one launch on 1..16 rows,
+/// the routed down + shared down + combine in one launch, and the HC up-mix, on 2..16 rows. Rows above 16 and a
+/// missing fast image keep the other plans.
+pub const VfPlan = struct {
+    /// fn_vf_router_route_mr replaces the router and the route (fn_router_{1,mr} + fn_route_topk_compact_*).
+    route: bool,
+    /// fn_vf_moe_down_combine_mr replaces fn_moe_down_mr, the shared down (linearF32) and fn_moe_combine_fast.
+    down_combine: bool,
+    /// fn_vf_hc_upmix_mr_dpas replaces fn_hc_upmix_mr.
+    hc_upmix: bool,
+};
+
+pub fn vfPlan(rows: usize, fast: bool, vf: bool) VfPlan {
+    const on = vf and fast and rows >= 1 and rows <= q4f.max_rows;
+    return .{ .route = on, .down_combine = on and rows >= 2, .hc_upmix = on and rows >= 2 };
+}
+
 pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *anyopaque) !void {
     const d = &r.devs[rk];
     const a = &r.acts[rk];
@@ -580,7 +598,13 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const sh_w_i: i32 = @intCast(shp.sh_w);
 
     const fast: ?ld.Q4FastKernels = if (rows <= q4f.max_rows) d.kf_q4 else null;
-    if (fast) |kf| {
+    const vplan = vfPlan(rows, fast != null, d.kf_vf != null);
+    if (vplan.route) {
+        // XPU_VERIFY_FUSE=1: logits, top-k and compaction in one launch (the completion counter is N_ACT[2])
+        try d.launch(d.kf_vf.?.router_route, .{ .x = q4f.routerTiles(shp.ms.experts_n) }, .{
+            a.mixed, lw.router, a.router_l, a.picks, a.wts, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e,
+        });
+    } else if (fast) |kf| {
         if (rows == 1) {
             try d.launch(kf.router_1, .{ .x = q4f.routerTiles(shp.ms.experts_n) }, .{ a.mixed, lw.router, a.router_l });
         } else {
@@ -595,7 +619,9 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const plan = moePlan(rows, fast != null, d.kf_fuse != null, shp.sh_w > 0);
     const fuse: ?ld.FuseKernels = if (plan.fused_route) d.kf_fuse else null;
     const route = .{ a.router_l, a.picks, a.wts, a.active, a.exp_grp, a.n_act, a.row_list };
-    if (fuse) |kf| {
+    if (vplan.route) {
+        // routed by fn_vf_router_route_mr above
+    } else if (fuse) |kf| {
         if (rows == 1) {
             try d.launch(kf.topk_compact_1, .{ .x = 1 }, route ++ .{ first_e, local_e });
         } else {
@@ -621,7 +647,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         if (plan.up_all) {
             // routed and shared up already ran (moeUpAll): the fast routed down of the 2..16 rows
             const experts = q4f.moeExperts(rows, shp.ms.topk, shp.local_e);
-            try d.launch(kf.moe_down_mr, .{ .x = @intCast(shp.ms.dims / 16), .y = experts }, .{
+            if (!vplan.down_combine) try d.launch(kf.moe_down_mr, .{ .x = @intCast(shp.ms.dims / 16), .y = experts }, .{
                 a.moe_act, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
             });
         } else if (rows == 1) {
@@ -637,7 +663,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
             try d.launch(kf.moe_up_mr, .{ .x = @intCast(shp.local_moe_w / 16), .y = experts }, .{
                 a.mixed, a.active, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
             });
-            try d.launch(kf.moe_down_mr, .{ .x = @intCast(shp.ms.dims / 16), .y = experts }, .{
+            if (!vplan.down_combine) try d.launch(kf.moe_down_mr, .{ .x = @intCast(shp.ms.dims / 16), .y = experts }, .{
                 a.moe_act, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
             });
         }
@@ -678,11 +704,28 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
                 a.mixed, lw.shared_gate.w.?, lw.shared_gate.s.?, lw.shared_gate.b.?, lw.shared_up.w.?, lw.shared_up.s.?, lw.shared_up.b.?, a.sh_act, sh_w_i, r_i,
             });
         }
-        try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
+        if (!vplan.down_combine) try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
     }
 
+    if (vplan.down_combine) return moeVerifyDownCombine(d, a, lw, shp, rows, out_f32);
     try d.launch(if (kf_ctrl) |f| f.moe_combine else d.k.moe_combine, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
         a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(shp.sh_w > 0)), r_i,
+    });
+}
+
+/// XPU_VERIFY_FUSE=1 on 2..16 rows, after the routed and shared up: fn_vf_moe_down_combine_mr runs the routed down, the
+/// shared down and the combine into `out_f32` (the shared down keeps the split-K of the generic linear, qmvPlan).
+fn moeVerifyDownCombine(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, rows: usize, out_f32: *anyopaque) !void {
+    const down = lw.routed_down;
+    const sd = lw.shared_down;
+    const has_sh = shp.sh_w > 0;
+    const sh_k: i32 = if (has_sh) @intCast(sd.k) else 0;
+    const sh_ks: i32 = if (has_sh) @intCast(q4f.qmvPlan(sd.k, sd.n).ks) else 1;
+    try d.launch(d.kf_vf.?.down_combine, .{ .x = ld.vfDownTiles(shp.ms.dims) }, .{
+        a.moe_act, a.active, a.exp_grp, a.n_act, a.row_list, a.wts, down.w.?, down.s.?, down.b.?,
+        a.sh_act,  if (has_sh) sd.w.? else down.w.?, if (has_sh) sd.s.? else down.s.?, if (has_sh) sd.b.? else down.b.?,
+        out_f32,   sh_k,                              sh_ks,                          @as(i32, @intFromBool(has_sh)),
+        @as(i32, @intCast(rows)),
     });
 }
 

@@ -188,6 +188,8 @@ const valid = [_]Case{
     .{ .name = "XPU_FAST_CTRL", .raw = "1", .n = 1 },
     .{ .name = "XPU_FUSE_STEP", .raw = "0", .n = 0 },
     .{ .name = "XPU_FUSE_STEP", .raw = "1", .n = 1 },
+    .{ .name = "XPU_VERIFY_FUSE", .raw = "0", .n = 0 },
+    .{ .name = "XPU_VERIFY_FUSE", .raw = "1", .n = 1 },
     .{ .name = "XPU_FAST_PREFILL", .raw = "0", .n = 0 },
     .{ .name = "XPU_FAST_PREFILL", .raw = "1", .n = 1 },
     .{ .name = "XPU_FAST_PREFILL", .raw = "2", .n = 2 },
