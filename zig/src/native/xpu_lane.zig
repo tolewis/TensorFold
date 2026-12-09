@@ -182,7 +182,7 @@ pub fn Xpu(comptime S: type) type {
                 .plain_streams = if (has_probs) 16 else 0,
                 .window_costs = self.costs[0..max_rows],
                 .shared_costs = if (multi) self.shared_costs[0..] else &.{},
-                .learn_row_costs = multi,
+                .learn_row_costs = false,
                 .mtp_step_ms = self.mtp_ms,
                 .hidden_rows = self.streams > 1, // a round's windows of several streams, one after another
                 .batch_rows = if (@hasDecl(S.Engine, "verifyMulti")) @intCast(self.multiCap()) else max_rows * self.streams,

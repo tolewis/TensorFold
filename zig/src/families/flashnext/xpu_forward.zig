@@ -376,8 +376,13 @@ pub const Runner = struct {
     }
 
     /// The rows of one shared verify pass at most (the lane batches windows up to this).
+    /// When XPU_FAST_Q4=1 is active, fast decode/verify kernels (`fn_qmv16_*`, `fn_moe_up_all_mr_fast`) cover up to
+    /// `max_verify_rows` (16); above 16 rows ops fall back to the 64-row W4A8 prefill path, which is slower for sparse
+    /// multi-stream verify. Capping at 16 under fast_q4 keeps XPU_MULTISLOT=1 (pointer-table kernels, L0 graph replay,
+    /// batched DFlash-2, batched GPU race) 100% on the fast decode path.
     pub fn multiCap(r: *const Runner) usize {
-        return if (multislot.usable(r)) multislot.max_rows else max_verify_rows;
+        if (!multislot.usable(r)) return max_verify_rows;
+        return if (r.devs[0].kf_q4 != null) max_verify_rows else multislot.max_rows;
     }
 
     /// XPU_DDTREE=1: loads the DDTree images (`fn_ddtree.cl` + `fn_ddtree_gdn.cl`) and allocates per-rank
