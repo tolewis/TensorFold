@@ -991,7 +991,7 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
         const x = from_mq orelse try quantDense(d, w, a.mixed, rows, shp.ms.dims);
         const gq = q8Ptrs(w.base.?, l.gq_off, l.gq);
         const aq = q8Ptrs(w.base.?, l.aq_off, l.aq);
-        if (d.kf_moev3) |mv| if (v2 == null) {
+        if (v2 == null) if (d.kf_moev3) |mv| {
             try d.launch(mv.gather_q8_v2, .{ .x = ld.moeGatherV2X(rows, shp.ms.topk, shp.local_e) }, .{
                 x.q, x.s, x.b, x.ms, a.active, a.n_act, gq.q, gq.s, gq.b, gq.ms,
             });
@@ -1029,7 +1029,7 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
                 a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(has_sh)), r_i,
             });
             return;
-        }
+        };
         try d.launch(w.gather_q8, .{ .x = pairs }, .{ x.q, x.s, x.b, x.ms, a.active, a.n_act, gq.q, gq.s, gq.b, gq.ms });
         if (v2) |v| {
             // XPU_PREFILL_V2=1: wider routed tiles, the shared SwiGLU quantized in its gate + up, the combine through

@@ -2000,7 +2000,10 @@ test "xpu attn prefill QSA4: scores_v2 DPAS produces finite outputs (R=17, dense
     const psc = try t.allocator.alloc(f32, NB);
     defer t.allocator.free(psc);
     var rng = Rng{ .s = 0xdeadbeef42 };
-    for (iq[0 .. R * 512]) |*e| e.* = @truncate(rng.next() & 0xFFFF);
+    for (iq[0 .. R * 512]) |*e| {
+        const f: f32 = (@as(f32, @floatFromInt(rng.next() & 0xff)) - 128.0) / 64.0;
+        e.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+    }
     for (pooled[0 .. NB * 128]) |*e| e.* = @bitCast(@as(u8, @truncate(rng.next() & 0xff)));
     for (psc[0..NB]) |*e| e.* = @as(f32, @floatFromInt(rng.next() & 0xff)) / 256.0;
 
