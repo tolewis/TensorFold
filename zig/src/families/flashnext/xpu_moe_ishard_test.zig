@@ -274,38 +274,30 @@ test "moe_ishard: FP32 half-width routed down partials match the full-width sum,
     try t.expect(bf16_worse > d_out / 2);
 }
 
-test "moe_ishard: tp.zig multi-CTA spin slots, ctas and SPIN_MAX_F32" {
+test "moe_ishard: tp.zig per-row WG=256 spin slots and SPIN_MAX_F32" {
     // SPIN_MAX_F32 is 48 rows of 2560 (tp.cl TP_SPIN_MAX_N4 * 4, covers XPU_MULTISLOT=1)
     try t.expectEqual(@as(usize, 48 * 2560), tp_mod.SPIN_MAX_F32);
     try t.expectEqual(@as(usize, 30720), tp_mod.SPIN_MAX_F32 / 4);
+    try t.expectEqual(@as(usize, 256), tp_mod.SPIN_WG);
+    try t.expectEqual(@as(usize, 256), tp_mod.SPIN_HC_NORM_WG);
 
-    // ctas: 1 while the slice fits the register cache, 2 above it, never more than SPIN_MAX_CTAS
     try t.expectEqual(@as(usize, 1), tp_mod.spinCtas(0));
-    try t.expectEqual(@as(usize, 1), tp_mod.spinCtas(4 * tp_mod.SPIN_CACHE_N4));
-    try t.expectEqual(@as(usize, 2), tp_mod.spinCtas(4 * tp_mod.SPIN_CACHE_N4 + 4));
-    try t.expectEqual(@as(usize, 2), tp_mod.spinCtas(tp_mod.SPIN_MAX_F32));
-    for ([_]usize{ 1, 8, 16 }) |rows| {
+    try t.expectEqual(@as(usize, 1), tp_mod.spinCtas(tp_mod.SPIN_MAX_F32));
+    for ([_]usize{ 1, 8, 16, 48 }) |rows| {
         for ([_]usize{ 2048, 2560 }) |dims| {
             const n = rows * dims;
             try t.expect(tp_mod.spinEligible(true, 2, n));
-            const ctas = tp_mod.spinCtas(n);
-            try t.expect(ctas <= tp_mod.SPIN_MAX_CTAS);
-            // the register cache covers every eligible call, so phase 3 never re-reads `send` from GDDR6
-            try t.expect(n / 4 <= tp_mod.SPIN_CACHE_K * ctas * tp_mod.SPIN_WG);
+            try t.expectEqual(@as(usize, 1), tp_mod.spinCtas(n));
         }
     }
 
-    // the fused HC+norm kernel: 1 CTA up to 8 rows, 2 above, and every CTA gets at least one row
+    // the fused HC+norm kernel: 1 WG=256 CTA per row for rows=1..48
     for (1..tp_mod.SPIN_MAX_ROWS + 1) |rows| {
         try t.expect(tp_mod.spinHcNormEligibleArgs(true, 2, rows, 2048));
         const ctas = tp_mod.spinHcNormCtas(rows);
+        try t.expectEqual(rows, ctas);
         try t.expect(ctas <= tp_mod.SPIN_HC_NORM_MAX_CTAS);
-        try t.expect(ctas <= rows);
-        const per = tp_mod.spinHcNormRowsPerCta(rows, ctas);
-        try t.expect(per * ctas >= rows);
-        try t.expect(per * (ctas - 1) < rows);
-        // two rows of 256 threads per work-group
-        try t.expectEqual(@as(usize, 2 * 256), tp_mod.SPIN_HC_NORM_WG);
+        try t.expectEqual(@as(usize, 1), tp_mod.spinHcNormRowsPerCta(rows, ctas));
     }
 
     // every flag/epoch slot is 16 u32 on its own cache line, inside the buffer, and pairwise disjoint
@@ -331,7 +323,6 @@ test "moe_ishard: tp.zig multi-CTA spin slots, ctas and SPIN_MAX_F32" {
             try t.expect(a + 16 <= b or b + 16 <= a);
         }
     }
-    // the f32-spin CTA slots sit below the fused HC+norm slots
     try t.expect(tp_mod.SPIN_MAX_CTAS * tp_mod.SPIN_CTA_STRIDE <= tp_mod.SPIN_ROW_FLAG_BASE);
     try t.expect(tp_mod.SPIN_ROW_FLAG_BASE + tp_mod.SPIN_HC_NORM_MAX_CTAS * 16 <= tp_mod.SPIN_ROW_EPOCH_BASE);
     try t.expect(tp_mod.SPIN_ROW_EPOCH_BASE + tp_mod.SPIN_HC_NORM_MAX_CTAS * 16 <= tp_mod.SPIN_FLAG_WORDS);
