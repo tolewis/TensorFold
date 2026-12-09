@@ -12,15 +12,48 @@ pub const RS_THRESHOLD_BYTES: usize = 512 * 1024;
 pub const SPIN_MAX_F32: usize = 40960;
 pub const SPIN_MAX_ROWS: usize = 16;
 /// u32 words of a rank's spin flag buffer (each word on its own 64-byte cache line, stride 16 u32):
-/// - 0: 1-WG spin / barrierSpin arrival flag
-/// - 16: 1-WG spin / barrierSpin epoch
-/// - 32..287: per-row arrival flags for r = 0..15 (32 + r * 16)
-/// - 288..543: per-row epochs for r = 0..15 (288 + r * 16)
+/// - 0: f32-spin CTA 0 arrival flag (also barrierSpin)
+/// - 16: f32-spin CTA 0 epoch (also barrierSpin)
+/// - 32: f32-spin CTA 1 arrival flag
+/// - 48: f32-spin CTA 1 epoch
+/// - 64..319: per-CTA arrival flags of the fused HC+norm spin (64 + cta * 16, cta = 0..1)
+/// - 320..575: per-CTA epochs of the fused HC+norm spin (320 + cta * 16, cta = 0..1)
 pub const SPIN_FLAG_AT: usize = 0;
 pub const SPIN_EPOCH_AT: usize = 16;
-pub const SPIN_ROW_FLAG_BASE: usize = 32;
-pub const SPIN_ROW_EPOCH_BASE: usize = 288;
-pub const SPIN_FLAG_WORDS: usize = 544;
+/// u32 words between two f32-spin CTA slots (tp.cl: TP_SPIN_CTA_STRIDE).
+pub const SPIN_CTA_STRIDE: usize = 32;
+pub const SPIN_ROW_FLAG_BASE: usize = 64;
+pub const SPIN_ROW_EPOCH_BASE: usize = 320;
+pub const SPIN_FLAG_WORDS: usize = 576;
+/// The most float4 one tp2_allreduce_f32_spin CTA pushes when the slice fits its register cache (tp.cl:
+/// TP_SPIN_CACHE_N4). Above it the kernel takes the general loop and re-reads `send` from GDDR6.
+pub const SPIN_CACHE_N4: usize = 4096;
+/// The work-group size of tp2_allreduce_f32_spin (tp.cl: TP_SPIN_WG).
+pub const SPIN_WG: usize = 1024;
+/// The float4 a thread caches in registers in tp2_allreduce_f32_spin (tp.cl: TP_SPIN_CACHE_K).
+pub const SPIN_CACHE_K: usize = 5;
+/// The work-group size of tp2_allreduce_hc_norm_spin (tp.cl: 512, two rows of 256 threads).
+pub const SPIN_HC_NORM_WG: usize = 512;
+/// The most CTAs one tp2_allreduce_f32_spin call launches (tp.cl: TP_SPIN_MAX_CTAS).
+pub const SPIN_MAX_CTAS: usize = 2;
+/// The most CTAs one tp2_allreduce_hc_norm_spin call launches.
+pub const SPIN_HC_NORM_MAX_CTAS: usize = 2;
+
+/// The CTA count of a tp2_allreduce_f32_spin call of `count_f32` floats: 1 while the slice fits the register cache,
+/// 2 above it. Every CTA owns its own flag/epoch slot, so ctas=1 and ctas=2 calls interleave with no ABA hazard.
+pub fn spinCtas(count_f32: usize) usize {
+    return if (count_f32 / 4 <= SPIN_CACHE_N4) 1 else 2;
+}
+
+/// The CTA count of a tp2_allreduce_hc_norm_spin call of `rows` rows: 1 up to 8 rows, 2 above.
+pub fn spinHcNormCtas(rows: usize) usize {
+    return if (rows <= 8) 1 else 2;
+}
+
+/// The rows one CTA of a tp2_allreduce_hc_norm_spin call owns (tp.cl: `per = (rows + ctas - 1) / ctas`).
+pub fn spinHcNormRowsPerCta(rows: usize, ctas: usize) usize {
+    return (rows + ctas - 1) / ctas;
+}
 
 /// True when an AllReduce of `count_f32` floats runs on the spin kernel: spin mode is on, TP=2, and the call fits.
 pub fn spinEligible(spin_mode: bool, tp: usize, count_f32: usize) bool {
@@ -121,8 +154,12 @@ pub const TpComm = struct {
     }
 
     fn loadK(g: *ze.Gpu, m: ze.H, name: [*:0]const u8) !ze.H {
+        return loadKSize(g, m, name, 256);
+    }
+
+    fn loadKSize(g: *ze.Gpu, m: ze.H, name: [*:0]const u8, wg: u32) !ze.H {
         const k = try g.kernel(m, name);
-        try ze.check(g.api.zeKernelSetGroupSize(k, 256, 1, 1));
+        try ze.check(g.api.zeKernelSetGroupSize(k, wg, 1, 1));
         try g.indirect(k);
         return k;
     }
@@ -141,8 +178,8 @@ pub const TpComm = struct {
             c.recv_buf[r] = try g.deviceAllocUncompressed(recv_bytes);
             c.hc_recv_buf[r] = try g.deviceAllocUncompressed(recv_bytes);
             c.flag_buf[r] = try g.deviceAllocUncompressed(flag_bytes);
-            c.spin_k[r] = try loadK(g, c.mods[r], "tp2_allreduce_f32_spin");
-            c.spin_hc_norm_k[r] = try loadK(g, c.mods[r], "tp2_allreduce_hc_norm_spin");
+            c.spin_k[r] = try loadKSize(g, c.mods[r], "tp2_allreduce_f32_spin", 1024);
+            c.spin_hc_norm_k[r] = try loadKSize(g, c.mods[r], "tp2_allreduce_hc_norm_spin", 512);
         }
         for (gpus) |*g_dst| {
             for (0..c.tp) |r_src| {
@@ -193,11 +230,13 @@ pub const TpComm = struct {
         return @ptrFromInt(@intFromPtr(c.flag_buf[r]) + at * 4);
     }
 
-    /// Queues tp2_allreduce_f32_spin on both ranks: no events, the epoch lives on the device.
+    /// Queues tp2_allreduce_f32_spin on both ranks: no events, the epoch lives on the device. `ctas` CTAs per rank,
+    /// each with its own flag/epoch slot, so a ctas=1 call and a ctas=2 call interleave with no ABA hazard.
     fn spinAllReduceF32(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, src: [MAX_TP]*anyopaque, dst: []const *anyopaque, count_f32: usize) !void {
         const n4: i32 = @intCast(count_f32 / 4);
         const slot_n4: i32 = @intCast(SPIN_MAX_F32 / 4);
-        const one: ze.GroupCount = .{ .x = 1 };
+        const ctas = spinCtas(count_f32);
+        const groups: ze.GroupCount = .{ .x = @intCast(ctas) };
         for (0..2) |r| {
             const g = &gpus[r];
             const k = c.spin_k[r];
@@ -213,7 +252,8 @@ pub const TpComm = struct {
             try g.arg(k, 8, n4);
             try g.arg(k, 9, slot_n4);
             try g.arg(k, 10, @as(i32, @intCast(r)));
-            try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &one, null, 0, null));
+            try g.arg(k, 11, @as(i32, @intCast(ctas)));
+            try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &groups, null, 0, null));
         }
         c.spin_used = true;
     }
@@ -245,7 +285,8 @@ pub const TpComm = struct {
         c.step += 1;
         const slot_n4: i32 = @intCast(SPIN_MAX_F32 / 4);
         const d_i: i32 = @intCast(dims);
-        const groups: ze.GroupCount = .{ .x = @intCast(rows) };
+        const ctas = spinHcNormCtas(rows);
+        const groups: ze.GroupCount = .{ .x = @intCast(ctas) };
         for (0..2) |r| {
             const g = &gpus[r];
             const k = c.spin_hc_norm_k[r];
@@ -266,6 +307,8 @@ pub const TpComm = struct {
             try g.arg(k, 12, d_i);
             try g.arg(k, 13, slot_n4);
             try g.arg(k, 14, @as(i32, @intCast(r)));
+            try g.arg(k, 15, @as(i32, @intCast(rows)));
+            try g.arg(k, 16, @as(i32, @intCast(ctas)));
             try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &groups, null, 0, null));
         }
         c.spin_used = true;
