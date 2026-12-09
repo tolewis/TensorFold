@@ -63,6 +63,7 @@ pub const Runner = struct {
     kv_int8: bool = false, // XPU_KV_INT8=1: int8 K/V and pooled keys with f32 scales, a 4096-row indexer-key ring
     fast_ctrl: bool = false, // XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf_ctrl) replace the stock ones where they apply
     gpu_sample: bool = false, // XPU_GPU_SAMPLE=1: sampled draws race on rank 0 (devs[0].kf_sample, acts[0].race); set by loadSample
+    verify_fuse: bool = false, // XPU_VERIFY_FUSE=1: fn_verify_fuse.cl router + route, down + combine and HC up-mix on 2..16 rows (devs[rk].kf_vf); set by loadVerifyFuse
     fuse_step: bool = false, // XPU_FUSE_STEP=1: fused GDN step and MoE step kernels (devs[rk].kf_gdnx, kf_fuse) on 1..16 rows; set by loadFuse
     df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (no MTP head); TP > 1 shards its LM head
     // --drafter on TP > 1: device-scope events, [0] rank 0's draft rows are ready, [rk] rank rk's head slice is done
@@ -251,6 +252,16 @@ pub const Runner = struct {
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
         r.fuse_step = true;
+    }
+
+    /// XPU_VERIFY_FUSE=1: loads the verify fusion image (fn_verify_fuse.cl) on every rank. No buffers: the router's
+    /// completion counter is N_ACT[2] of the rank's `n_act`, which starts zeroed and the kernel writes back to zero.
+    pub fn loadVerifyFuse(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadVerifyFuse(r.shp.ms.variant(), r.shp.moe_ishard);
+            r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
+        }
+        r.verify_fuse = true;
     }
 
     /// XPU_FAST_PREFILL=1|2: loads the rows > 16 prefill image (fn_prefill_fast.cl) on every rank. Mode 1 uses no

@@ -34,6 +34,9 @@ pub const Options = struct {
     fast_ctrl: bool = false,
     /// XPU_FUSE_STEP=1: run the fused GDN step (fn_gdn_exact.cl) and the fused MoE step (fn_fuse_fast.cl) on 1..16 rows.
     fuse_step: bool = false,
+    /// XPU_VERIFY_FUSE=1: run the 2..16-row verify critical path on fn_verify_fuse.cl (fused router + route, routed +
+    /// shared down + combine, HC up-mix). Opt in; it stacks on XPU_FAST_Q4=1 and XPU_FUSE_STEP=1, TP, XPU_L0_GRAPH=1.
+    verify_fuse: bool = false,
     /// XPU_FAST_PREFILL: 0 stock, 1 the rows > 16 Q4 projections on the fast BF16 prefill kernels, 2 on the per-group
     /// W4A8 int8 kernels (fn_prefill_fast.cl; xpu_prefill.zig Mode).
     fast_prefill: u32 = 0,
@@ -100,6 +103,10 @@ pub const Engine = struct {
             return err;
         };
         if (o.fuse_step) runner.loadFuse() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.verify_fuse) runner.loadVerifyFuse() catch |err| {
             runner.deinit();
             return err;
         };
@@ -181,6 +188,11 @@ pub const Engine = struct {
     /// The step fusion for the startup banner: "on" (XPU_FUSE_STEP=1) or "off" (stock launches).
     pub fn fuseName(e: *const Engine) []const u8 {
         return if (e.r.fuse_step) "on" else "off";
+    }
+
+    /// The verify fusion for the startup banner: "on" (XPU_VERIFY_FUSE=1) or "off".
+    pub fn verifyFuseName(e: *const Engine) []const u8 {
+        return if (e.r.verify_fuse) "on" else "off";
     }
 
     /// The GDN prefill for the startup banner: "on" (XPU_GDN_CHUNK=1, chunked-WY) or "off" (fn_gdn_rows).
@@ -575,6 +587,7 @@ test {
     _ = @import("xpu_q4fast_test.zig");
     _ = @import("xpu_ctrlfast_test.zig");
     _ = @import("xpu_fuse_test.zig");
+    _ = @import("xpu_verify_fuse_test.zig");
     _ = @import("xpu_prefill_test.zig");
     _ = @import("xpu_gdn_chunk_test.zig");
     _ = @import("xpu_attn_prefill_test.zig");
