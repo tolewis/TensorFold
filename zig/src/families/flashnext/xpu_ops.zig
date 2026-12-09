@@ -147,12 +147,12 @@ fn linearW8Q(d: *Dev, w8: ld.PrefillW8, q: Q4, p: Q8Ptrs, y: *anyopaque, rows: u
         });
         return;
     };
-    // WP-K14d V3: XPU_PF_QMM4 mode 1/2/3 runs the direct-build 256-GRF kernels (256x128, 128x256, 128x128).
-    if (d.kf_qmmv3) |k| if (pf.qmmV3Fits(k.mode, rows, q.n)) {
+    // WP-K14d V3: XPU_PF_QMM4 mode 1/2/3 runs both f32/bf16 v3 tiles; mode 4 runs winning f32_128x128 + router_v2 only.
+    if (d.kf_qmmv3) |k| if (pf.qmmV3Fits(k.mode, rows, q.n) and (k.mode != 4 or f32_out)) {
         const kern = if (f32_out) switch (k.mode) {
             1 => k.f32_256x128,
             2 => k.f32_128x256,
-            3 => k.f32_128x128,
+            3, 4 => k.f32_128x128,
             else => unreachable,
         } else switch (k.mode) {
             1 => k.bf16_256x128,
@@ -292,16 +292,15 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
         return;
     }
     if (r.gdn_fast) if (gdnChunk(d, a, rows)) |kc| {
-        // WP-K14b / XPU_PF_GDN4=1: full-range GDN4 - fn_gdn_front_fast over all rows, fn_gdn_chunk_prep_v3,
-        // fn_gdn_chunk_scan_v2, fn_gdn_norm_fast. Grids: front ((R+15)/16, (2NK+NV+7)/8), prep
-        // (chunks, NV), scan (vtiles, NV), norm ((R+31)/32, NV).
+        // WP-K14b / XPU_PF_GDN4=1: full-range GDN4 keeping the winning kernels on B70 (front_fast, stock prep,
+        // scan_v2, norm_fast; prep_v3 regressed +24 ms/8K due to 55 KiB SLM occupancy cap).
         const sc = a.gdn_chunk.?;
         const gx4 = (rows + 15) / 16;
         const gy4 = (2 * shp.nk + shp.nv + 7) / 8;
         try d.launch(kc.front_fast, .{ .x = @intCast(gx4), .y = @intCast(gy4) }, .{
             proj_dst, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, r_i, nk_i, nv_i,
         });
-        try d.launch(kc.prep_v3, .{ .x = @intCast(ld.gdnChunkCount(rows)), .y = @intCast(shp.nv) }, .{
+        try d.launch(kc.prep, .{ .x = @intCast(ld.gdnChunkCount(rows)), .y = @intCast(shp.nv) }, .{
             a.gq, a.gk, a.gv, a.ggb, sc.wt, sc.ut, sc.qkt, sc.dv, r_i, nk_i, nv_i,
         });
         try d.launch(kc.scan_v2, .{ .x = ld.gdn_chunk_vtiles, .y = @intCast(shp.nv) }, .{
@@ -995,6 +994,25 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
             try d.launch(mv.gather_q8_v2, .{ .x = ld.moeGatherV2X(rows, shp.ms.topk, shp.local_e) }, .{
                 x.q, x.s, x.b, x.ms, a.active, a.n_act, gq.q, gq.s, gq.b, gq.ms,
             });
+            if (mv.mode == 3) {
+                // Winning 128-GRF glue subset: gather_q8_v2 + combine_*_128 with stock WG=128 v1 MoE GEMMs.
+                try d.launch(w.moe_up, .{ .x = pf.moeUpW8X(shp.local_moe_w), .y = groups }, .{
+                    gq.q, gq.s, gq.b, gq.ms, a.exp_grp, a.n_act, gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, aq.q, aq.s, aq.b,
+                });
+                try d.launch(w.moe_down, .{ .x = pf.moeDownW8X(shp.ms.dims), .y = groups }, .{
+                    aq.q, aq.s, aq.b, aq.ms, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+                });
+                if (has_sh) {
+                    try d.launch(w.sh_up, .{ .x = pf.moeUpW8X(shp.sh_w), .y = pf.rowTiles(rows) }, .{
+                        x.q, x.s, x.b, x.ms, sg.w.?, sg.s.?, sg.b.?, su.w.?, su.s.?, su.b.?, a.sh_act, sh_w_i, r_i,
+                    });
+                    try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
+                }
+                try d.launch(if (f32_down) mv.combine_f32_128 else mv.combine_bf16_128, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
+                    a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(has_sh)), r_i,
+                });
+                return;
+            }
             if (mv.mode == 1) {
                 const groups128 = ld.moeGroups128(rows, shp.ms.topk, shp.local_e);
                 try d.launch(mv.up_128x128, .{ .x = @intCast(((shp.local_moe_w / 32) + 3) / 4), .y = groups128 }, .{

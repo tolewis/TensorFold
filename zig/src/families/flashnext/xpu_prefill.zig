@@ -344,19 +344,20 @@ pub fn hcDownV2Tiles(low: usize) usize {
     return low / 32 + 1;
 }
 
-/// WP-K14d (XPU_PF_QMM4=1|2|3): direct-build 256-GRF W4A8 tile kernels in fn_qmm_v3.cl.
+/// WP-K14d (XPU_PF_QMM4=1|2|3|4): direct-build 256-GRF W4A8 tile kernels in fn_qmm_v3.cl.
 ///   1: 256x128 (WG=256, 256 rows x 128 cols)
 ///   2: 128x256 (WG=256, 128 rows x 256 cols)
 ///   3: 128x128 (WG=128, 128 rows x 128 cols)
+///   4: winning subset (fn_router_dpas_v2 + f32_128x128, keeping stock v1 bf16 qmm)
 pub fn qmmV3Fits(mode: u8, rows: usize, n: usize) bool {
-    return mode >= 1 and mode <= 3 and rows > 64 and n >= 128;
+    return mode >= 1 and mode <= 4 and rows > 64 and n >= 128;
 }
 
 pub fn qmmV3TileX(mode: u8, n: usize) u32 {
     return switch (mode) {
         1 => @intCast((n + 127) / 128),
         2 => @intCast((n + 255) / 256),
-        3 => @intCast((n + 127) / 128),
+        3, 4 => @intCast((n + 127) / 128),
         else => 0,
     };
 }
@@ -365,7 +366,7 @@ pub fn qmmV3TileY(mode: u8, rows: usize) u32 {
     return switch (mode) {
         1 => @intCast((rows + 255) / 256),
         2 => @intCast((rows + 127) / 128),
-        3 => @intCast((rows + 127) / 128),
+        3, 4 => @intCast((rows + 127) / 128),
         else => 0,
     };
 }
