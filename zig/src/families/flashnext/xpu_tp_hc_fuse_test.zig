@@ -292,9 +292,9 @@ test "wp-k11a: eligibility and symbol wiring" {
     try std.testing.expect(!tp_mod.spinHcNormEligibleArgs(true, 2, 0, 2048));
     try std.testing.expect(tp_mod.spinHcNormEligibleArgs(true, 2, 48, 2560)); // XPU_MULTISLOT=1: 6 streams of 8 rows
     try std.testing.expect(!tp_mod.spinHcNormEligibleArgs(true, 2, 49, 2048));
-    // the per-row flag and epoch words of 48 rows do not overlap
-    try std.testing.expect(tp_mod.SPIN_ROW_FLAG_BASE + 47 * 16 < tp_mod.SPIN_ROW_EPOCH_BASE);
-    try std.testing.expect(tp_mod.SPIN_ROW_EPOCH_BASE + 47 * 16 < tp_mod.SPIN_FLAG_WORDS);
+    // the per-CTA flag and epoch words of SPIN_HC_NORM_MAX_CTAS CTAs do not overlap
+    try std.testing.expect(tp_mod.SPIN_ROW_FLAG_BASE + (tp_mod.SPIN_HC_NORM_MAX_CTAS - 1) * 16 < tp_mod.SPIN_ROW_EPOCH_BASE);
+    try std.testing.expect(tp_mod.SPIN_ROW_EPOCH_BASE + (tp_mod.SPIN_HC_NORM_MAX_CTAS - 1) * 16 < tp_mod.SPIN_FLAG_WORDS);
     try std.testing.expect(!tp_mod.spinHcNormEligibleArgs(true, 2, 1, 1024));
 
     _ = &eng.Engine.tpHcFuseName;
