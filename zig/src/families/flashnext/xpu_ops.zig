@@ -110,15 +110,10 @@ fn q8Ptrs(base: *anyopaque, at: usize, q: pf.Q8) Q8Ptrs {
     return .{ .q = off(base, at), .s = off(base, at + q.sOff()), .b = off(base, at + q.bOff()), .ms = @intCast(q.ms) };
 }
 
-/// XPU_FAST_PREFILL=2: fn_act_q8_g32 (or 128-GRF fn_act_q8_g32_v2 when XPU_PF_HC4=1) of `rows` x `k` BF16 rows at `x`.
+/// XPU_FAST_PREFILL=2: fn_act_q8_g32 of `rows` x `k` BF16 rows at `x` into the dense scratch (pf.W8Layout.dq).
 fn quantDense(d: *Dev, w8: ld.PrefillW8, x: *anyopaque, rows: usize, k: usize) !Q8Ptrs {
     const p = q8Ptrs(w8.base.?, w8.layout.dq_off, .{ .ms = w8.layout.ms_d, .k = k });
-    if (d.hc_kernels) |hck| {
-        const g = k >> 5;
-        try d.launch(hck.act_q8, .{ .x = @intCast((g + 15) / 16), .y = @intCast((rows + 63) / 64) }, .{ x, p.q, p.s, p.b, @as(i32, @intCast(rows)), @as(i32, @intCast(k)), p.ms });
-    } else {
-        try d.launch(w8.act_q8, .{ .x = pf.actQ8X(k), .y = pf.actQ8Y(rows) }, .{ x, p.q, p.s, p.b, @as(i32, @intCast(rows)), @as(i32, @intCast(k)), p.ms });
-    }
+    try d.launch(w8.act_q8, .{ .x = pf.actQ8X(k), .y = pf.actQ8Y(rows) }, .{ x, p.q, p.s, p.b, @as(i32, @intCast(rows)), @as(i32, @intCast(k)), p.ms });
     return p;
 }
 
@@ -170,12 +165,6 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
         };
         try d.launch(v.hc_pre4, .{ .x = 4, .y = pf.hcPre4Y(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, r_i });
         return hcReadoutPost(d, a, hc, rows, null);
-    };
-    // XPU_PF_HC4=1 rows > 16: 128-GRF HC writeback+norm (8 rows/WG), then hcReadoutPost (down_pre128 + upmix_pre128).
-    if (d.hc_kernels) |hck| if (rows > q4f.max_rows) {
-        try d.launch(hck.writeback_norm, .{ .x = @intCast((rows + 7) / 8) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, @as(i32, @intCast(rows)) });
-        try hcReadoutPost(d, a, hc, rows, null);
-        return;
     };
     const wb_norm = if (d.kf_ctrl) |kf| kf.hc_writeback_norm else d.k.hc_writeback_norm;
     try d.launch(wb_norm, .{ .x = 4, .y = @intCast(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br });
