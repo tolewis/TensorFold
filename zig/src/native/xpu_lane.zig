@@ -11,6 +11,8 @@ pub const Error = error{ PromptTooLong, PositionMismatch, WindowTooWide, NotPipe
 
 /// Rows of a drafted window at most (the pending token and up to 15 drafts).
 const max_rows = 16;
+/// The rows of one shared verify pass at most (XPU_MULTISLOT=1 on Flash Next; engines report theirs by multiCap).
+const max_multi_rows = 48;
 
 /// A sampled draw the device race can take (an engine's raceKept / raceRows): every token a candidate, no cut.
 pub fn raceable(s: lanes.Sampling) bool {
@@ -54,6 +56,7 @@ pub fn Xpu(comptime S: type) type {
         const has_head = @hasDecl(S.Engine, "verifyRows");
         const has_probs = @hasDecl(S.Engine, "draftFirstProbs");
         const has_ddtree = @hasDecl(S.Engine, "ddtreeOn");
+        const has_draft_batch = @hasDecl(S.Engine, "draftBatch") and @hasDecl(S.Engine, "draftBatchOn") and @hasDecl(S.Engine, "draftJob");
         const has_solo = @hasDecl(S, "soloRows");
         /// A stream's sequence, its held drafts, its last window's unkept rows and where that window started.
         pub const Lane = struct {
@@ -119,7 +122,7 @@ pub fn Xpu(comptime S: type) type {
             self.mtp_ms = try self.e.timeRounds(&ms);
             for (ms, 1..) |v, w| self.costs[w - 1] = .{ .width = @intCast(w), .ms = v };
             std.log.info("xpu: window ms by rows: 1 {d:.2}, 2 {d:.2}, 3 {d:.2}, 4 {d:.2}, 8 {d:.2}, 12 {d:.2}, 16 {d:.2}", .{ ms[0], ms[1], ms[2], ms[3], ms[7], ms[11], ms[15] });
-            self.row_logits = try self.gpa.alloc(f32, max_rows * self.e.vocab());
+            self.row_logits = try self.gpa.alloc(f32, max_multi_rows * self.e.vocab()); // a shared pass's rows
         }
 
         pub fn backend(self: *Self) be.Backend {
@@ -164,7 +167,7 @@ pub fn Xpu(comptime S: type) type {
                 .window_costs = self.costs[0..max_rows],
                 .mtp_step_ms = self.mtp_ms,
                 .hidden_rows = self.streams > 1, // a round's windows of several streams, one after another
-                .batch_rows = if (@hasDecl(S.Engine, "verifyMulti")) max_rows else max_rows * self.streams,
+                .batch_rows = if (@hasDecl(S.Engine, "verifyMulti")) @intCast(self.multiCap()) else max_rows * self.streams,
                 .max_streams = self.streams,
                 .fixed_draft_block = fixed_block,
                 .allocate_shared_drafts = fixed_block,
@@ -174,6 +177,12 @@ pub fn Xpu(comptime S: type) type {
                 .copy_match = if (self.root_copies) self.copy_match else 8,
                 .head_trees = self.ddtreeOn(),
             };
+        }
+
+        /// The rows of one shared verify pass at most: the engine's multiCap (48 with XPU_MULTISLOT=1), else 16.
+        fn multiCap(self: *const Self) usize {
+            if (comptime @hasDecl(S.Engine, "multiCap")) return @min(self.e.multiCap(), max_multi_rows);
+            return max_rows;
         }
 
         /// A one-row round on the decode step (a one-row window's bits): greedy on the device, else drawn on the host.
@@ -189,7 +198,7 @@ pub fn Xpu(comptime S: type) type {
             if (comptime !has_head) unreachable;
             const greedy = if (sampling) |s| s.temperature <= 0 else true;
             if (greedy) {
-                var g: [max_rows]i32 = undefined;
+                var g: [max_multi_rows]i32 = undefined;
                 try self.e.rowTokens(g[0 .. base + rows]);
                 for (out[0..rows], g[base .. base + rows]) |*o, t| o.* = @intCast(t);
                 return;
@@ -440,10 +449,12 @@ pub fn Xpu(comptime S: type) type {
             }
         }
 
-        /// Several streams' windows in one shared forward (up to 16 rows per sub-batch), each row on its own sequence.
+        /// Several streams' windows in one shared forward (up to multiCap rows per sub-batch: 16, or 48 with
+        /// XPU_MULTISLOT=1), each row on its own sequence.
         fn verifyShared(self: *Self, windows: []const be.Window, out: []be.Verified) !void {
             if (comptime !(has_head and @hasDecl(S.Engine, "verifyMulti"))) unreachable;
             const e = self.e;
+            const cap = self.multiCap();
             var w0: usize = 0;
             while (w0 < windows.len) {
                 var slots: [8]u32 = undefined;
@@ -457,7 +468,7 @@ pub fn Xpu(comptime S: type) type {
                     if (w.parents != null) return error.TreesNotBuilt;
                     const rows = w.rows();
                     if (rows > max_rows) return error.WindowTooWide;
-                    if (total + rows > max_rows) break;
+                    if (total + rows > cap) break;
                     const l = try self.bound(w.stream);
                     try self.settle(l, null);
                     for (w.positions, 0..) |p, r| if (p != e.m.pos + 1 + r) return error.PositionMismatch;
@@ -520,6 +531,12 @@ pub fn Xpu(comptime S: type) type {
             const self = of(ptr);
             if (comptime !has_head) return error.NoDraftHead;
             if (!self.drafting()) return error.NoDraftHead;
+            if (comptime has_draft_batch) {
+                if (requests.len > 1 and self.e.draftBatchOn()) {
+                    try self.draftBatched(requests);
+                    return;
+                }
+            }
             for (requests) |r| {
                 const l = try self.bound(r.stream);
                 if (comptime has_ddtree) {
@@ -563,6 +580,54 @@ pub fn Xpu(comptime S: type) type {
                     else
                         try self.e.draftFirst(t, depth, &l.held);
                 }
+            }
+        }
+
+        /// XPU_MULTISLOT=1: settle every stream first (no host wait), queue up to 8 DFlash-2 proposes in order,
+        /// then one host sync and readback per sub-batch.
+        fn draftBatched(self: *Self, requests: []const be.DraftRequest) !void {
+            if (comptime !has_draft_batch) unreachable;
+            const Job = @TypeOf(self.e.draftJob(0, 0));
+            const max_batch = 8;
+            var r0: usize = 0;
+            while (r0 < requests.len) {
+                const sub = requests[r0..@min(r0 + max_batch, requests.len)];
+                var jobs: [max_batch]Job = undefined;
+                var lns: [max_batch]*Lane = undefined;
+                var outs: [max_batch][]u32 = undefined;
+                var probs: [max_batch][]f64 = undefined;
+                var counts: [max_batch]usize = @splat(0);
+                var n: usize = 0;
+                for (sub) |r| {
+                    const l = try self.bound(r.stream);
+                    try self.settle(l, if (r.rows) |path| path.len else null);
+                    if (r.position != self.e.m.pos + 1) return error.PositionMismatch;
+                    const depth = @min(r.depth, max_rows - 1);
+                    const anchor: u32 = if (r.rows) |path| blk: {
+                        for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+                        if (path.len == 0) {
+                            l.held_n = 0;
+                            continue;
+                        }
+                        break :blk r.follow[path.len - 1];
+                    } else blk: {
+                        const first = r.first orelse return error.NoFirstToken;
+                        break :blk switch (first) {
+                            .handle => |h| self.drawn[h % ring],
+                            .value => |v| v,
+                        };
+                    };
+                    jobs[n] = self.e.draftJob(anchor, depth);
+                    lns[n] = l;
+                    outs[n] = &l.held;
+                    probs[n] = &l.probs;
+                    n += 1;
+                }
+                if (n > 0) {
+                    try self.e.draftBatch(jobs[0..n], outs[0..n], probs[0..n], counts[0..n]);
+                    for (0..n) |i| lns[i].held_n = counts[i];
+                }
+                r0 += sub.len;
             }
         }
 

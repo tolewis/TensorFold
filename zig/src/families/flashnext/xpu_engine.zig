@@ -58,6 +58,9 @@ pub const Options = struct {
     /// XPU_L0_GRAPH=1: replay 1..16-row passes from recorded Level Zero regular command lists (xpu_graph.zig); needs
     /// XPU_KV_INT8=1 and XPU_FAST_CTRL=1 (plus XPU_TP_SPIN=1 when TP=2), else it stays off.
     l0_graph: bool = false,
+    /// XPU_MULTISLOT=1: shared verify passes of up to 48 rows (6 streams of 8) on the pointer-table kernels
+    /// (xpu_multislot.zig), recorded and replayed with XPU_L0_GRAPH=1; DFlash-2 drafts every stream before one wait.
+    multislot: bool = false,
     /// XPU_DFLASH2_TAP_MODE: true (mixed, default for RadixArk Qwen4-35B-A3B-Dflash2) captures next layer's attention input; false (mean) averages the 4 mHC streams.
     dflash2_tap_mixed: bool = true,
     /// XPU_DF2_FAST=1: run the fused DFlash2 trunk and register-Q attention kernels (fn_df2_fast.cl).
@@ -125,6 +128,16 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
+        if (o.multislot) {
+            runner.loadMultiSlot() catch |err| {
+                runner.deinit();
+                return err;
+            };
+            if (fwd.multislot.usable(runner))
+                std.log.info("XPU_MULTISLOT: shared verify passes of up to {d} rows on the pointer-table kernels (graph={})", .{ fwd.multislot.max_rows, runner.l0_graph })
+            else
+                std.log.warn("XPU_MULTISLOT: needs XPU_KV_INT8=1, XPU_FAST_CTRL=1 and a GQA-8 model; shared passes keep 16 rows", .{});
+        }
         if (o.gpu_sample) runner.loadSample() catch |err| {
             runner.deinit();
             return err;
@@ -349,6 +362,26 @@ pub const Engine = struct {
     pub fn keepPath(e: *Engine, path: []const u32) !void {
         try e.r.keepRowsPath(path);
         e.m.pos = @intCast(e.r.cur.pos);
+    }
+
+    /// XPU_MULTISLOT=1: one stream's draft request for `draftBatch`, taken on the bound stream after its keep.
+    pub fn draftJob(e: *Engine, anchor: u32, depth: u32) fwd.multislot.DraftJob {
+        const room = e.r.cur.cap -| (@as(usize, e.m.pos) + 1);
+        return .{ .seq = e.r.cur, .anchor = anchor, .committed = e.m.pos, .want = @min(@as(usize, depth), room) };
+    }
+
+    /// XPU_MULTISLOT=1 with DFlash-2: several streams' drafts with one host wait (multislot.batchDraftUsable).
+    pub fn draftBatchOn(e: *const Engine) bool {
+        return fwd.multislot.batchDraftUsable(e.r);
+    }
+
+    pub fn draftBatch(e: *Engine, jobs: []const fwd.multislot.DraftJob, outs: []const []u32, probs: []const []f64, counts: []usize) !void {
+        try fwd.multislot.draftMany(e.r, jobs, outs, probs, counts);
+    }
+
+    /// The rows of one shared verify pass at most: 48 with XPU_MULTISLOT=1 (when usable), else 16.
+    pub fn multiCap(e: *const Engine) usize {
+        return e.r.multiCap();
     }
 
     pub fn verifyMulti(e: *Engine, slots_in: []const u32, wins: []const []const u32) !void {
@@ -583,6 +616,7 @@ test {
     _ = @import("xpu_ple_vram_test.zig");
     _ = @import("xpu_moe_ishard_test.zig");
     _ = @import("xpu_graph_test.zig");
+    _ = @import("xpu_multislot_test.zig");
     _ = @import("xpu_ddtree_test.zig");
     _ = @import("xpu_sample_test.zig");
 }

@@ -144,6 +144,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const ple_vram: bool = try settings.read(bool, "XPU_PLE_VRAM", false);
     const moe_ishard: bool = try settings.read(bool, "XPU_MOE_ISHARD", false);
     const l0_graph: bool = try settings.read(bool, "XPU_L0_GRAPH", false);
+    const multislot: bool = try settings.read(bool, "XPU_MULTISLOT", false);
     const gpu_sample: bool = try settings.read(bool, "XPU_GPU_SAMPLE", false);
     const df2_fast: bool = try settings.read(bool, "XPU_DF2_FAST", false);
     const df2_shortlist: bool = try settings.read(bool, "XPU_DF2_SHORTLIST", false);
@@ -175,6 +176,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .ple_vram = ple_vram,
         .moe_ishard = moe_ishard,
         .l0_graph = l0_graph,
+        .multislot = multislot,
         .gpu_sample = gpu_sample,
         .drafter = drafter,
         .dflash2_tap_mixed = tap_mixed,

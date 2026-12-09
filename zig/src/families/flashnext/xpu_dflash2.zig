@@ -257,6 +257,9 @@ pub const Drafter = struct {
     out_p: *anyopaque, // [16] f32
     host_id: []i32 = &.{},
     host_p: []f32 = &.{},
+    // XPU_MULTISLOT=1 batched propose: stream i's drafts and probabilities at [i * max_block ..] (pinned)
+    host_id_ms: []i32 = &.{},
+    host_p_ms: []f32 = &.{},
     /// Rows of a prompt below this position are not absorbed (Engine.prefillSpan: the prompt's last window).
     skip_below: usize = 0,
     shortlist_enabled: bool = false,
@@ -639,6 +642,51 @@ pub const Drafter = struct {
             probs[i] = df.host_p[i];
         }
         return nd;
+    }
+
+    /// XPU_MULTISLOT=1: `proposeWalkFromTopk` without the host wait: the walk, then the drafts and probabilities
+    /// copied into stream `slot`'s pinned outputs. The drafter's scratch is reused by the next stream's work, which
+    /// the in-order list runs after these copies. `readSlot` takes them after the caller's one wait.
+    pub fn proposeWalkSubmitSlot(df: *Drafter, d: *Dev, anchor: u32, nd: usize, slot: usize) !void {
+        const k = d.kf_df2.?;
+        try d.launch(k.walk, .{ .x = 1 }, .{ df.tv, df.ti, df.hid, df.pcb, df.scb, @as(i32, @intCast(anchor)), @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), df.out_id, df.out_p });
+        try d.copy(df.host_id_ms[slot * max_block ..].ptr, df.out_id, nd * 4);
+        try d.copy(df.host_p_ms[slot * max_block ..].ptr, df.out_p, nd * 4);
+    }
+
+    /// XPU_MULTISLOT=1: `proposeFinish` without the host wait (the top 16 of each row, then proposeWalkSubmitSlot).
+    pub fn proposeFinishSubmitSlot(df: *Drafter, d: *Dev, anchor: u32, nd: usize, slot: usize) !void {
+        const c = df.cfg;
+        const k = d.kf_df2.?;
+        const ndu: u32 = @intCast(nd);
+        try d.launch(k.topk_1, .{ .x = topk_groups, .y = ndu }, .{ df.logits, @as(i32, @intCast(df.vocab)), @as(f32, @floatCast(c.out_mult)), @as(f32, @floatCast(c.softcap)), df.pv, df.pi });
+        try d.launch(k.topk_2, .{ .x = ndu }, .{ df.pv, df.pi, df.tv, df.ti });
+        try df.proposeWalkSubmitSlot(d, anchor, nd, slot);
+    }
+
+    /// XPU_MULTISLOT=1, TP=1: `propose` of one stream of a batch into pinned slot `slot`, no host wait. Returns `nd`.
+    pub fn proposeSubmitSlot(df: *Drafter, d: *Dev, ss: *SeqState, ew: ld.EmbedW, head: Q4, anchor: u32, committed: usize, want: usize, slot: usize) !usize {
+        if (head.n != df.vocab) return 0;
+        const nd = try df.proposeHidden(d, ss, ew, anchor, committed, @min(want, max_block - 1));
+        if (nd == 0) return 0;
+        if (df.isNarrow(ss)) {
+            try df.proposeShortlistTp1Topk(d, head, nd);
+            try df.proposeSelector(d, nd);
+            try df.proposeWalkSubmitSlot(d, anchor, nd, slot);
+            return nd;
+        }
+        try ops.linearBf16(d, head, df.drafts(), df.logits, nd);
+        try df.proposeSelector(d, nd);
+        try df.proposeFinishSubmitSlot(d, anchor, nd, slot);
+        return nd;
+    }
+
+    /// Stream `slot`'s `nd` drafts and probabilities of a batched propose (after the host wait).
+    pub fn readSlot(df: *const Drafter, slot: usize, nd: usize, out: []u32, probs: []f64) void {
+        for (0..nd) |i| {
+            out[i] = @intCast(df.host_id_ms[slot * max_block + i]);
+            probs[i] = df.host_p_ms[slot * max_block + i];
+        }
     }
 
     /// With the full-vocabulary logits of the `nd` draft rows in `logits` and the selector's projection queued:

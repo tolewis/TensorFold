@@ -144,6 +144,10 @@ pub const ple_tail_n: usize = 9;
 pub const gdn_taps: usize = 4;
 pub const max_tp: usize = 4;
 pub const max_verify_rows: usize = 16;
+/// XPU_MULTISLOT=1: the rows of one shared verify pass (6 streams of 8 rows) and its streams at most. The per-stream
+/// buffers keep max_verify_rows; the pass scratch read after the head (logits, argmax, readback) holds max_multi_rows.
+pub const max_multi_rows: usize = 48;
+pub const max_multi_slots: usize = 8;
 pub const chunk_rows: usize = 64;
 pub const default_solo_rows: usize = 2048;
 pub const max_chunk_rows: usize = 2048;
@@ -371,6 +375,22 @@ pub const DdTreeKernels = struct {
     ratio: usize,
 };
 
+/// XPU_MULTISLOT=1 pointer-table shared verify kernels (`fn_multislot.cl`, three images; xpu_multislot.zig).
+pub const MultiSlotKernels = struct {
+    gdn_step: ze.H, // flashnext{35}_multislot (exact image)
+    ple_conv: ze.H,
+    save_streams: ze.H,
+    attn_prep: ze.H, // flashnext_multislot_kv
+    qsa_pool: ze.H,
+    qsa_scores: ze.H,
+    attn_sparse_gqa8: ze.H,
+    qsa_hist: ze.H, // flashnext_multislot_ctrl
+    qsa_collect: ze.H,
+    qsa_refine: ze.H,
+    qsa_emit: ze.H,
+    ratio: usize, // FN_GDN_RATIO of the exact image
+};
+
 /// XPU_FUSE_STEP=1 fused MoE step kernels from `fn_fuse_fast.cl` (image flashnext_fusefast / flashnext35_fusefast):
 /// router top-k + compaction, routed + shared up, and routed down + shared down + combine, 1 row and 2..16 rows.
 pub const FuseKernels = struct {
@@ -548,6 +568,7 @@ pub const Dev = struct {
     graph_bucket: u8 = 0,
     kf_graph: ?GraphKvKernels = null, // set by loadGraphKv (XPU_L0_GRAPH=1)
     kf_ddtree: ?DdTreeKernels = null, // set by loadDdTree (XPU_DDTREE=1)
+    kf_ms: ?MultiSlotKernels = null, // set by loadMultiSlot (XPU_MULTISLOT=1)
     reg_queue: ze.H = null, // the in-order regular queue a recorded pass replays on (XPU_L0_GRAPH=1)
     k: Kernels,
     kv_int8: bool = false,
@@ -816,6 +837,28 @@ pub const Dev = struct {
             .compact_rows = try d.loadK(tm, "fn_tree_compact_rows", 256),
             .gdn_step_tree = try d.loadK(gm, "fn_gdn_step_tree", gdn_wg),
             .gdn_replay_path = try d.loadK(gm, "fn_gdn_replay_path", gdn_wg),
+            .ratio = ratio,
+        };
+    }
+
+    /// Load the XPU_MULTISLOT=1 images (`fn_multislot.cl`: exact, kv and ctrl parts) into `d.kf_ms`.
+    pub fn loadMultiSlot(d: *Dev, shape_35: bool) !void {
+        const em = try d.g.module(if (shape_35) &kbin.flashnext35_multislot else &kbin.flashnext_multislot);
+        const km = try d.g.module(&kbin.flashnext_multislot_kv);
+        const cm = try d.g.module(&kbin.flashnext_multislot_ctrl);
+        const ratio: usize = if (shape_35) 2 else 3;
+        d.kf_ms = .{
+            .gdn_step = try d.loadK(em, "fn_ms_gdn_step", @intCast(256 * ratio)),
+            .ple_conv = try d.loadK(em, "fn_ms_ple_conv", 512),
+            .save_streams = try d.loadK(em, "fn_ms_save_streams", 256),
+            .attn_prep = try d.loadK(km, "fn_ms_attn_prep_int8", 256),
+            .qsa_pool = try d.loadK(km, "fn_ms_qsa_pool_int8", 128),
+            .qsa_scores = try d.loadK(km, "fn_ms_qsa_scores_int8", 256),
+            .attn_sparse_gqa8 = try d.loadK(km, "fn_ms_attn_sparse_gqa8_int8", 128),
+            .qsa_hist = try d.loadK(cm, "fn_ms_qsa_fast_hist", 256),
+            .qsa_collect = try d.loadK(cm, "fn_ms_qsa_fast_collect", 256),
+            .qsa_refine = try d.loadK(cm, "fn_ms_qsa_fast_refine", 256),
+            .qsa_emit = try d.loadK(cm, "fn_ms_qsa_fast_emit", 256),
             .ratio = ratio,
         };
     }

@@ -7,6 +7,7 @@ const ple = @import("xpu_ple.zig");
 const q4f = @import("xpu_q4fast.zig");
 const pf = @import("xpu_prefill.zig");
 const graph = @import("xpu_graph.zig");
+const multislot = @import("xpu_multislot.zig");
 
 const Runner = fwd.Runner;
 const RankSeq = st.RankSeq;
@@ -981,6 +982,8 @@ pub fn attnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, ai: usize, seqs: 
 }
 
 pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
+    // XPU_MULTISLOT=1: up to 48 rows on the pointer-table kernels, one launch a layer for every slot
+    if (multislot.usable(r)) return multislot.verify(r, seqs, wins);
     var total: usize = 0;
     for (seqs, wins) |sq, w| {
         if (sq.win_open) try r.keepRowsSeq(sq, sq.win_rows);
