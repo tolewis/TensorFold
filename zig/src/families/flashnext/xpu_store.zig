@@ -504,6 +504,11 @@ pub const PrefillW8 = struct {
 pub const GdnChunkKernels = struct {
     prep: ze.H,
     scan: ze.H,
+    /// WP-K14b GDN4 (XPU_PF_GDN4=1): fn_gdn_chunk_prep_v3, fn_gdn_chunk_scan_v2, fn_gdn_front_fast, fn_gdn_norm_fast.
+    prep_v3: ze.H,
+    scan_v2: ze.H,
+    front_fast: ze.H,
+    norm_fast: ze.H,
     /// The image module (XPU_PREFILL_V2=1 loads fn_gdn_chunk_prep_v2 from it).
     module: ze.H = null,
 };
@@ -890,12 +895,17 @@ pub const Dev = struct {
         };
     }
 
-    /// Load the XPU_GDN_CHUNK=1 image for `variant` (`fn_gdn_chunk.cl`) into `d.kf_gdnchunk`.
+    /// Load the XPU_GDN_CHUNK=1 image for `variant` (`fn_gdn_chunk.cl`) and fast front/norm twins (`fn_gdn_sub.cl`) into `d.kf_gdnchunk`.
     pub fn loadGdnChunk(d: *Dev, variant: Variant) !void {
         const m = try d.g.module(if (variant == .qwen4_35b) &kbin.flashnext35_gdnchunk else &kbin.flashnext_gdnchunk);
+        const mg = try d.g.module(&kbin.flashnext_gdnsub);
         d.kf_gdnchunk = .{
             .prep = try d.loadK(m, "fn_gdn_chunk_prep", gdn_chunk_wg_prep),
             .scan = try d.loadK(m, "fn_gdn_chunk_scan", gdn_chunk_wg_scan),
+            .prep_v3 = try d.loadK(m, "fn_gdn_chunk_prep_v3", gdn_chunk_wg_prep),
+            .scan_v2 = try d.loadK(m, "fn_gdn_chunk_scan_v2", gdn_chunk_wg_scan),
+            .front_fast = try d.loadK(mg, "fn_gdn_front_fast", 128),
+            .norm_fast = try d.loadK(mg, "fn_gdn_norm_fast", 128),
             .module = m,
         };
     }

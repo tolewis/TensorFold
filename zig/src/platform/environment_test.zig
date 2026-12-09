@@ -202,6 +202,8 @@ const valid = [_]Case{
     .{ .name = "XPU_PF_QSA4", .raw = "0", .n = 0 },
     .{ .name = "XPU_PF_QSA4", .raw = "1", .n = 1 },
     .{ .name = "XPU_PF_QSA4", .raw = "2", .n = 2 },
+    .{ .name = "XPU_PF_GDN4", .raw = "0", .n = 0 },
+    .{ .name = "XPU_PF_GDN4", .raw = "1", .n = 1 },
     .{ .name = "XPU_TP_SPIN", .raw = "0", .n = 0 },
     .{ .name = "XPU_TP_SPIN", .raw = "1", .n = 1 },
     .{ .name = "XPU_TP_HC_FUSE", .raw = "0", .n = 0 },

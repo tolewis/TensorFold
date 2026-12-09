@@ -262,6 +262,32 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
         try linearF32(d, lw.out, a.gout, out_f32, rows);
         return;
     }
+    if (r.gdn_fast) if (gdnChunk(d, a, rows)) |kc| {
+        // WP-K14b / XPU_PF_GDN4=1: full-range GDN4 - fn_gdn_front_fast over all rows, fn_gdn_chunk_prep_v3,
+        // fn_gdn_chunk_scan_v2, fn_gdn_norm_fast. Grids: front ((R+15)/16, (2NK+NV+7)/8), prep
+        // (chunks, NV), scan (vtiles, NV), norm ((R+31)/32, NV).
+        const sc = a.gdn_chunk.?;
+        const gx4 = (rows + 15) / 16;
+        const gy4 = (2 * shp.nk + shp.nv + 7) / 8;
+        try d.launch(kc.front_fast, .{ .x = @intCast(gx4), .y = @intCast(gy4) }, .{
+            proj_dst, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, r_i, nk_i, nv_i,
+        });
+        try d.launch(kc.prep_v3, .{ .x = @intCast(ld.gdnChunkCount(rows)), .y = @intCast(shp.nv) }, .{
+            a.gq, a.gk, a.gv, a.ggb, sc.wt, sc.ut, sc.qkt, sc.dv, r_i, nk_i, nv_i,
+        });
+        try d.launch(kc.scan_v2, .{ .x = ld.gdn_chunk_vtiles, .y = @intCast(shp.nv) }, .{
+            a.gq, a.gk, sc.wt, sc.ut, sc.qkt, sc.dv, rs.state[li], st_out, r_i, a.ys, nk_i, nv_i,
+        });
+        try d.launch(kc.norm_fast, .{ .x = @intCast((rows + 31) / 32), .y = @intCast(shp.nv) }, .{
+            a.ys, proj_dst, lw.norm.?, eps, a.gout, r_i, nk_i, nv_i,
+        });
+        if (inplace) {
+            try d.launch(d.k.shift_window, .{ .x = @intCast((shp.gdn_conv + 255) / 256) }, .{
+                rs.conv[li], proj_dst, @as(i64, @intCast(shp.gdn_pw)), r_i, @as(i32, 3), @as(i32, @intCast(shp.gdn_conv)),
+            });
+        }
+        return linearF32(d, lw.out, a.gout, out_f32, rows);
+    };
     if (gdnChunk(d, a, rows) != null) if (d.kf_v2) |v| if (v.gdn) |g| {
         const q = try gdnSubRanges(d, a, g, shp, lw, proj_dst, rs.conv[li], rs.state[li], st_out, rows);
         if (inplace) {
