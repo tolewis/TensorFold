@@ -459,6 +459,8 @@ pub const PrefillFastKernels = struct {
     moe_compact64: ze.H,
     moe_gather_bf16: ze.H,
     moe_combine_bf16: ze.H,
+    /// FN_MOE_ISHARD > 1: the FP32 combine of the rank's half-width routed down partials (fn_moe_combine_f32).
+    moe_combine_f32: ze.H,
     /// hc_down column tiles per work-group the image was compiled for (HCD_T): 6 for 35B, 7 for 125B.
     hcd_tiles: usize,
     /// XPU_FAST_PREFILL=2: the W4A8 kernels and their scratch (Runner.loadPrefillFast sets the scratch); null for 1.
@@ -801,6 +803,7 @@ pub const Dev = struct {
             .moe_compact64 = try d.loadK(m, "fn_moe_compact64", pf.wg_compact),
             .moe_gather_bf16 = try d.loadK(m, "fn_moe_gather_bf16", pf.wg_gather_bf16),
             .moe_combine_bf16 = try d.loadK(m, "fn_moe_combine_bf16", pf.wg_combine),
+            .moe_combine_f32 = try d.loadK(m, "fn_moe_combine_f32", pf.wg_combine),
             .hcd_tiles = pf.hcDownTilesPerWg(ms.low),
         };
         if (mode != .w4a8) return;

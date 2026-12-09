@@ -227,28 +227,37 @@ test "wp-k11a: bit-exact parity for D=2048 and D=2560, rows=1,8,16, ranks=0,1" {
     }
 }
 
-test "wp-k11a: per-row flag/epoch interleaving with barrierSpin has zero collision" {
+test "wp-k11a: per-CTA flag/epoch interleaving with barrierSpin has zero collision" {
     var flags: [2][tp_mod.SPIN_FLAG_WORDS]u32 = .{ @splat(0), @splat(0) };
 
     const seq = [_]usize{ 8, 1, 8, 1, 16, 0, 1, 4, 0, 16 };
+    var hc_calls: [tp_mod.SPIN_HC_NORM_MAX_CTAS]u32 = @splat(0);
+    var barrier_calls: u32 = 0;
     for (seq) |rows| {
         if (rows == 0) {
-            // Simulate barrierSpin (uses SPIN_FLAG_AT and SPIN_EPOCH_AT)
+            // barrierSpin runs tp2_allreduce_f32_spin with n4 = 0 on its CTA 0 slot
             for (0..2) |rk| {
                 const peer = 1 - rk;
                 const ep = flags[rk][tp_mod.SPIN_EPOCH_AT] +% 1;
                 flags[peer][tp_mod.SPIN_FLAG_AT] = ep;
                 flags[rk][tp_mod.SPIN_EPOCH_AT] = ep;
             }
+            barrier_calls += 1;
             try std.testing.expect(tp_mod.spinArrived(flags[0][tp_mod.SPIN_FLAG_AT], flags[0][tp_mod.SPIN_EPOCH_AT]));
             try std.testing.expect(tp_mod.spinArrived(flags[1][tp_mod.SPIN_FLAG_AT], flags[1][tp_mod.SPIN_EPOCH_AT]));
         } else {
-            // Simulate tp2_allreduce_hc_norm_spin with `rows` work-groups
-            for (0..rows) |r| {
-                const flag_idx = tp_mod.SPIN_ROW_FLAG_BASE + r * 16;
-                const epoch_idx = tp_mod.SPIN_ROW_EPOCH_BASE + r * 16;
+            // tp2_allreduce_hc_norm_spin: one flag/epoch slot per CTA, ctas = 1 up to 8 rows and 2 above
+            const ctas = tp_mod.spinHcNormCtas(rows);
+            try std.testing.expectEqual(if (rows <= 8) @as(usize, 1) else 2, ctas);
+            try std.testing.expect(ctas <= tp_mod.SPIN_HC_NORM_MAX_CTAS);
+            try std.testing.expect(tp_mod.spinHcNormRowsPerCta(rows, ctas) * ctas >= rows);
+            for (0..ctas) |cta| {
+                const flag_idx = tp_mod.SPIN_ROW_FLAG_BASE + cta * 16;
+                const epoch_idx = tp_mod.SPIN_ROW_EPOCH_BASE + cta * 16;
                 try std.testing.expect(flag_idx < tp_mod.SPIN_ROW_EPOCH_BASE);
                 try std.testing.expect(epoch_idx < tp_mod.SPIN_FLAG_WORDS);
+                // the f32-spin CTA slots never overlap the fused HC+norm slots
+                try std.testing.expect(flag_idx >= tp_mod.SPIN_MAX_CTAS * tp_mod.SPIN_CTA_STRIDE);
                 for (0..2) |rk| {
                     const peer = 1 - rk;
                     const ep = flags[rk][epoch_idx] +% 1;
@@ -257,15 +266,20 @@ test "wp-k11a: per-row flag/epoch interleaving with barrierSpin has zero collisi
                 }
                 try std.testing.expect(tp_mod.spinArrived(flags[0][flag_idx], flags[0][epoch_idx]));
                 try std.testing.expect(tp_mod.spinArrived(flags[1][flag_idx], flags[1][epoch_idx]));
+                hc_calls[cta] += 1;
             }
         }
     }
 
-    // Verify row 0 ran 8 times, row 7 ran 4 times, row 15 ran 2 times, barrierSpin ran 2 times
+    // CTA 0 ran 8 fused calls, CTA 1 ran 2, barrierSpin ran 2, and no slot ever collided
+    try std.testing.expectEqual(@as(u32, 8), hc_calls[0]);
+    try std.testing.expectEqual(@as(u32, 2), hc_calls[1]);
+    try std.testing.expectEqual(@as(u32, 2), barrier_calls);
     try std.testing.expectEqual(@as(u32, 2), flags[0][tp_mod.SPIN_EPOCH_AT]);
     try std.testing.expectEqual(@as(u32, 8), flags[0][tp_mod.SPIN_ROW_EPOCH_BASE + 0 * 16]);
-    try std.testing.expectEqual(@as(u32, 4), flags[0][tp_mod.SPIN_ROW_EPOCH_BASE + 7 * 16]);
-    try std.testing.expectEqual(@as(u32, 2), flags[0][tp_mod.SPIN_ROW_EPOCH_BASE + 15 * 16]);
+    try std.testing.expectEqual(@as(u32, 2), flags[0][tp_mod.SPIN_ROW_EPOCH_BASE + 1 * 16]);
+    // the f32-spin CTA 1 slot stays untouched by the fused kernel
+    try std.testing.expectEqual(@as(u32, 0), flags[0][tp_mod.SPIN_EPOCH_AT + tp_mod.SPIN_CTA_STRIDE]);
 }
 
 test "wp-k11a: eligibility and symbol wiring" {

@@ -223,13 +223,20 @@ pub const W8Layout = struct {
     shared: bool,
 
     pub fn init(dims: usize, moe_w: usize, wide: usize, topk: usize, chunk_cap: usize, moe_down_bytes: usize) W8Layout {
+        return initDown(dims, moe_w, wide, topk, chunk_cap, moe_down_bytes, 2);
+    }
+
+    /// `down_elem` is the element size of the routed down output the image writes into the moe_down region: 2 for the
+    /// BF16 MOE_DOWN of the stock image, 4 for the FP32 MOE_DOWN of the FN_MOE_ISHARD > 1 image. The region must hold
+    /// the whole routed down output, so the quantized activations start after it.
+    pub fn initDown(dims: usize, moe_w: usize, wide: usize, topk: usize, chunk_cap: usize, moe_down_bytes: usize, down_elem: usize) W8Layout {
         const pairs = chunk_cap * topk;
         const ms_p = roundUp(pairs, 64) + 64;
         const ms_d = roundUp(chunk_cap, 64);
         const gq: Q8 = .{ .ms = ms_p, .k = dims };
         const aq: Q8 = .{ .ms = ms_p, .k = moe_w };
         const dq: Q8 = .{ .ms = ms_d, .k = wide };
-        const md = pairs * dims * 2; // BF16 MOE_DOWN
+        const md = pairs * dims * down_elem; // MOE_DOWN: BF16 (2) or FP32 (4)
         const aq_sh = roundUp(@max(md, gq.bytes()), 64);
         const dq_sh = aq_sh + aq.bytes();
         const total_sh = dq_sh + dq.bytes();

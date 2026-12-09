@@ -6,10 +6,11 @@
 //   fn_hc_down_wide_fast                <- fn_hc_down_wide
 //   fn_hc_upmix_dpas_fast               <- fn_hc_upmix_dpas
 //   fn_moe_up_dpas_fast                 <- fn_moe_up_dpas      (EXP_GRP64 entries: one expert, m <= 64 pairs)
-//   fn_moe_down_dpas_fast               <- fn_moe_down_dpas    (BF16 MOE_DOWN)
+//   fn_moe_down_dpas_fast               <- fn_moe_down_dpas    (BF16 MOE_DOWN, FP32 under FN_MOE_ISHARD > 1)
 //   fn_moe_sh_up_dpas_fast              <- fn_moe_sh_up_dpas
 // The routed MoE of both modes runs on fn_moe_compact64 (64-pair tiles), one gather of the pair rows per layer
-// (fn_moe_gather_bf16 or fn_moe_gather_q8) and fn_moe_combine_bf16. The W4A8 kernels follow the BF16 ones.
+// (fn_moe_gather_bf16 or fn_moe_gather_q8) and fn_moe_combine_bf16 (fn_moe_combine_f32 under FN_MOE_ISHARD > 1).
+// The W4A8 kernels follow the BF16 ones.
 //
 // Tile: a sub-group owns RB = 8 DPAS blocks of 8 rows x 16 columns (64 rows or pairs) of one packed weight tile, so
 // one weight unpack feeds 8 blocks. The sums stay in registers (float8 q[RB]) over the whole K loop.
@@ -70,6 +71,18 @@
 #define FN_SLOTS 11
 #else
 #error "Unsupported FN_SHAPE"
+#endif
+
+// XPU_MOE_ISHARD=2: each rank computes only half of K = FN_MOE_W, so a routed down partial is a HALF sum. Rounding
+// it to BF16 before fn_moe_combine and the TP=2 AllReduce drifts every layer (WP-K12a: toolcall 10/10 -> 8/10).
+// With I-sharding the routed down kernels write FP32 into the rank's f32 moe_down buffer and fn_moe_combine_f32
+// adds the pairs in FP32, so the partials stay FP32 through the combine and the AllReduce.
+#if FN_MOE_ISHARD > 1
+#define FN_MOE_DOWN_T float
+#define FN_MOE_DOWN_STORE(dst, v) ((dst) = (v))
+#else
+#define FN_MOE_DOWN_T ushort
+#define FN_MOE_DOWN_STORE(dst, v) ((dst) = to_bf(v))
 #endif
 
 // Work-group shapes: column tiles (sub-groups) per work-group and DPAS row blocks per tile.
@@ -457,11 +470,12 @@ KERNEL(32 * MU_CT) void fn_moe_up_dpas_fast(global const ushort *XG, global cons
 
 // ---------------------------------------------------------------------------------------------------------------
 // Routed down, expert-grouped, for rows > 16 (K = FN_MOE_W, N = FN_D): grid (FN_D_TILES / 8, groups), WG = 128.
-// One EXP_GRP64 entry per work-group, BF16 out per pair (fn_moe_combine_bf16 adds the pairs in f32).
+// One EXP_GRP64 entry per work-group, BF16 out per pair (fn_moe_combine_bf16 adds the pairs in f32), or FP32 out per
+// pair under FN_MOE_ISHARD > 1 (fn_moe_combine_f32 adds the half-width partials in f32).
 
 KERNEL(16 * MD_T) void fn_moe_down_dpas_fast(global const ushort *MOE_ACT, global const int *EXP_GRP, global const int *N_ACT,
                                              global const uint *DW, global const ushort *DS, global const ushort *DB,
-                                             global ushort *MOE_DOWN) {
+                                             global FN_MOE_DOWN_T *MOE_DOWN) {
   PF_SLM(RB_WIDE)
   const int grp_idx = (int)get_group_id(1);
   if (grp_idx >= N_ACT[0]) return;
@@ -479,7 +493,7 @@ KERNEL(16 * MD_T) void fn_moe_down_dpas_fast(global const ushort *MOE_ACT, globa
   __attribute__((opencl_unroll_hint)) for (int k = 0; k < RB_WIDE; k++) {
     __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
       const int j = k * 8 + r;
-      if (j < m) MOE_DOWN[(long)(p0 + j) * FN_D + col] = to_bf(q[k][r]);
+      if (j < m) FN_MOE_DOWN_STORE(MOE_DOWN[(long)(p0 + j) * FN_D + col], q[k][r]);
     }
   }
 }
@@ -650,6 +664,44 @@ KERNEL(64) void fn_moe_combine_bf16(global const ushort *MOE_DOWN, global const 
   __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
     const float4 v = (float4)(bf(md[c].s0), bf(md[c].s1), bf(md[c].s2), bf(md[c].s3));
     if (live[c]) total = fma(v, (float4)(w[c]), total);
+  }
+  if (has_sh) {
+    const float4 sh = vload4(0, SH_OUT + (long)r * FN_D + col);
+    total = fma(sh, (float4)(WTS[(long)r * FN_SLOTS + FN_TOPK]), total);
+  }
+  vstore4(total, 0, OUT + (long)r * FN_D + col);
+}
+
+// MoE combine in exact ascending slot order from FP32 routed partials (FN_MOE_ISHARD > 1): the same fma chain and the
+// same ACTIVE / ROW_LIST / WTS / SH_OUT indexing as fn_moe_combine_bf16, reading the rank's f32 moe_down half-width
+// partials with no BF16 round. Grid: (FN_D / 256, R), WG = 64.
+KERNEL(64) void fn_moe_combine_f32(global const float *MOE_DOWN, global const float *SH_OUT,
+                                   global const int *ACTIVE, global const int *ROW_LIST, global const float *WTS,
+                                   global float *OUT, int has_sh, int R) {
+  const int col = ((int)get_group_id(0) * 64 + (int)get_local_id(0)) * 4;
+  const int r = (int)get_group_id(1);
+  if (col >= FN_D || r >= R) return;
+  int pair[FN_TOPK];
+  bool live[FN_TOPK];
+  bool on = true;
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) pair[c] = ROW_LIST[(long)r * FN_SLOTS + c];
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    on = on && pair[c] >= 0;
+    live[c] = on;
+    if (!on) pair[c] = 0;
+  }
+  float w[FN_TOPK];
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    const int slot = (ACTIVE[pair[c]] >> 10) & 0xF;
+    w[c] = WTS[(long)r * FN_SLOTS + (live[c] ? slot : 0)];
+  }
+  float4 md[FN_TOPK];
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    md[c] = vload4(0, MOE_DOWN + (long)pair[c] * FN_D + col);
+  }
+  float4 total = (float4)(0.0f);
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < FN_TOPK; c++) {
+    if (live[c]) total = fma(md[c], (float4)(w[c]), total);
   }
   if (has_sh) {
     const float4 sh = vload4(0, SH_OUT + (long)r * FN_D + col);
@@ -1083,7 +1135,8 @@ KERNEL(128) void fn_moe_up_w4a8(global const uchar *PQ, global const float *PS, 
 #undef TGBM
 
 // Routed down (K = FN_MOE_W, N = FN_D) on the quantized SwiGLU rows, one EXP_GRP64 entry per work-group: a sub-group
-// owns 64 pairs x 32 columns, 8 sub-groups 256 columns. BF16 out per pair. Grid: (FN_D / 256, groups), WG = 128.
+// owns 64 pairs x 32 columns, 8 sub-groups 256 columns. BF16 out per pair, or FP32 under FN_MOE_ISHARD > 1.
+// Grid: (FN_D / 256, groups), WG = 128.
 #define WPD(c) DW
 #define SPD(c) DS
 #define BPD(c) DB
@@ -1091,7 +1144,7 @@ KERNEL(128) void fn_moe_up_w4a8(global const uchar *PQ, global const float *PS, 
 KERNEL(128) void fn_moe_down_w4a8(global const uchar *AQ, global const float *AS, global const ushort *AB, int ms,
                                   global const int *EXP_GRP, global const int *N_ACT,
                                   global const uint *DW, global const ushort *DS, global const ushort *DB,
-                                  global ushort *MOE_DOWN) {
+                                  global FN_MOE_DOWN_T *MOE_DOWN) {
   const int grp_idx = (int)get_group_id(1);
   if (grp_idx >= N_ACT[0]) return;
   const uint grp = (uint)EXP_GRP[grp_idx];
@@ -1105,7 +1158,7 @@ KERNEL(128) void fn_moe_down_w4a8(global const uchar *AQ, global const float *AS
     __attribute__((opencl_unroll_hint)) for (int k = 0; k < 8; k++) {
       __attribute__((opencl_unroll_hint)) for (int r = 0; r < 8; r++) {
         const int j = k * 8 + r;
-        if (j < m) MOE_DOWN[(long)(p0 + j) * FN_D + col] = to_bf(acc[c][k][r]);
+        if (j < m) FN_MOE_DOWN_STORE(MOE_DOWN[(long)(p0 + j) * FN_D + col], acc[c][k][r]);
       }
     }
   }

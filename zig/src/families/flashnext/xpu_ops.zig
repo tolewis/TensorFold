@@ -732,11 +732,14 @@ fn moeVerifyDownCombine(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShap
 
 /// XPU_FAST_PREFILL=1|2 MoE for rows > 16 after fn_moe_compact64: the pair rows gathered once (BF16 rows, or their
 /// int8 quantization for mode 2), routed gate + up + SwiGLU and routed down on 64-pair expert tiles (BF16 routed
-/// outputs in moe_down), the shared expert on the row tiles, then the f32 combine. Mode 2 quantizes `mixed` once for
-/// the gather and the shared gate + up; the routed SwiGLU leaves fn_moe_up_w4a8 already quantized.
+/// outputs in moe_down, FP32 under XPU_MOE_ISHARD=1), the shared expert on the row tiles, then the f32 combine. Mode 2
+/// quantizes `mixed` once for the gather and the shared gate + up; the routed SwiGLU leaves fn_moe_up_w4a8 already
+/// quantized. With I-sharding each rank holds only half of K, so the routed down partials stay FP32 through
+/// fn_moe_combine_f32 and the TP=2 AllReduce (a BF16 half-sum drifts every layer).
 fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.PrefillFastKernels, rows: usize, out_f32: *anyopaque) !void {
     const r_i: i32 = @intCast(rows);
     const sh_w_i: i32 = @intCast(shp.sh_w);
+    const f32_down = shp.moe_ishard;
     const gate = lw.routed_gate;
     const up = lw.routed_up;
     const down = lw.routed_down;
@@ -775,7 +778,7 @@ fn moePrefill(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, kp: ld.
         });
     }
     if (has_sh) try linearF32(d, lw.shared_down, a.sh_act, a.sh_out, rows);
-    try d.launch(kp.moe_combine_bf16, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
+    try d.launch(if (f32_down) kp.moe_combine_f32 else kp.moe_combine_bf16, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
         a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(has_sh)), r_i,
     });
 }

@@ -281,7 +281,7 @@ pub const Runner = struct {
             try d.loadPrefillFast(r.shp.ms.variant(), mode, r.shp.moe_ishard);
             if (d.kf_prefill.?.w8) |*w8| {
                 const ms = r.shp.ms;
-                const l = pf.W8Layout.init(ms.dims, r.shp.local_moe_w, ms.wide, ms.topk, r.chunk_cap, st.moeDownBytes(ms, r.chunk_cap));
+                const l = pf.W8Layout.initDown(ms.dims, r.shp.local_moe_w, ms.wide, ms.topk, r.chunk_cap, st.moeDownBytes(ms, r.chunk_cap), if (r.shp.moe_ishard) 4 else 2);
                 w8.layout = l;
                 if (l.shared) {
                     w8.base = r.acts[rk].moe_down;
