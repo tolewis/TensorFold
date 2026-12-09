@@ -76,6 +76,7 @@ pub const Runner = struct {
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
     prefill_v2: bool = false, // XPU_PREFILL_V2=1: devs[rk].kf_v2 loaded; set by loadPrefillV2
     gdn_chunk: bool = false, // XPU_GDN_CHUNK=1: >= 64-row GDN prefill on the chunked-WY kernels (devs[rk].kf_gdnchunk, acts[rk].gdn_chunk); set by loadGdnChunk
+    gdn_fast: bool = false, // XPU_PF_GDN4=1: GDN4 full-chunk prefill (front_fast + prep_v3 + scan_v2 + norm_fast over the whole range, no 512-row sub-range split)
     tp_hc_fuse: bool = false, // XPU_TP_HC_FUSE=1: fused TP=2 spin AllReduce + HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and tp == 2)
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},

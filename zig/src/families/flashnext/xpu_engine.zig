@@ -48,6 +48,8 @@ pub const Options = struct {
     host_cache: bool = false,
     /// XPU_GDN_CHUNK=1: run the >= 64-row Gated DeltaNet prefill on the chunked-WY kernels (fn_gdn_chunk.cl).
     gdn_chunk: bool = false,
+    /// XPU_PF_GDN4=1: full-range GDN4 prefill (front_fast + prep_v3 + scan_v2 + norm_fast).
+    pf_gdn4: bool = false,
     /// XPU_PREFILL_V2=1: the v2 prefill kernels (256 x 256 W4A8 tiles, wider MoE tiles, fused int8 epilogues, 4-row HC
     /// norm, 512-row GDN sub-ranges) where their v1 images are loaded (xpu_prefill.zig v2 section).
     prefill_v2: bool = false,
@@ -128,6 +130,7 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
+        runner.gdn_fast = o.pf_gdn4;
         if (o.prefill_v2) runner.loadPrefillV2() catch |err| {
             runner.deinit();
             return err;

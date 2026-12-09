@@ -737,13 +737,13 @@ KERNEL(128) void fn_gdn_chunk_prep_v3(global const float *qn, global const float
   global const float *vh = v + ((long)r0 * NV + hv) * DK; // chunk row i at vh + i * vs
   global float *dv = DV + ch * DV_CH;
 
-  local ushort KhlH[CK * DK], KhlL[CK * DK];  // (j row, kd) hi/lo split words, one coalesced lane each
+  local ushort KhlH[CK * DK], KhlL[CK * DK]; // (j row, kd) hi/lo split words, coalesced
   for (int j = sg; j < CK; j += 8) {
-    const long krow_j = min(j, m - 1) * qs;
-    UNROLL for (int kd = lane; kd < DK; kd += 16) {
-      const float x0 = ld16(kh + krow_j + kd);
+    const long krow_j = (long)min(j, m - 1) * qs;
+    UNROLL for (int kc = 0; kc < DK / 16; kc++) {
+      const float x0 = ld16(kh + krow_j + kc * 16);
       const ushort h0 = to_bf(x0);
-      const int base = j * DK + kd;
+      const int base = j * DK + kc * 16 + lane;
       KhlH[base] = h0;
       KhlL[base] = lo_bf(x0, h0);
     }
@@ -801,10 +801,11 @@ KERNEL(128) void fn_gdn_chunk_prep_v3(global const float *qn, global const float
       for (int kc = 0; kc < DK / 16; kc++) {
         ushort8 akh, akl, aqh, aql;
         UNROLL for (int r = 0; r < 8; r++) {
-          const long o = min(ti * 8 + r, m - 1) * qs + kc * 16;
-          const float kx = ld16(kh + o), qx = ld16(qh + o);
-          akh[r] = to_bf(kx);
-          akl[r] = lo_bf(kx, akh[r]);
+          const int rr = min(ti * 8 + r, m - 1);
+          const int kbase = rr * DK + kc * 16 + lane;
+          akh[r] = KhlH[kbase];
+          akl[r] = KhlL[kbase];
+          const float qx = ld16(qh + (long)rr * qs + kc * 16);
           aqh[r] = to_bf(qx);
           aql[r] = lo_bf(qx, aqh[r]);
         }
@@ -912,15 +913,24 @@ KERNEL(128) void fn_gdn_chunk_prep_v3(global const float *qn, global const float
 #define W5_STEP(u, acc)                                                                                                  \
   {                                                                                                                    \
     uint8 bh, bl;                                                                                                      \
-    UNROLL for (int pp = 0; pp < 8; pp++) {                                                                            \
-      const int p0 = q * 16 + 2 * pp;                                                                                  \
-      const float x0 = ld16(sq + min(p0, m - 1) * ss + (u) * 16);                                                      \
-      const float x1 = ld16(sq + min(p0 + 1, m - 1) * ss + (u) * 16);                                                  \
-      bh[pp] = hi2(x0, x1);                                                                                            \
-      bl[pp] = lo2(x0, x1);                                                                                            \
+    if (!isu) {                                                                                                        \
+      const int col = hf * 64 + (u) * 16 + lane;                                                                       \
+      UNROLL for (int pp = 0; pp < 8; pp++) {                                                                          \
+        const int p0 = min(q * 16 + 2 * pp, m - 1);                                                                    \
+        const int p1 = min(q * 16 + 2 * pp + 1, m - 1);                                                                \
+        bh[pp] = pack2(KhlH[p0 * DK + col], KhlH[p1 * DK + col]);                                                      \
+        bl[pp] = pack2(KhlL[p0 * DK + col], KhlL[p1 * DK + col]);                                                      \
+      }                                                                                                                \
+      acc = DPAS3(ah, al, bh, bl, acc);                                                                                \
+    } else {                                                                                                           \
+      UNROLL for (int pp = 0; pp < 8; pp++) {                                                                          \
+        const int p0 = q * 16 + 2 * pp;                                                                                \
+        const float x0 = ld16(sq + (long)min(p0, m - 1) * ss + (u) * 16);                                              \
+        const float x1 = ld16(sq + (long)min(p0 + 1, m - 1) * ss + (u) * 16);                                          \
+        bh[pp] = hi2(x0, x1);                                                                                          \
+      }                                                                                                                \
+      acc = DPAS(ah, bh, DPAS(al, bh, acc)); /* lo_bf(V) == 0: V is an on-grid bf16 value */                           \
     }                                                                                                                  \
-    acc = isu ? DPAS(ah, bh, DPAS(al, bh, acc)) /* lo_bf(V) == 0: V is an on-grid bf16 value */                     \
-              : DPAS3(ah, al, bh, bl, acc); \
   }
           W5_STEP(0, acc0)
           W5_STEP(1, acc1)
@@ -979,8 +989,9 @@ KERNEL(128) void fn_gdn_chunk_scan_v2(global const float *qn, global const float
     const int r0 = c * CK, m = min(CK, rows - r0);
     const long ch = (long)c * NV + hv;
     if (c + 1 < nc) {
-      intel_sub_group_block_prefetch_us8(WT + (long)(c + 1) * NV * WT_CH + sg * 8 * 256);
-      intel_sub_group_block_prefetch_ui8(UT + (long)(c + 1) * NV * UT_CH + sg * 8 * DK);
+      const long ch_nxt = (long)(c + 1) * NV + hv;
+      prefetch(WT + ch_nxt * WT_CH + sg * 8 * 256, 128);
+      prefetch(UT + ch_nxt * UT_CH + (long)(sg * 8) * DK + v0, 32);
     }
 
     global const float *qh = qn + ((long)r0 * NK + hk) * DK;

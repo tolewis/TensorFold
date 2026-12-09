@@ -239,19 +239,17 @@ KERNEL(128) void fn_gdn_norm_fast(
   for (int dr = 0; dr < 4; dr++) {
     const int r = r_base + dr;
     if (r >= R) break;
-    const int rowoff = ((long)r * NV + hv) * 128;
-    float ss = 0.0f, y8[8];
-    for (int j = 0; j < 8; j++) {
-      y8[j] = intel_sub_group_block_read8((const global uint *)(ys_in + rowoff))[j];  // col j*16 + lane
-      ss += y8[j] * y8[j];
-    }
+    const long rowoff = ((long)r * NV + hv) * 128;
+    const float8 y8 = as_float8(intel_sub_group_block_read8((const global uint *)(ys_in + rowoff)));
+    float ss = 0.0f;
+    for (int j = 0; j < 8; j++) ss += y8[j] * y8[j];
     const float rinv = rsqrt(sub_group_reduce_add(ss) / 128.0f + eps);
-    const global ushort *gate = P + (long)r * PW + C + hv * 128;
+    const ushort8 gv = intel_sub_group_block_read_us8(P + (long)r * PW + C + hv * 128);
     ushort8 ob;
     for (int j = 0; j < 8; j++) {
       const float yy = y8[j] * rinv;
       const float yn = rbf(rbf(yy) * nw[j]);
-      ob[j] = to_bf(rbf(yn * tf_sigmoid(bf(gate[j * 16 + lane]))));
+      ob[j] = to_bf(rbf(yn * tf_sigmoid(bf(gv[j]))));
     }
     intel_sub_group_block_write_us8(out + rowoff, ob);
   }

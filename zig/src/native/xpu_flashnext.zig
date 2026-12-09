@@ -139,6 +139,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const verify_fuse: bool = try settings.read(bool, "XPU_VERIFY_FUSE", false);
     const fast_prefill: u32 = try settings.read(u32, "XPU_FAST_PREFILL", 0);
     const gdn_chunk: bool = try settings.read(bool, "XPU_GDN_CHUNK", false);
+    const pf_gdn4: bool = try settings.read(bool, "XPU_PF_GDN4", false);
     const prefill_v2: bool = try settings.read(bool, "XPU_PREFILL_V2", false);
     const attn_prefill: bool = try settings.read(bool, "XPU_ATTN_PREFILL", false);
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
@@ -175,6 +176,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .verify_fuse = verify_fuse,
         .fast_prefill = fast_prefill,
         .gdn_chunk = gdn_chunk,
+        .pf_gdn4 = pf_gdn4,
         .prefill_v2 = prefill_v2,
         .attn_prefill = attn_prefill,
         .tp_spin = tp_spin,
