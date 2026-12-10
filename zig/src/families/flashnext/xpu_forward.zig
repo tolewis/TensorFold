@@ -19,6 +19,32 @@ pub const Seq = st.Seq;
 pub const Snap = st.Snap;
 pub const RankActs = st.RankActs;
 pub const LogitsMode = enum { none, last, all };
+
+/// XPU_TP_SP_HC: the fewest rows a sequence-parallel HC pass takes (each rank's slice stays a prefill readout).
+pub const sp_hc_min_rows: usize = 64;
+
+/// XPU_TP_SP_HC: what decides whether a pass runs its HC sublayers sequence-parallel.
+pub const SpHcConds = struct {
+    mode: u8,
+    tp: usize,
+    rows: usize,
+    graph_rec: bool,
+    save_prompt_streams: bool,
+    logits_mode: LogitsMode,
+    /// No drafter, or a drafter that taps the mixed attention input (a stream-mean tap would read rank 0's stale H).
+    taps_ok: bool,
+    /// The fn_hc_prefill.cl kernels and the XPU_FAST_PREFILL=2 dense W4A8 scratch are loaded.
+    kernels: bool,
+    /// TpComm.spFits and the dense scratch take the rows.
+    fits: bool,
+};
+
+/// XPU_TP_SP_HC: only full-chunk TP=2 prefill passes that need no row of H but the last one after the pass (no
+/// recorded graph, no saved prompt streams, no logits of every row).
+pub fn spHcEligibleArgs(c: SpHcConds) bool {
+    return c.mode > 0 and c.tp == 2 and c.rows >= sp_hc_min_rows and !c.graph_rec and !c.save_prompt_streams and
+        c.logits_mode != .all and c.taps_ok and c.kernels and c.fits;
+}
 /// The GPU race's token for a row with a nonfinite logit (SMP_NONE in fn_sample.cl).
 pub const race_none: u32 = 0xFFFF_FFFF;
 
@@ -88,6 +114,8 @@ pub const Runner = struct {
     pf_moe4: u8 = 0, // XPU_PF_MOE4=1|2: 128-GRF MoE glue + 256-GRF v3 MoE W4A8 GEMMs; set by loadMoeV3
     gdn_chunk: bool = false, // XPU_GDN_CHUNK=1: >= 64-row GDN prefill on the chunked-WY kernels (devs[rk].kf_gdnchunk, acts[rk].gdn_chunk); set by loadGdnChunk
     gdn_fast: bool = false, // XPU_PF_GDN4=1: GDN4 full-chunk prefill (front_fast + prep_v3 + scan_v2 + norm_fast over the whole range, no 512-row sub-range split)
+    pf_hc_q8: bool = false, // XPU_PF_HC_Q8=1: rows > 16 HC writeback + norm also quantizes NORM (devs[rk].hc_wbn_q8); set by loadPfHcQ8
+    tp_sp_hc: u8 = 0, // XPU_TP_SP_HC: 0 off, 1 FP32 / 2 BF16 ReduceScatter, sequence-parallel HC sublayers on TP=2 prefill; set by loadTpSpHc
     tp_hc_fuse: bool = false, // XPU_TP_HC_FUSE=1: fused TP=2 spin AllReduce + HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and tp == 2)
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
@@ -187,6 +215,10 @@ pub const Runner = struct {
         }
         // Make shard_logits and shard_dlogits P2P-resident on Rank 0 for cross-GPU DMA gather!
         if (tp > 1) {
+            // XPU_TP_SP_HC: every rank's mixed takes the peer's posted AllGather writes (allocated uncompressed)
+            for (0..tp) |rk| for (0..tp) |peer| if (peer != rk) {
+                try r.devs[peer].g.makeResident(r.acts[rk].mixed, chunk_cap * shp.ms.dims * 2);
+            };
             for (1..tp) |rk| {
                 try r.devs[0].g.makeResident(r.acts[rk].shard_logits, ld.max_multi_rows * shp.vocab_per * 2);
                 if (r.has_mtp) {
@@ -402,6 +434,94 @@ pub const Runner = struct {
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
         r.hc_pf_hc4 = true;
+    }
+
+    /// XPU_PF_HC_Q8=1: loads fn_hc_writeback_norm_pre4_q8 from the XPU_FAST_CTRL=1 image on every rank, so rows > 16
+    /// HC readouts with the dense W4A8 scratch (XPU_FAST_PREFILL=2) quantize NORM in the writeback + norm launch.
+    /// Without XPU_FAST_CTRL=1 it stays off.
+    pub fn loadPfHcQ8(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            if (!try r.devs[rk].loadPfHcQ8()) {
+                std.log.warn("XPU_PF_HC_Q8: needs XPU_FAST_CTRL=1 (fn_ctrl_fast.cl image); it stays off", .{});
+                for (0..r.tp) |k| r.devs[k].hc_wbn_q8 = null;
+                return;
+            }
+            r.gpus[rk] = r.devs[rk].g;
+        }
+        r.pf_hc_q8 = true;
+    }
+
+    /// XPU_TP_SP_HC=1|2: sequence-parallel HC sublayers on TP=2 prefill passes (spHcEligible). Needs the
+    /// fn_hc_prefill.cl kernels (XPU_PF_HC4=1, so call after loadHcPrefill) and the dense W4A8 scratch
+    /// (XPU_FAST_PREFILL=2); else it stays off.
+    pub fn loadTpSpHc(r: *Runner, mode: u32) void {
+        if (mode == 0) return;
+        if (r.tp != 2) {
+            std.log.warn("XPU_TP_SP_HC: needs tp 2 (tp is {d}); it stays off", .{r.tp});
+            return;
+        }
+        const d0 = &r.devs[0];
+        const w8 = if (d0.kf_prefill) |kp| kp.w8 else null;
+        if (d0.hc_kernels == null or w8 == null) {
+            std.log.warn("XPU_TP_SP_HC: needs XPU_PF_HC4=1 and XPU_FAST_PREFILL=2; it stays off", .{});
+            return;
+        }
+        r.tp_sp_hc = @intCast(@min(mode, 2));
+    }
+
+    /// XPU_TP_SP_HC: true when this pass runs its HC sublayers of Layers 1.. sequence-parallel on TP=2.
+    pub fn spHcEligible(r: *const Runner, rows: usize, graph_rec: bool, save_prompt_streams: bool, logits_mode: LogitsMode) bool {
+        if (r.tp_sp_hc == 0 or r.tp != 2) return false;
+        const d0 = &r.devs[0];
+        const w8 = if (d0.kf_prefill) |kp| kp.w8 else null;
+        return spHcEligibleArgs(.{
+            .mode = r.tp_sp_hc,
+            .tp = r.tp,
+            .rows = rows,
+            .graph_rec = graph_rec,
+            .save_prompt_streams = save_prompt_streams,
+            .logits_mode = logits_mode,
+            .taps_ok = if (r.df) |df| df.tap_mixed else true,
+            .kernels = d0.hc_kernels != null and w8 != null,
+            .fits = if (w8) |w| w.layout.denseFits(rows, r.shp.ms.wide) and r.comm.spFits(rows, r.shp.ms.dims) else false,
+        });
+    }
+
+    /// XPU_TP_SP_HC: the posted-write ReduceScatter of the current send slots (FP32, or BF16 in mode 2).
+    fn spReduceScatter(r: *Runner, rows: usize) !tp_mod.RsSlices {
+        if (r.tp_sp_hc == 2) return r.comm.reduceScatterPushBf16(r.gpus[0..2], r.lists[0..2], rows, r.shp.ms.dims);
+        return r.comm.reduceScatterPushF32(r.gpus[0..2], r.lists[0..2], rows, r.shp.ms.dims);
+    }
+
+    /// XPU_TP_SP_HC: ReduceScatter + the HC readout of `hc` (attn_hc or mlp_hc of layer `l`) on each rank's slice.
+    fn spReadoutRs(r: *Runner, rows: usize, l: usize, mlp: bool) !void {
+        const rsl = try r.spReduceScatter(rows);
+        for (0..2) |rk| {
+            const lw = &r.weights[rk].layers[l];
+            const hc = if (mlp) lw.mlp_hc else lw.attn_hc;
+            try ops.hcReadoutRsSp(&r.devs[rk], &r.acts[rk], r.shp, hc, tp_mod.spSlice(rows, rk), rsl.mine[rk], rsl.peer[rk], r.tp_sp_hc == 2, rk);
+        }
+    }
+
+    /// XPU_TP_SP_HC: AllGather of both slices of `mixed` so every rank has all rows for the next mixer or MoE.
+    fn spGatherMixed(r: *Runner, rows: usize) !void {
+        const bufs = [2]*anyopaque{ r.acts[0].mixed, r.acts[1].mixed };
+        try r.comm.allGatherBf16Direct(r.gpus[0..2], r.lists[0..2], &bufs, rows, r.shp.ms.dims);
+        for (0..2) |rk| ops.mixedDirty(&r.devs[rk]);
+    }
+
+    /// XPU_TP_SP_HC: the last layer's ReduceScatter + MoE writeback on each slice, then the last row (rank 1's)
+    /// into both ranks' last_streams and into rank 0's H, where the logits readout reads it.
+    fn spFinish(r: *Runner, s: *Seq, rows: usize) !void {
+        const rsl = try r.spReduceScatter(rows);
+        for (0..2) |rk| {
+            try ops.hcWritebackRsSp(&r.devs[rk], &r.acts[rk], r.shp, tp_mod.spSlice(rows, rk), rsl.mine[rk], rsl.peer[rk], r.tp_sp_hc == 2, rk);
+        }
+        const wb = r.shp.ms.wide * 2;
+        const last = off(r.acts[1].h, (rows - 1) * wb);
+        try r.devs[1].copy(s.ranks[1].last_streams, last, wb);
+        const dsts = [2]*anyopaque{ s.ranks[0].last_streams, off(r.acts[0].h, (rows - 1) * wb) };
+        try r.comm.broadcastRowBf16(r.gpus[0..2], r.lists[0..2], last, &dsts, wb);
     }
 
     /// XPU_L0_GRAPH=1: loads the `_dpos` images (fn_graph_kv.cl), the device position and a regular queue on every
@@ -994,7 +1114,9 @@ pub const Runner = struct {
     /// and pos0 in pinned host memory before each replay, the pass copies pos0 to the device first, and nothing waits.
     fn passBody(r: *Runner, s: *Seq, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque, df_taps: ?*anyopaque, df_row0: usize, pos0: usize, comptime graph_rec: bool) !void {
         const rows = ids.len;
-        const fuse_hc = r.tp_hc_fuse and rows > 1 and r.comm.spinHcNormEligible(rows, r.shp.ms.dims);
+        // XPU_TP_SP_HC: Layers 1.. run every HC sublayer on half the rows a rank (ReduceScatter, slice readout, AllGather)
+        const sp_hc = r.spHcEligible(rows, graph_rec, save_prompt_streams != null, logits_mode);
+        const fuse_hc = !sp_hc and r.tp_hc_fuse and rows > 1 and r.comm.spinHcNormEligible(rows, r.shp.ms.dims);
         // XPU_PLE_ASYNC=1: check if chunk t was prefetched during chunk t-1's Layers 1..39; else kick off slot 0
         // before Embed + Layer 0 so host PLE gather overlaps with GPU Layer 0. Decode (rows <= 16) stays inline.
         var ple_slot: ?ple_async.Match = null;
@@ -1115,7 +1237,16 @@ pub const Runner = struct {
         var pending_br: i32 = 0; // Layer 0's MoE was already written back prior to Layer 1 PLE
         var attn_norm_ready = false;
         for (1..r.shp.ms.layers_n) |l| {
-            for (0..r.tp) |rk| {
+            if (sp_hc) {
+                if (pending_br == 0) {
+                    // SP entry after Layer 1 PLE: both ranks pass it before any peer write lands in their mixed
+                    try r.comm.barrierEvents(r.gpus[0..2], r.lists[0..2]);
+                    for (0..2) |rk| try ops.hcReadoutSp(&r.devs[rk], &r.acts[rk], r.shp, r.weights[rk].layers[l].attn_hc, tp_mod.spSlice(rows, rk));
+                } else {
+                    try r.spReadoutRs(rows, l, false);
+                }
+                try r.spGatherMixed(rows);
+            } else for (0..r.tp) |rk| {
                 const d = &r.devs[rk];
                 const a = &r.acts[rk];
                 const lw = &r.weights[rk].layers[l];
@@ -1142,7 +1273,10 @@ pub const Runner = struct {
                     try r.attnRank(rk, lw, s.ranks[rk].layerKv(ld.attnIndex(l)), pos0, rows, out_dst);
                 }
             }
-            if (fuse_hc) {
+            if (sp_hc) {
+                try r.spReadoutRs(rows, l, true);
+                try r.spGatherMixed(rows);
+            } else if (fuse_hc) {
                 var scale_ptrs: [max_tp]*anyopaque = undefined;
                 for (0..r.tp) |rk| scale_ptrs[rk] = r.weights[rk].layers[l].mlp_hc.scale;
                 try r.comm.allReduceHcNormSpin(r.gpus[0..r.tp], r.lists[0..r.tp], null, h_ptrs[0..r.tp], inj_ptrs[0..r.tp], scale_ptrs[0..r.tp], norm_ptrs[0..r.tp], eps, rows, r.shp.ms.dims);
@@ -1167,7 +1301,10 @@ pub const Runner = struct {
                 const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
                 try r.moeRank(rk, lw, rows, moe_dst);
             }
-            if (fuse_hc and l + 1 < r.shp.ms.layers_n) {
+            if (sp_hc) {
+                // the MoE partials stay in the send slots: the next layer's attention readout (or spFinish) reduces them
+                pending_br = 1;
+            } else if (fuse_hc and l + 1 < r.shp.ms.layers_n) {
                 var scale_ptrs: [max_tp]*anyopaque = undefined;
                 for (0..r.tp) |rk| scale_ptrs[rk] = r.weights[rk].layers[l + 1].attn_hc.scale;
                 try r.comm.allReduceHcNormSpin(r.gpus[0..r.tp], r.lists[0..r.tp], null, h_ptrs[0..r.tp], inj_ptrs[0..r.tp], scale_ptrs[0..r.tp], norm_ptrs[0..r.tp], eps, rows, r.shp.ms.dims);
@@ -1180,7 +1317,7 @@ pub const Runner = struct {
         }
 
         // Finalize Layer 47 MoE writeback into `a.h` ([rows, 10240] bf16)
-        for (0..r.tp) |rk| {
+        if (sp_hc) try r.spFinish(s, rows) else for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
             try d.launch(d.k.hc_writeback_only, .{ .x = @intCast(rows), .y = @intCast(r.shp.ms.dims / 256) }, .{ a.h, a.branch, a.inj, @as(i32, 1) });
@@ -1887,8 +2024,8 @@ pub const Runner = struct {
         try d0.copy(pos_d, r.host_race_pos[base..].ptr, rows * 8);
         const inv_t: f32 = @floatCast(1.0 / @max(temperature, 1e-6)); // gpu_rule.rule's 1 / T
         try d0.launch(ks.race_part, .{ .x = ld.race_parts, .y = @intCast(rows) }, .{
-            a0.logits_bf16.?, a0.out_best.?,            pos_d,                       s_d,                             k_d,   i_d,
-            @as(i32, vocab),  @as(i32, @intCast(base)), @as(u32, @truncate(seed)),   @as(u32, @truncate(seed >> 32)), inv_t,
+            a0.logits_bf16.?, a0.out_best.?,            pos_d,                     s_d,                             k_d,   i_d,
+            @as(i32, vocab),  @as(i32, @intCast(base)), @as(u32, @truncate(seed)), @as(u32, @truncate(seed >> 32)), inv_t,
         });
         try d0.launch(ks.race_final, .{ .x = @intCast(rows) }, .{ s_d, k_d, i_d, tok_d });
         try d0.copy(r.host_race_tok[base..].ptr, tok_d, rows * 4);

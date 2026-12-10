@@ -69,6 +69,35 @@ pub fn spinSum(rank: usize, mine: f32, peer: f32) f32 {
     return if (rank == 0) mine + peer else peer + mine;
 }
 
+/// XPU_TP_SP_HC=1|2: the row slice a TP=2 rank owns in a sequence-parallel HC sublayer. Rank 0 owns rows
+/// [0, ceil(rows / 2)), rank 1 the rest, so odd row counts give rank 0 the extra row.
+pub const SpSlice = struct { row0: usize, n: usize };
+
+/// The rows of rank `rk` (0 or 1) of a `rows`-row TP=2 sequence-parallel HC sublayer.
+pub fn spSlice(rows: usize, rk: usize) SpSlice {
+    const r0_rows = (rows + 1) / 2;
+    return if (rk == 0) .{ .row0 = 0, .n = r0_rows } else .{ .row0 = r0_rows, .n = rows - r0_rows };
+}
+
+/// Element layout of a TP=2 posted-write ReduceScatter of `rows` x `dims`: sender rank r pushes `push_n[r]` elements
+/// from element `src_at[r]` of its send slot (the peer's slice) to the start of the peer's rs_buf slot; rank r's own
+/// partial of its slice starts at element `mine_at[r]` of its send slot.
+pub const RsPlan = struct { src_at: [2]usize, push_n: [2]usize, mine_at: [2]usize };
+
+pub fn rsPlan(rows: usize, dims: usize) RsPlan {
+    const sl0 = spSlice(rows, 0);
+    const sl1 = spSlice(rows, 1);
+    return .{
+        .src_at = .{ sl1.row0 * dims, 0 },
+        .push_n = .{ sl1.n * dims, sl0.n * dims },
+        .mine_at = .{ 0, sl1.row0 * dims },
+    };
+}
+
+/// Pointers of a TP=2 posted-write ReduceScatter: per rank, its own FP32 partial of its slice (`mine`, inside its
+/// send slot) and the peer's partial of the same rows (`peer`, its receive slot; FP32 or BF16), both local.
+pub const RsSlices = struct { slot: usize, mine: [2]*anyopaque, peer: [2]*anyopaque };
+
 pub const Kernels = struct {
     ar2_f16: ze.H,
     ar4_f16: ze.H,
@@ -79,11 +108,13 @@ pub const Kernels = struct {
     ar2_f32: ze.H,
     ar4_f32: ze.H,
     rs4_f32: ze.H,
+    push_bf16: ze.H, // tp2_push_f32_to_bf16 (XPU_TP_SP_HC=2)
 };
 
 pub const TpComm = struct {
     tp: usize,
     max_bytes: usize,
+    rs_cap: usize = 0, // bytes of each rs_buf slot
     send_buf: [MAX_TP][RING_SLOTS]*anyopaque = undefined,
     rs_buf: [MAX_TP][RING_SLOTS]*anyopaque = undefined,
     k: [MAX_TP]Kernels = undefined,
@@ -110,6 +141,7 @@ pub const TpComm = struct {
         if (c.tp == 1) return c;
 
         const rs_cap = (c.max_bytes / c.tp + 4095) / 4096 * 4096;
+        c.rs_cap = rs_cap;
         for (gpus, 0..) |*g, r| {
             for (0..RING_SLOTS) |s| {
                 c.send_buf[r][s] = try g.deviceAllocUncompressed(c.max_bytes);
@@ -127,6 +159,7 @@ pub const TpComm = struct {
                 .ar2_f32 = try loadK(g, m, "tp2_allreduce_f32"),
                 .ar4_f32 = try loadK(g, m, "tp4_allreduce_f32"),
                 .rs4_f32 = try loadK(g, m, "tp4_rs_f32"),
+                .push_bf16 = try loadK(g, m, "tp2_push_f32_to_bf16"),
             };
         }
         // Make all ring buffers P2P-resident on every peer device in the shared context.
@@ -330,6 +363,115 @@ pub const TpComm = struct {
                 return error.TpSpinTimeout;
             };
         }
+    }
+
+    /// True when a TP=2 sequence-parallel HC pass of `rows` x `dims` fits the ring: the larger slice's FP32 partial
+    /// fits one rs_buf slot and the whole FP32 partial one send slot.
+    pub fn spFits(c: *const TpComm, rows: usize, dims: usize) bool {
+        if (c.tp != 2 or rows < 2) return false;
+        const big = spSlice(rows, 0).n;
+        return big * dims * 4 <= c.rs_cap and rows * dims * 4 <= c.max_bytes and dims % 4 == 0;
+    }
+
+    /// The next pipeline step (syncing all ranks first when the event ring is full).
+    fn nextStep(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H) !usize {
+        if (c.step >= MAX_PIPE_STEPS) try c.syncAll(gpus, lists);
+        const s = c.step;
+        c.step += 1;
+        return s;
+    }
+
+    /// Each rank waits on the peer's event of step `s` (both signaled first by the caller).
+    fn crossWait(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, s: usize) !void {
+        for (0..2) |r| {
+            var ev = [1]ze.H{c.readyEv(s, 1 - r)};
+            try ze.check(gpus[r].api.zeCommandListAppendWaitOnEvents(lists[r], 1, &ev));
+        }
+    }
+
+    /// XPU_TP_SP_HC: a two-event TP=2 barrier. Rank r signals its event and waits on the peer's, so neither list
+    /// runs past this point before the other reaches it.
+    pub fn barrierEvents(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H) !void {
+        if (c.tp != 2) return error.InvalidTpDegree;
+        const s = try c.nextStep(gpus, lists);
+        for (0..2) |r| try ze.check(gpus[r].api.zeCommandListAppendSignalEvent(lists[r], c.readyEv(s, r)));
+        try c.crossWait(gpus, lists, s);
+    }
+
+    /// XPU_TP_SP_HC=1: TP=2 FP32 ReduceScatter by posted P2P writes. Precondition: rank r's full [rows, dims] FP32
+    /// partial sits in `currentSendBuf(r)`. Each rank copies the peer's slice of its partial into the peer's rs_buf
+    /// slot (a PCIe write, full duplex) and waits on the peer's copy. Returns the slot and, per rank, its own partial
+    /// of its slice (`mine`) and the peer's (`peer`), both in local VRAM.
+    pub fn reduceScatterPushF32(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, rows: usize, dims: usize) !RsSlices {
+        if (!c.spFits(rows, dims)) return error.InvalidAllReduceSize;
+        const s = try c.nextStep(gpus, lists);
+        const slot = s % RING_SLOTS;
+        const pl = rsPlan(rows, dims);
+        // rank 0 writes its partial of rank 1's rows, rank 1 its partial of rank 0's rows
+        for (0..2) |r| {
+            try ze.check(gpus[r].api.zeCommandListAppendMemoryCopy(lists[r], c.rs_buf[1 - r][slot], offPtr(c.send_buf[r][slot], pl.src_at[r] * 4), pl.push_n[r] * 4, c.readyEv(s, r), 0, null));
+        }
+        try c.crossWait(gpus, lists, s);
+        return c.rsSlices(slot, pl);
+    }
+
+    /// XPU_TP_SP_HC=2: reduceScatterPushF32 with the pushed half rounded to BF16 on the way (tp2_push_f32_to_bf16
+    /// reads the local FP32 partial and stores BF16 into the peer's rs_buf slot: half the PCIe bytes). `peer` holds
+    /// BF16, `mine` FP32.
+    pub fn reduceScatterPushBf16(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, rows: usize, dims: usize) !RsSlices {
+        if (!c.spFits(rows, dims)) return error.InvalidAllReduceSize;
+        const s = try c.nextStep(gpus, lists);
+        const slot = s % RING_SLOTS;
+        const pl = rsPlan(rows, dims);
+        for (0..2) |r| {
+            const g = &gpus[r];
+            const k = c.k[r].push_bf16;
+            const n4: u32 = @intCast(pl.push_n[r] / 4);
+            try g.arg(k, 0, offPtr(c.send_buf[r][slot], pl.src_at[r] * 4));
+            try g.arg(k, 1, c.rs_buf[1 - r][slot]);
+            try g.arg(k, 2, @as(i32, @intCast(n4)));
+            const groups: ze.GroupCount = .{ .x = (n4 + 255) / 256 };
+            try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &groups, c.readyEv(s, r), 0, null));
+        }
+        try c.crossWait(gpus, lists, s);
+        return c.rsSlices(slot, pl);
+    }
+
+    fn rsSlices(c: *const TpComm, slot: usize, pl: RsPlan) RsSlices {
+        return .{
+            .slot = slot,
+            .mine = .{ offPtr(c.send_buf[0][slot], pl.mine_at[0] * 4), offPtr(c.send_buf[1][slot], pl.mine_at[1] * 4) },
+            .peer = .{ c.rs_buf[0][slot], c.rs_buf[1][slot] },
+        };
+    }
+
+    /// XPU_TP_SP_HC: TP=2 BF16 AllGather by posted P2P writes into `bufs` ([rows, dims] BF16 on each rank,
+    /// uncompressed and resident on the peer). Precondition: rank 0 wrote rows [0, ceil(rows / 2)) of bufs[0] and
+    /// rank 1 the rest of bufs[1]. Each rank copies its slice into the peer's buffer and waits on the peer's copy.
+    /// Every call follows the entry barrierEvents or a reduceScatterPush*, which wait on both ranks having finished
+    /// the previous reader of `bufs`, so no peer write races a reader.
+    pub fn allGatherBf16Direct(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, bufs: []const *anyopaque, rows: usize, dims: usize) !void {
+        if (c.tp != 2 or rows < 2) return error.InvalidAllReduceSize;
+        const s = try c.nextStep(gpus, lists);
+        for (0..2) |r| {
+            const sl = spSlice(rows, r);
+            const at = sl.row0 * dims * 2;
+            try ze.check(gpus[r].api.zeCommandListAppendMemoryCopy(lists[r], offPtr(bufs[1 - r], at), offPtr(bufs[r], at), sl.n * dims * 2, c.readyEv(s, r), 0, null));
+        }
+        try c.crossWait(gpus, lists, s);
+    }
+
+    /// XPU_TP_SP_HC: copies `bytes` (one BF16 row) from rank 1's `src_rk1` to each of rank 0's `dsts_rk0`. Rank 1
+    /// writes it into rank 0's rs_buf slot of this step (uncompressed and resident, so the P2P write is safe whatever
+    /// the destinations' compression), rank 0 waits on it and copies it locally.
+    pub fn broadcastRowBf16(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, src_rk1: *anyopaque, dsts_rk0: []const *anyopaque, bytes: usize) !void {
+        if (c.tp != 2 or bytes > c.rs_cap) return error.InvalidAllReduceSize;
+        const s = try c.nextStep(gpus, lists);
+        const stage = c.rs_buf[0][s % RING_SLOTS];
+        try ze.check(gpus[1].api.zeCommandListAppendMemoryCopy(lists[1], stage, src_rk1, bytes, c.readyEv(s, 1), 0, null));
+        var ev = [1]ze.H{c.readyEv(s, 1)};
+        try ze.check(gpus[0].api.zeCommandListAppendWaitOnEvents(lists[0], 1, &ev));
+        for (dsts_rk0) |dst| try ze.check(gpus[0].api.zeCommandListAppendMemoryCopy(lists[0], dst, stage, bytes, null, 0, null));
     }
 
     /// Queues an async cross-GPU FP16 AllReduce from `src_opt` (or `currentSendBuf(r)` if null) into `dst[r]`.
@@ -562,3 +704,7 @@ pub const TpComm = struct {
         }
     }
 };
+
+fn offPtr(p: *anyopaque, bytes: usize) *anyopaque {
+    return @ptrFromInt(@intFromPtr(p) + bytes);
+}

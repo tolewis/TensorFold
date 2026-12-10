@@ -37,6 +37,7 @@ const Q4 = ld.Q4;
 const HcW = ld.HcW;
 const LayerW = ld.LayerW;
 const off = ld.off;
+const SpSlice = @import("xpu_tp").SpSlice;
 
 pub fn checkIds(ids: []const u32) !void {
     for (ids) |tok| if (tok >= vocab) return error.InvalidTokenId;
@@ -185,9 +186,68 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
         try d.launch(v.hc_pre4, .{ .x = 4, .y = pf.hcPre4Y(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, r_i });
         return hcReadoutPost(d, a, hc, rows, null);
     };
+    // XPU_PF_HC_Q8=1 on rows > 16 with the dense W4A8 scratch (XPU_FAST_PREFILL=2): fn_hc_writeback_norm_pre4_q8 writes
+    // H, NORM and the quantized NORM in one launch, and hc_down reads that (no fn_act_q8_g32 pass over NORM)
+    if (rows > q4f.max_rows) if (d.hc_wbn_q8) |k| if (d.kf_prefill) |kp| if (kp.w8) |w8| if (w8.layout.denseFits(rows, hc.down.k)) {
+        const p = denseQ8(w8, hc.down.k);
+        try d.launch(k, .{ .x = 4, .y = pf.hcPre4Y(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, @as(i32, @intCast(rows)), p.q, p.s, p.b, p.ms });
+        return hcReadoutPost(d, a, hc, rows, p);
+    };
     const wb_norm = if (d.kf_ctrl) |kf| kf.hc_writeback_norm else d.k.hc_writeback_norm;
     try d.launch(wb_norm, .{ .x = 4, .y = @intCast(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br });
     try hcReadoutPost(d, a, hc, rows, null);
+}
+
+/// The dense W4A8 scratch of a `k`-column activation (where quantDense and fn_hc_writeback_norm_pre4_q8 write).
+fn denseQ8(w8: ld.PrefillW8, k: usize) Q8Ptrs {
+    return q8Ptrs(w8.base.?, w8.layout.dq_off, .{ .ms = w8.layout.ms_d, .k = k });
+}
+
+/// XPU_TP_SP_HC: `a` with its row-indexed HC buffers (h, norm, act, inj, mixed) starting at row `row0`, for the HC
+/// readout of a rank's row slice. Every other buffer is shared with `a`.
+pub fn spActs(a: *const RankActs, shp: ld.TpShape, row0: usize) RankActs {
+    var s = a.*;
+    s.h = off(a.h, row0 * shp.ms.wide * 2);
+    s.norm = off(a.norm, row0 * shp.ms.wide * 2);
+    s.act = off(a.act, row0 * shp.ms.low * 2);
+    s.inj = off(a.inj, row0 * streams * 2);
+    s.mixed = off(a.mixed, row0 * shp.ms.dims * 2);
+    return s;
+}
+
+/// XPU_TP_SP_HC: the branch-free HC readout of rows [sl.row0, sl.row0 + sl.n) (Layer 1's attention readout after
+/// PLE): H, NORM, ACT, INJ and MIXED of the slice only.
+pub fn hcReadoutSp(d: *Dev, a: *RankActs, shp: ld.TpShape, hc: HcW, sl: SpSlice) !void {
+    var s = spActs(a, shp, sl.row0);
+    try hcReadout(d, &s, hc, s.h, a.dummy, a.dummy, 0, sl.n);
+}
+
+/// XPU_TP_SP_HC: the HC readout of rank `rank`'s slice `sl` straight from the TP=2 ReduceScatter: one
+/// fn_hc_rs_wbn_q8_{f32,bf16} launch sums the two partials (`mine`, `peer`, both local) in rank order and writes H,
+/// NORM and the quantized NORM, then hc_down and the up-mix run on the slice.
+pub fn hcReadoutRsSp(d: *Dev, a: *RankActs, shp: ld.TpShape, hc: HcW, sl: SpSlice, mine: *anyopaque, peer: *anyopaque, bf16_peer: bool, rank: usize) !void {
+    mixedDirty(d);
+    const hck = d.hc_kernels orelse return error.SpHcUnavailable;
+    const kp = d.kf_prefill orelse return error.SpHcUnavailable;
+    const w8 = kp.w8 orelse return error.SpHcUnavailable;
+    if (!w8.layout.denseFits(sl.n, hc.down.k)) return error.SpHcUnavailable;
+    var s = spActs(a, shp, sl.row0);
+    const p = denseQ8(w8, hc.down.k);
+    const k = if (bf16_peer) hck.rs_wbn_q8_bf16 else hck.rs_wbn_q8_f32;
+    try d.launch(k, .{ .x = 4, .y = pf.hcPre4Y(sl.n) }, .{
+        s.h, mine, peer, s.inj, hc.scale, s.norm, eps, @as(i32, @intCast(rank)), @as(i32, @intCast(sl.n)), p.q, p.s, p.b, p.ms,
+    });
+    try hcReadoutPost(d, &s, hc, sl.n, p);
+}
+
+/// XPU_TP_SP_HC: the last layer's MoE writeback of rank `rank`'s slice `sl` straight from the TP=2 ReduceScatter
+/// (fn_hc_rs_writeback_only_{f32,bf16}: the rank-ordered sum, then fn_hc_writeback_only).
+pub fn hcWritebackRsSp(d: *Dev, a: *RankActs, shp: ld.TpShape, sl: SpSlice, mine: *anyopaque, peer: *anyopaque, bf16_peer: bool, rank: usize) !void {
+    const hck = d.hc_kernels orelse return error.SpHcUnavailable;
+    const k = if (bf16_peer) hck.rs_wb_only_bf16 else hck.rs_wb_only_f32;
+    try d.launch(k, .{ .x = @intCast(sl.n), .y = @intCast(shp.ms.dims / 256) }, .{
+        off(a.h, sl.row0 * shp.ms.wide * 2), mine, peer, off(a.inj, sl.row0 * streams * 2), @as(i32, @intCast(rank)), @as(i32, @intCast(sl.n)),
+    });
 }
 
 /// Runs `hc_down` + `hc_upmix` assuming `a.h` and `a.norm` were already produced (e.g. by `allReduceHcNormSpin`).
@@ -957,10 +1017,8 @@ fn moeVerifyDownCombine(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShap
     const sh_k: i32 = if (has_sh) @intCast(sd.k) else 0;
     const sh_ks: i32 = if (has_sh) @intCast(q4f.qmvPlan(sd.k, sd.n).ks) else 1;
     try d.launch(d.kf_vf.?.down_combine, .{ .x = ld.vfDownTiles(shp.ms.dims) }, .{
-        a.moe_act, a.active, a.exp_grp, a.n_act, a.row_list, a.wts, down.w.?, down.s.?, down.b.?,
-        a.sh_act,  if (has_sh) sd.w.? else down.w.?, if (has_sh) sd.s.? else down.s.?, if (has_sh) sd.b.? else down.b.?,
-        out_f32,   sh_k,                              sh_ks,                          @as(i32, @intFromBool(has_sh)),
-        @as(i32, @intCast(rows)),
+        a.moe_act, a.active,                         a.exp_grp,                        a.n_act,                          a.row_list, a.wts, down.w.?, down.s.?,                       down.b.?,
+        a.sh_act,  if (has_sh) sd.w.? else down.w.?, if (has_sh) sd.s.? else down.s.?, if (has_sh) sd.b.? else down.b.?, out_f32,    sh_k,  sh_ks,    @as(i32, @intFromBool(has_sh)), @as(i32, @intCast(rows)),
     });
 }
 
@@ -1195,7 +1253,7 @@ pub fn gdnRankTree(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *Ran
     try linearBf16(d, lw.proj, a.mixed, rs.saved_proj[li], rows);
     try d.launch(kd.gdn_step_tree, .{ .x = @intCast(shp.nk) }, .{
         rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, lw.norm.?, rs.state[li], rs.tmp_state[li],
-        dt.tree_gdn_state, dt.d_tree, a.gout, eps, nk_i, nv_i,
+        dt.tree_gdn_state, dt.d_tree,   a.gout,  eps,        nk_i,    nv_i,
     });
     try linearF32(d, lw.out, a.gout, out_f32, rows);
 }
@@ -1217,8 +1275,8 @@ pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: 
 
     try linearBf16(d, lw.proj, a.mixed, a.proj, rows);
     try d.launch(kd.attn_prep_tree, .{ .x = r_u, .y = @intCast(shp.nq + shp.nkv + index_heads + 1) }, .{
-        a.proj, dpos, dt.d_tree, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, r.weights[rk].inv_freq, a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?,
-        a.iq, kv.ikc, eps, pw_i, nq_i, nkv_i,
+        a.proj, dpos,   dt.d_tree, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, r.weights[rk].inv_freq, a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?,
+        a.iq,   kv.ikc, eps,       pw_i,         nq_i,         nkv_i,
     });
 
     const max_keys = @min(pos0 + rows, 2048 + 3 + rows);

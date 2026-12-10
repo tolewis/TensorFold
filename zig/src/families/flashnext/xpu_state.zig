@@ -687,7 +687,8 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .norm = try d.allocZero(chunk_cap * shp.ms.wide * 2),
         .act = try d.allocZero(chunk_cap * shp.ms.low * 2),
         .inj = try d.allocZero(chunk_cap * streams * 2),
-        .mixed = try d.allocZero(chunk_cap * shp.ms.dims * 2),
+        // TP > 1: XPU_TP_SP_HC AllGathers write the peer's mixed over P2P (uncompressed; Runner.initTp makes it resident)
+        .mixed = if (shp.tp > 1) try d.allocZeroPeer(chunk_cap * shp.ms.dims * 2) else try d.allocZero(chunk_cap * shp.ms.dims * 2),
         .branch = try d.allocZero(chunk_cap * shp.ms.dims * 4),
         .mtp_branch = try d.allocZero(chunk_cap * shp.ms.dims * 2),
         .proj = try d.allocZero(chunk_cap * max_pw * 2),

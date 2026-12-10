@@ -222,6 +222,11 @@ const valid = [_]Case{
     .{ .name = "XPU_TP_SPIN", .raw = "1", .n = 1 },
     .{ .name = "XPU_TP_HC_FUSE", .raw = "0", .n = 0 },
     .{ .name = "XPU_TP_HC_FUSE", .raw = "1", .n = 1 },
+    .{ .name = "XPU_PF_HC_Q8", .raw = "0", .n = 0 },
+    .{ .name = "XPU_PF_HC_Q8", .raw = "1", .n = 1 },
+    .{ .name = "XPU_TP_SP_HC", .raw = "0", .n = 0 },
+    .{ .name = "XPU_TP_SP_HC", .raw = "1", .n = 1 },
+    .{ .name = "XPU_TP_SP_HC", .raw = "2", .n = 2 },
     .{ .name = "XPU_PLE_VRAM", .raw = "0", .n = 0 },
     .{ .name = "XPU_PLE_VRAM", .raw = "1", .n = 1 },
     .{ .name = "XPU_PLE_ASYNC", .raw = "0", .n = 0 },
@@ -357,8 +362,8 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
         .{ "XPU_CTX", "0" },                           .{ "XPU_CTX", "262145" },
         .{ "XPU_CHUNK", "0" },                         .{ "XPU_CHUNK", "8193" },
         .{ "XPU_CHUNK_SOLO", "0" },                    .{ "XPU_CHUNK_SOLO", "8193" },
-        .{ "XPU_ROOT_COPIES", "2" },                    .{ "XPU_ROOT_COPIES", "yes" },
-        .{ "XPU_COPY_MATCH", "0" },                      .{ "XPU_COPY_MATCH", "65" },
+        .{ "XPU_ROOT_COPIES", "2" },                   .{ "XPU_ROOT_COPIES", "yes" },
+        .{ "XPU_COPY_MATCH", "0" },                    .{ "XPU_COPY_MATCH", "65" },
         .{ "XPU_MTP_DEPTH", "0" },                     .{ "XPU_MTP_DEPTH", "16" },
         .{ "XPU_DEVICE_ID", "0" },                     .{ "XPU_DEVICE_ID", "0xzz" },
         .{ "TF_SLIDE_POCKET_KEY", "AUTO" },            .{ "TF_DRAMA_PREFILL_ROWS", "4096x" },
@@ -394,6 +399,25 @@ test "environment: XPU_TP_HC_FUSE is a 0 or 1 flag, off when unset or blank" {
     try t.expect(!try e.value(bool, name, "0", false));
     try t.expect(try e.value(bool, name, "1", false));
     for ([_][]const u8{ "2", "01", "fuse", "-1" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+}
+
+test "environment: XPU_PF_HC_Q8 is a 0 or 1 flag, off when unset or blank" {
+    const name = "XPU_PF_HC_Q8";
+    try t.expect(!try e.value(bool, name, null, false));
+    try t.expect(!try e.value(bool, name, " ", false));
+    try t.expect(!try e.value(bool, name, "0", false));
+    try t.expect(try e.value(bool, name, "1", false));
+    for ([_][]const u8{ "2", "01", "q8", "-1" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+}
+
+test "environment: XPU_TP_SP_HC is 0, 1 or 2, 0 when unset or blank" {
+    const name = "XPU_TP_SP_HC";
+    try t.expectEqual(@as(u32, 0), try e.value(u32, name, null, 0));
+    try t.expectEqual(@as(u32, 0), try e.value(u32, name, " ", 0));
+    try t.expectEqual(@as(u32, 0), try e.value(u32, name, "0", 0));
+    try t.expectEqual(@as(u32, 1), try e.value(u32, name, "1", 0));
+    try t.expectEqual(@as(u32, 2), try e.value(u32, name, "2", 0));
+    for ([_][]const u8{ "3", "-1", "fp32", "1.5" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
 }
 
 test "environment: XPU_PLE_VRAM is a 0 or 1 flag, off when unset or blank" {

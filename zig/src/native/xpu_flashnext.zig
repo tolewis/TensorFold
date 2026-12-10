@@ -149,6 +149,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const pf_moe4: u32 = try settings.read(u32, "XPU_PF_MOE4", 0);
     const tp_spin: bool = try settings.read(bool, "XPU_TP_SPIN", false);
     const tp_hc_fuse: bool = try settings.read(bool, "XPU_TP_HC_FUSE", false);
+    const pf_hc_q8: bool = try settings.read(bool, "XPU_PF_HC_Q8", false);
+    const tp_sp_hc: u32 = try settings.read(u32, "XPU_TP_SP_HC", 0);
     const ple_vram: bool = try settings.read(bool, "XPU_PLE_VRAM", false);
     const ple_async: bool = try settings.read(bool, "XPU_PLE_ASYNC", false);
     const moe_ishard: bool = try settings.read(bool, "XPU_MOE_ISHARD", false);
@@ -192,6 +194,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .pf_moe4 = pf_moe4,
         .tp_spin = tp_spin,
         .tp_hc_fuse = tp_hc_fuse,
+        .pf_hc_q8 = pf_hc_q8,
+        .tp_sp_hc = tp_sp_hc,
         .ple_vram = ple_vram,
         .ple_async = ple_async,
         .moe_ishard = moe_ishard,
@@ -291,12 +295,14 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     defer gpa.free(p1);
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, ple={s}, moe_shard={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, pf_hc_q8={s}, tp_sp_hc={s}, ple={s}, moe_shard={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             p1,
             engine.attnPrefillName(),
             engine.tpSpinName(),
             engine.tpHcFuseName(),
+            engine.pfHcQ8Name(),
+            engine.tpSpHcName(),
             engine.pleName(),
             engine.moeShardName(),
             engine.l0GraphName(),

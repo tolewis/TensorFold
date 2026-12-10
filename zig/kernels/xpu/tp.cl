@@ -165,6 +165,20 @@ KERNEL(256) void tp4_rs_f32(
     vstore4(s, idx, rs_out);
 }
 
+// XPU_TP_SP_HC=2 (WP-K15c): the BF16 half of the TP=2 posted-write ReduceScatter. Reads n4 float4 of this rank's
+// FP32 partial (local) and stores them as BF16 (round to nearest even) straight into the peer's receive slot over P2P.
+// Grid: (ceil(n4 / 256)), WG = 256.
+KERNEL(256) void tp2_push_f32_to_bf16(
+    global const float *src,
+    global ushort *peer_dst,
+    int n4)
+{
+    const int idx = get_global_id(0);
+    if (idx >= n4) return;
+    const float4 v = vload4(idx, src);
+    vstore4((ushort4)(f2bf(v.s0), f2bf(v.s1), f2bf(v.s2), f2bf(v.s3)), idx, peer_dst);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // XPU_TP_SPIN=1: TP=2 FP32 AllReduce with no Level Zero events (peer store + device epoch flags).
 // One work-group of 256 per rank, at most TP_SPIN_MAX_N4 float4 (rows <= 48 of up to 2560: decode, verify, and

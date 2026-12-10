@@ -69,6 +69,12 @@ pub const Options = struct {
     tp_spin: bool = false,
     /// XPU_TP_HC_FUSE=1: fuse TP=2 spin AllReduce with HC writeback + RMSNorm (requires XPU_TP_SPIN=1 and TP=2).
     tp_hc_fuse: bool = false,
+    /// XPU_PF_HC_Q8=1: rows > 16 HC writeback + norm also quantizes NORM for hc_down in one launch (needs XPU_FAST_CTRL=1
+    /// and XPU_FAST_PREFILL=2).
+    pf_hc_q8: bool = false,
+    /// XPU_TP_SP_HC: 0 off; 1 or 2 runs TP=2 prefill HC sublayers sequence-parallel over posted P2P writes (1: FP32
+    /// ReduceScatter, bit-exact; 2: BF16 ReduceScatter). Needs XPU_PF_HC4=1 and XPU_FAST_PREFILL=2.
+    tp_sp_hc: u32 = 0,
     /// XPU_PLE_VRAM=1: shard Layer 1 PLE n-gram table into GPU VRAM (falls back to host RAM if < 4 GiB headroom).
     ple_vram: bool = false,
     /// XPU_PLE_ASYNC=1: overlap the host PLE gather with Layer 0 via the double-buffered async staging.
@@ -156,6 +162,11 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
+        if (o.pf_hc_q8) runner.loadPfHcQ8() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        runner.loadTpSpHc(o.tp_sp_hc);
         if (o.pf_qmm4 > 0) runner.loadQmmv3(@intCast(o.pf_qmm4)) catch |err| {
             runner.deinit();
             return err;
@@ -277,6 +288,20 @@ pub const Engine = struct {
     /// The TP+HC fusion for the startup banner: "on" (XPU_TP_HC_FUSE=1 with XPU_TP_SPIN=1 on TP=2) or "off".
     pub fn tpHcFuseName(e: *const Engine) []const u8 {
         return if (e.r.tp_hc_fuse) "on" else "off";
+    }
+
+    /// The fused HC writeback + norm + q8 for the startup banner: "on" (XPU_PF_HC_Q8=1 with XPU_FAST_CTRL=1) or "off".
+    pub fn pfHcQ8Name(e: *const Engine) []const u8 {
+        return if (e.r.pf_hc_q8) "on" else "off";
+    }
+
+    /// The TP=2 sequence-parallel HC for the startup banner: "fp32", "bf16" (XPU_TP_SP_HC=1, 2 when usable) or "off".
+    pub fn tpSpHcName(e: *const Engine) []const u8 {
+        return switch (e.r.tp_sp_hc) {
+            1 => "fp32",
+            2 => "bf16",
+            else => "off",
+        };
     }
 
     /// The PLE table location for the startup banner: "vram" (XPU_PLE_VRAM=1 active) or "host".
@@ -737,6 +762,7 @@ test {
     _ = @import("xpu_attn_prefill_test.zig");
     _ = @import("xpu_k10a_test.zig");
     _ = @import("xpu_tp_hc_fuse_test.zig");
+    _ = @import("xpu_tp_sphc_test.zig");
     _ = @import("xpu_ple_vram_test.zig");
     _ = @import("xpu_moe_ishard_test.zig");
     _ = @import("xpu_graph_test.zig");

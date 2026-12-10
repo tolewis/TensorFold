@@ -610,7 +610,12 @@ pub const HcPrefillKernels = struct {
     down: ze.H, // fn_hc_down_pre128: the W4A8 hyper-connection down on quantized NORM (CT=1 NB=4, 8 SGs).
     writeback_norm: ze.H, // fn_hc_writeback_norm_pre8: 8-row writeback + norm (1 barrier / 1 BR read).
     act_q8: ze.H, // fn_act_q8_g32_v2: the 8-SG W4A8 G32 quantizer (16 GRF per row).
-    module: ze.H, // the image module supplying all four.
+    // XPU_TP_SP_HC=1|2 (WP-K15c): the TP=2 ReduceScatter-fused HC writeback + norm + q8 and final writeback.
+    rs_wbn_q8_f32: ze.H = null, // fn_hc_rs_wbn_q8_f32
+    rs_wbn_q8_bf16: ze.H = null, // fn_hc_rs_wbn_q8_bf16
+    rs_wb_only_f32: ze.H = null, // fn_hc_rs_writeback_only_f32
+    rs_wb_only_bf16: ze.H = null, // fn_hc_rs_writeback_only_bf16
+    module: ze.H, // the image module supplying all of them.
     hcd_tiles: usize, // FN_HCD_SGS the image was compiled for (9 for 35B, 11 for 125B).
     wg_down: u32, // 128.
     wg_upmix: u32, // 256.
@@ -741,6 +746,7 @@ pub const Dev = struct {
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
     kf_v2: ?PrefillV2Kernels = null, // set by loadPrefillV2 (XPU_PREFILL_V2=1): wider prefill tiles and fused epilogues
     kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention + XMX scores
+    hc_wbn_q8: ze.H = null, // set by loadPfHcQ8 (XPU_PF_HC_Q8=1): fn_hc_writeback_norm_pre4_q8 of the XPU_FAST_CTRL=1 image
     hc_kernels: ?HcPrefillKernels = null, // set by loadHcPrefill (XPU_PF_HC4=1): 128-GRF hc prefill (fn_hc_upmix_pre128 + fn_hc_down_pre128 + fn_hc_writeback_norm_pre8)
     prof: Prof = .{},
 
@@ -1065,11 +1071,23 @@ pub const Dev = struct {
             .down = try d.loadK(m, "fn_hc_down_pre128", 128),
             .writeback_norm = try d.loadK(m, "fn_hc_writeback_norm_pre8", 256),
             .act_q8 = try d.loadK(m, "fn_act_q8_g32_v2", 128),
+            .rs_wbn_q8_f32 = try d.loadK(m, "fn_hc_rs_wbn_q8_f32", 256),
+            .rs_wbn_q8_bf16 = try d.loadK(m, "fn_hc_rs_wbn_q8_bf16", 256),
+            .rs_wb_only_f32 = try d.loadK(m, "fn_hc_rs_writeback_only_f32", 256),
+            .rs_wb_only_bf16 = try d.loadK(m, "fn_hc_rs_writeback_only_bf16", 256),
             .module = m,
             .hcd_tiles = if (is35) 9 else 11,
             .wg_down = 128,
             .wg_upmix = 256,
         };
+    }
+
+    /// XPU_PF_HC_Q8=1: fn_hc_writeback_norm_pre4_q8 from the XPU_FAST_CTRL=1 image (kf_ctrl.module); false when that
+    /// image is not loaded.
+    pub fn loadPfHcQ8(d: *Dev) !bool {
+        const kc = d.kf_ctrl orelse return false;
+        d.hc_wbn_q8 = try d.loadK(kc.module, "fn_hc_writeback_norm_pre4_q8", @import("xpu_prefill.zig").wg_hc_pre4);
+        return true;
     }
 
     /// Load the XPU_L0_GRAPH=1 images (`fn_graph_kv.cl`, both shapes) into `d.kf_graph` and make the rank's regular
