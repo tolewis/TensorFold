@@ -622,4 +622,15 @@ KERNEL(256) void fn_hc_rs_writeback_only_bf16(global ushort *restrict H, global 
   }
 }
 
+// XPU_TP_SP_HC + DFlash2 stream-mean tap on rank 1's slice: OUT[g * FN_D + d] = to_bf(0.25f * sum_s H[(row0+g)*4*FN_D + s*FN_D + d]).
+// Bit-identical to fn_df2_tap_hc_mean; grid (count, FN_D / 256), WG = 256.
+KERNEL(256) void fn_hc_stream_mean(global const ushort *restrict H, global ushort *restrict OUT, int row0) {
+  const long g = get_group_id(0);
+  const long r = g + row0;
+  const int d = (int)get_group_id(1) * 256 + (int)get_local_id(0);
+  global const ushort *h = H + r * FN_WIDE + d;
+  const float s = ((bf(h[0]) + bf(h[FN_D])) + bf(h[2 * FN_D])) + bf(h[3 * FN_D]);
+  OUT[g * FN_D + d] = to_bf(0.25f * s);
+}
+
 #endif

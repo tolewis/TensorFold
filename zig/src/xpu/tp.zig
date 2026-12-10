@@ -461,16 +461,23 @@ pub const TpComm = struct {
         try c.crossWait(gpus, lists, s);
     }
 
-    /// XPU_TP_SP_HC: copies `bytes` (one BF16 row) from rank 1's `src_rk1` to each of rank 0's `dsts_rk0`. Rank 1
-    /// writes it into rank 0's rs_buf slot of this step (uncompressed and resident, so the P2P write is safe whatever
-    /// the destinations' compression), rank 0 waits on it and copies it locally.
-    pub fn broadcastRowBf16(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, src_rk1: *anyopaque, dsts_rk0: []const *anyopaque, bytes: usize) !void {
+    /// XPU_TP_SP_HC: copies `bytes` (<= rs_cap) from rank 1's `src_rk1` into rank 0's rs_buf staging slot for this
+    /// step, signals rank 0, and returns the rank-0 pointer so rank 0 can read it immediately on lists[0].
+    pub fn pushToRank0(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, src_rk1: *anyopaque, bytes: usize) !*anyopaque {
         if (c.tp != 2 or bytes > c.rs_cap) return error.InvalidAllReduceSize;
         const s = try c.nextStep(gpus, lists);
         const stage = c.rs_buf[0][s % RING_SLOTS];
         try ze.check(gpus[1].api.zeCommandListAppendMemoryCopy(lists[1], stage, src_rk1, bytes, c.readyEv(s, 1), 0, null));
         var ev = [1]ze.H{c.readyEv(s, 1)};
         try ze.check(gpus[0].api.zeCommandListAppendWaitOnEvents(lists[0], 1, &ev));
+        return stage;
+    }
+
+    /// XPU_TP_SP_HC: copies `bytes` (one BF16 row) from rank 1's `src_rk1` to each of rank 0's `dsts_rk0`. Rank 1
+    /// writes it into rank 0's rs_buf slot of this step (uncompressed and resident, so the P2P write is safe whatever
+    /// the destinations' compression), rank 0 waits on it and copies it locally.
+    pub fn broadcastRowBf16(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, src_rk1: *anyopaque, dsts_rk0: []const *anyopaque, bytes: usize) !void {
+        const stage = try c.pushToRank0(gpus, lists, src_rk1, bytes);
         for (dsts_rk0) |dst| try ze.check(gpus[0].api.zeCommandListAppendMemoryCopy(lists[0], dst, stage, bytes, null, 0, null));
     }
 

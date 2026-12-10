@@ -615,6 +615,7 @@ pub const HcPrefillKernels = struct {
     rs_wbn_q8_bf16: ze.H = null, // fn_hc_rs_wbn_q8_bf16
     rs_wb_only_f32: ze.H = null, // fn_hc_rs_writeback_only_f32
     rs_wb_only_bf16: ze.H = null, // fn_hc_rs_writeback_only_bf16
+    stream_mean: ze.H = null, // fn_hc_stream_mean (DFlash2 stream-mean tap on rank 1's SP slice)
     module: ze.H, // the image module supplying all of them.
     hcd_tiles: usize, // FN_HCD_SGS the image was compiled for (9 for 35B, 11 for 125B).
     wg_down: u32, // 128.
@@ -1075,6 +1076,7 @@ pub const Dev = struct {
             .rs_wbn_q8_bf16 = try d.loadK(m, "fn_hc_rs_wbn_q8_bf16", 256),
             .rs_wb_only_f32 = try d.loadK(m, "fn_hc_rs_writeback_only_f32", 256),
             .rs_wb_only_bf16 = try d.loadK(m, "fn_hc_rs_writeback_only_bf16", 256),
+            .stream_mean = try d.loadK(m, "fn_hc_stream_mean", 256),
             .module = m,
             .hcd_tiles = if (is35) 9 else 11,
             .wg_down = 128,

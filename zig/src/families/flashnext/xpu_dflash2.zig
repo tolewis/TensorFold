@@ -479,6 +479,15 @@ pub const Drafter = struct {
         if (df.tap_mixed) try d.launch(k.tap_copy, grid, .{mixed} ++ args) else try d.launch(k.tap_hc_mean, grid, .{h} ++ args);
     }
 
+    /// XPU_TP_SP_HC: copies `count` pre-averaged BF16 rows from `src` ([count, 2048]) into `taps` starting at `dst_row0`.
+    pub fn captureTapCopied(df: *const Drafter, d: *Dev, src: *anyopaque, taps: *anyopaque, count: usize, tap: usize, dst_row0: usize) !void {
+        if (count == 0) return;
+        const k = d.kf_df2.?;
+        const grid: ze.GroupCount = .{ .x = @intCast(count), .y = hidden / 256 };
+        const dst = ld.off(taps, dst_row0 * df.cfg.ntaps * hidden * 2);
+        try d.launch(k.tap_copy, grid, .{ src, dst, @as(i32, @intCast(tap)), @as(i32, @intCast(df.cfg.ntaps)), @as(i32, 0) });
+    }
+
     /// The context K/V of pass rows [0, n) at `pos0` (taps [n, ntaps, 2048]) into the stream's ring. Launches only.
     pub fn absorb(df: *Drafter, d: *Dev, ss: *SeqState, taps: *anyopaque, pos0: usize, n: usize, skip_below: usize) !void {
         const lo = Cursor.firstRow(pos0, n, skip_below, df.ring);

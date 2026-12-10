@@ -481,7 +481,8 @@ pub const Runner = struct {
             .graph_rec = graph_rec,
             .save_prompt_streams = save_prompt_streams,
             .logits_mode = logits_mode,
-            .taps_ok = if (r.df) |df| df.tap_mixed else true,
+            // spCaptureDFlashTap averages rank 1's H slice and pushes it to rank 0, so stream-mean taps work too
+            .taps_ok = true,
             .kernels = d0.hc_kernels != null and w8 != null,
             .fits = if (w8) |w| w.layout.denseFits(rows, r.shp.ms.wide) and r.comm.spFits(rows, r.shp.ms.dims) else false,
         });
@@ -508,6 +509,29 @@ pub const Runner = struct {
         const bufs = [2]*anyopaque{ r.acts[0].mixed, r.acts[1].mixed };
         try r.comm.allGatherBf16Direct(r.gpus[0..2], r.lists[0..2], &bufs, rows, r.shp.ms.dims);
         for (0..2) |rk| ops.mixedDirty(&r.devs[rk]);
+    }
+
+    /// XPU_TP_SP_HC: DFlash2 stream-mean tap across both ranks' H slices. Rank 0 averages its slice directly into
+    /// `taps`; rank 1 averages its slice into `acts[1].branch`, pushes it to rank 0's rs_buf slot, and rank 0 copies
+    /// it into `taps` at rows [max(row0, sl1.row0), rows). Bit-identical to non-SP `captureDFlashTap`.
+    fn spCaptureDFlashTap(r: *Runner, taps: *anyopaque, rows: usize, tap_idx: usize, row0: usize) !void {
+        if (row0 >= rows) return;
+        const sl0 = tp_mod.spSlice(rows, 0);
+        const sl1 = tp_mod.spSlice(rows, 1);
+        if (row0 < sl0.n) {
+            try r.captureDFlashTap(0, r.acts[0].h, r.acts[0].mixed, taps, sl0.n, tap_idx, row0);
+        }
+        const r1_start = @max(row0, sl1.row0);
+        const r1_cnt = rows - r1_start;
+        if (r1_cnt > 0) {
+            const d1 = &r.devs[1];
+            const hck = d1.hc_kernels orelse return error.SpHcUnavailable;
+            try d1.launch(hck.stream_mean, .{ .x = @intCast(r1_cnt), .y = @intCast(r.shp.ms.dims / 256) }, .{
+                r.acts[1].h, r.acts[1].branch, @as(i32, @intCast(r1_start)),
+            });
+            const stage = try r.comm.pushToRank0(r.gpus[0..2], r.lists[0..2], r.acts[1].branch, r1_cnt * r.shp.ms.dims * 2);
+            try r.df.?.captureTapCopied(&r.devs[0], stage, taps, r1_cnt, tap_idx, r1_start);
+        }
     }
 
     /// XPU_TP_SP_HC: the last layer's ReduceScatter + MoE writeback on each slice, then the last row (rank 1's)
@@ -1260,7 +1284,11 @@ pub const Runner = struct {
             // a.h now holds layer l - 1's output (written back by the readout), a.mixed layer l's attention input
             if (df_taps) |taps| {
                 if (r.dflashTapSlotForNextLayer(l)) |tap_idx| {
-                    try r.captureDFlashTap(0, r.acts[0].h, r.acts[0].mixed, taps, rows, tap_idx, df_row0);
+                    if (sp_hc and !r.df.?.tap_mixed) {
+                        try r.spCaptureDFlashTap(taps, rows, tap_idx, df_row0);
+                    } else {
+                        try r.captureDFlashTap(0, r.acts[0].h, r.acts[0].mixed, taps, rows, tap_idx, df_row0);
+                    }
                 }
             }
             for (0..r.tp) |rk| {
