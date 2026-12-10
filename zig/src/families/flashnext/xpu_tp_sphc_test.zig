@@ -416,6 +416,138 @@ test "XPU_TP_SP_HC: TpComm.spFits takes rows whose larger slice fits an rs_buf s
     try t.expect(!c1.spFits(64, dims));
     // the send slot ring maps a reset step to the same slot (syncAll at MAX_PIPE_STEPS keeps currentSendBuf)
     try t.expectEqual(@as(usize, 0), tp.MAX_PIPE_STEPS % tp.RING_SLOTS);
+    // SP_HC=2 local BF16 convert stages into the upper half of rs_buf[r][slot] and DMAs into peer's lower half
+    for ([_]usize{ 64, 65, 512, 8191, 8192 }) |rows| {
+        const pl = tp.rsPlan(rows, dims);
+        try t.expect(pl.push_n[0] * 2 <= c.rs_cap / 2 and pl.push_n[1] * 2 <= c.rs_cap / 2);
+    }
+}
+
+/// Host mirror of v4 `hc_wbn_q8_pre8` (fn_hc_prefill.cl): WG = FN_D_GROUPS (64/80), 8 rows/WG, single BR load
+/// across 4 streams, SLM-staged coalesced XS/XB flush with zeroed XB tail rows for r0 + rr >= R.
+fn wbnQ8Pre8Row(sh: Shape, h: []u16, norm: []u16, br_all: []const f32, inj: []const u16, scale: []const f32, rows: usize, q: Q8) void {
+    const d_groups = sh.d / 32;
+    const nsg = d_groups / 16;
+    const wide_gt = sh.groups() / 16;
+    const n_blocks = (rows + 7) / 8;
+    for (0..n_blocks) |blk| {
+        const r0 = blk * 8;
+        const n_valid = @min(@as(usize, 8), rows - r0);
+        var slm_xs: [320][8]f32 = @splat(@splat(0));
+        var slm_xb: [4][20][8][16]u16 = @splat(@splat(@splat(@splat(0))));
+        for (0..n_valid) |rr| {
+            const r = r0 + rr;
+            for (0..4) |s| {
+                var sg_sums: [5]f32 = @splat(0);
+                var hv: [2560]f32 = undefined;
+                for (0..d_groups) |g_loc| {
+                    var ss: f32 = 0.0;
+                    for (0..32) |k| {
+                        const d = g_loc * 32 + k;
+                        const at = r * sh.wide() + s * sh.d + d;
+                        const v = rbf(@mulAdd(f32, rbf(br_all[r * sh.d + d]), bf(inj[r * 4 + s]), bf(h[at])));
+                        hv[d] = v;
+                        h[at] = toBf(v);
+                        ss = @mulAdd(f32, v, v, ss);
+                    }
+                    sg_sums[g_loc / 16] += ss;
+                }
+                var tot: f32 = 0.0;
+                for (0..nsg) |i| tot += sg_sums[i];
+                const rinv = rsqrtH(tot / @as(f32, @floatFromInt(sh.d)) + eps);
+                for (0..d_groups) |g_loc| {
+                    var xv: [32]f32 = undefined;
+                    var amax: f32 = 0.0;
+                    var xsum: f32 = 0.0;
+                    for (0..32) |k| {
+                        const d = g_loc * 32 + k;
+                        const at = r * sh.wide() + s * sh.d + d;
+                        const nb = toBf((hv[d] * rinv) * scale[s * sh.d + d]);
+                        norm[at] = nb;
+                        const nf = bf(nb);
+                        xv[k] = nf;
+                        amax = @max(amax, @abs(nf));
+                        xsum += nf;
+                    }
+                    const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                    var qs: [32]i32 = undefined;
+                    for (0..32) |k| qs[k] = q8Round(xv[k], inv);
+                    const g = s * d_groups + g_loc;
+                    const xq_at = r * q.k + g * 32;
+                    for (0..4) |j| for (0..2) |hh| {
+                        const w: u32 = (@as(u32, @bitCast(qs[8 * j + hh])) & 0xFF) |
+                            ((@as(u32, @bitCast(qs[8 * j + hh + 2])) & 0xFF) << 8) |
+                            ((@as(u32, @bitCast(qs[8 * j + hh + 4])) & 0xFF) << 16) |
+                            ((@as(u32, @bitCast(qs[8 * j + hh + 6])) & 0xFF) << 24);
+                        std.mem.writeInt(u32, q.xq[xq_at + (2 * j + hh) * 4 ..][0..4], w, .little);
+                    };
+                    slm_xs[g][rr] = amax / 127.0;
+                    const gt = s * nsg + (g_loc / 16);
+                    const lane = g_loc % 16;
+                    const x8 = 8.0 * xsum;
+                    const xh = toBf(xsum);
+                    const x8h = toBf(x8);
+                    slm_xb[0][gt][rr][lane] = xh;
+                    slm_xb[1][gt][rr][lane] = toBf(xsum - bf(xh));
+                    slm_xb[2][gt][rr][lane] = x8h;
+                    slm_xb[3][gt][rr][lane] = toBf(x8 - bf(x8h));
+                }
+            }
+        }
+        // Coalesced XS flush
+        for (0..sh.groups()) |g| for (0..n_valid) |rr| {
+            q.xs[g * q.ms + r0 + rr] = slm_xs[g][rr];
+        };
+        // Coalesced 8-row XB flush (zeroing tail rows rr >= n_valid)
+        for (0..wide_gt) |gt| for (0..4) |p| for (0..8) |rr| for (0..16) |lane| {
+            const g = gt * 16 + lane;
+            q.xb[q.xbAt(r0 + rr, g, p)] = if (rr < n_valid) slm_xb[p][gt][rr][lane] else 0;
+        };
+    }
+}
+
+test "XPU_PF_HC_Q8=1 / XPU_TP_SP_HC: 8-row coalesced hc_wbn_q8_pre8 matches H bit-for-bit, NORM within 1 BF16 ULP, Q8 bit-for-bit on NORM, and zeroes XB tail rows" {
+    const gpa = t.allocator;
+    for ([_]Shape{ .{ .d = 2048 }, .{ .d = 2560 } }) |sh| for ([_]usize{ 9, 12 }) |rows| {
+        const c = try Case.init(gpa, sh, rows, 0xC0A1 + rows + sh.d);
+        defer c.deinit(gpa);
+        const ms = roundUp(rows, 64);
+        const br = try gpa.alloc(f32, rows * sh.d);
+        defer gpa.free(br);
+        for (br, c.part[0], c.part[1]) |*b, p0, p1| b.* = p0 + p1;
+        const h_ref = try gpa.dupe(u16, c.h);
+        defer gpa.free(h_ref);
+        const n_ref = try gpa.alloc(u16, rows * sh.wide());
+        defer gpa.free(n_ref);
+        const q_ref = try Q8.init(gpa, ms, sh.wide());
+        defer q_ref.deinit(gpa);
+        refAllReduceWbnQ8(c, h_ref, n_ref, q_ref);
+
+        const h_got = try gpa.dupe(u16, c.h);
+        defer gpa.free(h_got);
+        const n_got = try gpa.alloc(u16, rows * sh.wide());
+        defer gpa.free(n_got);
+        const q_got = try Q8.init(gpa, ms, sh.wide());
+        defer q_got.deinit(gpa);
+        wbnQ8Pre8Row(sh, h_got, n_got, br, c.inj, c.scale, rows, q_got);
+
+        // H is bit-identical to reference; NORM matches within 1 BF16 ULP (64/80-thread vs 256-thread ss order)
+        try t.expectEqualSlices(u16, h_ref, h_got);
+        for (n_ref, n_got) |a, b| {
+            const diff = if (a >= b) a - b else b - a;
+            try t.expect(diff <= 1);
+        }
+        // Q8 matches fn_act_q8_g32 bit-for-bit on n_got
+        const q_chk = try Q8.init(gpa, ms, sh.wide());
+        defer q_chk.deinit(gpa);
+        actQ8Rows(n_got, rows, q_chk);
+        try expectQ8SliceEq(sh, q_chk, q_got, 0, rows);
+        // Padding rows [rows, align8(rows)) of XB are cleanly zeroed
+        const pad_end = roundUp(rows, 8);
+        for (rows..pad_end) |r| for (0..sh.groups()) |g| for (0..4) |p| {
+            try t.expectEqual(@as(u16, 0), q_got.xb[q_got.xbAt(r, g, p)]);
+        };
+    };
 }
 
 test "XPU_TP_SP_HC=1: fn_hc_rs_wbn_q8_f32 on each slice equals tp2_allreduce_f32 + fn_hc_writeback_norm_fast + fn_act_q8_g32 bit for bit" {

@@ -303,10 +303,10 @@ pub const Prof = struct {
     events: [4096]ze.H = @splat(null),
     kernel: [4096]ze.H = @splat(null),
     used: usize = 0,
-    names: [128]struct { k: ze.H = null, name: []const u8 = "" } = @splat(.{}),
+    names: [256]struct { k: ze.H = null, name: []const u8 = "" } = @splat(.{}),
     name_count: usize = 0,
-    total: [128]f64 = @splat(0),
-    calls: [128]u64 = @splat(0),
+    total: [256]f64 = @splat(0),
+    calls: [256]u64 = @splat(0),
 };
 
 /// The int8 K/V attention of `fn_mixers_fast.cl` (`flashnext_fast.bin`), loaded only when `XPU_KV_INT8=1`.
@@ -620,6 +620,7 @@ pub const HcPrefillKernels = struct {
     hcd_tiles: usize, // FN_HCD_SGS the image was compiled for (9 for 35B, 11 for 125B).
     wg_down: u32, // 128.
     wg_upmix: u32, // 256.
+    wg_wbn_q8: u32, // FN_D_GROUPS (64 for 35B, 80 for 125B).
 };
 
 pub const AttnPrefillKernels = struct {
@@ -747,7 +748,7 @@ pub const Dev = struct {
     kf_gdnchunk: ?GdnChunkKernels = null, // set by loadGdnChunk (XPU_GDN_CHUNK=1): chunked-WY GDN prefill on >= 64 rows
     kf_v2: ?PrefillV2Kernels = null, // set by loadPrefillV2 (XPU_PREFILL_V2=1): wider prefill tiles and fused epilogues
     kf_attnprefill: ?AttnPrefillKernels = null, // set by loadAttnPrefill (XPU_ATTN_PREFILL=1): int8 GQA-8 prefill attention + XMX scores
-    hc_wbn_q8: ze.H = null, // set by loadPfHcQ8 (XPU_PF_HC_Q8=1): fn_hc_writeback_norm_pre4_q8 of the XPU_FAST_CTRL=1 image
+    hc_wbn_q8: ze.H = null, // set by loadPfHcQ8 (XPU_PF_HC_Q8=1): fn_hc_writeback_norm_pre8_q8 of the XPU_PF_HC4=1 image
     hc_kernels: ?HcPrefillKernels = null, // set by loadHcPrefill (XPU_PF_HC4=1): 128-GRF hc prefill (fn_hc_upmix_pre128 + fn_hc_down_pre128 + fn_hc_writeback_norm_pre8)
     prof: Prof = .{},
 
@@ -1066,14 +1067,15 @@ pub const Dev = struct {
     /// XPU_PF_HC4=1: the 128-GRF HC prefill kernels from fn_hc_prefill.cl (images flashnext_hcprefill / flashnext35_hcprefill).
     pub fn loadHcPrefill(d: *Dev, variant: Variant) !void {
         const is35 = variant == .qwen4_35b;
+        const wg_wbn_q8: u32 = if (is35) 64 else 80;
         const m = try d.g.module(if (is35) &kbin.flashnext35_hcprefill else &kbin.flashnext_hcprefill);
         d.hc_kernels = .{
             .upmix = try d.loadK(m, "fn_hc_upmix_pre128", 256),
             .down = try d.loadK(m, "fn_hc_down_pre128", 128),
             .writeback_norm = try d.loadK(m, "fn_hc_writeback_norm_pre8", 256),
             .act_q8 = try d.loadK(m, "fn_act_q8_g32_v2", 128),
-            .rs_wbn_q8_f32 = try d.loadK(m, "fn_hc_rs_wbn_q8_f32", 256),
-            .rs_wbn_q8_bf16 = try d.loadK(m, "fn_hc_rs_wbn_q8_bf16", 256),
+            .rs_wbn_q8_f32 = try d.loadK(m, "fn_hc_rs_wbn_q8_f32", wg_wbn_q8),
+            .rs_wbn_q8_bf16 = try d.loadK(m, "fn_hc_rs_wbn_q8_bf16", wg_wbn_q8),
             .rs_wb_only_f32 = try d.loadK(m, "fn_hc_rs_writeback_only_f32", 256),
             .rs_wb_only_bf16 = try d.loadK(m, "fn_hc_rs_writeback_only_bf16", 256),
             .stream_mean = try d.loadK(m, "fn_hc_stream_mean", 256),
@@ -1081,14 +1083,15 @@ pub const Dev = struct {
             .hcd_tiles = if (is35) 9 else 11,
             .wg_down = 128,
             .wg_upmix = 256,
+            .wg_wbn_q8 = wg_wbn_q8,
         };
     }
 
-    /// XPU_PF_HC_Q8=1: fn_hc_writeback_norm_pre4_q8 from the XPU_FAST_CTRL=1 image (kf_ctrl.module); false when that
-    /// image is not loaded.
+    /// XPU_PF_HC_Q8=1: zero-spill 8-row-per-WG fn_hc_writeback_norm_pre8_q8 from the XPU_PF_HC4=1 image
+    /// (hc_kernels.module); false when that image is not loaded.
     pub fn loadPfHcQ8(d: *Dev) !bool {
-        const kc = d.kf_ctrl orelse return false;
-        d.hc_wbn_q8 = try d.loadK(kc.module, "fn_hc_writeback_norm_pre4_q8", @import("xpu_prefill.zig").wg_hc_pre4);
+        const hck = d.hc_kernels orelse return false;
+        d.hc_wbn_q8 = try d.loadK(hck.module, "fn_hc_writeback_norm_pre8_q8", hck.wg_wbn_q8);
         return true;
     }
 
@@ -1444,7 +1447,7 @@ pub fn snapStaging(d: *Dev) ![]u8 {
 pub fn snapPipeline(d: *Dev) !void {
     const first = try snapStaging(d);
     if (d.snap_staging_b.len == 0) d.snap_staging_b = @as([*]u8, @ptrCast(try d.g.hostAlloc(first.len)))[0..first.len];
-    if (d.snap_evs[0] == null) d.snap_evs = try d.g.events(2);
+    if (d.snap_evs[0] == null) d.snap_evs = try d.g.eventsHost(2);
 }
 
 /// Queue a host -> device copy of `src_host_bytes` (the full tensor) into `dst_dev`.

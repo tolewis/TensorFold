@@ -18,8 +18,21 @@ pub const max_rank_ops: usize = 2 * ld.linear_n + 7 * (ld.attn_n + 1) + 3;
 /// Copies one staging buffer holds at most on a save (each is memcpy'd out after the buffer's event).
 pub const max_pending: usize = 256;
 /// Host copies of at least this many bytes are split over `copy_threads` threads.
-pub const split_min: usize = 4 << 20;
+pub const split_min: usize = 8 << 20;
 pub const copy_threads: usize = 4;
+
+/// Picks the double-buffered staging chunk size for a rank's share (`per_rank` bytes): 8 MiB on small snapshots
+/// (<= 128 MiB/rank) so host/GPU overlap starts early, 16 MiB on medium (<= 384 MiB/rank), and up to `max_cap`
+/// (32 MiB) on large snapshots to minimize event waits and host-copy splits.
+pub fn pipeChunkCap(per_rank: usize, max_cap: usize) usize {
+    const want: usize = if (per_rank <= 128 << 20)
+        8 << 20
+    else if (per_rank <= 384 << 20)
+        16 << 20
+    else
+        32 << 20;
+    return @min(want, max_cap);
+}
 
 /// One tensor: `len` bytes between the device allocation at `dev_ptr` and the host slab at `slab_off`.
 pub const TransferOp = struct { dev_ptr: *anyopaque, slab_off: usize, len: usize };
@@ -282,9 +295,11 @@ pub fn transfer(comptime Port: type, dir: Direction, ports: []Port, plans: []con
 /// A rank's immediate list. It touches only this rank's `Dev`, and writes nothing in it.
 const ZePort = struct {
     d: *store.Dev,
+    chunk_cap: usize,
 
     pub fn staging(p: *ZePort, slot: u1) []u8 {
-        return if (slot == 0) p.d.snap_staging else p.d.snap_staging_b;
+        const raw = if (slot == 0) p.d.snap_staging else p.d.snap_staging_b;
+        return raw[0..@min(raw.len, p.chunk_cap)];
     }
 
     pub fn copy(p: *ZePort, dst: *anyopaque, src: *const anyopaque, len: usize) !void {
@@ -309,21 +324,23 @@ const ZePort = struct {
 };
 
 /// Makes every rank's staging buffers and events on the calling thread, before any rank thread starts.
-fn openPorts(r: *fwd.Runner, out: *[max_tp]ZePort) ![]ZePort {
+fn openPorts(r: *fwd.Runner, total: usize, out: *[max_tp]ZePort) ![]ZePort {
+    const per_rank = total / @max(r.tp, 1);
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
         defer r.gpus[rk] = d.g; // what d.g now owns, also when an allocation fails
         try store.snapPipeline(d);
-        out[rk] = .{ .d = d };
+        out[rk] = .{ .d = d, .chunk_cap = pipeChunkCap(per_rank, d.snap_staging.len) };
     }
     return out[0..r.tp];
 }
 
-/// `transfer` on the ranks' immediate lists, each marked dirty for the `syncAll` that follows.
+/// `transfer` on the ranks' immediate lists. Every rank's pipeline retires its last in-flight slot before
+/// returning, so the lists are already drained on success; on error they stay marked dirty for the next sync.
 fn run(dir: Direction, ports: []ZePort, plans: []const RankPlan, slab: []u8) !void {
-    const res = transfer(ZePort, dir, ports, plans, slab);
     for (ports) |p| p.d.imm_dirty = true;
-    return res;
+    try transfer(ZePort, dir, ports, plans, slab);
+    for (ports) |p| p.d.imm_dirty = false;
 }
 
 /// `snapSaveHost` through the pipelines.
@@ -333,14 +350,16 @@ pub fn saveFast(r: *fwd.Runner, sn: *st.Snap, s: *st.Seq) !*st.Snap {
     var plans: [max_tp]RankPlan = undefined;
     const total = buildRankPlans(r.shp, r.has_mtp, r.kv_int8, sn.at, s.ranks[0..r.tp], df_ring, df_ring_bytes, plans[0..r.tp]);
     var port_buf: [max_tp]ZePort = undefined;
-    const ports = try openPorts(r, &port_buf);
+    const ports = try openPorts(r, total, &port_buf);
     const slab = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), total);
     errdefer std.heap.page_allocator.free(slab);
+    if (comptime @import("builtin").os.tag == .linux) {
+        if (slab.len >= 2 << 20) _ = std.os.linux.madvise(slab.ptr, slab.len, std.os.linux.MADV.HUGEPAGE);
+    }
     sn.host_slab = slab;
     bindSnap(sn, r.shp, r.has_mtp, r.kv_int8, slab, plans[0..r.tp], r.df != null);
     if (r.df != null) sn.df_cur = s.df.cur;
     try run(.save, ports, plans[0..r.tp], slab);
-    try r.syncAll();
     return sn;
 }
 
@@ -353,7 +372,7 @@ pub fn restoreFast(r: *fwd.Runner, sn: *const st.Snap, s: *st.Seq) !void {
     const total = buildRankPlans(r.shp, r.has_mtp, r.kv_int8, sn.at, s.ranks[0..r.tp], df_ring, df_ring_bytes, plans[0..r.tp]);
     if (total != slab.len) return error.SnapshotShapeMismatch;
     var port_buf: [max_tp]ZePort = undefined;
-    const ports = try openPorts(r, &port_buf);
+    const ports = try openPorts(r, total, &port_buf);
     try run(.restore, ports, plans[0..r.tp], slab);
     if (r.df) |df| {
         if (sn.df_ring != null) {
@@ -361,9 +380,9 @@ pub fn restoreFast(r: *fwd.Runner, sn: *const st.Snap, s: *st.Seq) !void {
         } else {
             try df.resetSeq(&r.devs[0], &s.df);
             r.gpus[0] = r.devs[0].g;
+            try r.devs[0].sync();
         }
     }
-    try r.syncAll();
     s.pos = sn.at;
     s.history = sn.history;
     s.win_open = false;

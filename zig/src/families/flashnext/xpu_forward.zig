@@ -436,13 +436,13 @@ pub const Runner = struct {
         r.hc_pf_hc4 = true;
     }
 
-    /// XPU_PF_HC_Q8=1: loads fn_hc_writeback_norm_pre4_q8 from the XPU_FAST_CTRL=1 image on every rank, so rows > 16
-    /// HC readouts with the dense W4A8 scratch (XPU_FAST_PREFILL=2) quantize NORM in the writeback + norm launch.
-    /// Without XPU_FAST_CTRL=1 it stays off.
+    /// XPU_PF_HC_Q8=1: loads coalesced 8-row fn_hc_writeback_norm_pre8_q8 from the XPU_PF_HC4=1 image on every rank,
+    /// so rows > 16 HC readouts with the dense W4A8 scratch (XPU_FAST_PREFILL=2) quantize NORM in the writeback + norm
+    /// launch. Without XPU_PF_HC4=1 it stays off.
     pub fn loadPfHcQ8(r: *Runner) !void {
         for (0..r.tp) |rk| {
             if (!try r.devs[rk].loadPfHcQ8()) {
-                std.log.warn("XPU_PF_HC_Q8: needs XPU_FAST_CTRL=1 (fn_ctrl_fast.cl image); it stays off", .{});
+                std.log.warn("XPU_PF_HC_Q8: needs XPU_PF_HC4=1 (fn_hc_prefill.cl image); it stays off", .{});
                 for (0..r.tp) |k| r.devs[k].hc_wbn_q8 = null;
                 return;
             }

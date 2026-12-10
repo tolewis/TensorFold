@@ -415,185 +415,228 @@ KERNEL(256) void fn_hc_writeback_norm_pre8(global ushort *restrict H, global con
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// XPU_TP_SP_HC=1|2 (WP-K15c): TP=2 sequence-parallel HC sublayers. Each rank owns a row slice of the chunk; the
-// posted-write ReduceScatter (tp.zig reduceScatterPush*) leaves this rank's own FP32 partial of its rows at BR_MINE
-// and the peer's partial of the same rows at BR_PEER, both in local VRAM. H, INJ, NORM and BR_* point at the
-// slice's first row; R is the slice's row count; XQ / XS / XB are a scratch of ms rows indexed by slice row.
-//
-// fn_hc_rs_wbn_q8_{f32,bf16}: the branch is the rank-ordered sum (rank 0: mine + peer, rank 1: peer + mine; the
-// bits of tp2_allreduce_f32 p0 + p1 for the f32 peer), then exactly fn_hc_writeback_norm_pre4_q8 of fn_ctrl_fast.cl
-// (fn_hc_writeback_norm_fast per row: same thread mapping, sums and order) with NORM also quantized like
-// fn_act_q8_g32 (K = FN_WIDE). Grid: (4, ceil(R / 4)), WG = 256. The bf16 variant reads the peer half as BF16
-// (tp2_push_f32_to_bf16 rounded it on the peer before the push).
-// fn_hc_rs_writeback_only_{f32,bf16}: the same branch sum, then exactly fn_hc_writeback_only (flashnext.cl).
-// Grid: (R, FN_D / 256), WG = 256.
+// XPU_TP_SP_HC=1|2 and XPU_PF_HC_Q8=1 (WP-K15c): zero-spill 8-row-per-WG coalesced HC writeback + RMSNorm + W4A8 q8.
+// WG = FN_HC_WG = FN_D_GROUPS (64 = 4 SGs for 35B D=2048; 80 = 5 SGs for 125B D=2560), Grid = (ceil(R / 8), 1).
+// Each thread owns one 32-element group (d = 32*g_loc .. +31): zero shuffles, single BR load across all 4 streams,
+// 0 B private memory / spill at 128-GRF. XS and XB stage across the 8 rows in SLM (~25.1 KiB on 35B, ~31.3 KiB on
+// 125B) and flush at the end with coalesced 32-byte XS bursts and 256-byte XB block writes (zeroing tail rows).
 
-INLINE float hcrs_wg_sum(float v, local float *red) {
-  const float s = sub_group_reduce_add(v);
-  const int sg = get_sub_group_id();
-  if (get_sub_group_local_id() == 0) red[sg] = s;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float tot = 0.0f;
-  for (int i = 0; i < 16; i++) tot += red[i];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return tot;
-}
-
-// One group's XS and XB entries (hq8_meta of fn_ctrl_fast.cl): lanes p < 4 write split-xsum part p, p = 4 writes XS.
-INLINE void hcrs_meta(int p, float amax, float xsum, int row, int g, global float *XS, global ushort *XB, int ms) {
-  const float x8 = 8.0f * xsum;
-  const ushort hi = to_bf(xsum), h8 = to_bf(x8);
-  const ushort v = p == 0 ? hi : (p == 1 ? to_bf(xsum - bf(hi)) : (p == 2 ? h8 : to_bf(x8 - bf(h8))));
-  if (p < 4) XB[Q8_XB(row, g >> 4, ms) + (long)p * ms * 16 + (g & 15)] = v;
-  if (p == 4) XS[(long)g * ms + row] = amax / 127.0f;
-}
-
-// hq8_group4 of fn_ctrl_fast.cl: a group held by 8 lanes with 4 values each (lane m = lane & 7 holds K 4m .. 4m + 3).
-INLINE void hcrs_group4(float4 v, int row, int g, global uchar *XQ, global float *XS, global ushort *XB, int ms) {
-  const int lane = get_sub_group_local_id(), base = lane & 8, m = lane & 7;
-  float amax = fmax(fmax(fabs(v.s0), fabs(v.s1)), fmax(fabs(v.s2), fabs(v.s3)));
-  amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 1));
-  amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 2));
-  amax = fmax(amax, intel_sub_group_shuffle_xor(amax, 4));
-  float xsum = 0.0f;
-  for (int j = 0; j < 8; j++) {
-    xsum += intel_sub_group_shuffle(v.s0, (uint)(base + j));
-    xsum += intel_sub_group_shuffle(v.s1, (uint)(base + j));
-    xsum += intel_sub_group_shuffle(v.s2, (uint)(base + j));
-    xsum += intel_sub_group_shuffle(v.s3, (uint)(base + j));
-  }
-  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-  const uint q0 = (uint)(q8_round(v.s0, inv) & 0xFF), q1 = (uint)(q8_round(v.s1, inv) & 0xFF);
-  const uint q2 = (uint)(q8_round(v.s2, inv) & 0xFF), q3 = (uint)(q8_round(v.s3, inv) & 0xFF);
-  const uint pe = q0 | (q2 << 8), po = q1 | (q3 << 8);
-  const uint src = (uint)(base + (m & 6));
-  const uint e0 = intel_sub_group_shuffle(pe, src), e1 = intel_sub_group_shuffle(pe, src + 1);
-  const uint o0 = intel_sub_group_shuffle(po, src), o1 = intel_sub_group_shuffle(po, src + 1);
-  const uint w = (m & 1) ? (o0 | (o1 << 16)) : (e0 | (e1 << 16));
-  ((global uint *)(XQ + (long)row * FN_WIDE + g * 32))[m] = w;
-  hcrs_meta(m, amax, xsum, row, g, XS, XB, ms);
-}
-
-#if FN_D > 2048
-// hq8_group2 of fn_ctrl_fast.cl: a group held by the 16 lanes of a sub-group with 2 values each.
-INLINE void hcrs_group2(float2 v, int row, int g, global uchar *XQ, global float *XS, global ushort *XB, int ms) {
-  const int lane = get_sub_group_local_id();
-  const float amax = sub_group_reduce_max(fmax(fabs(v.s0), fabs(v.s1)));
-  float xsum = 0.0f;
-  for (int j = 0; j < 16; j++) {
-    xsum += sub_group_broadcast(v.s0, j);
-    xsum += sub_group_broadcast(v.s1, j);
-  }
-  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-  const uint q0 = (uint)(q8_round(v.s0, inv) & 0xFF), q1 = (uint)(q8_round(v.s1, inv) & 0xFF);
-  const uint src = (uint)(4 * ((lane & 7) >> 1));
-  uint w = 0;
-  for (int b = 0; b < 4; b++) {
-    const uint e = intel_sub_group_shuffle(q0, src + b), o = intel_sub_group_shuffle(q1, src + b);
-    w |= ((lane & 1) ? o : e) << (8 * b);
-  }
-  if (lane < 8) ((global uint *)(XQ + (long)row * FN_WIDE + g * 32))[lane] = w;
-  hcrs_meta(lane, amax, xsum, row, g, XS, XB, ms);
-}
+#define FN_HC_WG FN_D_GROUPS
+#define FN_HC_NSG (FN_D_GROUPS / 16)
+#define FN_WIDE_GT (FN_WIDE_GROUPS / 16)
+#if (FN_D_GROUPS % 16) != 0
+#error "FN_D_GROUPS must be a multiple of 16"
 #endif
 
-// The rank-ordered TP=2 branch sum.
-INLINE float4 hcrs_sum4(float4 mine, float4 peer, int rank) { return rank == 0 ? mine + peer : peer + mine; }
-INLINE float2 hcrs_sum2(float2 mine, float2 peer, int rank) { return rank == 0 ? mine + peer : peer + mine; }
+INLINE uint hc_pack2(float a, float b) { return (uint)to_bf(a) | ((uint)to_bf(b) << 16); }
 INLINE float hcrs_sum1(float mine, float peer, int rank) { return rank == 0 ? mine + peer : peer + mine; }
-INLINE float4 hcrs_bf4(ushort4 h) { return (float4)(bf(h.s0), bf(h.s1), bf(h.s2), bf(h.s3)); }
-INLINE float4 hcrs_rbf4(float4 v) { return (float4)(rbf(v.s0), rbf(v.s1), rbf(v.s2), rbf(v.s3)); }
-INLINE ushort4 hcrs_tobf4(float4 v) { return (ushort4)(to_bf(v.s0), to_bf(v.s1), to_bf(v.s2), to_bf(v.s3)); }
 
-// The body of fn_hc_rs_wbn_q8_*: PBF selects the BF16 peer (BRPH) over the FP32 peer (BRPF), a compile-time constant
-// at each call so only one load survives.
-INLINE void hcrs_wbn_q8(global ushort *H, global const float *BRM, global const float *BRPF, global const ushort *BRPH,
-                        const int PBF, global const ushort *INJ, global const float *SCALE, global ushort *NORM,
-                        float eps, int rank, int R, global uchar *XQ, global float *XS, global ushort *XB, int ms,
-                        local float *red) {
-  const int s = get_group_id(0), lid = get_local_id(0);
-  const int D = FN_D;
-  global const float *srow = SCALE + (long)s * D;
-  const float4 sc0 = vload4(lid, srow), sc1 = vload4(256 + lid, srow);
-#if FN_D > 2048
-  const float2 sc2 = vload2(lid, srow + 2048);
-#endif
-  for (int rr = 0; rr < 4; rr++) {
-    const int r = (int)get_group_id(1) * 4 + rr;
-    if (r >= R) break;
-    global ushort *hrow = H + (long)r * FN_WIDE + (long)s * D;
-    global ushort *nrow = NORM + (long)r * FN_WIDE + (long)s * D;
-    const long bo = (long)r * D;
-    const ushort4 h0 = vload4(lid, hrow), h1 = vload4(256 + lid, hrow);
-    const float inj_v = bf(INJ[(long)r * 4 + s]);
-    const float4 m0 = vload4(lid, BRM + bo), m1 = vload4(256 + lid, BRM + bo);
-    const float4 p0 = PBF ? hcrs_bf4(vload4(lid, BRPH + bo)) : vload4(lid, BRPF + bo);
-    const float4 p1 = PBF ? hcrs_bf4(vload4(256 + lid, BRPH + bo)) : vload4(256 + lid, BRPF + bo);
-#if FN_D > 2048
-    const ushort2 h2 = vload2(lid, hrow + 2048);
-    const float2 m2 = vload2(lid, BRM + bo + 2048);
-    const float2 p2 = PBF ? (float2)(bf(BRPH[bo + 2048 + 2 * lid]), bf(BRPH[bo + 2048 + 2 * lid + 1]))
-                          : vload2(lid, BRPF + bo + 2048);
-#endif
-    float4 hv0 = hcrs_bf4(h0), hv1 = hcrs_bf4(h1);
-    const float4 b0 = hcrs_rbf4(hcrs_sum4(m0, p0, rank)), b1 = hcrs_rbf4(hcrs_sum4(m1, p1, rank));
-    hv0 = hcrs_rbf4(fma(b0, (float4)(inj_v), hv0));
-    hv1 = hcrs_rbf4(fma(b1, (float4)(inj_v), hv1));
-    vstore4(hcrs_tobf4(hv0), lid, hrow);
-    vstore4(hcrs_tobf4(hv1), 256 + lid, hrow);
-#if FN_D > 2048
-    float2 hv2 = (float2)(bf(h2.s0), bf(h2.s1));
-    const float2 sum2 = hcrs_sum2(m2, p2, rank);
-    const float2 v2 = fma((float2)(rbf(sum2.s0), rbf(sum2.s1)), (float2)(inj_v), hv2);
-    hv2 = (float2)(rbf(v2.s0), rbf(v2.s1));
-    vstore2((ushort2)(to_bf(hv2.s0), to_bf(hv2.s1)), lid, hrow + 2048);
-#endif
-    float ss = 0.0f;
-    ss = fma(hv0.s0, hv0.s0, ss);
-    ss = fma(hv0.s1, hv0.s1, ss);
-    ss = fma(hv0.s2, hv0.s2, ss);
-    ss = fma(hv0.s3, hv0.s3, ss);
-    ss = fma(hv1.s0, hv1.s0, ss);
-    ss = fma(hv1.s1, hv1.s1, ss);
-    ss = fma(hv1.s2, hv1.s2, ss);
-    ss = fma(hv1.s3, hv1.s3, ss);
-#if FN_D > 2048
-    ss = fma(hv2.s0, hv2.s0, ss);
-    ss = fma(hv2.s1, hv2.s1, ss);
-#endif
-    const float tot = hcrs_wg_sum(ss, red);
-    const float rinv = rsqrt(tot / (float)D + eps);
-    const ushort4 o0 = hcrs_tobf4((hv0 * rinv) * sc0), o1 = hcrs_tobf4((hv1 * rinv) * sc1);
-    vstore4(o0, lid, nrow);
-    vstore4(o1, 256 + lid, nrow);
-    const int g0 = (s * D) >> 5;
-    hcrs_group4(hcrs_bf4(o0), r, g0 + (lid >> 3), XQ, XS, XB, ms);
-    hcrs_group4(hcrs_bf4(o1), r, g0 + 32 + (lid >> 3), XQ, XS, XB, ms);
-#if FN_D > 2048
-    const float2 n2 = (hv2 * rinv) * sc2;
-    const ushort2 o2 = (ushort2)(to_bf(n2.s0), to_bf(n2.s1));
-    vstore2(o2, lid, nrow + 2048);
-    hcrs_group2((float2)(bf(o2.s0), bf(o2.s1)), r, g0 + 64 + (lid >> 4), XQ, XS, XB, ms);
-#endif
+INLINE uint4 hc_br_chunk(global const float *BRM, global const float *BRPF, global const ushort *BRPH,
+                         const int HAS_RS, const int PBF, int rank, long off) {
+  const float8 m = vload8(0, BRM + off);
+  float8 s = m;
+  if (HAS_RS) {
+    float8 p;
+    if (PBF) {
+      const ushort8 ph = vload8(0, BRPH + off);
+      p = (float8)(bf(ph.s0), bf(ph.s1), bf(ph.s2), bf(ph.s3), bf(ph.s4), bf(ph.s5), bf(ph.s6), bf(ph.s7));
+    } else {
+      p = vload8(0, BRPF + off);
+    }
+    s = rank == 0 ? (m + p) : (p + m);
+  }
+  return (uint4)(hc_pack2(s.s0, s.s1), hc_pack2(s.s2, s.s3), hc_pack2(s.s4, s.s5), hc_pack2(s.s6, s.s7));
+}
+
+INLINE uint hc_wb_pair(uint hu, uint bu, float inj_v, float *ss) {
+  const ushort u0 = to_bf(fma(as_float(bu << 16), inj_v, as_float(hu << 16)));
+  const ushort u1 = to_bf(fma(as_float(bu & 0xFFFF0000u), inj_v, as_float(hu & 0xFFFF0000u)));
+  const float f0 = bf(u0), f1 = bf(u1);
+  *ss = fma(f1, f1, fma(f0, f0, *ss));
+  return (uint)u0 | ((uint)u1 << 16);
+}
+
+INLINE uint4 hc_wb4(uint4 h, uint4 b, float inj_v, float *ss) {
+  return (uint4)(hc_wb_pair(h.s0, b.s0, inj_v, ss), hc_wb_pair(h.s1, b.s1, inj_v, ss),
+                 hc_wb_pair(h.s2, b.s2, inj_v, ss), hc_wb_pair(h.s3, b.s3, inj_v, ss));
+}
+
+INLINE float hc_ss_pair(uint hu, float ss) {
+  const float f0 = as_float(hu << 16), f1 = as_float(hu & 0xFFFF0000u);
+  return fma(f1, f1, fma(f0, f0, ss));
+}
+
+INLINE float hc_ss4(uint4 h, float ss) {
+  ss = hc_ss_pair(h.s0, ss);
+  ss = hc_ss_pair(h.s1, ss);
+  ss = hc_ss_pair(h.s2, ss);
+  return hc_ss_pair(h.s3, ss);
+}
+
+INLINE uint hc_norm_pair(uint hu, float sc0, float sc1, float rinv, float *amax, float *xsum) {
+  const ushort u0 = to_bf((as_float(hu << 16) * rinv) * sc0);
+  const ushort u1 = to_bf((as_float(hu & 0xFFFF0000u) * rinv) * sc1);
+  const float f0 = bf(u0), f1 = bf(u1);
+  *amax = fmax(*amax, fmax(fabs(f0), fabs(f1)));
+  *xsum = (*xsum + f0) + f1;
+  return (uint)u0 | ((uint)u1 << 16);
+}
+
+INLINE uint4 hc_norm4(uint4 h, global const float *sc_ptr, float rinv, float *amax, float *xsum) {
+  const float4 s0 = vload4(0, sc_ptr), s1 = vload4(1, sc_ptr);
+  const uint n0 = hc_norm_pair(h.s0, s0.s0, s0.s1, rinv, amax, xsum);
+  const uint n1 = hc_norm_pair(h.s1, s0.s2, s0.s3, rinv, amax, xsum);
+  const uint n2 = hc_norm_pair(h.s2, s1.s0, s1.s1, rinv, amax, xsum);
+  const uint n3 = hc_norm_pair(h.s3, s1.s2, s1.s3, rinv, amax, xsum);
+  return (uint4)(n0, n1, n2, n3);
+}
+
+INLINE uint2 hc_q8_4(uint4 n, float inv) {
+  const uint q0 = (uint)(q8_round(as_float(n.s0 << 16), inv) & 0xFF);
+  const uint q1 = (uint)(q8_round(as_float(n.s0 & 0xFFFF0000u), inv) & 0xFF);
+  const uint q2 = (uint)(q8_round(as_float(n.s1 << 16), inv) & 0xFF);
+  const uint q3 = (uint)(q8_round(as_float(n.s1 & 0xFFFF0000u), inv) & 0xFF);
+  const uint q4 = (uint)(q8_round(as_float(n.s2 << 16), inv) & 0xFF);
+  const uint q5 = (uint)(q8_round(as_float(n.s2 & 0xFFFF0000u), inv) & 0xFF);
+  const uint q6 = (uint)(q8_round(as_float(n.s3 << 16), inv) & 0xFF);
+  const uint q7 = (uint)(q8_round(as_float(n.s3 & 0xFFFF0000u), inv) & 0xFF);
+  return (uint2)(q0 | (q2 << 8) | (q4 << 16) | (q6 << 24), q1 | (q3 << 8) | (q5 << 16) | (q7 << 24));
+}
+
+INLINE void hc_wbn_q8_pre8(global ushort *H, global const float *BRM, global const float *BRPF,
+                           global const ushort *BRPH, const int HAS_RS, const int PBF, global const ushort *INJ,
+                           global const float *SCALE, global ushort *NORM, float eps, int has_br_or_rank, int R,
+                           global uchar *XQ, global float *XS, global ushort *XB, int ms, local float red[2][8],
+                           local float slm_xs[FN_WIDE_GROUPS][9], local ushort slm_xb[4][FN_WIDE_GT][8][16]) {
+  const int r0 = (int)get_group_id(0) * 8;
+  const int n_valid = min(8, R - r0);
+  if (n_valid <= 0) return;
+  const int g_loc = (int)get_local_id(0), sg = (int)get_sub_group_id(), lane = (int)get_sub_group_local_id();
+  const int do_br = HAS_RS ? 1 : has_br_or_rank;
+
+  for (int rr = 0; rr < n_valid; rr++) {
+    const int r = r0 + rr;
+    uint4 b0 = (uint4)(0), b1 = (uint4)(0), b2 = (uint4)(0), b3 = (uint4)(0);
+    if (do_br) {
+      const long bo = (long)r * FN_D + (long)g_loc * 32;
+      b0 = hc_br_chunk(BRM, BRPF, BRPH, HAS_RS, PBF, has_br_or_rank, bo + 0);
+      b1 = hc_br_chunk(BRM, BRPF, BRPH, HAS_RS, PBF, has_br_or_rank, bo + 8);
+      b2 = hc_br_chunk(BRM, BRPF, BRPH, HAS_RS, PBF, has_br_or_rank, bo + 16);
+      b3 = hc_br_chunk(BRM, BRPF, BRPH, HAS_RS, PBF, has_br_or_rank, bo + 24);
+    }
+
+    __attribute__((opencl_unroll_hint(1))) for (int s = 0; s < 4; s++) {
+      global ushort *hrow = H + (long)r * FN_WIDE + (long)s * FN_D + g_loc * 32;
+      const uint16 hr = vload16(0, (global const uint *)hrow);
+      uint4 h0 = hr.s0123, h1 = hr.s4567, h2 = hr.s89ab, h3 = hr.scdef;
+      float ss = 0.0f;
+      if (do_br) {
+        const float inj_v = bf(INJ[(long)r * 4 + s]);
+        h0 = hc_wb4(h0, b0, inj_v, &ss);
+        h1 = hc_wb4(h1, b1, inj_v, &ss);
+        h2 = hc_wb4(h2, b2, inj_v, &ss);
+        h3 = hc_wb4(h3, b3, inj_v, &ss);
+        vstore16((uint16)(h0, h1, h2, h3), 0, (global uint *)hrow);
+      } else {
+        ss = hc_ss4(h0, ss);
+        ss = hc_ss4(h1, ss);
+        ss = hc_ss4(h2, ss);
+        ss = hc_ss4(h3, ss);
+      }
+
+      const float ssum = sub_group_reduce_add(ss);
+      const int buf = s & 1;
+      if (lane == 0) red[buf][sg] = ssum;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      float tot = 0.0f;
+      __attribute__((opencl_unroll_hint)) for (int i = 0; i < FN_HC_NSG; i++) tot += red[buf][i];
+      const float rinv = rsqrt(tot / (float)FN_D + eps);
+
+      global const float *srow = SCALE + (long)s * FN_D + g_loc * 32;
+      global ushort *nrow = NORM + (long)r * FN_WIDE + (long)s * FN_D + g_loc * 32;
+      float amax = 0.0f, xsum = 0.0f;
+      h0 = hc_norm4(h0, srow + 0, rinv, &amax, &xsum);
+      h1 = hc_norm4(h1, srow + 8, rinv, &amax, &xsum);
+      h2 = hc_norm4(h2, srow + 16, rinv, &amax, &xsum);
+      h3 = hc_norm4(h3, srow + 24, rinv, &amax, &xsum);
+      vstore16((uint16)(h0, h1, h2, h3), 0, (global uint *)nrow);
+
+      const float sx = amax / 127.0f, inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+      const uint8 w = (uint8)(hc_q8_4(h0, inv), hc_q8_4(h1, inv), hc_q8_4(h2, inv), hc_q8_4(h3, inv));
+      const int g = s * FN_D_GROUPS + g_loc;
+      const int gt = s * FN_HC_NSG + sg;
+      vstore8(w, 0, (global uint *)(XQ + (long)r * FN_WIDE + g * 32));
+      slm_xs[g][rr] = sx;
+      const float x8 = 8.0f * xsum;
+      const ushort xh = to_bf(xsum), xl = to_bf(xsum - bf(xh));
+      const ushort x8h = to_bf(x8), x8l = to_bf(x8 - bf(x8h));
+      slm_xb[0][gt][rr][lane] = xh;
+      slm_xb[1][gt][rr][lane] = xl;
+      slm_xb[2][gt][rr][lane] = x8h;
+      slm_xb[3][gt][rr][lane] = x8l;
+    }
+  }
+
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  // Coalesced XS flush: 8 consecutive lanes write rows r0 .. r0 + n_valid - 1 of each group g (32B aligned burst).
+  const int rr_l = lane & 7;
+  if (rr_l < n_valid) {
+    const int g_stride = FN_HC_NSG * 2;
+    for (int gi = sg * 2 + (lane >> 3); gi < FN_WIDE_GROUPS; gi += g_stride) {
+      XS[(long)gi * ms + r0 + rr_l] = slm_xs[gi][rr_l];
+    }
+  }
+
+  // Coalesced XB flush: 256-byte (8 rows x 16 lanes) block writes per (gt, part), zeroing tail rows rr >= n_valid.
+  const long ps = (long)ms * 16;
+  __attribute__((opencl_unroll_hint(1))) for (int s = 0; s < 4; s++) {
+    const int gt = s * FN_HC_NSG + sg;
+    global ushort *xb = XB + Q8_XB(r0, gt, ms);
+    __attribute__((opencl_unroll_hint)) for (int p = 0; p < 4; p++) {
+      ushort8 v = (ushort8)(0);
+      __attribute__((opencl_unroll_hint)) for (int rr = 0; rr < 8; rr++) {
+        if (rr < n_valid) v[rr] = slm_xb[p][gt][rr][lane];
+      }
+      intel_sub_group_block_write_us8(xb + (long)p * ps, v);
+    }
   }
 }
 
-KERNEL(256) void fn_hc_rs_wbn_q8_f32(global ushort *restrict H, global const float *restrict BR_MINE,
-                                     global const float *restrict BR_PEER, global const ushort *restrict INJ,
-                                     global const float *restrict SCALE, global ushort *restrict NORM, float eps,
-                                     int rank, int R, global uchar *restrict XQ, global float *restrict XS,
-                                     global ushort *restrict XB, int ms) {
-  local float red[16];
-  hcrs_wbn_q8(H, BR_MINE, BR_PEER, (global const ushort *)0, 0, INJ, SCALE, NORM, eps, rank, R, XQ, XS, XB, ms, red);
+KERNEL(FN_HC_WG) void fn_hc_writeback_norm_pre8_q8(global ushort *restrict H, global const float *restrict BR,
+                                                   global const ushort *restrict INJ,
+                                                   global const float *restrict SCALE, global ushort *restrict NORM,
+                                                   float eps, int has_br, int R, global uchar *restrict XQ,
+                                                   global float *restrict XS, global ushort *restrict XB, int ms) {
+  local float red[2][8];
+  local float slm_xs[FN_WIDE_GROUPS][9];
+  local ushort slm_xb[4][FN_WIDE_GT][8][16];
+  hc_wbn_q8_pre8(H, BR, (global const float *)0, (global const ushort *)0, 0, 0, INJ, SCALE, NORM, eps, has_br, R, XQ,
+                 XS, XB, ms, red, slm_xs, slm_xb);
 }
 
-KERNEL(256) void fn_hc_rs_wbn_q8_bf16(global ushort *restrict H, global const float *restrict BR_MINE,
-                                      global const ushort *restrict BR_PEER, global const ushort *restrict INJ,
-                                      global const float *restrict SCALE, global ushort *restrict NORM, float eps,
-                                      int rank, int R, global uchar *restrict XQ, global float *restrict XS,
-                                      global ushort *restrict XB, int ms) {
-  local float red[16];
-  hcrs_wbn_q8(H, BR_MINE, (global const float *)0, BR_PEER, 1, INJ, SCALE, NORM, eps, rank, R, XQ, XS, XB, ms, red);
+KERNEL(FN_HC_WG) void fn_hc_rs_wbn_q8_f32(global ushort *restrict H, global const float *restrict BR_MINE,
+                                          global const float *restrict BR_PEER, global const ushort *restrict INJ,
+                                          global const float *restrict SCALE, global ushort *restrict NORM, float eps,
+                                          int rank, int R, global uchar *restrict XQ, global float *restrict XS,
+                                          global ushort *restrict XB, int ms) {
+  local float red[2][8];
+  local float slm_xs[FN_WIDE_GROUPS][9];
+  local ushort slm_xb[4][FN_WIDE_GT][8][16];
+  hc_wbn_q8_pre8(H, BR_MINE, BR_PEER, (global const ushort *)0, 1, 0, INJ, SCALE, NORM, eps, rank, R, XQ, XS, XB, ms,
+                 red, slm_xs, slm_xb);
+}
+
+KERNEL(FN_HC_WG) void fn_hc_rs_wbn_q8_bf16(global ushort *restrict H, global const float *restrict BR_MINE,
+                                           global const ushort *restrict BR_PEER, global const ushort *restrict INJ,
+                                           global const float *restrict SCALE, global ushort *restrict NORM, float eps,
+                                           int rank, int R, global uchar *restrict XQ, global float *restrict XS,
+                                           global ushort *restrict XB, int ms) {
+  local float red[2][8];
+  local float slm_xs[FN_WIDE_GROUPS][9];
+  local ushort slm_xb[4][FN_WIDE_GT][8][16];
+  hc_wbn_q8_pre8(H, BR_MINE, (global const float *)0, BR_PEER, 1, 1, INJ, SCALE, NORM, eps, rank, R, XQ, XS, XB, ms,
+                 red, slm_xs, slm_xb);
 }
 
 KERNEL(256) void fn_hc_rs_writeback_only_f32(global ushort *restrict H, global const float *restrict BR_MINE,

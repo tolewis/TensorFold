@@ -445,6 +445,16 @@ test "host cache dma: split host copy" {
     }
 }
 
+test "host cache dma: pipeChunkCap adapts chunk granularity to per-rank snapshot size" {
+    const cap: usize = 32 << 20;
+    try t.expectEqual(@as(usize, 8 << 20), dma.pipeChunkCap(46 << 20, cap));
+    try t.expectEqual(@as(usize, 8 << 20), dma.pipeChunkCap(128 << 20, cap));
+    try t.expectEqual(@as(usize, 16 << 20), dma.pipeChunkCap(208 << 20, cap));
+    try t.expectEqual(@as(usize, 16 << 20), dma.pipeChunkCap(384 << 20, cap));
+    try t.expectEqual(@as(usize, 32 << 20), dma.pipeChunkCap(711 << 20, cap));
+    try t.expectEqual(@as(usize, 4 << 20), dma.pipeChunkCap(711 << 20, 4 << 20));
+}
+
 test "host cache dma: the Level Zero paths compile" {
     _ = &dma.saveFast;
     _ = &dma.restoreFast;

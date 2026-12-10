@@ -415,23 +415,28 @@ pub const TpComm = struct {
         return c.rsSlices(slot, pl);
     }
 
-    /// XPU_TP_SP_HC=2: reduceScatterPushF32 with the pushed half rounded to BF16 on the way (tp2_push_f32_to_bf16
-    /// reads the local FP32 partial and stores BF16 into the peer's rs_buf slot: half the PCIe bytes). `peer` holds
-    /// BF16, `mine` FP32.
+    /// XPU_TP_SP_HC=2: reduceScatterPushF32 with the pushed half rounded to BF16 locally into the upper half of
+    /// `rs_buf[r][slot]` (tp2_push_f32_to_bf16, full local HBM speed) and then pushed over PCIe by hardware DMA into
+    /// the lower half of the peer's `rs_buf[1-r][slot]` (half the PCIe bytes, disjoint halves of `rs_buf`). `peer`
+    /// holds BF16, `mine` FP32.
     pub fn reduceScatterPushBf16(c: *TpComm, gpus: []ze.Gpu, lists: []const ze.H, rows: usize, dims: usize) !RsSlices {
         if (!c.spFits(rows, dims)) return error.InvalidAllReduceSize;
         const s = try c.nextStep(gpus, lists);
         const slot = s % RING_SLOTS;
         const pl = rsPlan(rows, dims);
+        const half = c.rs_cap / 2;
+        if (pl.push_n[0] * 2 > half or pl.push_n[1] * 2 > half) return error.InvalidAllReduceSize;
         for (0..2) |r| {
             const g = &gpus[r];
             const k = c.k[r].push_bf16;
             const n4: u32 = @intCast(pl.push_n[r] / 4);
+            const local_bf16 = offPtr(c.rs_buf[r][slot], half);
             try g.arg(k, 0, offPtr(c.send_buf[r][slot], pl.src_at[r] * 4));
-            try g.arg(k, 1, c.rs_buf[1 - r][slot]);
+            try g.arg(k, 1, local_bf16);
             try g.arg(k, 2, @as(i32, @intCast(n4)));
             const groups: ze.GroupCount = .{ .x = (n4 + 255) / 256 };
-            try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &groups, c.readyEv(s, r), 0, null));
+            try ze.check(g.api.zeCommandListAppendLaunchKernel(lists[r], k, &groups, null, 0, null));
+            try ze.check(g.api.zeCommandListAppendMemoryCopy(lists[r], c.rs_buf[1 - r][slot], local_bf16, pl.push_n[r] * 2, c.readyEv(s, r), 0, null));
         }
         try c.crossWait(gpus, lists, s);
         return c.rsSlices(slot, pl);

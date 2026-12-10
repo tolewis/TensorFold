@@ -186,11 +186,11 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
         try d.launch(v.hc_pre4, .{ .x = 4, .y = pf.hcPre4Y(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, r_i });
         return hcReadoutPost(d, a, hc, rows, null);
     };
-    // XPU_PF_HC_Q8=1 on rows > 16 with the dense W4A8 scratch (XPU_FAST_PREFILL=2): fn_hc_writeback_norm_pre4_q8 writes
-    // H, NORM and the quantized NORM in one launch, and hc_down reads that (no fn_act_q8_g32 pass over NORM)
+    // XPU_PF_HC_Q8=1 on rows > 16 with the dense W4A8 scratch (XPU_FAST_PREFILL=2): fn_hc_writeback_norm_pre8_q8 writes
+    // H, NORM and quantized NORM in one 8-row-per-WG (64/80-thread) launch, and hc_down reads that (no fn_act_q8_g32)
     if (rows > q4f.max_rows) if (d.hc_wbn_q8) |k| if (d.kf_prefill) |kp| if (kp.w8) |w8| if (w8.layout.denseFits(rows, hc.down.k)) {
         const p = denseQ8(w8, hc.down.k);
-        try d.launch(k, .{ .x = 4, .y = pf.hcPre4Y(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, @as(i32, @intCast(rows)), p.q, p.s, p.b, p.ms });
+        try d.launch(k, .{ .x = @intCast((rows + 7) / 8), .y = 1 }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br, @as(i32, @intCast(rows)), p.q, p.s, p.b, p.ms });
         return hcReadoutPost(d, a, hc, rows, p);
     };
     const wb_norm = if (d.kf_ctrl) |kf| kf.hc_writeback_norm else d.k.hc_writeback_norm;
@@ -198,7 +198,7 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
     try hcReadoutPost(d, a, hc, rows, null);
 }
 
-/// The dense W4A8 scratch of a `k`-column activation (where quantDense and fn_hc_writeback_norm_pre4_q8 write).
+/// The dense W4A8 scratch of a `k`-column activation (where quantDense and fn_hc_writeback_norm_pre8_q8 write).
 fn denseQ8(w8: ld.PrefillW8, k: usize) Q8Ptrs {
     return q8Ptrs(w8.base.?, w8.layout.dq_off, .{ .ms = w8.layout.ms_d, .k = k });
 }
@@ -234,7 +234,7 @@ pub fn hcReadoutRsSp(d: *Dev, a: *RankActs, shp: ld.TpShape, hc: HcW, sl: SpSlic
     var s = spActs(a, shp, sl.row0);
     const p = denseQ8(w8, hc.down.k);
     const k = if (bf16_peer) hck.rs_wbn_q8_bf16 else hck.rs_wbn_q8_f32;
-    try d.launch(k, .{ .x = 4, .y = pf.hcPre4Y(sl.n) }, .{
+    try d.launch(k, .{ .x = @intCast((sl.n + 7) / 8), .y = 1 }, .{
         s.h, mine, peer, s.inj, hc.scale, s.norm, eps, @as(i32, @intCast(rank)), @as(i32, @intCast(sl.n)), p.q, p.s, p.b, p.ms,
     });
     try hcReadoutPost(d, &s, hc, sl.n, p);
@@ -256,7 +256,7 @@ pub fn hcReadoutPostNorm(d: *Dev, a: *RankActs, hc: HcW, rows: usize) !void {
     try hcReadoutPost(d, a, hc, rows, null);
 }
 
-/// hcReadoutPostNorm with NORM optionally already quantized (`nq`, fn_hc_writeback_norm_pre4_q8). XPU_PREFILL_V2=1
+/// hcReadoutPostNorm with NORM optionally already quantized (`nq`, fn_hc_writeback_norm_pre8_q8 / pre4_q8 / rs_wbn_q8). XPU_PREFILL_V2=1
 /// runs fn_hc_down_w4a8_v2 (ACT also quantized) and fn_hc_upmix_w4a8_v2 (MIXED also quantized, for mixedQ8).
 fn hcReadoutPost(d: *Dev, a: *RankActs, hc: HcW, rows: usize, nq: ?Q8Ptrs) !void {
     const ndn_i: i32 = @intCast(hc.n_down);

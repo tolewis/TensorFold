@@ -211,7 +211,9 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize, root_copie
 
         e.draftPromptLen(0);
         const first_tok = try e.argmax();
+        const ts0 = eng.nowSec();
         const sn = try e.snapSave(@intCast(target_n));
+        const save_ms = (eng.nowSec() - ts0) * 1e3;
 
         var serial: std.ArrayList(u32) = .empty;
         defer serial.deinit(gpa);
@@ -230,7 +232,12 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize, root_copie
         std.debug.print("\n", .{});
 
         if (e.head != null) {
+            const tr0 = eng.nowSec();
             try e.snapRestore(sn);
+            const restore_ms = (eng.nowSec() - tr0) * 1e3;
+            if (sn.host_slab) |sl| {
+                std.debug.print("snap: {d:.1} MiB save={d:.1} ms restore={d:.1} ms\n", .{ @as(f64, @floatFromInt(sl.len)) / (1 << 20), save_ms, restore_ms });
+            }
             try runMtpFromReady(e, ids[0..target_n], first_tok, serial.items, root_copies, copy_match);
         }
 
