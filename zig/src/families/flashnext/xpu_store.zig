@@ -722,6 +722,9 @@ pub const Dev = struct {
     /// Pinned 32 MiB host staging for host-cache snapshot DMA (lazy); freed by `deinit`.
     snap_staging: []u8 = &.{},
     snap_staging_used: usize = 0,
+    /// XPU_HOST_CACHE_FAST=1: the second staging buffer (freed by `deinit`) and one event per buffer (the Gpu's).
+    snap_staging_b: []u8 = &.{},
+    snap_evs: [2]ze.H = .{ null, null },
     allocated: usize = 0,
     kf_q4: ?Q4FastKernels = null, // set by loadQ4Fast: the ops then run 1..16-row Q4 projections on the fast image
     kf_ctrl: ?CtrlFastKernels = null, // set by loadCtrl: the ops then run ctrl kernels from fn_ctrl_fast.cl
@@ -1305,8 +1308,13 @@ pub const Dev = struct {
         }
     }
 
-    /// Release the pinned host staging buffer (and its `owned.mems` entry) after a final sync.
+    /// Release the pinned host staging buffers (and their `owned.mems` entries) after a final sync.
     pub fn deinit(d: *Dev) void {
+        if (d.snap_staging_b.len > 0) {
+            d.sync() catch {};
+            d.g.free(d.snap_staging_b.ptr);
+            d.snap_staging_b = &.{};
+        }
         if (d.snap_staging.len > 0) {
             d.sync() catch {};
             d.g.free(d.snap_staging.ptr);
@@ -1409,6 +1417,14 @@ pub fn snapStaging(d: *Dev) ![]u8 {
         d.snap_staging_used = 0;
     }
     return d.snap_staging;
+}
+
+/// XPU_HOST_CACHE_FAST=1: both staging buffers and their events, made once. Main thread only (it changes `d.g`);
+/// the caller sets `r.gpus[rk] = d.g`.
+pub fn snapPipeline(d: *Dev) !void {
+    const first = try snapStaging(d);
+    if (d.snap_staging_b.len == 0) d.snap_staging_b = @as([*]u8, @ptrCast(try d.g.hostAlloc(first.len)))[0..first.len];
+    if (d.snap_evs[0] == null) d.snap_evs = try d.g.events(2);
 }
 
 /// Queue a host -> device copy of `src_host_bytes` (the full tensor) into `dst_dev`.

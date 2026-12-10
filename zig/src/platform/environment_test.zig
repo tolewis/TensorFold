@@ -184,6 +184,8 @@ const valid = [_]Case{
     .{ .name = "XPU_PROFILE", .raw = "1", .n = 1 },
     .{ .name = "XPU_HOST_CACHE", .raw = "0", .n = 0 },
     .{ .name = "XPU_HOST_CACHE", .raw = "1", .n = 1 },
+    .{ .name = "XPU_HOST_CACHE_FAST", .raw = "0", .n = 0 },
+    .{ .name = "XPU_HOST_CACHE_FAST", .raw = "1", .n = 1 },
     .{ .name = "XPU_FAST_CTRL", .raw = "0", .n = 0 },
     .{ .name = "XPU_FAST_CTRL", .raw = "1", .n = 1 },
     .{ .name = "XPU_FUSE_STEP", .raw = "0", .n = 0 },
@@ -396,6 +398,15 @@ test "environment: XPU_TP_HC_FUSE is a 0 or 1 flag, off when unset or blank" {
 
 test "environment: XPU_PLE_VRAM is a 0 or 1 flag, off when unset or blank" {
     const name = "XPU_PLE_VRAM";
+    try t.expect(!try e.value(bool, name, null, false));
+    try t.expect(!try e.value(bool, name, " ", false));
+    try t.expect(!try e.value(bool, name, "0", false));
+    try t.expect(try e.value(bool, name, "1", false));
+    for ([_][]const u8{ "2", "01", "vram", "-1" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+}
+
+test "environment: XPU_HOST_CACHE_FAST is a 0 or 1 flag, off when unset or blank" {
+    const name = "XPU_HOST_CACHE_FAST";
     try t.expect(!try e.value(bool, name, null, false));
     try t.expect(!try e.value(bool, name, " ", false));
     try t.expect(!try e.value(bool, name, "0", false));

@@ -46,6 +46,8 @@ pub const Options = struct {
     drafter: ?[]const u8 = null,
     /// XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM instead of VRAM.
     host_cache: bool = false,
+    /// XPU_HOST_CACHE_FAST=1: parallel double-buffered async save and restore of the host-RAM snapshots.
+    host_cache_fast: bool = false,
     /// XPU_GDN_CHUNK=1: run the >= 64-row Gated DeltaNet prefill on the chunked-WY kernels (fn_gdn_chunk.cl).
     gdn_chunk: bool = false,
     /// XPU_PF_GDN4=1: full-range GDN4 prefill (front_fast + prep_v3 + scan_v2 + norm_fast).
@@ -120,6 +122,7 @@ pub const Engine = struct {
         errdefer gpa.destroy(e);
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
         const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.kv_int8, o.fast_ctrl, o.host_cache, o.ple_vram, o.moe_ishard);
+        runner.host_cache_fast = o.host_cache_fast;
         if (o.fast_q4) runner.loadFastQ4() catch |err| {
             runner.deinit();
             return err;
@@ -218,9 +221,11 @@ pub const Engine = struct {
         return e;
     }
 
-    /// The prompt-cache home for the startup banner: "host" (XPU_HOST_CACHE=1) or "vram" (stock).
+    /// The prompt-cache home for the startup banner: "host" (XPU_HOST_CACHE=1), "host-fast" (with
+    /// XPU_HOST_CACHE_FAST=1) or "vram" (stock).
     pub fn cacheName(e: *const Engine) []const u8 {
-        return if (e.r.host_cache) "host" else "vram";
+        if (!e.r.host_cache) return "vram";
+        return if (e.r.host_cache_fast) "host-fast" else "host";
     }
 
     /// The Q4 kernel set for the startup banner: "fast" (XPU_FAST_Q4=1) or "ref" (stock).
@@ -717,6 +722,7 @@ pub const Engine = struct {
 test {
     _ = @import("xpu_dflash2_config.zig");
     _ = @import("xpu_host_cache_test.zig");
+    _ = @import("xpu_host_cache_dma_test.zig");
     _ = @import("xpu_dflash2_test.zig");
     _ = @import("xpu_df2_fast_test.zig");
     _ = @import("xpu_df2_shortlist_test.zig");

@@ -81,6 +81,7 @@ pub const Runner = struct {
     // WP-K11b XPU_DF2_TP_TOPK=1: per-rank top-16 staging for peer ranks (1..tp)
     df_rk_topk: [max_tp]?DfRankTopk = @splat(null),
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
+    host_cache_fast: bool = false, // XPU_HOST_CACHE_FAST=1: save and restore them through xpu_host_cache_dma.zig
     prefill_v2: bool = false, // XPU_PREFILL_V2=1: devs[rk].kf_v2 loaded; set by loadPrefillV2
     pf_qsa4: u8 = 0, // XPU_PF_QSA4: 0=off, 1=tile8_v4+prep_pf, 2=tile8_v4s+prep_pf, 3=prep_pf only
     hc_pf_hc4: bool = false, // XPU_PF_HC4=1: rows > 16 HC prefill via fn_hc_prefill.cl 128-GRF (devs[rk].hc_kernels); set by loadHcPrefill

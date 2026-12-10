@@ -26,6 +26,7 @@ pub fn main(init: std.process.Init) !void {
     const mtp_conf: f64 = try env.read(f64, "XPU_MTP_CONF", -0.4);
     const kv_int8: bool = try env.read(bool, "XPU_KV_INT8", false);
     const host_cache: bool = try env.read(bool, "XPU_HOST_CACHE", false);
+    const host_cache_fast: bool = try env.read(bool, "XPU_HOST_CACHE_FAST", false);
     const fast_q4: bool = try env.read(bool, "XPU_FAST_Q4", false);
     const fast_ctrl: bool = try env.read(bool, "XPU_FAST_CTRL", false);
     const fuse_step: bool = try env.read(bool, "XPU_FUSE_STEP", false);
@@ -81,6 +82,7 @@ pub fn main(init: std.process.Init) !void {
         .mtp_conf = mtp_conf,
         .kv_int8 = kv_int8,
         .host_cache = host_cache,
+        .host_cache_fast = host_cache_fast,
         .fast_q4 = fast_q4,
         .fast_ctrl = fast_ctrl,
         .fuse_step = fuse_step,

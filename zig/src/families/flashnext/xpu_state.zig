@@ -6,6 +6,7 @@ const store = @import("xpu_store.zig");
 const fwd = @import("xpu_forward.zig");
 const dflash2 = @import("xpu_dflash2.zig");
 const ddtree = @import("xpu_ddtree.zig");
+const host_cache_dma = @import("xpu_host_cache_dma.zig");
 const Runner = fwd.Runner;
 const linear_n = ld.linear_n;
 const attn_n = ld.attn_n;
@@ -161,7 +162,7 @@ fn allocOne(d: *Dev, bytes: usize, zero: bool) !*anyopaque {
 }
 
 /// A pointer into a host slab at `offset` (unaligned on purpose: the slab is 4096-aligned, the parts are 64-aligned).
-fn slabPtr(slab: []align(4096) u8, offset: usize) *anyopaque {
+pub fn slabPtr(slab: []align(4096) u8, offset: usize) *anyopaque {
     const p: [*]u8 = slab.ptr;
     return @ptrCast(@alignCast(p + offset));
 }
@@ -259,7 +260,7 @@ pub const Snap = struct {
         return .{ .kc = sn.mtp_kc[rk].?, .vc = sn.mtp_vc[rk].?, .ikc = sn.mtp_ikc[rk].?, .pooled = sn.mtp_pooled[rk].?, .kc_s = sn.mtp_kc_s[rk], .vc_s = sn.mtp_vc_s[rk], .pooled_s = sn.mtp_pooled_s[rk] };
     }
 
-    fn setLayer(sn: *Snap, rk: usize, ai: usize, kv: KvRefs) void {
+    pub fn setLayer(sn: *Snap, rk: usize, ai: usize, kv: KvRefs) void {
         sn.kc[rk][ai] = kv.kc;
         sn.vc[rk][ai] = kv.vc;
         sn.ikc[rk][ai] = kv.ikc;
@@ -269,7 +270,7 @@ pub const Snap = struct {
         sn.pooled_s[rk][ai] = kv.pooled_s;
     }
 
-    fn setMtp(sn: *Snap, rk: usize, kv: KvRefs) void {
+    pub fn setMtp(sn: *Snap, rk: usize, kv: KvRefs) void {
         sn.mtp_kc[rk] = kv.kc;
         sn.mtp_vc[rk] = kv.vc;
         sn.mtp_ikc[rk] = kv.ikc;
@@ -1023,6 +1024,7 @@ pub fn snapSave(r: *Runner, at: u32) !*Snap {
     const st_b = r.shp.nv * 128 * 128 * 4;
     const ab = AttnBytes.snap(r.shp.nkv, at, r.kv_int8);
     const ik_at: usize = if (r.kv_int8) ringBlockRow(at) * index_dim * 2 else 0;
+    if (r.host_cache and r.host_cache_fast) return host_cache_dma.saveFast(r, sn, s);
     if (r.host_cache) return snapSaveHost(r, sn, s, at, conv_b, st_b, ab, ik_at);
     for (0..r.tp) |rk| {
         const d = &r.devs[rk];
@@ -1174,6 +1176,7 @@ fn snapSaveHost(r: *Runner, sn: *Snap, s: *Seq, at: u32, conv_b: usize, st_b: us
 pub fn snapRestore(r: *Runner, sn: *const Snap) !void {
     const s = r.cur;
     try r.flushDeferred();
+    if (r.host_cache and r.host_cache_fast) return host_cache_dma.restoreFast(r, sn, s);
     if (r.host_cache) return snapRestoreHost(r, sn, s);
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
