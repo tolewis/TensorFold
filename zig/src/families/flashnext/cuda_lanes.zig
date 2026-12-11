@@ -511,9 +511,22 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
             var at: usize = 0;
             while (at < plain) : (at += round_streams) {
                 const n = @min(round_streams, plain - at);
-                if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
+                const can_lazy = self.ranks == null and self.engine.lazy_head != null and n <= @import("cuda_lazy_head.zig").max_rows and blk: {
+                    for (at_window[at..][0..n]) |wi| {
+                        const w = windows[wi];
+                        if (mtp.isSampled(w.stream.sampling) or w.masks.len != 0 or w.stream.penalties.active()) break :blk false;
+                    }
+                    break :blk true;
+                };
+                if (can_lazy) {
+                    var greedy_ids: [@import("cuda_lazy_head.zig").max_rows]u32 = undefined;
+                    try self.engine.roundGreedy(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], greedy_ids[0..n]);
+                    for (at_window[at..][0..n], 0..) |wi, i| out[wi].sampled[0] = greedy_ids[i];
+                } else {
+                    if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
+                    for (seqs[at..][0..n], at_window[at..][0..n]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks, windows[wi]);
+                }
             }
-            for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks, windows[wi]);
         }
 
         /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.

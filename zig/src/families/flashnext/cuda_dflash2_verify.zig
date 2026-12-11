@@ -157,6 +157,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Lone target verify pass over `ids` capturing rollback state + target taps.
         pub fn verify(comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, taps: batch.Taps, ids: []const u32) !void {
+            return verifyMode(Tri, tri, e, stream, seq, d, taps, ids, false);
+        }
+
+        pub fn verifyMode(comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, taps: batch.Taps, ids: []const u32, lazy_argmax: bool) !void {
             e.round_graph.clear();
             const n = ids.len;
             if (!mtp.rowsOk(n)) return error.WindowTooWide;
@@ -173,7 +177,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .logits_out = d.logits.ptr,
                 .keep = if (keeps) &d.keep else null,
                 .taps = taps,
-                .host_logits = parts.verifyHostLogits(),
+                .host_logits = if (lazy_argmax) false else parts.verifyHostLogits(),
+                .lazy_argmax = lazy_argmax,
             };
             if (keeps) try copyAsync(stream, d.saved.ptr + d.layout.tail_at, seq.tail.ptr, wt.ple_tail_n * wt.wide * 2);
             try e.forward(Tri, tri, seq, ids, hooks);
@@ -183,6 +188,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Shared multi-stream target verify pass capturing per-lane rollback state + target taps.
         pub fn verifyMany(comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, taps_ptrs: []const u64, tap_spec: batch.Taps, idss: []const []const u32, out: u64) !void {
+            return verifyManyMode(Tri, tri, e, stream, seqs, ds, taps_ptrs, tap_spec, idss, out, false);
+        }
+
+        pub fn verifyManyMode(comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, taps_ptrs: []const u64, tap_spec: batch.Taps, idss: []const []const u32, out: u64, lazy_argmax: bool) !void {
             for (seqs, idss, ds) |seq, ids, d| {
                 if (!mtp.rowsOk(ids.len)) return error.WindowTooWide;
                 if (seq.fed + ids.len > seq.cap) return error.PromptTooLong;
@@ -202,7 +211,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (keeps) try copyAsync(stream, d.saved.ptr + d.layout.tail_at, seq.tail.ptr, wt.ple_tail_n * wt.wide * 2);
                 w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .logits = d.logits.ptr, .taps = taps_ptr };
             }
-            try e.windowsWithTaps(Tri, tri, wins, out, tap_spec);
+            try e.windowsWithTapsMode(Tri, tri, wins, out, tap_spec, lazy_argmax);
             var row0: usize = 0;
             for (ds, idss, wins) |d, ids, w| {
                 const keeps = w.keep != null;

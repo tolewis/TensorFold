@@ -126,6 +126,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 lanes_attn: bool = false,
                 /// The FP8 glue, when the sequence's caches hold FP8 E4M3 rows (the BF16 glue otherwise).
                 fp8: ?*@import("cuda_glue_fp8.zig").NS(S).Fp8 = null,
+                /// WP-2B1 certified lazy lm_head (TF_FLASHNEXT_LAZY_HEAD=1); null when off.
+                lazy_head: ?*const @import("cuda_lazy_head_ops.zig").LazyHead = null,
                 /// The engine's part profiler (TF_FLASHNEXT_ROUND_PROFILE): null unless the switch is on.
                 prof: ?*round_prof.Prof = null,
                 /// Looped overlay LoRAs for this step (cuda_loop_pass.zig); null uses stock blocks.

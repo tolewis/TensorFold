@@ -34,6 +34,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         row0 += l.rows;
                     }
                     try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
+                    if (self.hooks.lazy_argmax) {
+                        const lh = self.lazy_head orelse return error.UnexpectedTensor;
+                        try lh.argmax(self.stream, self.m.head.w.ptr, s.mixed, n);
+                        return;
+                    }
                     const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
                     try self.projectHead(out, n);
                     row0 = 0;

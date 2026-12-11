@@ -45,6 +45,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Shared verify windows with optional target hidden-state taps for an external drafter (e.g. DFlash2).
         pub fn windowsWithTaps(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: batch.Taps) !void {
+            return windowsWithTapsMode(e, Tri, tri, wins, out, taps, false);
+        }
+
+        /// Shared verify windows with optional taps and WP-2B1 lazy_argmax greedy dispatch.
+        pub fn windowsWithTapsMode(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: batch.Taps, lazy_argmax: bool) !void {
             if (wins.len == 0) return error.UnexpectedTensor;
             var total: usize = 0;
             var cap: usize = 0;
@@ -81,12 +86,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .stream = e.stream.*,
                 .tri = tri,
                 .fp8 = if (e.fp8) |*f| f else null,
+                .lazy_head = if (e.lazy_head) |*lh| lh else null,
                 .k = &e.batch_k,
                 .s = s,
                 .m = if (reads == .none) e.shipped() else e.model(),
                 .seq = lanes[0].seq,
                 .lanes = lanes,
-                .hooks = .{ .logits = .all, .logits_out = out, .taps = taps },
+                .hooks = .{ .logits = .all, .logits_out = out, .taps = taps, .lazy_argmax = lazy_argmax },
             };
             const media = for (wins) |w| {
                 if (w.seq.media != null) break true;
@@ -94,7 +100,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (window_graph.enabled() and reads == .none and p.m.pocket == null and e.collective == null and !media and (e.loop == null or loop_graphs.graphsOn())) {
                 // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
                 const attn = @import("cuda_batch_lanes.zig").NS(S).useAttn(&p, ids.len);
-                var key = window_graph.SharedKey.initTaps(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, taps);
+                var key = window_graph.SharedKey.initTapsMode(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, taps, lazy_argmax);
                 if (e.loop) |lp| {
                     try loop_pass.ready(lp, s.cap);
                     var d: loop_graphs.Digest = .{};
@@ -105,15 +111,19 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try window_graph.stageWindow(&p, ids, 0);
                 try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
             } else try p.chunk(ids, 0, null);
-            try e.complete();
-            // each stream's last row in its host scores only when asked: the drafted windows' draws read `out`
-            const d = e.stream.d;
-            const host = @import("cuda_batch_state.zig").NS(S).verifyHostLogits();
-            at = 0;
-            for (wins) |w| {
-                at += w.ids.len;
-                if (host) try cuda.memory.download(d, out + (at - 1) * vocab * 2, std.mem.sliceAsBytes(w.seq.logits)[0 .. vocab * 2]);
-                w.seq.fed += w.ids.len;
+            if (!lazy_argmax) {
+                try e.complete();
+                // each stream's last row in its host scores only when asked: the drafted windows' draws read `out`
+                const d = e.stream.d;
+                const host = @import("cuda_batch_state.zig").NS(S).verifyHostLogits();
+                at = 0;
+                for (wins) |w| {
+                    at += w.ids.len;
+                    if (host) try cuda.memory.download(d, out + (at - 1) * vocab * 2, std.mem.sliceAsBytes(w.seq.logits)[0 .. vocab * 2]);
+                    w.seq.fed += w.ids.len;
+                }
+            } else {
+                for (wins) |w| w.seq.fed += w.ids.len;
             }
         }
     };

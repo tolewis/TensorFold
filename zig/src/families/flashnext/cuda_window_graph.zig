@@ -144,6 +144,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     for (hooks.taps.layers[0..hooks.taps.count]) |layer| h.fixed(layer);
                     h.values(&[_]u64{hooks.taps.dst});
                 }
+                if (hooks.lazy_argmax) h.fixed(1);
                 return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
             }
         };
@@ -178,6 +179,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn initTaps(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool, taps: parts.Taps) SharedKey {
+                return initTapsMode(lanes, s, scores, model, out, attn, taps, false);
+            }
+
+            pub fn initTapsMode(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool, taps: parts.Taps, lazy_argmax: bool) SharedKey {
                 var h: Hash = .{};
                 var rows: usize = 0;
                 for (lanes) |l| {
@@ -201,6 +206,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     h.fixed(taps.count);
                     for (taps.layers[0..taps.count]) |layer| h.fixed(layer);
                 }
+                if (lazy_argmax) h.fixed(1);
                 h.values(&[_]u64{ s.h, s.cap, scores, model, out });
                 return .{ .lanes = @intCast(lanes.len), .rows = @intCast(rows), .attn = attn, .shape = h.shape.final(), .moving = h.moving.final() };
             }

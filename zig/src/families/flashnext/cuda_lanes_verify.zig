@@ -7,8 +7,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const prompt = @import("cuda_prompt.zig").NS(S);
         const mtp = @import("cuda_mtp.zig").NS(S);
         const dflash2 = @import("cuda_dflash2.zig").NS(S);
+        const lazy_head = @import("cuda_lazy_head.zig");
+        const parts = @import("cuda_batch_state.zig").NS(S);
         const be = lanes.backend;
         const pens = @import("cuda_penalties.zig").NS(S);
+
+        fn isPureGreedy(w: be.Window) bool {
+            return !mtp.isSampled(w.stream.sampling) and w.masks.len == 0 and !w.stream.penalties.active();
+        }
 
         /// Windows a shared pass takes at most (a round's streams).
         const round_streams = 32;
@@ -39,6 +45,33 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     if (self.dflash) |df| {
                         const tri = self.tri();
                         const shared = n > 1 and cap > 1;
+                        const can_lazy: bool = blk: {
+                            const lh_opt = self.engine.lazy_head;
+                            if (lh_opt == null or rows > lazy_head.max_rows or parts.verifyHostLogits()) break :blk false;
+                            for (drafted[at..][0..n]) |wi| if (!isPureGreedy(wins[wi])) break :blk false;
+                            break :blk true;
+                        };
+                        if (can_lazy) {
+                            const lh = &self.engine.lazy_head.?;
+                            if (!shared) {
+                                for (drafted[at..][0..n], seqs[0..n], ds[0..n], dls[0..n], idss[0..n]) |wi, q, d, dl, ids| {
+                                    try df.verifyMode(@TypeOf(tri), tri, self.engine, self.stream, q, d, dl, ids, true);
+                                    try lh.downloadArgmax(self.stream, ids.len, out[wi].sampled[0..ids.len]);
+                                }
+                            } else {
+                                try df.verifyManyMode(@TypeOf(tri), tri, self.engine, self.stream, seqs[0..n], ds[0..n], dls[0..n], idss[0..n], self.logits.ptr, true);
+                                var all_ids: [lazy_head.max_rows]u32 = undefined;
+                                try lh.downloadArgmax(self.stream, rows, all_ids[0..rows]);
+                                var row0: usize = 0;
+                                for (drafted[at..][0..n]) |wi| {
+                                    const rlen = wins[wi].rows();
+                                    @memcpy(out[wi].sampled[0..rlen], all_ids[row0..][0..rlen]);
+                                    row0 += rlen;
+                                }
+                            }
+                            at += n;
+                            continue;
+                        }
                         if (!shared) {
                             for (seqs[0..n], ds[0..n], dls[0..n], idss[0..n]) |q, d, dl, ids| try df.verify(@TypeOf(tri), tri, self.engine, self.stream, q, d, dl, ids);
                         } else try df.verifyMany(@TypeOf(tri), tri, self.engine, self.stream, seqs[0..n], ds[0..n], dls[0..n], idss[0..n], self.logits.ptr);

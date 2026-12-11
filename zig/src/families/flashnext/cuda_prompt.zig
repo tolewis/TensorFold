@@ -104,6 +104,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             kv8: bool = false,
             /// The FP8 attention kernels, loaded when `kv8` is on.
             fp8: ?@import("cuda_glue_fp8.zig").NS(S).Fp8 = null,
+            /// WP-2B1 certified lazy lm_head (TF_FLASHNEXT_LAZY_HEAD=1, single-rank D=2048 BF16 head).
+            lazy_head: ?@import("cuda_lazy_head_ops.zig").LazyHead = null,
             round_graph: round_graph.Cache = .{},
             graphs: @import("cuda_window_graph.zig").NS(S).Graphs = .{}, // drafted windows, draft-head pieces, rollbacks on one GPU
             image_factory: ?*@import("cuda_images.zig").NS(S).Vision = null,
@@ -147,6 +149,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.loop = null;
                 e.kv8 = false;
                 e.fp8 = null;
+                e.lazy_head = null;
                 errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
                 e.model_dir = try gpa.dupe(u8, model_dir);
                 errdefer gpa.free(e.model_dir);
@@ -173,6 +176,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (head_tensor.dtype == .bf16) {
                     if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
                     e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
+                    const lh_mod = @import("cuda_lazy_head.zig");
+                    if (world == 1 and dims == lh_mod.dim and e.head_q.n == vocab and e.head_q.native != null and e.head_q.native.?.mode == .bf16 and lh_mod.enabledEnv()) {
+                        e.lazy_head = try @import("cuda_lazy_head_ops.zig").LazyHead.init(gpa, driver, head_tensor.bytes, vocab);
+                    }
                 } else if (head_tensor.dtype == .f8_e4m3 or head_tensor.dtype == .u8) {
                     e.head_q = try @import("cuda_projection_load.zig").NS(S).loadHead(gpa, driver, &e.store, vocab, dims, world, rank);
                 } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
@@ -189,6 +196,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
                 }
                 errdefer e.head_q.free();
+                errdefer if (e.lazy_head) |*lh| lh.deinit();
                 var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
                 defer pack_mod.unload();
                 const pack_fn = try pack_mod.function(weights.pack_symbol);
@@ -245,6 +253,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (e.batch_s) |*bs| bs.free(e.gpa);
                 if (e.scores) |*b| b.free();
                 if (e.fp8) |*f| f.deinit();
+                if (e.lazy_head) |*lh| lh.deinit();
                 e.batch_k.deinit();
                 e.ngram.deinit();
                 for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
@@ -414,6 +423,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .stream = e.stream.*,
                     .tri = tri,
                     .fp8 = if (e.fp8) |*f| f else null,
+                    .lazy_head = if (e.lazy_head) |*lh| lh else null,
                     .k = &e.batch_k,
                     .s = s,
                     .m = if (seq.untaught) e.shipped() else e.model(),
@@ -444,6 +454,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pub const Window = @import("cuda_prompt_windows.zig").NS(S).Window;
             pub const windows = @import("cuda_prompt_windows.zig").NS(S).windows;
             pub const windowsWithTaps = @import("cuda_prompt_windows.zig").NS(S).windowsWithTaps;
+            pub const windowsWithTapsMode = @import("cuda_prompt_windows.zig").NS(S).windowsWithTapsMode;
 
             /// One decode round: each of `seqs` takes its token of `ids` in one batched pass; scores as if alone.
             pub fn round(e: *Engine, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: []const u32, out: u64) !void {
@@ -474,6 +485,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .stream = e.stream.*,
                     .tri = tri,
                     .fp8 = if (e.fp8) |*f| f else null,
+                    .lazy_head = if (e.lazy_head) |*lh| lh else null,
                     .k = &e.batch_k,
                     .s = s,
                     .m = if (reads == .none) e.shipped() else e.model(),
@@ -496,6 +508,48 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     try cuda.memory.download(d, out + r * vocab * 2, std.mem.sliceAsBytes(q.logits)[0 .. vocab * 2]);
                     q.fed += 1;
                 }
+            }
+
+            /// Pure-greedy single-rank decode round using WP-2B1 certified lazy lm_head (no full logits or PCIe row copy).
+            pub fn roundGreedy(e: *Engine, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: []const u32, out_ids: []u32) !void {
+                const lh = if (e.lazy_head) |*x| x else return error.UnexpectedTensor;
+                if (seqs.len == 0 or seqs.len != ids.len or out_ids.len < seqs.len or seqs.len > @import("cuda_lazy_head.zig").max_rows) return error.UnexpectedTensor;
+                var cap: usize = 0;
+                for (seqs) |q| {
+                    if (q.fed + 1 > q.cap) return error.UnexpectedTensor;
+                    cap = @max(cap, q.cap);
+                }
+                const rows = try e.gpa.alloc(batch.Lane, seqs.len);
+                defer e.gpa.free(rows);
+                const s = try e.reserve(seqs.len);
+                const scores = try e.reserveScores(cap, 1);
+                for (rows, seqs) |*l, q| l.* = .{ .seq = q.view(scores), .pos = q.fed };
+                const untaught = try e.gpa.alloc(bool, seqs.len);
+                defer e.gpa.free(untaught);
+                const scales = try e.gpa.alloc(f32, seqs.len);
+                defer e.gpa.free(scales);
+                for (untaught, seqs) |*u, q| u.* = q.untaught;
+                const reads = pocket.reads(untaught, scales);
+                defer e.taught_rows = 0;
+                if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
+                var p: batch.Pass(Tri) = .{
+                    .gpa = e.gpa,
+                    .io = e.io,
+                    .stream = e.stream.*,
+                    .tri = tri,
+                    .fp8 = if (e.fp8) |*f| f else null,
+                    .lazy_head = lh,
+                    .k = &e.batch_k,
+                    .s = s,
+                    .m = if (reads == .none) e.shipped() else e.model(),
+                    .seq = rows[0].seq,
+                    .lanes = rows,
+                    .hooks = .{ .logits = .all, .lazy_argmax = true },
+                    .prof = if (e.prof) |*p| p else null,
+                };
+                try p.chunk(ids, 0, null);
+                try lh.downloadArgmax(e.stream.*, seqs.len, out_ids[0..seqs.len]);
+                for (seqs) |q| q.fed += 1;
             }
         };
 

@@ -306,6 +306,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_SHARED_SIDE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_ROUTED_PLAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 excludes the shared-only item from one-rank CUDA routed plans)" },
     .{ .name = "TF_FLASHNEXT_HOST_CACHE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1 on the qwen4_moe single-rank shape with a prompt cache, 0 otherwise; explicit 0/1 always wins)" },
+    .{ .name = "TF_FLASHNEXT_LAZY_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; Q4-G32 certified lazy lm_head + exact BF16 rescore + fast DFlash2 draft logits on single-rank D=2048)" },
     .{ .name = "TF_FLASHNEXT_HC_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_KEEP_LATE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (unset or blank leaves it unset)" },

@@ -191,18 +191,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn verify(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, lane: *Lane, ids: []const u32) !void {
+                return self.verifyMode(Tri, tri, e, stream, seq, d, lane, ids, false);
+            }
+
+            pub fn verifyMode(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, lane: *Lane, ids: []const u32, lazy_argmax: bool) !void {
                 if (ids.len > lane.taps_cap or ids.len > e.chunk) return error.WindowTooWide;
-                return verify_mod.verify(Tri, tri, e, stream, seq, d, self.config.tapSpec(lane.taps.ptr), ids);
+                return verify_mod.verifyMode(Tri, tri, e, stream, seq, d, self.config.tapSpec(lane.taps.ptr), ids, lazy_argmax);
             }
 
             pub fn verifyMany(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, lanes_in: []const *Lane, idss: []const []const u32, out: u64) !void {
+                return self.verifyManyMode(Tri, tri, e, stream, seqs, ds, lanes_in, idss, out, false);
+            }
+
+            pub fn verifyManyMode(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, lanes_in: []const *Lane, idss: []const []const u32, out: u64, lazy_argmax: bool) !void {
                 for (lanes_in, idss) |lane, ids| {
                     if (ids.len > lane.taps_cap or ids.len > e.chunk) return error.WindowTooWide;
                 }
                 const taps_ptrs = try e.gpa.alloc(u64, lanes_in.len);
                 defer e.gpa.free(taps_ptrs);
                 for (lanes_in, taps_ptrs) |lane, *dst| dst.* = lane.taps.ptr;
-                return verify_mod.verifyMany(Tri, tri, e, stream, seqs, ds, taps_ptrs, self.config.tapSpec(0), idss, out);
+                return verify_mod.verifyManyMode(Tri, tri, e, stream, seqs, ds, taps_ptrs, self.config.tapSpec(0), idss, out, lazy_argmax);
             }
 
             pub fn rollback(e: *prompt.Engine, st: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, keep: usize) !void {
@@ -270,7 +278,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
                 try ops.norm(&self.kernels, stream, s.resid.ptr, s.yc.ptr, self.loaded.norm, s.x.ptr, cfg.block_size, true, &self.config);
                 const x_draft = s.x.ptr + cfg.hidden * 2;
-                try self.linear(e, stream, e.head_q.native.?, x_draft, s.logits.ptr, cfg.draft_rows);
+                if (e.lazy_head) |*lh| {
+                    try lh.draftLogits(stream, x_draft, s.logits.ptr, cfg.draft_rows);
+                } else {
+                    try self.linear(e, stream, e.head_q.native.?, x_draft, s.logits.ptr, cfg.draft_rows);
+                }
                 try self.linear(e, stream, self.loaded.hidden_proj.native.?, x_draft, s.hid.ptr, cfg.draft_rows);
                 try ops.topk(&self.kernels, stream, s.logits.ptr, s.tpv.ptr, s.tpi.ptr, s.tval.ptr, s.tid.ptr, cfg.draft_rows);
                 try ops.walk(&self.kernels, stream, s.tval.ptr, s.tid.ptr, s.hid.ptr, self.loaded.pred_cb, self.loaded.succ_cb, s.seq.ptr, &self.config);
@@ -369,8 +381,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     var best_ms: f64 = std.math.inf(f64);
                     for (0..4) |run| {
                         const t0 = nowMs(e.io);
-                        try self.verify(Tri, tri, e, stream, &seq, &d, &lane, probe_ids[0..w]);
-                        try self.draws(stream, &d, null, &.{}, sampled[0..w]);
+                        if (e.lazy_head) |*lh| if (w <= @import("cuda_lazy_head.zig").max_rows) {
+                            try self.verifyMode(Tri, tri, e, stream, &seq, &d, &lane, probe_ids[0..w], true);
+                            try lh.downloadArgmax(stream, w, sampled[0..w]);
+                        } else {
+                            try self.verify(Tri, tri, e, stream, &seq, &d, &lane, probe_ids[0..w]);
+                            try self.draws(stream, &d, null, &.{}, sampled[0..w]);
+                        } else {
+                            try self.verify(Tri, tri, e, stream, &seq, &d, &lane, probe_ids[0..w]);
+                            try self.draws(stream, &d, null, &.{}, sampled[0..w]);
+                        }
                         const dt = nowMs(e.io) - t0;
                         try Drafter.rollback(e, stream, &seq, &d, 1);
                         if (run > 0) best_ms = @min(best_ms, dt);
