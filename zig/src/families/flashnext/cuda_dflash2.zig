@@ -278,7 +278,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
                 try ops.norm(&self.kernels, stream, s.resid.ptr, s.yc.ptr, self.loaded.norm, s.x.ptr, cfg.block_size, true, &self.config);
                 const x_draft = s.x.ptr + cfg.hidden * 2;
-                if (e.lazy_head) |*lh| {
+                if (e.draft_head) |dh| {
+                    try self.linear(e, stream, dh.native.?, x_draft, s.logits.ptr, cfg.draft_rows);
+                } else if (e.lazy_head) |*lh| {
                     try lh.draftLogits(stream, x_draft, s.logits.ptr, cfg.draft_rows);
                 } else {
                     try self.linear(e, stream, e.head_q.native.?, x_draft, s.logits.ptr, cfg.draft_rows);

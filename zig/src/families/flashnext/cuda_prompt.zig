@@ -104,8 +104,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             kv8: bool = false,
             /// The FP8 attention kernels, loaded when `kv8` is on.
             fp8: ?@import("cuda_glue_fp8.zig").NS(S).Fp8 = null,
-            /// WP-2B1 certified lazy lm_head (TF_FLASHNEXT_LAZY_HEAD=1, single-rank D=2048 BF16 head).
+            /// WP-3B certified Q8-row lazy lm_head (TF_FLASHNEXT_LAZY_HEAD=1, single-rank D=2048 BF16 head).
             lazy_head: ?@import("cuda_lazy_head_ops.zig").LazyHead = null,
+            /// WP-3A quantized DFlash2 draft lm_head (TF_FLASHNEXT_DFLASH_HEAD=mxfp8|nvfp4, single-rank D=2048).
+            draft_head: ?Q4 = null,
             round_graph: round_graph.Cache = .{},
             graphs: @import("cuda_window_graph.zig").NS(S).Graphs = .{}, // drafted windows, draft-head pieces, rollbacks on one GPU
             image_factory: ?*@import("cuda_images.zig").NS(S).Vision = null,
@@ -150,6 +152,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.kv8 = false;
                 e.fp8 = null;
                 e.lazy_head = null;
+                e.draft_head = null;
                 errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
                 e.model_dir = try gpa.dupe(u8, model_dir);
                 errdefer gpa.free(e.model_dir);
@@ -180,6 +183,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     if (world == 1 and dims == lh_mod.dim and e.head_q.n == vocab and e.head_q.native != null and e.head_q.native.?.mode == .bf16 and lh_mod.enabledEnv()) {
                         e.lazy_head = try @import("cuda_lazy_head_ops.zig").LazyHead.init(gpa, driver, head_tensor.bytes, vocab);
                     }
+                    const dfh_mod = @import("cuda_dflash_head.zig");
+                    if (world == 1 and dims == lh_mod.dim and e.head_q.n == vocab and e.head_q.native != null and e.head_q.native.?.mode == .bf16) {
+                        const dfh_mode = try dfh_mod.modeEnv();
+                        if (dfh_mode != .bf16) {
+                            e.draft_head = try dfh_mod.buildProjection(gpa, driver, dfh_mode, head_tensor.bytes, vocab, dims);
+                        }
+                    }
                 } else if (head_tensor.dtype == .f8_e4m3 or head_tensor.dtype == .u8) {
                     e.head_q = try @import("cuda_projection_load.zig").NS(S).loadHead(gpa, driver, &e.store, vocab, dims, world, rank);
                 } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
@@ -197,6 +207,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
                 errdefer e.head_q.free();
                 errdefer if (e.lazy_head) |*lh| lh.deinit();
+                errdefer if (e.draft_head) |*dh| dh.free();
                 var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
                 defer pack_mod.unload();
                 const pack_fn = try pack_mod.function(weights.pack_symbol);
@@ -253,6 +264,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (e.batch_s) |*bs| bs.free(e.gpa);
                 if (e.scores) |*b| b.free();
                 if (e.fp8) |*f| f.deinit();
+                if (e.draft_head) |*dh| dh.free();
                 if (e.lazy_head) |*lh| lh.deinit();
                 e.batch_k.deinit();
                 e.ngram.deinit();

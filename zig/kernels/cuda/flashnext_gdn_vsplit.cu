@@ -19,7 +19,7 @@ constexpr int ROW_BYTES = 1104;                 // 16-byte aligned: 512 + 512 + 
 constexpr int STAGE_BYTES = STEPS * ROW_BYTES;  // 17,664 B
 constexpr int SMEM_BYTES = 2 * STAGE_BYTES;     // 35,328 B
 
-static_assert(ROWS_PER_BLK == 16 && THREADS == 32 && L == 16 && (ROW_BYTES % 16) == 0, "gdn_vsplit geometry");
+static_assert(ROWS_PER_BLK == 16 && THREADS == 32 && L == 16 && (ROW_BYTES % 16) == 0 && SMEM_BYTES == 35328, "gdn_vsplit geometry");
 
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 

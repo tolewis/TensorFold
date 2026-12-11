@@ -268,8 +268,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     }
                     // every row's conv, norms and gates, the recurrence, then the gated norm
                     const wy = self.lanes.len == 0 and n >= 64 and !marks.inPass(self) and keep.log == 0 and h.eql(.full) and self.k.gdn_wy != null;
-                    const fused = !wy and self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
-                    const cuts = try marks.cuts(self, li, fused);
+                    const vsplit = !wy and self.lanes.len == 0 and n >= 64 and keep.log == 0 and h.eql(.full) and self.k.gdn_vsplit != null;
+                    const fused = !wy and !vsplit and self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
+                    const cuts = try marks.cuts(self, li, fused or vsplit);
                     if (fused and keep.log != 0) return error.UnexpectedTensor;
                     if (fused) {
                         // the three in one kernel a value head: the same per-row op sequences
@@ -279,6 +280,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     } else if (wy) {
                         try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                         try gdn_launch.wy(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
+                    } else if (vsplit) {
+                        try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        try gdn_launch.vsplit(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys, cuts);
                     } else if (self.lanes.len == 0 and keep.log != 0) {
                         // pending rows (one GPU, whole heads: --tp refuses them): the window into the log
                         try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);

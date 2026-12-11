@@ -58,7 +58,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
                     // --loop-adapter and --drafter: in-pass marks hold model slots only; passes cut at marks instead
                     const shared = self.kv.share; // TF_KV_SHARE: states keep in pool pages, never a pass's buffer
-                    const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused and self.engine.loop == null and self.dflash == null and !shared and !self.host_snaps;
+                    const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and (forms.gdn_fused or forms.gdn_vsplit) and self.engine.loop == null and self.dflash == null and !shared and !self.host_snaps;
                     for (if (shared) l.shared.marks else s.reuse.marks) |m| if (m > at and m < stop0) {
                         if (inpass and n < parts.max_marks) {
                             const need = snap.bytesMode(m, self.head != null and l.draft != null, l.seq.heads, l.seq.kv8);
