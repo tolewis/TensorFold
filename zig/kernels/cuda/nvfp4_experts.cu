@@ -43,7 +43,12 @@ __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const 
 #endif
         const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
         const int sh = (j & 1) * 16;
+#if TF_FP_NATIVE
+        const uint32_t sv = tf_common::e4m3x2(sw >> sh);
+        const float s0 = lo_f(sv), s1 = hi_f(sv);
+#else
         const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+#endif
         float(&a)[4] = acc[m][0][j];
         a[0] = fmaf(p[0], s0, a[0]);
         a[1] = fmaf(p[1], s1, a[1]);
@@ -286,7 +291,12 @@ __device__ __forceinline__ void compute_half(float (&acc)[M][2][4], const Half<M
         mma(p, a0, a1, a2, a3, fp4pair(word, 8 * h), fp4pair(word, 8 * h + 4));
 #endif
         const int sh = jj * 16;
+#if TF_FP_NATIVE
+        const uint32_t sv = tf_common::e4m3x2(sw >> sh);
+        const float s0 = lo_f(sv), s1 = hi_f(sv);
+#else
         const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+#endif
         float(&a)[4] = acc[m][jj];
         a[0] = fmaf(p[0], s0, a[0]);
         a[1] = fmaf(p[1], s1, a[1]);
@@ -462,45 +472,42 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
     cp_commit();
     if (!active) continue;
     const uint4* xs = sm + (k % STAGES) * P::SU;
+    if constexpr (FACT) {
+#pragma unroll 1
+      for (int gi = 0; gi < P::SG; ++gi) {
+        if (k * P::SG + gi >= KG) break;
+        const uint4* ws = xs + P::XU + (wn * P::SG + gi) * P::WB;
 #pragma unroll
-    for (int gi = 0; gi < P::SG; ++gi) {
-      if (k * P::SG + gi >= KG) break;
-      const uint4* ws = xs + P::XU + (wn * P::SG + gi) * P::WB;
-      uint4 wv[M];
-      uint2 sc[M][2];
-      uint4 sd[M];  // FACT: the decode form's scale word of quad t (columns 2t, 2t + 1 of each n8 tile)
+        for (int h = 0; h < 2; ++h) {
+          uint2 xa[TA], xb[TA];
+          const int u = gi * 8 + h * 4 + t;  // the 8-byte unit holding lane t's inputs 16h + 4t .. + 3 of group gi
 #pragma unroll
-      for (int m = 0; m < M; ++m) {
-        wv[m] = ws[m * BLOCK4 + lane];
-        if constexpr (FACT) {
-          sd[m] = ws[m * BLOCK4 + 32 + t];
-        } else {
-        // column j * 8 + gq's scales of 16-block h: bytes 2j + (gq & 1) of an 8-byte run
+          for (int r = 0; r < NT; ++r) {
+            const int r0 = base + 16 * r + gq;
+            xa[r] = reinterpret_cast<const uint2*>(xs + P::chunk(r0, u >> 1))[u & 1];
+            xb[r] = reinterpret_cast<const uint2*>(xs + P::chunk(r0 + 8, u >> 1))[u & 1];
+          }
 #pragma unroll
-        for (int h = 0; h < 2; ++h)
-          sc[m][h] = reinterpret_cast<const uint2*>(ws + m * BLOCK4 + 32)[(gq >> 1) * 2 + h];
-        }
-      }
+          for (int m = 0; m < M; ++m) {
+            const uint4 wvm = ws[m * BLOCK4 + lane];
+            const uint2 sdm = reinterpret_cast<const uint2*>(ws + m * BLOCK4 + 32 + t)[h];
 #pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        uint2 xa[TA], xb[TA];
-        const int u = gi * 8 + h * 4 + t;  // the 8-byte unit holding lane t's inputs 16h + 4t .. + 3 of group gi
-#pragma unroll
-        for (int r = 0; r < NT; ++r) {
-          const int r0 = base + 16 * r + gq;
-          xa[r] = reinterpret_cast<const uint2*>(xs + P::chunk(r0, u >> 1))[u & 1];
-          xb[r] = reinterpret_cast<const uint2*>(xs + P::chunk(r0 + 8, u >> 1))[u & 1];
-        }
-#pragma unroll
-        for (int m = 0; m < M; ++m)
-#pragma unroll
-          for (int j = 0; j < NTW; ++j) {
-            const uint32_t word = comp(wv[m], j);
-            if constexpr (FACT) {
+            for (int j = 0; j < NTW; ++j) {
+              const uint32_t word = comp(wvm, j);
+#if TF_FP_NATIVE
+              uint32_t b0, b1;
+              tf_common::e2m1_pairs(word, h, b0, b1);
+#else
               const uint32_t b0 = fp4pair(word, 8 * h), b1 = fp4pair(word, 8 * h + 4);
-              const uint32_t sw = comp(sd[m], 2 * h + (j >> 1));
+#endif
+              const uint32_t sw = (j < 2) ? sdm.x : sdm.y;
               const int sh = (j & 1) * 16;
+#if TF_FP_NATIVE
+              const uint32_t sv = tf_common::e4m3x2(sw >> sh);
+              const float s0 = lo_f(sv), s1 = hi_f(sv);
+#else
               const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+#endif
 #pragma unroll
               for (int r = 0; r < NT; ++r) {
                 float p[4];
@@ -511,13 +518,52 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
                 a[2] = fmaf(p[2], s0, a[2]);
                 a[3] = fmaf(p[3], s1, a[3]);
               }
-            } else {
-            const uint32_t sv = e4m3x2(__byte_perm(j < 2 ? sc[m][h].x : sc[m][h].y, 0u, pick[j & 1]));
-            const uint32_t b0 = mul2(fp4pair(word, 8 * h), sv), b1 = mul2(fp4pair(word, 8 * h + 4), sv);
-#pragma unroll
-            for (int r = 0; r < NT; ++r) mma(acc[m][r][j], xa[r].x, xb[r].x, xa[r].y, xb[r].y, b0, b1);
             }
           }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int gi = 0; gi < P::SG; ++gi) {
+        if (k * P::SG + gi >= KG) break;
+        const uint4* ws = xs + P::XU + (wn * P::SG + gi) * P::WB;
+        uint4 wv[M];
+        uint2 sc[M][2];
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+          wv[m] = ws[m * BLOCK4 + lane];
+          // column j * 8 + gq's scales of 16-block h: bytes 2j + (gq & 1) of an 8-byte run
+#pragma unroll
+          for (int h = 0; h < 2; ++h)
+            sc[m][h] = reinterpret_cast<const uint2*>(ws + m * BLOCK4 + 32)[(gq >> 1) * 2 + h];
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          uint2 xa[TA], xb[TA];
+          const int u = gi * 8 + h * 4 + t;  // the 8-byte unit holding lane t's inputs 16h + 4t .. + 3 of group gi
+#pragma unroll
+          for (int r = 0; r < NT; ++r) {
+            const int r0 = base + 16 * r + gq;
+            xa[r] = reinterpret_cast<const uint2*>(xs + P::chunk(r0, u >> 1))[u & 1];
+            xb[r] = reinterpret_cast<const uint2*>(xs + P::chunk(r0 + 8, u >> 1))[u & 1];
+          }
+#pragma unroll
+          for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int j = 0; j < NTW; ++j) {
+              const uint32_t word = comp(wv[m], j);
+#if TF_FP_NATIVE
+              uint32_t b0_raw, b1_raw;
+              tf_common::e2m1_pairs(word, h, b0_raw, b1_raw);
+#else
+              const uint32_t b0_raw = fp4pair(word, 8 * h), b1_raw = fp4pair(word, 8 * h + 4);
+#endif
+              const uint32_t sv = e4m3x2(__byte_perm(j < 2 ? sc[m][h].x : sc[m][h].y, 0u, pick[j & 1]));
+              const uint32_t b0 = mul2(b0_raw, sv), b1 = mul2(b1_raw, sv);
+#pragma unroll
+              for (int r = 0; r < NT; ++r) mma(acc[m][r][j], xa[r].x, xb[r].x, xa[r].y, xb[r].y, b0, b1);
+            }
+        }
       }
     }
   }
