@@ -199,7 +199,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var src: Fixture = .{ .gpa = gpa };
             defer src.deinit();
             var seq = try src.init(&d, two_pass, 5);
-            const p = try snap.prepare(gpa, &d, at, seq.history, false, heads);
+            const p = try snap.prepare(gpa, &d, at, seq.history, false, heads, false);
             defer snap.drop(gpa, stream, p);
             Host.copies = 0;
             try std.testing.expectError(error.SnapShape, snap.finish(stream, &seq, null, p));

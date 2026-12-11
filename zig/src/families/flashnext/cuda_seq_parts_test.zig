@@ -81,6 +81,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             engine.chunk = 16;
             engine.round_graph = .{};
             engine.heads = .full;
+            engine.kv8 = false;
+            engine.fp8 = null;
             engine.carve = null;
 
             // A whole free carveout of 256 MiB, the load plan fitted to this engine's window (cuda_lanes_load's shape).
@@ -134,6 +136,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             engine.chunk = 16;
             engine.round_graph = .{};
             engine.heads = .full;
+            engine.kv8 = false;
+            engine.fp8 = null;
             engine.carve = null;
 
             var block = try cuda.DeviceBuffer.alloc(&d, seq_parts.seqPartsBytes(engine.heads));
@@ -182,6 +186,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             engine.chunk = 16;
             engine.round_graph = .{};
             engine.heads = .full;
+            engine.kv8 = false;
+            engine.fp8 = null;
             const room = carve_mod.planeBytes(.key, 2048, .full) + carve_mod.planeBytes(.value, 2048, .full);
             const host = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), room);
             defer a.free(host);

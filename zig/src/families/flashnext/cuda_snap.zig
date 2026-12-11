@@ -24,14 +24,19 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// A state's shape for its disk image (cuda_disk.zig, one rank, the whole layer): layer counts and bytes a row.
         pub const shape = .{ .linear = wt.linear_n, .attn = wt.attn_n, .conv = sizes.convBytes(.full), .state = sizes.stateBytes(.full), .kv_row = Heads.full.kvRow(), .index_row = index_row, .ratio = wt.index_ratio, .tail = tail_bytes };
 
-        /// One attention cache's first `at` key, value and indexer-key rows.
-        fn attnBytes(at: usize, h: Heads) usize {
-            return at * (2 * h.kvRow() + index_row) + at / wt.index_ratio * index_row;
+        /// One attention cache's first `at` key, value and indexer-key rows at heads `h` and the FP8 flag the shapes hold.
+        fn attnBytes(at: usize, h: Heads, kv8: bool) usize {
+            return at * (2 * sizes.kvRowBytes(h, kv8) + index_row) + at / wt.index_ratio * index_row;
         }
 
         /// Device bytes a state at the model's heads after `at` tokens takes.
         pub fn bytes(at: usize, head: bool, h: Heads) usize {
-            return bytesOf(at, head, h, no_extra);
+            return bytesOfMode(at, head, h, no_extra, false);
+        }
+
+        /// Device bytes a state at the model's heads after `at` tokens takes, `kv8` the FP8 layout.
+        pub fn bytesMode(at: usize, head: bool, h: Heads, kv8: bool) usize {
+            return bytesOfMode(at, head, h, no_extra, kv8);
         }
 
         /// --loop-adapter's extra DeltaNet and attention slots a sequence holds past linear_n and attn_n (Loop.slots).
@@ -45,8 +50,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// `bytes` with `x` extra slots: DeltaNet conv window + state, attention rows.
         pub fn bytesOf(at: usize, head: bool, h: Heads, x: Extra) usize {
-            const own = (wt.linear_n + x[0]) * (sizes.convBytes(h) + sizes.stateBytes(h)) + (wt.attn_n + x[1]) * attnBytes(at, h) + tail_bytes;
-            return own + if (head) attnBytes(at, head_heads) else 0;
+            return bytesOfMode(at, head, h, x, false);
+        }
+
+        /// `bytesOf` with the FP8 KV layout (`kv8`).
+        pub fn bytesOfMode(at: usize, head: bool, h: Heads, x: Extra, kv8: bool) usize {
+            const own = (wt.linear_n + x[0]) * (sizes.convBytes(h) + sizes.stateBytes(h)) + (wt.attn_n + x[1]) * attnBytes(at, h, kv8) + tail_bytes;
+            return own + if (head) attnBytes(at, head_heads, kv8) else 0;
         }
 
         /// One kept state; `head`: it holds the MTP head's cache over the same rows, which a drafting stream needs.
@@ -58,6 +68,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             head: bool,
             /// The model's heads its pieces hold (the saved sequence's): a sequence of other heads cannot take it.
             heads: Heads = .full,
+            /// The FP8 E4M3 layout the saved states hold (the FP8 snapshot refuses the bf16 shape).
+            kv8: bool = false,
             /// Extra pass slots past model layers (--loop-adapter): matching sequence only; no disk.
             extra: Extra = no_extra,
             /// External DFlash2 sliding-window K/V rings saved at `at` (null when DFlash2 is inactive).
@@ -83,7 +95,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
             /// The n-gram tail of a state after `n` tokens (after every attention cache's rows).
             pub fn tail(n: usize) u64 {
-                return wt.linear_n * (conv_bytes + state_bytes) + wt.attn_n * attnBytes(n, .full);
+                return tailMode(n, false);
+            }
+            /// The n-gram tail of a state after `n` tokens, `kv8` the FP8 KV layout.
+            pub fn tailMode(n: usize, kv8: bool) u64 {
+                return wt.linear_n * (conv_bytes + state_bytes) + wt.attn_n * attnBytes(n, .full, kv8);
             }
         };
 
@@ -96,25 +112,35 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub const Order = struct { p: [11]Piece, len: usize };
 
         pub fn order(at: usize, head: bool, h: Heads) Order {
-            return orderOf(at, head, h, no_extra);
+            return orderOfMode(at, head, h, no_extra, false);
+        }
+
+        pub fn orderMode(at: usize, head: bool, h: Heads, kv8: bool) Order {
+            return orderOfMode(at, head, h, no_extra, kv8);
         }
 
         /// `order` with `x` extra slots, each after its kind's own layers in slice order (the same bytes at none).
         pub fn orderOf(at: usize, head: bool, h: Heads, x: Extra) Order {
+            return orderOfMode(at, head, h, x, false);
+        }
+
+        /// `orderOf` with the FP8 KV layout (`kv8`).
+        pub fn orderOfMode(at: usize, head: bool, h: Heads, x: Extra, kv8: bool) Order {
             var o: [11]Piece = undefined;
             o[0] = .{ .layers = wt.linear_n + x[0], .n = sizes.convBytes(h) };
             o[1] = .{ .layers = wt.linear_n + x[0], .n = sizes.stateBytes(h) };
-            o[2..6].* = attnOrder(wt.attn_n + x[1], at, h);
+            o[2..6].* = attnOrder(wt.attn_n + x[1], at, h, kv8);
             o[6] = .{ .layers = 1, .n = tail_bytes };
-            if (head) o[7..11].* = attnOrder(1, at, head_heads);
+            if (head) o[7..11].* = attnOrder(1, at, head_heads, kv8);
             return .{ .p = o, .len = if (head) 11 else 7 };
         }
 
         /// An attention cache's pieces for `at` rows: complete pooled blocks only.
-        fn attnOrder(layers: usize, at: usize, h: Heads) [4]Piece {
+        fn attnOrder(layers: usize, at: usize, h: Heads, kv8: bool) [4]Piece {
+            const kv_row = sizes.kvRowBytes(h, kv8);
             return .{
-                .{ .layers = layers, .n = at * h.kvRow(), .row = h.kvRow() },
-                .{ .layers = layers, .n = at * h.kvRow(), .row = h.kvRow() },
+                .{ .layers = layers, .n = at * kv_row, .row = kv_row },
+                .{ .layers = layers, .n = at * kv_row, .row = kv_row },
                 .{ .layers = layers, .n = at * index_row, .row = index_row },
                 .{ .layers = layers, .n = at / wt.index_ratio * index_row, .row = index_row, .per = wt.index_ratio },
             };
@@ -131,7 +157,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const x = extraOf(seq);
             // the extra passes' caches are contiguous slices only (paging is refused beside the adapter)
             if (x[1] != 0 and seq.paged != null) return error.SnapShape;
-            const o = orderOf(at, d != null, seq.heads, x);
+            const o = orderOfMode(at, d != null, seq.heads, x, seq.kv8);
             var bufs: [11][]cuda.DeviceBuffer = undefined;
             bufs[0..7].* = .{ seq.conv, seq.state, seq.kc, seq.vc, seq.ikc, seq.pooled, (&seq.tail)[0..1] };
             if (d) |h| bufs[7..11].* = .{ (&h.kc)[0..1], (&h.vc)[0..1], (&h.ikc)[0..1], (&h.pooled)[0..1] };
@@ -146,11 +172,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const head = pi >= 7 and d != null and d.?.pg.pt != 0;
                     if ((pi >= 2 and pi < 6) or head) if (seq.paged) |*pg| {
                         const part: pages.Part = @fromBackingInt(@intCast(if (head) pi - 7 else pi - 2));
-                        const row = pages.rowBytes(part);
+                        const row = pages.rowBytesMode(part, seq.kv8);
                         if (row != p.row) return error.SnapShape;
                         const span = pages.rows(part, pg.tokens) * row;
                         const live = pg.at(if (head) wt.attn_n else layer, part);
-                        out[n] = .{ .live = live, .len = p.n, .span = span, .page = pages.pageBytesOf(pg.tokens, pg.layers) };
+                        out[n] = .{ .live = live, .len = p.n, .span = span, .page = pages.pageBytesOfMode(pg.tokens, pg.layers, seq.kv8) };
                         n += 1;
                         continue;
                     };
@@ -171,7 +197,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var store: [max_parts]W.Part = undefined;
             var of: [max_parts]u8 = undefined;
             const ps = try parts(seq, d, at, &store, &of);
-            std.debug.assert(W.total(ps) == bytesOf(at, d != null, seq.heads, extraOf(seq)));
+            std.debug.assert(W.total(ps) == bytesOfMode(at, d != null, seq.heads, extraOf(seq), seq.kv8));
             const ids: []const u32 = if (seq.paged) |*pg| pg.ids else &.{};
             const c: Copy = .{ .s = stream, .out = way != .restore };
             if (way != .rows) return W.each(ps, ids, .{ .base = base }, c, Copy.run);
@@ -199,7 +225,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const snap = try gpa.create(Snap);
             errdefer gpa.destroy(snap);
             const x = extraOf(seq);
-            snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesOf(at, d != null, seq.heads, x)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .extra = x };
+            snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesOfMode(at, d != null, seq.heads, x, seq.kv8)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv8 = seq.kv8, .extra = x };
             errdefer snap.buf.free();
             errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
             try move(stream, seq, d, snap.buf.ptr, at, .save);
@@ -208,16 +234,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         }
 
         /// A kept state for position `at` that a pass running past it fills.
-        pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, head: bool, heads: Heads) !*Snap {
+        pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, head: bool, heads: Heads, kv8: bool) !*Snap {
             const snap = try gpa.create(Snap);
             errdefer gpa.destroy(snap);
-            snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytes(at, head, heads)), .at = at, .history = history, .head = head, .heads = heads };
+            snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesMode(at, head, heads, kv8)), .at = at, .history = history, .head = head, .heads = heads, .kv8 = kv8 };
             return snap;
         }
 
         /// After the pass ran past `snap.at`: the attention caches' first rows (and the head's) into `snap`, queued.
         pub fn finish(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *Snap) !void {
             if (seq.fed < snap.at) return error.NotAtMark;
+            if (snap.kv8 != seq.kv8) return error.SnapShape;
             if (!std.meta.eql(snap.extra, extraOf(seq))) return error.SnapShape;
             if (d) |h| if (!snap.head or h.len < snap.at) return error.NotAtMark;
             try move(stream, seq, d, snap.buf.ptr, snap.at, .rows);
@@ -227,6 +254,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const Snap) !void {
             if (snap.at > seq.cap) return error.SequenceTooShort;
             if (!snap.heads.eql(seq.heads)) return error.SnapShape;
+            if (snap.kv8 != seq.kv8) return error.SnapShape;
             if (!std.meta.eql(snap.extra, extraOf(seq))) return error.SnapShape;
             if (d) |h| if (!snap.head or snap.at > h.cap) return error.NoHeadState;
             // a state with the head's rows serves a stream without drafts too: those rows stay in the buffer

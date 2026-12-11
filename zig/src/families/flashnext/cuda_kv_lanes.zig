@@ -56,9 +56,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Fixed: lane table and `extra`; paged: attention caches; run: states.
         pub fn layout(capacity: usize, tokens: usize, head: ?Head, extra: usize) kv.Layout {
+            return layoutMode(capacity, tokens, head, extra, false);
+        }
+
+        /// As `layout`, the FP8 layout the pages take (`kv8`).
+        pub fn layoutMode(capacity: usize, tokens: usize, head: ?Head, extra: usize, kv8: bool) kv.Layout {
             const layers = wt.attn_n + @intFromBool(head != null);
             const run = runBytesOf(head);
-            return .{ .fixed_bytes = mostPages(capacity, tokens) * 4 + extra, .token_bytes = pages.pageBytesOf(tokens, layers) / tokens, .page_tokens = @intCast(tokens), .snap_bytes = 0, .run_bytes = run };
+            return .{ .fixed_bytes = mostPages(capacity, tokens) * 4 + extra, .token_bytes = pages.pageBytesOfMode(tokens, layers, kv8) / tokens, .page_tokens = @intCast(tokens), .snap_bytes = 0, .run_bytes = run };
         }
 
         /// A lane's states: its own and, with `head`, the MTP head's buffers.
@@ -91,7 +96,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// The pool's lanes for `streams` beside the engine's own; TF_KV_SHARE: the engine's own a lane too.
             pub fn attach(s: *State, gpa: std.mem.Allocator, e: *prompt.Engine, capacity: usize, streams: u32, count: usize, device: ?cuda.abi.Device, io: ?std.Io) !void {
-                s.pool = try Pool.initOn(gpa, e, s.layout.?, capacity, s.head, streams + @intFromBool(s.share), count, s.share, device, io);
+                s.pool = try Pool.initOn(gpa, e, s.layout.?, capacity, s.head, streams + @intFromBool(s.share), count, s.share, device, io, e.kv8);
                 s.paged_only = s.share or (pagedOnly() and streams > 0);
             }
 
@@ -152,14 +157,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pool: kv.Pool,
             arena: @import("cuda_kv_arena.zig").Arena,
             lanes: []Lane,
+            kv8: bool = false,
 
             /// `streams` lanes and `count` pages of layout `l`, made and touched now; a lane holds only its table idle.
             pub fn init(gpa: std.mem.Allocator, e: *prompt.Engine, l: kv.Layout, capacity: usize, head: ?Head, streams: usize, count: usize) !*Pool {
-                return initOn(gpa, e, l, capacity, head, streams, count, false, null, null);
+                return initOn(gpa, e, l, capacity, head, streams, count, false, null, null, false);
+            }
+
+            /// As `init`, `kv8` the FP8 KV layout.
+            pub fn initMode(gpa: std.mem.Allocator, e: *prompt.Engine, l: kv.Layout, capacity: usize, head: ?Head, streams: usize, count: usize, kv8: bool) !*Pool {
+                return initOn(gpa, e, l, capacity, head, streams, count, false, null, null, kv8);
             }
 
             /// As init; `share` (TF_KV_SHARE): each lane's own states; the arena on `device`, `io` mapped ahead.
-            pub fn initOn(gpa: std.mem.Allocator, e: *prompt.Engine, l: kv.Layout, capacity: usize, head: ?Head, streams: usize, count: usize, share: bool, device: ?cuda.abi.Device, io: ?std.Io) !*Pool {
+            pub fn initOn(gpa: std.mem.Allocator, e: *prompt.Engine, l: kv.Layout, capacity: usize, head: ?Head, streams: usize, count: usize, share: bool, device: ?cuda.abi.Device, io: ?std.Io, kv8: bool) !*Pool {
                 std.debug.assert(!share or l.run_bytes == 0); // the load made the layout `ownStates`' too
                 if (!pages.valid(l.page_tokens) or capacity > prompt.max_tokens or count > @as(usize, std.math.maxInt(c_int)) + 1) return error.BadFlashNextKvPages;
                 const page_bytes = try std.math.mul(usize, @intCast(l.token_bytes), l.page_tokens);
@@ -170,7 +181,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 // pieces mapped as the lanes first use them: memory no stream has taken stays free at load
                 var arena = try @import("cuda_kv_arena.zig").Arena.alloc(gpa, e.driver, try std.math.mul(usize, count, page_bytes), device, io);
                 errdefer arena.free();
-                p.* = .{ .gpa = gpa, .e = e, .layout = l, .capacity = capacity, .head = head, .pool = try kv.Pool.init(gpa, count, page_bytes), .arena = arena, .lanes = &.{} };
+                p.* = .{ .gpa = gpa, .e = e, .layout = l, .capacity = capacity, .head = head, .pool = try kv.Pool.init(gpa, count, page_bytes), .arena = arena, .lanes = &.{}, .kv8 = kv8 };
                 errdefer p.pool.deinit();
                 p.lanes = try gpa.alloc(Lane, streams);
                 errdefer gpa.free(p.lanes);
@@ -195,7 +206,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const d = p.e.driver;
                 var table = try cuda.DeviceBuffer.alloc(d, mostPages(p.capacity, p.layout.page_tokens) * 4);
                 errdefer table.free();
-                const paged: pages.Paged = .{ .base = p.arena.buf.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .layers = wt.attn_n + @intFromBool(p.head != null) };
+                const paged: pages.Paged = .{ .base = p.arena.buf.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .layers = wt.attn_n + @intFromBool(p.head != null), .kv8 = p.kv8 };
                 const conv = try gpa.alloc(cuda.DeviceBuffer, wt.linear_n);
                 errdefer gpa.free(conv);
                 const state = try gpa.alloc(cuda.DeviceBuffer, wt.linear_n);
@@ -211,7 +222,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const none: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
                 @memset(conv, none);
                 @memset(state, none);
-                return .{ .conv = conv, .state = state, .kc = kc, .vc = vc, .ikc = ikc, .pooled = pooled, .paged = paged, .tail = none, .history = .{ p.e.eos, p.e.eos }, .fed = 0, .logits = try gpa.alloc(u8, prompt.vocabulary * 2), .cap = 0 };
+                return .{ .kv8 = p.kv8, .conv = conv, .state = state, .kc = kc, .vc = vc, .ikc = ikc, .pooled = pooled, .paged = paged, .tail = none, .history = .{ p.e.eos, p.e.eos }, .fed = 0, .logits = try gpa.alloc(u8, prompt.vocabulary * 2), .cap = 0 };
             }
 
             pub fn deinit(p: *Pool) void {
@@ -342,6 +353,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const x = p.laneOf(seq) orelse return false;
                 if (!x.used) return true;
                 cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a closed stream did not drain");
+                // a rollback-only draft (external drafter) owns its spare buffers; Draft.settle() may swap them into seq.state
+                const none: cuda.DeviceBuffer = .{ .d = p.e.driver, .ptr = 0, .len = 0, .borrowed = true };
+                for (x.seq.conv) |*b| {
+                    b.free();
+                    b.* = none;
+                }
+                for (x.seq.state) |*b| {
+                    b.free();
+                    b.* = none;
+                }
                 p.pool.releaseRun(x.run, p.layout.runPages());
                 p.pool.finish(&x.lease);
                 p.mapAhead(false); // on the arena's thread: the reply's last token, sent after this, does not wait for it

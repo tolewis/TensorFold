@@ -72,7 +72,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
         };
         pub const warm_quiet: u64 = 150 * std.time.ns_per_ms; // warm turns: a reply's background pass waits for quiet
         pub const takes_drafter = flashnext_geom.isQwen4Moe(S);
-        pub const Options = struct { vision: ?@import("cuda_images.zig").NS(S).Limits = null, context: usize, drafts: bool, drafter: ?[]const u8 = null, drafter_bits: u8 = 4, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, loop_adapter: ?[]const u8 = null, loop_passes: usize = 2, loop_cd_omega: ?f32 = null, loop_cd_ref_first: ?bool = null, prompt_cache_gib: ?f64 = null };
+        pub const Options = struct { vision: ?@import("cuda_images.zig").NS(S).Limits = null, context: usize, drafts: bool, drafter: ?[]const u8 = null, drafter_bits: u8 = 4, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, loop_adapter: ?[]const u8 = null, loop_passes: usize = 2, loop_cd_omega: ?f32 = null, loop_cd_ref_first: ?bool = null, prompt_cache_gib: ?f64 = null, kv8: bool = false };
         /// Living Weights' learner (--slide): lessons put neurons in each layer's pocket beside its shared expert.
         pub const slide = slide_mod.Slide(Tri);
         /// The first file a lesson would rewrite through a link, or null: a teaching copy may hard-link the others.
@@ -286,7 +286,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
             fn open(self: *Cuda, s: *lanes.Stream) !*Lane {
                 const ids = s.prompt();
                 if (ids.len == 0 or ids.len + s.max_new > self.context) return error.PromptTooLong;
-                const drafting = (self.head != null or self.dflash != null) and s.drafts;
+                const drafting = (self.head != null or (self.dflash != null and s.max_new > 0)) and s.drafts;
                 var begun = try shares.begin(self, s, drafting); // TF_KV_SHARE: pages to adopt, their state, marks
                 defer begun.deinit(self.gpa, if (self.kv.pool) |p| &p.pool else null);
                 const gop = try self.lanes.getOrPut(self.gpa, s);
@@ -318,8 +318,8 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 }
                 if (drafting and self.dflash != null) try dflash2.openLane(self.gpa, self.engine, self.stream, cap, &l.draft, &l.dflash) else if (drafting and from != .pool and l.part_seq != null) {
                     l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
-                    l.draft = try mtp.Draft.initParts(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?);
-                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
+                    l.draft = try mtp.Draft.initPartsMode(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?, self.engine.kv8);
+                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.initMode(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, self.engine.kv8);
                 if (l.draft) |*d| {
                     d.label = s.id;
                     if (self.engine.loop) |lp| try d.attachLoop(self.engine.driver, self.stream, lp);

@@ -26,7 +26,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// One attention layer's keys (or values) for `cap` positions of the heads' KV heads.
         pub fn kvBytes(cap: usize, h: Heads) usize {
-            return cap * h.kvRow();
+            return kvBytesMode(cap, h, false);
+        }
+
+        /// One attention layer's keys (or values) for `cap` positions, FP8 E4M3 (one byte per component) or bf16.
+        pub fn kvBytesMode(cap: usize, h: Heads, kv8: bool) usize {
+            return cap * kvRowBytes(h, kv8);
+        }
+
+        /// Bytes one attention row (position, or indexer block) takes at `kv8`.
+        pub fn kvRowBytes(h: Heads, kv8: bool) usize {
+            return if (kv8) h.kv * wt.head_dim + 16 else h.kvRow();
         }
 
         /// One attention layer's indexer keys for `cap` positions: whole on every rank.
@@ -40,26 +50,42 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         }
 
         /// Every attention layer's contiguous caches for `cap` positions: keys, values, indexer keys and pooled blocks.
-        fn attnBytes(cap: usize, h: Heads) usize {
-            return attn_n * (2 * kvBytes(cap, h) + indexBytes(cap) + pooledBytes(cap));
+        fn attnBytesMode(cap: usize, h: Heads, kv8: bool) usize {
+            return attn_n * (2 * kvBytesMode(cap, h, kv8) + indexBytes(cap) + pooledBytes(cap));
         }
 
         /// Device bytes `Engine.newSeq(cap)` allocates.
         pub fn seqBytes(cap: usize, h: Heads) usize {
+            return seqBytesMode(cap, h, false);
+        }
+
+        /// Device bytes `Engine.newSeq(cap)` allocates, `kv8` the FP8 layout.
+        pub fn seqBytesMode(cap: usize, h: Heads, kv8: bool) usize {
             const linear = linear_n * (convBytes(h) + stateBytes(h));
-            return linear + attnBytes(cap, h) + wt.ple_tail_n * wt.wide * 2;
+            return linear + attnBytesMode(cap, h, kv8) + wt.ple_tail_n * wt.wide * 2;
         }
 
         /// Contiguous storage or the page diagnostic's rounded arena and table, with every live allocation priced.
         pub fn seqBytesPaged(cap: usize, tokens: usize, h: Heads) !usize {
-            if (cap == 0 or cap > max_tokens) return error.BadFlashNextPageTest;
-            if (tokens == 0) return seqBytes(cap, h);
-            // the pages hold the whole layer's KV rows (cuda_pages.zig): a rank's half heads take none
-            if (!h.eql(.full)) return error.FlashNextPagesUnsupported;
-            const p = try pages.checkedLayout(cap, tokens);
-            return std.math.add(usize, seqBytes(cap, h) - attnBytes(cap, h), p.total) catch error.BadFlashNextPageTest;
+            return seqBytesPagedMode(cap, tokens, h, false);
         }
 
+        /// Contiguous storage or the page diagnostic's rounded arena and table, `kv8` the FP8 layout.
+        pub fn seqBytesPagedMode(cap: usize, tokens: usize, h: Heads, kv8: bool) !usize {
+            if (cap == 0 or cap > max_tokens) return error.BadFlashNextPageTest;
+            if (tokens == 0) return seqBytesMode(cap, h, kv8);
+            // the pages hold the whole layer's KV rows (cuda_pages.zig): a rank's half heads take none
+            if (!h.eql(.full)) return error.FlashNextPagesUnsupported;
+            const p = try pages.checkedLayoutMode(cap, tokens, kv8);
+            return std.math.add(usize, seqBytesMode(cap, h, kv8) - attnBytesMode(cap, h, kv8), p.total) catch error.BadFlashNextPageTest;
+        }
+
+        test "TF_FLASHNEXT_KV8: an FP8 E4M3 row is one byte a component (nk*hd plus 16 of scale); a bf16 row keeps its two" {
+            try std.testing.expectEqual(kvRowBytes(.full, true), wt.kv_heads * wt.head_dim + 16);
+            try std.testing.expectEqual(kvRowBytes(.full, false), 2 * wt.kv_heads * wt.head_dim);
+            try std.testing.expectEqual(@as(usize, 2 * 528 + 256 + 64), kvBytesMode(1, .full, true) * 2 + indexBytes(1) + pooledBytes(1));
+            try std.testing.expectEqual(@as(usize, attn_n * (2 * 528 + 256 + 64)), seqBytesMode(1, .full, true) - seqBytesMode(0, .full, true));
+        }
         test "a sequence's device bytes grow by the twelve attention layers' keys, values, indexer keys and pooled blocks" {
             for ([_]Heads{ .full, .half }) |h| {
                 const per_token = attn_n * (2 * h.kv * wt.head_dim * 2 + index_dim * 2);

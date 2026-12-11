@@ -80,6 +80,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .io = e.io,
                 .stream = e.stream.*,
                 .tri = tri,
+                .fp8 = if (e.fp8) |*f| f else null,
                 .k = &e.batch_k,
                 .s = s,
                 .m = if (reads == .none) e.shipped() else e.model(),

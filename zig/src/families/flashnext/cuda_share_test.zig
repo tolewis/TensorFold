@@ -27,6 +27,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             e.eos = 0;
             e.round_graph = .{};
             e.heads = .full;
+            e.kv8 = false;
+            e.fp8 = null;
             return e;
         }
 
@@ -98,7 +100,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var d = D.driver();
             var e = engine(&d);
             defer cuda.completion.drain(&d, e.stream.*, "the test driver must drain before it leaves");
-            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 2, 2 * shared.pages(64), true, null, null);
+            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 2, 2 * shared.pages(64), true, null, null, false);
             defer p.deinit();
             try t.expect(p.fits(64));
             var a = try p.open(64);
@@ -124,7 +126,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var d = D.driver();
             var e = engine(&d);
             defer cuda.completion.drain(&d, e.stream.*, "the test driver must drain before it leaves");
-            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 1, 8, true, null, null);
+            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 1, 8, true, null, null, false);
             defer p.deinit();
             var store: [2]u32 = undefined;
             try t.expect(p.pool.hold(&store)); // the tree's pages of a kept prompt
@@ -194,7 +196,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var e = engine(&d);
             defer cuda.completion.drain(&d, e.stream.*, "the test driver must drain before it leaves");
             const held_n = kp.Blob.pagesFor(snap.ownBytes(.full), shared.pageBytes(), 1);
-            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 1, shared.pages(64) + held_n, true, null, null);
+            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 1, shared.pages(64) + held_n, true, null, null, false);
             defer p.deinit();
             var one: Lane = .{ .seq = try p.open(64) };
             defer _ = p.close(&one.seq);
@@ -260,7 +262,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             defer cuda.completion.drain(&d, e.stream.*, "the test driver must drain before it leaves");
             const held_n = kp.Blob.pagesFor(snap.ownBytes(.full), shared.pageBytes(), 1);
             const ring_n = kp.Blob.pagesFor(dflash2.ringBytes(), shared.pageBytes(), 1);
-            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 1, shared.pages(64) + held_n + ring_n, true, null, null);
+            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 1, shared.pages(64) + held_n + ring_n, true, null, null, false);
             defer p.deinit();
             var one: Lane = .{ .seq = try p.open(64), .dflash = try dflash2.Lane.init(&d, 64) };
             defer _ = p.close(&one.seq);
@@ -317,7 +319,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var d = D.driver();
             var e = engine(&d);
             defer cuda.completion.drain(&d, e.stream.*, "the test driver must drain before it leaves");
-            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 1, 2 * shared.pages(64), true, null, null);
+            const p = try pages.Pool.initOn(t.allocator, &e, shared, 64, null, 1, 2 * shared.pages(64), true, null, null, false);
             defer p.deinit();
             var one: Lane = .{ .seq = try p.open(64) };
             defer _ = p.close(&one.seq);

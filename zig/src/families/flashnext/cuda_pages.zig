@@ -8,8 +8,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const cuda = @import("cuda");
         const wt = @import("cuda_prompt_wt.zig").NS(S);
         const Pg = @import("cuda_glue.zig").NS(S).Pg;
+        const Heads = @import("cuda_heads.zig").NS(S).Heads;
+        const sizes = @import("cuda_seq_bytes.zig").NS(S);
 
-        const kv_row = wt.kv_heads * wt.head_dim * 2;
         const index_row = wt.index_dim * 2;
         const ratio = wt.index_ratio;
 
@@ -17,8 +18,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Bytes one row of `part` takes: a position's (a block's for pooled).
         pub fn rowBytes(part: Part) usize {
+            return rowBytesMode(part, false);
+        }
+
+        /// Bytes one row of `part` takes, `kv8` the FP8 layout.
+        pub fn rowBytesMode(part: Part, kv8: bool) usize {
             return switch (part) {
-                .key, .value => kv_row,
+                .key, .value => sizes.kvRowBytes(Heads.full, kv8),
                 .index, .pooled => index_row,
             };
         }
@@ -30,22 +36,44 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Bytes one attention layer's share of a page takes.
         pub fn layerBytes(tokens: usize) usize {
+            return layerBytesMode(tokens, false);
+        }
+
+        /// Bytes one attention layer's share of a page takes, `kv8` the FP8 layout.
+        pub fn layerBytesMode(tokens: usize, kv8: bool) usize {
+            const kv_row = sizes.kvRowBytes(Heads.full, kv8);
             return tokens * (2 * kv_row + index_row) + tokens / ratio * index_row;
         }
 
         /// Bytes a page takes: every attention layer's share.
         pub fn pageBytes(tokens: usize) usize {
-            return pageBytesOf(tokens, wt.attn_n);
+            return pageBytesMode(tokens, false);
+        }
+
+        /// Bytes a page takes, `kv8` the FP8 layout.
+        pub fn pageBytesMode(tokens: usize, kv8: bool) usize {
+            return pageBytesOfMode(tokens, wt.attn_n, kv8);
         }
 
         /// Bytes a page of `layers` attention layers takes (the model's, and the MTP head's cache when it drafts).
         pub fn pageBytesOf(tokens: usize, layers: usize) usize {
-            return layers * layerBytes(tokens);
+            return pageBytesOfMode(tokens, layers, false);
+        }
+
+        /// Bytes a page of `layers` attention layers takes, `kv8` the FP8 layout.
+        pub fn pageBytesOfMode(tokens: usize, layers: usize, kv8: bool) usize {
+            return layers * layerBytesMode(tokens, kv8);
         }
 
         /// Where `part` of attention layer `layer` starts inside a page.
         pub fn offset(tokens: usize, layer: usize, part: Part) usize {
-            const at = layer * layerBytes(tokens);
+            return offsetMode(tokens, layer, part, false);
+        }
+
+        /// Where `part` of attention layer `layer` starts inside a page, `kv8` the FP8 layout.
+        pub fn offsetMode(tokens: usize, layer: usize, part: Part, kv8: bool) usize {
+            const kv_row = sizes.kvRowBytes(Heads.full, kv8);
+            const at = layer * layerBytesMode(tokens, kv8);
             return at + switch (part) {
                 .key => 0,
                 .value => tokens * kv_row,
@@ -70,10 +98,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub const Layout = struct { pages: usize, arena: usize, table: usize, total: usize };
 
         pub fn checkedLayout(cap: usize, tokens: usize) !Layout {
+            return checkedLayoutMode(cap, tokens, false);
+        }
+
+        /// As `checkedLayout`, `kv8` the FP8 KV layout.
+        pub fn checkedLayoutMode(cap: usize, tokens: usize, kv8: bool) !Layout {
             if (cap == 0 or cap > wt.window or !valid(tokens)) return error.BadFlashNextPageTest;
             const n = cap / tokens + @intFromBool(cap % tokens != 0);
             if (n > std.math.maxInt(c_int)) return error.BadFlashNextPageTest;
-            const stride = std.math.mul(usize, tokens, wt.attn_n * (2 * kv_row + index_row + index_row / ratio)) catch return error.BadFlashNextPageTest;
+            const stride = std.math.mul(usize, tokens, wt.attn_n * (2 * sizes.kvRowBytes(Heads.full, kv8) + index_row + index_row / ratio)) catch return error.BadFlashNextPageTest;
             const arena = std.math.mul(usize, n, stride) catch return error.BadFlashNextPageTest;
             const table = std.math.mul(usize, n, @sizeOf(u32)) catch return error.BadFlashNextPageTest;
             if (arena / 2 > std.math.maxInt(i64)) return error.BadFlashNextPageTest;
@@ -97,20 +130,22 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// Attention layers a page holds: the model's, and the MTP head's after them in a pool's pages.
             layers: usize = wt.attn_n,
             stream: ?cuda.Stream = null,
+            /// The FP8 E4M3 KV layout these pages hold.
+            kv8: bool = false,
 
             pub fn pg(p: *const Paged) Pg {
-                return .{ .pt = p.table.ptr, .ps = @intCast(pageBytesOf(p.tokens, p.layers) / 2), .ptok = @intCast(p.tokens) };
+                return .{ .pt = p.table.ptr, .ps = @intCast(pageBytesOfMode(p.tokens, p.layers, p.kv8) / 2), .ptok = @intCast(p.tokens) };
             }
 
             /// `part` of attention layer `layer` in page 0: the cache pointer a kernel takes beside pg().
             pub fn at(p: *const Paged, layer: usize, part: Part) u64 {
-                return p.base + offset(p.tokens, layer, part);
+                return p.base + offsetMode(p.tokens, layer, part, p.kv8);
             }
 
             /// Byte address of row `row` of `part` of `layer` (a position, or a block for pooled).
             pub fn rowAt(p: *const Paged, layer: usize, part: Part, row: usize) u64 {
                 const per = rows(part, p.tokens);
-                return p.base + @as(u64, p.ids[row / per]) * pageBytesOf(p.tokens, p.layers) + offset(p.tokens, layer, part) + (row % per) * rowBytes(part);
+                return p.base + @as(u64, p.ids[row / per]) * pageBytesOfMode(p.tokens, p.layers, p.kv8) + offsetMode(p.tokens, layer, part, p.kv8) + (row % per) * rowBytesMode(part, p.kv8);
             }
 
             /// Borrowed views of each attention layer's `part` in page 0 (what kc, vc, ikc and pooled hold when paged).
@@ -130,7 +165,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// The page test's zeroed pages for `cap` positions, in reverse order.
         pub fn testPages(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, cap: usize, tokens: usize) !Paged {
-            const layout = try checkedLayout(cap, tokens);
+            return testPagesMode(gpa, d, stream, cap, tokens, false);
+        }
+
+        /// As `testPages`, `kv8` the FP8 KV layout.
+        pub fn testPagesMode(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, cap: usize, tokens: usize, kv8: bool) !Paged {
+            const layout = try checkedLayoutMode(cap, tokens, kv8);
             const n = layout.pages;
             var arena = try cuda.DeviceBuffer.alloc(d, layout.arena);
             errdefer arena.free();
@@ -143,20 +183,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try arena.fill8(0, stream.handle);
             try d.check(d.api.cuMemcpyHtoDAsync_v2(table.ptr, ids.ptr, layout.table, stream.handle), "cuMemcpyHtoDAsync");
             try stream.synchronize();
-            return .{ .base = arena.ptr, .table = table, .ids = ids, .tokens = tokens, .arena = arena, .stream = stream };
+            return .{ .base = arena.ptr, .table = table, .ids = ids, .tokens = tokens, .arena = arena, .stream = stream, .kv8 = kv8 };
         }
 
         test "a page's parts tile it in order and pooled rows follow their positions' page" {
             const t = 16;
             try std.testing.expectEqual(@as(usize, 0), offset(t, 0, .key));
-            try std.testing.expectEqual(t * kv_row, offset(t, 0, .value));
+            try std.testing.expectEqual(t * sizes.kvRowBytes(Heads.full, false), offset(t, 0, .value));
             try std.testing.expectEqual(offset(t, 0, .pooled) + t / ratio * index_row, offset(t, 1, .key));
             try std.testing.expectEqual(pageBytes(t), offset(t, wt.attn_n - 1, .pooled) + t / ratio * index_row);
             try std.testing.expect(!valid(6) and valid(8) and !valid(0));
             var ids = [_]u32{ 2, 0, 1 };
             const p: Paged = .{ .base = 1 << 20, .table = .{ .d = undefined, .ptr = 0, .len = 0, .borrowed = true }, .ids = &ids, .tokens = t };
             // position 17 is page 1 (id 0) row 1; block 5 (positions 20..23) is page 1 row 1 of the pooled rows
-            try std.testing.expectEqual(p.base + offset(t, 3, .value) + kv_row, p.rowAt(3, .value, 17));
+            try std.testing.expectEqual(p.base + offset(t, 3, .value) + sizes.kvRowBytes(Heads.full, false), p.rowAt(3, .value, 17));
             try std.testing.expectEqual(p.base + offset(t, 3, .pooled) + index_row, p.rowAt(3, .pooled, 5));
             try std.testing.expectEqual(p.base + 2 * pageBytes(t) + offset(t, 0, .index), p.rowAt(0, .index, 0));
         }

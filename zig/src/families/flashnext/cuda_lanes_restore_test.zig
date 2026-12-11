@@ -67,6 +67,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             engine.chunk = 16;
             engine.round_graph = .{};
             engine.heads = .full;
+            engine.kv8 = false;
+            engine.fp8 = null;
             engine.loop = null;
             engine.carve = null;
             var pair: [2]std.posix.socket_t = undefined;
@@ -160,6 +162,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             engine.eos = 7;
             engine.chunk = 16;
             engine.heads = .full;
+            engine.kv8 = false;
+            engine.fp8 = null;
             engine.loop = null;
             engine.round_graph = .{};
             engine.carve = null;
@@ -190,7 +194,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             q.fed = 2;
             q.history = .{ 8, 9 };
             try rank.seqs.put(a, 1, q);
-            try rank.windows.put(a, 1, try mtp.Draft.init(a, &driver, stream, 64, 1, engine.chunk, .full));
+            try rank.windows.put(a, 1, try mtp.Draft.initMode(a, &driver, stream, 64, 1, engine.chunk, .full, false));
             const w = rank.windows.getPtr(1).?;
             defer w.deinit();
             defer w.log = null;

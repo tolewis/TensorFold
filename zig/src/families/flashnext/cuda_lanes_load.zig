@@ -99,6 +99,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank, !o.slide);
             errdefer own.engine.deinit();
             own.engine.chunk = chunk;
+            own.engine.kv8 = o.kv8;
+            own.engine.fp8 = if (o.kv8) try @import("cuda_glue_fp8.zig").NS(S).Fp8.load(driver) else null;
             if (own.ranks) |r| {
                 r.engine = own.engine;
                 own.engine.collective = &r.collective;
@@ -163,21 +165,21 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             own.lanes = .empty;
             own.next = 0;
             if (o.slide) own.lay = try @import("cuda_slide.zig").NS(S).layoutOf(gpa, io, dir);
-            const own_seq_bytes = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").NS(S).pageTest(), own.engine.heads);
+            const own_seq_bytes = try prompt.seqBytesPagedMode(window, try @import("cuda_pages.zig").NS(S).pageTest(), own.engine.heads, o.kv8);
             var stream_bytes = own_seq_bytes + @import("cuda_loop.zig").NS(S).streamBytes(own.engine.loop, window, own.engine.heads);
             if (own.dflash != null) {
                 stream_bytes += mtp.Draft.verifyOnlyBytes(own.engine.heads) + dflash2.laneBytes(own.engine.chunk);
             } else if (own.head) |h| {
-                stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
+                stream_bytes += mtp.Draft.bytesMode(window, h.ids.len, own.engine.chunk, own.engine.heads, o.kv8);
                 stream_bytes += @import("cuda_loop_draft.zig").NS(S).Extra.bytes(own.engine.loop, mtp.Draft.Layout.of(own.engine.heads), mtp.Draft.late());
-            } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
+            } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytesMode(window, 1, own.engine.chunk, own.engine.heads, o.kv8);
             if (o.vision) |v| stream_bytes += images.maxRows(v) * @import("cuda_prompt_wt.zig").NS(S).dims * 2 + 16 * o.context;
             if (page_tokens > 0) {
                 // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
                 own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
-                const head_bytes = if (own.head) |h| mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads) else 0;
+                const head_bytes = if (own.head) |h| mtp.Draft.bytesMode(window, h.ids.len, own.engine.chunk, own.engine.heads, o.kv8) else 0;
                 const kvl = @import("cuda_kv_lanes.zig").NS(S);
-                const l = kvl.layout(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
+                const l = kvl.layoutMode(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes, o.kv8);
                 // TF_KV_SHARE: each lane's states its own, none in the pool
                 own.kv.layout = if (share) kvl.ownStates(l) else l;
                 own.kv.share = share;
@@ -201,7 +203,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (own.dflash != null) {
                 facts.draft_kv = .{ .bytes = dflash2.ringBytes(), .dtype = .bf16 };
             } else if (own.head != null) {
-                facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").NS(S).kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
+                facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").NS(S).kvBytesMode(window, .full, o.kv8), .dtype = if (o.kv8) .fp8 else .bf16, .scope = .stream_limit };
             }
             return .{
                 .layout = own.kv.layout,

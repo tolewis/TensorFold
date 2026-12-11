@@ -109,6 +109,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.eos = 1;
                 e.round_graph = .{};
                 e.heads = .full;
+                e.kv8 = false;
+                e.fp8 = null;
                 e.loop = null;
                 e.carve = null;
                 try t.expectError(error.OutOfDeviceMemory, e.newSeq(4));
@@ -133,6 +135,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.eos = 1;
                 e.round_graph = .{};
                 e.heads = .full;
+                e.kv8 = false;
+                e.fp8 = null;
                 e.loop = null;
                 e.carve = null;
                 try t.expectError(error.NotReady, e.newSeq(4));
@@ -149,6 +153,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             e.eos = 1;
             e.round_graph = .{};
             e.heads = .full;
+            e.kv8 = false;
+            e.fp8 = null;
             e.loop = null;
             e.carve = null;
             var seq = try e.newSeq(4);
@@ -204,6 +210,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             e.eos = 1;
             e.round_graph = .{};
             e.heads = .full;
+            e.kv8 = false;
+            e.fp8 = null;
             e.loop = null;
             e.carve = null;
             {

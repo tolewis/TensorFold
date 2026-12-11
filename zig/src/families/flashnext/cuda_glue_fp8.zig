@@ -1,0 +1,182 @@
+const flashnext_geom = @import("cuda_shape.zig");
+
+pub fn NS(comptime S: flashnext_geom.Shape) type {
+    return struct {
+        //! Flash Next's FP8 E4M3 KV-cache glue kernels (fn_attn_*_fp8*), loaded from the same attn module as cuda_glue.zig.
+        //! Same argument lists as the BF16 forms except KC and VC are uint8_t* holding inline-scale rows of NKV*256+16 bytes.
+
+        const std = @import("std");
+        const cuda = @import("cuda");
+        const wt = @import("cuda_prompt_wt.zig").NS(S);
+        const Heads = @import("cuda_heads.zig").NS(S).Heads;
+        const glue = @import("cuda_glue.zig").NS(S);
+
+        const tile_head_dim = 256;
+        const tile_heads = 16;
+        const ahead_rows = glue.ahead_rows;
+
+        fn int(x: usize) c_int {
+            return @intCast(x);
+        }
+
+        fn cdiv(a: usize, b: usize) usize {
+            return (a + b - 1) / b;
+        }
+
+        fn chunkSmem(buffers: u32) u32 {
+            return (tile_heads + buffers * 2 * 32) * (tile_head_dim + 8) * 2 + tile_heads * (32 + 8) * 2;
+        }
+
+        fn oneSmem() u32 {
+            return (tile_heads + 32) * (tile_head_dim + 8) * 2 + tile_heads * (32 + 8) * 2;
+        }
+
+        /// The native kernels, by their extern "C" names (FP8 variants).
+        const FnsFp8 = struct {
+            prep: cuda.Function,
+            prep_media: cuda.Function,
+            prep_paged: cuda.Function,
+            prep_media_paged: cuda.Function,
+            prep_lanes: cuda.Function,
+            chunks: cuda.Function,
+            chunks_ahead: cuda.Function,
+            chunks_one: cuda.Function,
+            fused: cuda.Function,
+            chunks_ahead_paged: cuda.Function,
+            chunks_one_paged: cuda.Function,
+            fused_paged: cuda.Function,
+            chunks_lanes: cuda.Function,
+        };
+
+        pub const Pg = glue.Pg;
+
+        pub const Fp8 = struct {
+            attn: cuda.Module,
+            f: FnsFp8,
+            pdl: bool = false,
+
+            pub fn load(d: *const cuda.Driver) !Fp8 {
+                if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+                var g: Fp8 = undefined;
+                g.pdl = try @import("cuda_pdl.zig").read(d);
+                g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
+                errdefer g.attn.unload();
+                g.f = .{
+                    .prep = try g.attn.function("fn_attn_prep_fp8"),
+                    .prep_media = try g.attn.function("fn_attn_prep_media_fp8"),
+                    .prep_paged = try g.attn.function("fn_attn_prep_fp8_paged"),
+                    .prep_media_paged = try g.attn.function("fn_attn_prep_media_fp8_paged"),
+                    .prep_lanes = try g.attn.function("fn_attn_prep_fp8_lanes"),
+                    .chunks = try g.attn.function("fn_attn_chunks_fp8"),
+                    .chunks_ahead = try g.attn.function("fn_attn_chunks_ahead_fp8"),
+                    .chunks_one = try g.attn.function("fn_attn_chunks_one_fp8"),
+                    .fused = try g.attn.function("fn_attn_fused_fp8"),
+                    .chunks_ahead_paged = try g.attn.function("fn_attn_chunks_ahead_fp8_paged"),
+                    .chunks_one_paged = try g.attn.function("fn_attn_chunks_one_fp8_paged"),
+                    .fused_paged = try g.attn.function("fn_attn_fused_fp8_paged"),
+                    .chunks_lanes = try g.attn.function("fn_attn_chunks_fp8_lanes"),
+                };
+                try g.f.chunks.allowDynamicShared(chunkSmem(1));
+                try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
+                try g.f.chunks_one.allowDynamicShared(oneSmem());
+                try g.f.fused.allowDynamicShared(oneSmem());
+                try g.f.chunks_ahead_paged.allowDynamicShared(chunkSmem(2));
+                try g.f.chunks_lanes.allowDynamicShared(chunkSmem(2));
+                try g.f.chunks_one_paged.allowDynamicShared(oneSmem());
+                try g.f.fused_paged.allowDynamicShared(oneSmem());
+                return g;
+            }
+
+            pub fn deinit(g: *Fp8) void {
+                g.attn.unload();
+            }
+
+            fn go(g: *const Fp8, f: cuda.Function, s: cuda.Stream, grid: [3]usize, block: u32, shared: u32, a: *cuda.Args) !void {
+                if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return;
+                const cfg: cuda.Config = .{ .pdl = g.pdl, .grid = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) }, .block = .{ .x = block }, .shared = shared };
+                try cuda.launch.launch(f, cfg, s, a);
+            }
+
+            fn ptrs(a: *cuda.Args, xs: []const u64) void {
+                for (xs) |x| a.add(x);
+            }
+
+            fn ints(a: *cuda.Args, xs: []const usize) void {
+                for (xs) |x| a.add(int(x));
+            }
+
+            /// Text positions, an FP8 cache: the layer's heads `h` and the whole indexer normed, roped and stored.
+            pub fn attnPrep(g: *const Fp8, s: cuda.Stream, proj: u64, pos: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, eps: f32, rows: usize, h: Heads, pg: Pg) !void {
+                if (wt.head_dim != tile_head_dim) return error.RowShape;
+                var a: cuda.Args = .{};
+                ptrs(&a, &.{ proj, pos, q_scale, k_scale, i_scale, inv, q, kc, vc, iq, ikc });
+                a.add(eps);
+                ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
+                if (pg.pt != 0) a.add(pg);
+                const f = if (pg.pt != 0) g.f.prep_paged else g.f.prep;
+                try g.go(f, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+            }
+
+            /// Attention over 512-key chunks; `qsa` the sparse form (NCH 5, rows' key lists), else dense (NCH 3).
+            pub fn attnChunks(g: *const Fp8, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize, qsa: bool, pg: Pg) !void {
+                const kv: usize = h.kv;
+                const group = h.q / kv;
+                if (group > tile_heads) return error.RowShape;
+                var a: cuda.Args = .{};
+                ptrs(&a, &.{ q, kc, vc, pos, po, pm, pl, ids, nk, sparse });
+                ints(&a, &.{ h.q, kv, group, 512, if (qsa) wt.nch else wt.dense_nch });
+                a.add(@as(f32, 0.0625));
+                ints(&a, &.{ wt.index_idw, @intFromBool(qsa) });
+                if (pg.pt != 0) a.add(pg);
+                const ahead = rows <= ahead_rows;
+                const f = if (ahead) g.f.chunks_ahead else g.f.chunks_one;
+                const paged = if (ahead) g.f.chunks_ahead_paged else g.f.chunks_one_paged;
+                try g.go(if (pg.pt != 0) paged else f, s, .{ rows, kv, chunks }, 128, if (ahead) chunkSmem(2) else oneSmem(), &a);
+            }
+
+            /// Prompt rows' attention with every chunk merged in the program (fn_attn_fused_fp8).
+            pub fn attnFused(g: *const Fp8, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, pg: Pg) !void {
+                const kv: usize = h.kv;
+                const group = h.q / kv;
+                if (group > tile_heads) return error.RowShape;
+                var a: cuda.Args = .{};
+                ptrs(&a, &.{ q, kc, vc, pos, out, ids, nk, sparse });
+                ints(&a, &.{ h.q, kv, group, 512 });
+                a.add(@as(f32, 0.0625));
+                ints(&a, &.{ wt.index_idw, 1 });
+                if (pg.pt != 0) a.add(pg);
+                try g.go(if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
+            }
+
+            /// attnPrep over the round's `rows` rows, each into its lane's caches at its lane's positions.
+            pub fn attnPrepLanes(g: *const Fp8, s: cuda.Stream, proj: u64, lp: u64, li: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, iq: u64, eps: f32, rows: usize) !void {
+                if (wt.head_dim != tile_head_dim) return error.RowShape;
+                var a: cuda.Args = .{};
+                ptrs(&a, &.{ proj, lp, li, q_scale, k_scale, i_scale, inv, q, iq });
+                a.add(eps);
+                ints(&a, &.{ wt.proj_n, wt.q_heads, wt.kv_heads, wt.index_heads, wt.index_dim, wt.half });
+                try g.go(g.f.prep_lanes, s, .{ rows, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+            }
+
+            /// attnChunks (sparse, the next tile ahead) over the round's rows, up to `chunks` chunks a row.
+            pub fn attnChunksLanes(g: *const Fp8, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, kv: usize, chunks: usize) !void {
+                const group = wt.q_heads / kv;
+                if (group > tile_heads) return error.RowShape;
+                var a: cuda.Args = .{};
+                ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nk, sparse });
+                ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
+                a.add(@as(f32, 0.0625));
+                ints(&a, &.{ wt.index_idw, 1 });
+                try g.go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
+            }
+        };
+    };
+}
+
+const std = @import("std");
+
+test "FP8 glue exposes the NS(S) .Fp8 type" {
+    const Fp8_a = @import("cuda_glue_fp8.zig").NS(flashnext_geom.flashnext).Fp8;
+    _ = Fp8_a;
+    try std.testing.expect(true);
+}

@@ -62,7 +62,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const sizes = @import("cuda_seq_bytes.zig").NS(S);
         const loop_state = @import("cuda_loop_state.zig");
         pub const seqBytes = sizes.seqBytes;
+        pub const seqBytesMode = sizes.seqBytesMode;
         pub const seqBytesPaged = sizes.seqBytesPaged;
+        pub const seqBytesPagedMode = sizes.seqBytesPagedMode;
         pub const pooledBytes = sizes.pooledBytes;
         const Heads = @import("cuda_heads.zig").NS(S).Heads;
         const round_graph = @import("cuda_round_graph.zig").NS(S);
@@ -98,6 +100,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             busy_chunk: usize = batch.default_chunk,
             /// The heads every model layer holds on this rank, which caches take.
             heads: Heads = .full,
+            /// FP8 E4M3 attention caches (`--kv-cache fp8`): inline scales, indexer stays bf16.
+            kv8: bool = false,
+            /// The FP8 attention kernels, loaded when `kv8` is on.
+            fp8: ?@import("cuda_glue_fp8.zig").NS(S).Fp8 = null,
             round_graph: round_graph.Cache = .{},
             graphs: @import("cuda_window_graph.zig").NS(S).Graphs = .{}, // drafted windows, draft-head pieces, rollbacks on one GPU
             image_factory: ?*@import("cuda_images.zig").NS(S).Vision = null,
@@ -139,6 +145,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.round_graph = .{};
                 e.graphs = .{};
                 e.loop = null;
+                e.kv8 = false;
+                e.fp8 = null;
                 errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
                 e.model_dir = try gpa.dupe(u8, model_dir);
                 errdefer gpa.free(e.model_dir);
@@ -236,6 +244,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (e.loop) |l| l.deinit();
                 if (e.batch_s) |*bs| bs.free(e.gpa);
                 if (e.scores) |*b| b.free();
+                if (e.fp8) |*f| f.deinit();
                 e.batch_k.deinit();
                 e.ngram.deinit();
                 for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
@@ -288,7 +297,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pub fn newSeq(e: *Engine, cap: usize) !Seq {
                 if (cap == 0 or cap > max_tokens) return error.UnexpectedTensor;
                 const test_pages = try pages.pageTest();
-                return e.newSeqOn(cap, if (test_pages > 0) try pages.testPages(e.gpa, e.driver, e.stream.*, cap, test_pages) else null);
+                return e.newSeqOn(cap, if (test_pages > 0) try pages.testPagesMode(e.gpa, e.driver, e.stream.*, cap, test_pages, e.kv8) else null);
             }
             /// A fresh cache whose attention caches are `given` pages (owned by the cache from here), else contiguous.
             pub fn newSeqOn(e: *Engine, cap: usize, given: ?pages.Paged) !Seq {
@@ -296,11 +305,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer if (paged) |*p| p.deinit(e.gpa);
                 e.round_graph.clear();
                 if (cap == 0 or cap > max_tokens) return error.UnexpectedTensor;
-                _ = try seqBytesPaged(cap, if (paged) |p| p.tokens else 0, e.heads);
+                _ = try seqBytesPagedMode(cap, if (paged) |p| p.tokens else 0, e.heads, e.kv8);
                 var seq: Seq = .{
                     .gen = @import("cuda_window_graph.zig").NS(S).nextGen(),
                     .stream = e.stream.*,
                     .heads = e.heads,
+                    .kv8 = e.kv8,
                     .paged = paged,
                     .conv = &.{},
                     .state = &.{},
@@ -322,8 +332,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n + loop_state.slotsOf(e.loop)[0], sizes.stateBytes(e.heads), &.{});
                 // TF_CUDA_CARVEOUT: a contiguous cache's first planes in the carveout while no other cache holds it
                 if (seq.paged == null) if (e.carve) |c| try c.take(&seq.carved, cap);
-                seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], sizes.kvBytes(cap, e.heads), seq.carved.of(.key));
-                seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], sizes.kvBytes(cap, e.heads), seq.carved.of(.value));
+                seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], sizes.kvBytesMode(cap, e.heads, e.kv8), seq.carved.of(.key));
+                seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], sizes.kvBytesMode(cap, e.heads, e.kv8), seq.carved.of(.value));
                 seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], sizes.indexBytes(cap), seq.carved.of(.index));
                 seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], pooledBytes(cap), seq.carved.of(.pooled));
                 seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
@@ -403,6 +413,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .io = e.io,
                     .stream = e.stream.*,
                     .tri = tri,
+                    .fp8 = if (e.fp8) |*f| f else null,
                     .k = &e.batch_k,
                     .s = s,
                     .m = if (seq.untaught) e.shipped() else e.model(),
@@ -462,6 +473,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .io = e.io,
                     .stream = e.stream.*,
                     .tri = tri,
+                    .fp8 = if (e.fp8) |*f| f else null,
                     .k = &e.batch_k,
                     .s = s,
                     .m = if (reads == .none) e.shipped() else e.model(),
@@ -496,6 +508,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             gen: u64 = 0, // its graphs' keys (cuda_window_graph.nextGen): unique among the engine's sequences
             /// The heads its DeltaNet states and KV caches hold.
             heads: Heads = .full,
+            /// The FP8 E4M3 layout its attention caches hold (the indexer stays bf16).
+            kv8: bool = false,
             conv: []cuda.DeviceBuffer,
             state: []cuda.DeviceBuffer,
             kc: []cuda.DeviceBuffer,
@@ -516,7 +530,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
             pub fn view(s: *Seq, scores: u64) batch.SeqState {
-                return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg() };
+                return .{ .gen = s.gen, .kv8 = s.kv8, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg() };
             }
 
             /// The attention kernels' page argument (zero: contiguous caches).

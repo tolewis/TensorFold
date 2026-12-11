@@ -121,7 +121,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const cap = ids.len + count + mtp.bufferRows();
                 var seq = try e.newSeq(cap);
                 defer seq.deinit(gpa);
-                var d = try Draft.init(gpa, driver, stream.*, cap, h.ids.len, e.chunk, e.heads);
+                var d = try Draft.initMode(gpa, driver, stream.*, cap, h.ids.len, e.chunk, e.heads, e.kv8);
                 defer d.deinit();
                 for (0..repeat) |rep| {
                     // serial: the plain prompt pass, then one row a forward
@@ -224,7 +224,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const cap = ids.len + 2 * mtp.bufferRows();
             var seq = try e.newSeq(cap);
             defer seq.deinit(gpa);
-            var d = try Draft.init(gpa, driver, stream.*, cap, h.ids.len, e.chunk, e.heads);
+            var d = try Draft.initMode(gpa, driver, stream.*, cap, h.ids.len, e.chunk, e.heads, e.kv8);
             defer d.deinit();
             const o: Ops(Tri) = .{ .e = e, .tri = tri, .h = h };
             var widths: [max_rows]usize = undefined;

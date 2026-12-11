@@ -220,7 +220,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const saved = Fake.copies;
                 const n = Fake.n;
                 Fake.n = 0;
-                const filled = try snap.prepare(std.testing.allocator, &d, s.fed, s.history, false, .full);
+                const filled = try snap.prepare(std.testing.allocator, &d, s.fed, s.history, false, .full, false);
                 defer snap.drop(std.testing.allocator, stream, filled);
                 try snap.finish(stream, &s, null, filled);
                 // both buffers sit at the fake's one address: each copy .rows makes is save's, in save's order

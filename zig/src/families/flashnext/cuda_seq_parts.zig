@@ -41,11 +41,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (block.len < seqPartsBytes(e.heads)) return error.UnexpectedTensor;
             e.round_graph.clear();
             if (cap == 0 or cap > prompt.max_tokens) return error.UnexpectedTensor;
-            _ = try prompt.seqBytesPaged(cap, 0, e.heads);
+            _ = try prompt.seqBytesPagedMode(cap, 0, e.heads, e.kv8);
             var seq: Seq = .{
                 .gen = @import("cuda_window_graph.zig").NS(S).nextGen(),
                 .stream = e.stream.*,
                 .heads = e.heads,
+                .kv8 = e.kv8,
                 .conv = &.{},
                 .state = &.{},
                 .kc = &.{},
@@ -67,8 +68,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             seq.tail = viewAt(e.driver, &at, ple_tail_n * wide * 2);
             // TF_CUDA_CARVEOUT: the planes the load plan counts into the room are claimed here, as newSeqOn does.
             if (e.carve) |c| try c.take(&seq.carved, cap);
-            seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads), seq.carved.of(.key));
-            seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads), seq.carved.of(.value));
+            seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytesMode(cap, e.heads, e.kv8), seq.carved.of(.key));
+            seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytesMode(cap, e.heads, e.kv8), seq.carved.of(.value));
             seq.ikc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap), seq.carved.of(.index));
             seq.pooled = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.pooledBytes(cap), seq.carved.of(.pooled));
             return seq;

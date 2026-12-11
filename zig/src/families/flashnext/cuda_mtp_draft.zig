@@ -146,8 +146,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// Device bytes `init(cap, draft_n, rows, h)` allocates: the head's cache at full KV rows, the rest at `h`.
             pub fn bytes(cap: usize, draft_n: usize, rows: usize, h: Heads) usize {
+                return bytesMode(cap, draft_n, rows, h, false);
+            }
+
+            /// As `bytes`, `kv8` the FP8 KV cache layout for the head's cache.
+            pub fn bytesMode(cap: usize, draft_n: usize, rows: usize, h: Heads, kv8: bool) usize {
                 const l = Layout.of(h);
-                const head = 2 * sizes.kvBytes(cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
+                const head = 2 * sizes.kvBytesMode(cap, head_heads, kv8) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
                 const log = if (late()) logBytes() else 0;
                 return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + linear_n * l.state + log;
             }
@@ -183,11 +188,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// A head cache of `cap` entries; `rows` the widest prompt chunk.
             pub fn init(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads) !Draft {
+                return initMode(gpa, driver, stream, cap, draft_n, rows, h, false);
+            }
+
+            /// As `init`, `kv8` the FP8 KV cache layout.
+            pub fn initMode(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads, kv8: bool) !Draft {
                 const l: Layout = .of(h);
                 var d: Draft = .{ .gen = @import("cuda_window_graph.zig").NS(S).nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = undefined, .vc = undefined, .ikc = undefined, .pooled = undefined, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
-                d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
+                d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytesMode(cap, head_heads, kv8));
                 errdefer d.kc.free();
-                d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
+                d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytesMode(cap, head_heads, kv8));
                 errdefer d.vc.free();
                 d.ikc = try cuda.DeviceBuffer.alloc(driver, sizes.indexBytes(cap));
                 errdefer d.ikc.free();
@@ -275,13 +285,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// init's draft whose fixed-size buffers are zeroed views of `block`.
             pub fn initParts(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads, block: cuda.DeviceBuffer) !Draft {
+                return initPartsMode(gpa, driver, stream, cap, draft_n, rows, h, block, false);
+            }
+
+            /// As `initParts`, `kv8` the FP8 KV cache layout.
+            pub fn initPartsMode(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads, block: cuda.DeviceBuffer, kv8: bool) !Draft {
                 const bytes_in = partsBytes(draft_n, rows, h);
                 if (block.len < bytes_in) return error.FlashNextRunTooShort;
                 const l: Layout = .of(h);
                 var d: Draft = .{ .gen = @import("cuda_window_graph.zig").NS(S).nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = undefined, .vc = undefined, .ikc = undefined, .pooled = undefined, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .spare = undefined, .host = undefined, .layout = l };
-                d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
+                d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytesMode(cap, head_heads, kv8));
                 errdefer d.kc.free();
-                d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
+                d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytesMode(cap, head_heads, kv8));
                 errdefer d.vc.free();
                 d.ikc = try cuda.DeviceBuffer.alloc(driver, sizes.indexBytes(cap));
                 errdefer d.ikc.free();

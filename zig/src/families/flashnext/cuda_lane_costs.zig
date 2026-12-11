@@ -291,7 +291,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const prefix = scratchPrefix(avail);
                     var first = try e.newSeq(cap_rows);
                     errdefer first.deinit(gpa);
-                    var d0 = try mtp.Draft.init(gpa, driver, stream.*, cap_rows, h.ids.len, cap_rows, e.heads);
+                    var d0 = try mtp.Draft.initMode(gpa, driver, stream.*, cap_rows, h.ids.len, cap_rows, e.heads, e.kv8);
                     errdefer d0.deinit();
                     // head pending-row log serves rollbacks this scratch never makes; zeroing saves VRAM
                     if (d0.log) |*b| {
