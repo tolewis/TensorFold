@@ -16,6 +16,7 @@ pub const LazyHead = struct {
     wq: cuda.DeviceBuffer,
     scale: cuda.DeviceBuffer,
     err: cuda.DeviceBuffer,
+    wnorm: cuda.DeviceBuffer,
     scratch: cuda.DeviceBuffer,
     vocab: u32,
 
@@ -43,11 +44,13 @@ pub const LazyHead = struct {
         errdefer scale.free();
         var err_buf = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(proxy.err));
         errdefer err_buf.free();
+        var wnorm_buf = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(proxy.wnorm));
+        errdefer wnorm_buf.free();
         var scratch = try cuda.DeviceBuffer.alloc(driver, lh.scratch_bytes);
         errdefer scratch.free();
 
-        const total_mib = @as(f64, @floatFromInt(wq.len + scale.len + err_buf.len + scratch.len)) / (1024.0 * 1024.0);
-        std.log.info("flashnext: TF_FLASHNEXT_LAZY_HEAD=1: Q8-row lm_head proxy loaded (V={d}, D={d}, {d:.1} MiB VRAM)", .{ v, lh.dim, total_mib });
+        const total_mib = @as(f64, @floatFromInt(wq.len + scale.len + err_buf.len + wnorm_buf.len + scratch.len)) / (1024.0 * 1024.0);
+        std.log.info("flashnext: TF_FLASHNEXT_LAZY_HEAD=1: Q8-row __dp4a lm_head proxy loaded (V={d}, D={d}, {d:.1} MiB VRAM)", .{ v, lh.dim, total_mib });
 
         return .{
             .mod = mod,
@@ -60,6 +63,7 @@ pub const LazyHead = struct {
             .wq = wq,
             .scale = scale,
             .err = err_buf,
+            .wnorm = wnorm_buf,
             .scratch = scratch,
             .vocab = v,
         };
@@ -67,6 +71,7 @@ pub const LazyHead = struct {
 
     pub fn deinit(self: *LazyHead) void {
         self.scratch.free();
+        self.wnorm.free();
         self.err.free();
         self.scale.free();
         self.wq.free();
@@ -89,13 +94,13 @@ pub const LazyHead = struct {
             a.add(r_i32);
             try cuda.launch.launch(self.prep_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = lh.scan_block } }, stream, &a);
         }
-        // Kernel 1: certified Q8-row proxy scan.
+        // Kernel 1: certified Q8xQ8 __dp4a proxy scan.
         {
             var a: cuda.Args = .{};
-            a.add(x);
             a.add(self.wq.ptr);
             a.add(self.scale.ptr);
             a.add(self.err.ptr);
+            a.add(self.wnorm.ptr);
             a.add(self.scratch.ptr);
             a.add(r_i32);
             a.add(v_i32);

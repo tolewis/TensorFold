@@ -258,11 +258,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub fn Cache(comptime K: type) type {
             return struct {
                 const Self = @This();
-                /// A held graph and the whole key it was last recorded for; the map holds it under its slot (slotOf).
-                const Held = struct { key: K, exec: cuda.graph.Exec };
-                map: std.AutoHashMapUnmanaged(K, Held) = .empty,
+                /// A held graph and the whole key it was last recorded for; a slot holds up to 4 ways
+                /// (covers state/spare parity x concurrent streams without re-recording).
+                const ways_n: usize = 4;
+                const Held = struct { key: K, exec: cuda.graph.Exec, tick: u64 = 0 };
+                const Slot = struct { ways: [ways_n]?Held = @splat(null) };
+                map: std.AutoHashMapUnmanaged(K, Slot) = .empty,
                 /// Slots run once eagerly and are captured the second time.
                 seen: std.AutoHashMapUnmanaged(K, void) = .empty,
+                /// Total live graph executables across all slots (capped at max_graphs).
+                held: usize = 0,
                 /// Every run, including eager warm-ups and disabled-graph fallbacks.
                 calls: u64 = 0,
                 captures: u64 = 0,
@@ -273,10 +278,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 off: bool = false,
 
                 pub fn clear(c: *Self, gpa: std.mem.Allocator) void {
+                    if (c.held > 0) c.log();
                     var it = c.map.valueIterator();
-                    while (it.next()) |h| h.exec.deinit();
+                    while (it.next()) |p| {
+                        for (&p.ways) |*w| if (w.*) |*h| h.exec.deinit();
+                    }
                     c.map.clearAndFree(gpa);
                     c.seen.clearAndFree(gpa);
+                    c.held = 0;
+                }
+
+                fn log(c: *const Self) void {
+                    std.log.info("{s} graphs: {d} calls, {d} captured, {d} updated, {d} replayed, {d} held", .{ @typeName(K), c.calls, c.captures, c.updates, c.replays, c.held });
                 }
 
                 /// `pass.run()` (kernels only: its uploads already queued) as `key`'s graph, captured first when new.
@@ -284,27 +297,57 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     c.calls += 1;
                     if (c.off) return pass.run();
                     const slot = slotOf(key);
-                    if (c.map.getPtr(slot)) |h| {
-                        if (std.meta.eql(h.key, key)) {
-                            c.replays += 1;
-                            return h.exec.launchOn(stream);
+                    if (c.map.getPtr(slot)) |p| {
+                        var free_idx: ?usize = null;
+                        var lru_idx: usize = 0;
+                        var lru_tick: u64 = std.math.maxInt(u64);
+                        for (&p.ways, 0..) |*w, i| {
+                            if (w.*) |*h| {
+                                if (std.meta.eql(h.key, key)) {
+                                    h.tick = c.calls;
+                                    c.replays += 1;
+                                    return h.exec.launchOn(stream);
+                                }
+                                if (h.tick < lru_tick) {
+                                    lru_tick = h.tick;
+                                    lru_idx = i;
+                                }
+                            } else if (free_idx == null) {
+                                free_idx = i;
+                            }
                         }
-                        // the same pass at another length, sequence or lane: recorded again
+                        if (free_idx) |fi| if (c.held < max_graphs) {
+                            const exec = capture(stream, pass) catch |err| return c.fail(err, pass);
+                            p.ways[fi] = .{ .key = key, .exec = exec, .tick = c.calls };
+                            c.held += 1;
+                            c.captures += 1;
+                            if ((c.captures + c.updates) % 64 == 1) c.log();
+                            return exec.launchOn(stream);
+                        };
+                        // all ways taken (or global cap hit): re-record the least recently used way in place
+                        const h = &p.ways[lru_idx].?;
                         refresh(stream, pass, &h.exec) catch |err| return c.fail(err, pass);
                         h.key = key;
+                        h.tick = c.calls;
                         c.updates += 1;
+                        if ((c.captures + c.updates) % 64 == 1) c.log();
                         return h.exec.launchOn(stream);
                     }
-                    if (c.map.count() >= max_graphs or c.seen.count() >= 4 * max_graphs) c.clear(gpa);
+                    if (c.held >= max_graphs or c.seen.count() >= 4 * max_graphs) c.clear(gpa);
                     if (!c.seen.contains(slot)) {
                         try c.seen.put(gpa, slot, {});
                         return pass.run();
                     }
                     var exec = capture(stream, pass) catch |err| return c.fail(err, pass);
-                    errdefer exec.deinit();
-                    try c.map.put(gpa, slot, .{ .key = key, .exec = exec });
+                    {
+                        errdefer exec.deinit();
+                        var entry: Slot = .{};
+                        entry.ways[0] = .{ .key = key, .exec = exec, .tick = c.calls };
+                        try c.map.put(gpa, slot, entry);
+                    }
+                    c.held += 1;
                     c.captures += 1;
-                    if (c.captures % 64 == 1) std.log.info("{s} graphs: {d} calls, {d} captured, {d} updated, {d} replayed, {d} held", .{ @typeName(K), c.calls, c.captures, c.updates, c.replays, c.map.count() });
+                    if ((c.captures + c.updates) % 64 == 1) c.log();
                     try exec.launchOn(stream);
                 }
 

@@ -125,7 +125,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try t.expectEqual(counts, [5]usize{ Fake.records, Fake.instantiates, Fake.updates, Fake.eager, Fake.launches });
         }
 
-        test "window graphs: a held graph takes a new length or sequence in place; new launches get a new executable" {
+        test "window graphs: a slot holds up to four LRU ways; fifth key updates oldest in place; topology change instantiates new executable" {
             Fake.reset();
             var d: cuda.Driver = undefined;
             Fake.install(&d);
@@ -136,21 +136,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var c: wg.Cache(wg.Key) = .{};
 
             try expectAfter(&c, stream, key(1, 3, 7), .{ 0, 0, 0, 1, 0 }); // a new slot runs eagerly once
-            try expectAfter(&c, stream, key(1, 3, 7), .{ 1, 1, 0, 1, 1 }); // then is captured
-            try expectAfter(&c, stream, key(1, 3, 7), .{ 1, 1, 0, 1, 2 }); // and replayed
-            try expectAfter(&c, stream, key(2, 3, 7), .{ 2, 1, 1, 1, 3 }); // new values (a length, a request, a lane): updated
-            try expectAfter(&c, stream, key(3, 3, 7), .{ 3, 1, 2, 1, 4 });
-            try expectAfter(&c, stream, key(3, 3, 7), .{ 3, 1, 2, 1, 5 });
+            try expectAfter(&c, stream, key(1, 3, 7), .{ 1, 1, 0, 1, 1 }); // way 0 captured
+            try expectAfter(&c, stream, key(1, 3, 7), .{ 1, 1, 0, 1, 2 }); // way 0 replayed
+            try expectAfter(&c, stream, key(2, 3, 7), .{ 2, 2, 0, 1, 3 }); // way 1 captured
+            try expectAfter(&c, stream, key(3, 3, 7), .{ 3, 3, 0, 1, 4 }); // way 2 captured
+            try expectAfter(&c, stream, key(4, 3, 7), .{ 4, 4, 0, 1, 5 }); // way 3 captured
+            try expectAfter(&c, stream, key(1, 3, 7), .{ 4, 4, 0, 1, 6 }); // way 0 replayed (refreshes LRU; way 1 is now oldest)
+            try expectAfter(&c, stream, key(5, 3, 7), .{ 5, 4, 1, 1, 7 }); // 5th key updates oldest (way 1) in place
+            try expectAfter(&c, stream, key(5, 3, 7), .{ 5, 4, 1, 1, 8 }); // way 1 now replays key 5
             Fake.verdict = .topology_changed;
-            try expectAfter(&c, stream, key(4, 3, 7), .{ 4, 2, 3, 1, 6 }); // other launches: a new executable, the old freed
+            try expectAfter(&c, stream, key(6, 3, 7), .{ 6, 5, 2, 1, 9 }); // updates way 2 -> new executable, old freed
             try t.expectEqual(@as(usize, 1), Fake.destroyed);
             Fake.verdict = .success;
-            try expectAfter(&c, stream, key(4, 3, 7), .{ 4, 2, 3, 1, 7 });
-            try expectAfter(&c, stream, key(4, 4, 7), .{ 4, 2, 3, 2, 7 }); // another row count is another slot
-            try expectAfter(&c, stream, key(4, 3, 8), .{ 4, 2, 3, 3, 7 }); // and another shape
-            try t.expectEqual([4]u64{ 10, 1, 3, 3 }, [4]u64{ c.calls, c.captures, c.updates, c.replays });
+            try expectAfter(&c, stream, key(6, 3, 7), .{ 6, 5, 2, 1, 10 });
+            try expectAfter(&c, stream, key(6, 4, 7), .{ 6, 5, 2, 2, 10 }); // another row count is another slot
+            try expectAfter(&c, stream, key(6, 3, 8), .{ 6, 5, 2, 3, 10 }); // and another shape
+            try t.expectEqual([4]u64{ 13, 4, 2, 4 }, [4]u64{ c.calls, c.captures, c.updates, c.replays });
+            try t.expectEqual(@as(usize, 4), c.held);
             c.clear(t.allocator);
-            try t.expectEqual(@as(usize, 2), Fake.destroyed);
+            try t.expectEqual(@as(usize, 5), Fake.destroyed);
+            try t.expectEqual(@as(usize, 0), c.held);
         }
 
         const Buf = struct { ptr: u64 };
@@ -315,7 +320,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
             out.counts = .{ c.calls, c.captures, c.replays, c.updates };
             out.fake = .{ Fake.records, Fake.instantiates, Fake.updates, Fake.eager, Fake.launches };
-            out.held = c.map.count();
+            out.held = c.held;
             return out;
         }
 
@@ -326,9 +331,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             defer _ = env.unsetenv(name);
             try t.expect(!wg.retainSettleGraphs());
             const off = try runSettles();
-            try t.expectEqual([4]u64{ 6, 1, 0, 4 }, off.counts);
-            try t.expectEqual([5]usize{ 5, 1, 4, 1, 5 }, off.fake);
-            try t.expectEqual(@as(usize, 1), off.held);
+            // 4-way LRU holds both alternating parities in one slot: 1 eager, 2 captures, 3 replays, 0 updates!
+            try t.expectEqual([4]u64{ 6, 2, 3, 0 }, off.counts);
+            try t.expectEqual([5]usize{ 2, 2, 0, 1, 5 }, off.fake);
+            try t.expectEqual(@as(usize, 2), off.held);
 
             try t.expectEqual(@as(c_int, 0), env.setenv(name, "1", 1));
             try t.expect(wg.retainSettleGraphs());

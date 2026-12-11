@@ -33,7 +33,7 @@ pub fn enabledEnv() bool {
     return enabled(std.mem.span(raw));
 }
 
-/// Device scratch mirroring LazyHeadScratch in flashnext_lazy_head.cu byte-for-byte (524,992 B).
+/// Device scratch mirroring LazyHeadScratch in flashnext_lazy_head.cu byte-for-byte (590,720 B).
 pub const LazyHeadScratch = extern struct {
     x_nonfinite: [max_rows]u32,
     x_norm: [max_rows]f32,
@@ -46,6 +46,11 @@ pub const LazyHeadScratch = extern struct {
     out_val: [max_rows]f32,
     cand_ids: [max_rows * max_cand]u32,
     cand_ub: [max_rows * max_cand]f32,
+    x_scale_hi: [max_rows]f32,
+    x_scale_lo: [max_rows]f32,
+    x_err: [max_rows]f32,
+    xq_hi: [max_rows * (dim / 4)]u32,
+    xq_lo: [max_rows * (dim / 4)]u32,
 };
 
 pub const scratch_bytes: usize = @sizeOf(LazyHeadScratch);
@@ -108,17 +113,19 @@ pub fn npad(v: u32) u32 {
 pub const Proxy = struct {
     wq: []i8, // [V * D] int8
     scale: []f32, // [V] f32
-    err: []f32, // [V] f32 certified residual L2 bound
+    err: []f32, // [V] f32 certified residual L2 bound ||w - w_q||_2
+    wnorm: []f32, // [V] f32 certified quantized row L2 norm ||w_q||_2
 
     pub fn deinit(self: *Proxy, gpa: std.mem.Allocator) void {
         gpa.free(self.wq);
         gpa.free(self.scale);
         gpa.free(self.err);
+        gpa.free(self.wnorm);
         self.* = undefined;
     }
 };
 
-fn quantizeSlice(raw_bf16: []const u8, v0: usize, v1: usize, d: usize, wq: []i8, scale: []f32, err: []f32) void {
+fn quantizeSlice(raw_bf16: []const u8, v0: usize, v1: usize, d: usize, wq: []i8, scale: []f32, err: []f32, wnorm: []f32) void {
     for (v0..v1) |vi| {
         const row_bytes = raw_bf16[vi * d * 2 ..][0 .. d * 2];
         const qrow = wq[vi * d ..][0..d];
@@ -132,6 +139,7 @@ fn quantizeSlice(raw_bf16: []const u8, v0: usize, v1: usize, d: usize, wq: []i8,
         scale[vi] = sc;
 
         var err_sq: f64 = 0.0;
+        var wq_sq: f64 = 0.0;
         for (0..d) |j| {
             const val = bf16ToFloat(std.mem.readInt(u16, row_bytes[j * 2 ..][0..2], .little));
             const q: i8 = if (inv > 0.0 and std.math.isFinite(val)) blk: {
@@ -139,10 +147,13 @@ fn quantizeSlice(raw_bf16: []const u8, v0: usize, v1: usize, d: usize, wq: []i8,
                 break :blk @intFromFloat(qf);
             } else 0;
             qrow[j] = q;
-            const diff = @as(f64, val) - @as(f64, sc) * @as(f64, @floatFromInt(q));
+            const wqv = @as(f64, sc) * @as(f64, @floatFromInt(q));
+            const diff = @as(f64, val) - wqv;
             err_sq += diff * diff;
+            wq_sq += wqv * wqv;
         }
         err[vi] = @as(f32, @floatCast(@sqrt(err_sq) * 1.005 + 5.0e-4));
+        wnorm[vi] = @as(f32, @floatCast(@sqrt(wq_sq) * 1.005 + 1.0e-5));
     }
 }
 
@@ -157,12 +168,14 @@ pub fn buildProxyBytes(gpa: std.mem.Allocator, raw_bf16: []const u8, v: u32, d: 
     errdefer gpa.free(scale);
     const err = try gpa.alloc(f32, @as(usize, v));
     errdefer gpa.free(err);
+    const wnorm = try gpa.alloc(f32, @as(usize, v));
+    errdefer gpa.free(wnorm);
 
     const max_threads: usize = 8;
     const cpu_n: usize = @min(max_threads, std.Thread.getCpuCount() catch 1);
     const workers: usize = if (v >= 4096 and cpu_n > 1) cpu_n else 1;
     if (workers == 1) {
-        quantizeSlice(raw_bf16, 0, v, d, wq, scale, err);
+        quantizeSlice(raw_bf16, 0, v, d, wq, scale, err, wnorm);
     } else {
         var threads: [max_threads]std.Thread = undefined;
         var spawned: usize = 0;
@@ -172,12 +185,12 @@ pub fn buildProxyBytes(gpa: std.mem.Allocator, raw_bf16: []const u8, v: u32, d: 
             const v0 = wi * chunk;
             if (v0 >= v) break;
             const v1 = @min(@as(usize, v), v0 + chunk);
-            threads[spawned] = try std.Thread.spawn(.{}, quantizeSlice, .{ raw_bf16, v0, v1, d, wq, scale, err });
+            threads[spawned] = try std.Thread.spawn(.{}, quantizeSlice, .{ raw_bf16, v0, v1, d, wq, scale, err, wnorm });
             spawned += 1;
         }
         for (threads[0..spawned]) |th| th.join();
     }
-    return .{ .wq = wq, .scale = scale, .err = err };
+    return .{ .wq = wq, .scale = scale, .err = err, .wnorm = wnorm };
 }
 
 pub fn proxyDot(proxy: *const Proxy, v: u32, x_bf16: []const u16, d: u32) f32 {

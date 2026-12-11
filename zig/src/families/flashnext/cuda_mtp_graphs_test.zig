@@ -251,10 +251,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const d: Draft = .{};
             for (0..3) |_| try roll.graphed(&e, &s, &q, &d, 2, Replay{});
             try t.expectEqual([5]usize{ 1, 0, 1, 1, 2 }, counts(e.graphs.rollback));
-            // the round's verify swapped every state with the draft's spare (Draft.settle): the held graph takes them
+            // the round's verify swapped every state with the draft's spare (Draft.settle): 4-way LRU captures way 1 cleanly
             for (&q.state, 0..) |*b, i| b.ptr = 0x9000_0000 + i * 0x10000;
             for (0..2) |_| try roll.graphed(&e, &s, &q, &d, 2, Replay{});
-            try t.expectEqual([5]usize{ 1, 1, 2, 1, 4 }, counts(e.graphs.rollback));
+            try t.expectEqual([5]usize{ 2, 0, 2, 1, 4 }, counts(e.graphs.rollback));
         }
 
         fn headKey(d: Draft, rows: usize, last: bool, scores: bool, input: u64, s: parts.Scratch, score_rows: u64) wg.HeadKey {

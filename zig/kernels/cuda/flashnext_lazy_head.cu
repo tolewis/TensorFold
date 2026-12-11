@@ -78,6 +78,32 @@ __device__ __forceinline__ float sum_warp_down(float v) {
     return v;
 }
 
+__device__ __forceinline__ int sum_warp_down_i32(int v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float max_warp_down(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+    return v;
+}
+
+__device__ __forceinline__ int clamp127(float x) {
+    int q = __float2int_rn(x);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    return q;
+}
+
+__device__ __forceinline__ uint32_t pack4_s8(int q0, int q1, int q2, int q3) {
+    return (static_cast<uint32_t>(q0 & 0xff)) |
+           (static_cast<uint32_t>(q1 & 0xff) << 8) |
+           (static_cast<uint32_t>(q2 & 0xff) << 16) |
+           (static_cast<uint32_t>(q3 & 0xff) << 24);
+}
+
 __device__ __forceinline__ float dot4_f32_bf16(float w0, float w1, float w2, float w3, uint32_t x01, uint32_t x23, float d) {
     d = fmaf(w0, bflo(x01), d);
     d = fmaf(w1, bfhi(x01), d);
@@ -108,7 +134,7 @@ __device__ __forceinline__ float exact_col64(const uint16_t* tiled, unsigned v, 
     return s;
 }
 
-// Device scratch mirrored byte-for-byte by LazyHeadScratch in cuda_lazy_head.zig (524,992 B).
+// Device scratch mirrored byte-for-byte by LazyHeadScratch in cuda_lazy_head.zig (590,720 B).
 struct LazyHeadScratch {
     uint32_t x_nonfinite[kMaxRows];           // offset 0
     float    x_norm[kMaxRows];                // offset 64
@@ -121,6 +147,11 @@ struct LazyHeadScratch {
     float    out_val[kMaxRows];               // offset 640
     uint32_t cand_ids[kMaxRows * kMaxCand];   // offset 704
     float    cand_ub[kMaxRows * kMaxCand];    // offset 262848
+    float    x_scale_hi[kMaxRows];            // offset 524992
+    float    x_scale_lo[kMaxRows];            // offset 525056
+    float    x_err[kMaxRows];                 // offset 525120
+    uint32_t xq_hi[kMaxRows * (kDim / 4)];    // offset 525184
+    uint32_t xq_lo[kMaxRows * (kDim / 4)];    // offset 557952
 };
 
 static_assert(offsetof(LazyHeadScratch, fallback_best) == 320, "fallback_best offset");
@@ -129,26 +160,55 @@ static_assert(offsetof(LazyHeadScratch, out_id) == 576, "out_id offset");
 static_assert(offsetof(LazyHeadScratch, out_val) == 640, "out_val offset");
 static_assert(offsetof(LazyHeadScratch, cand_ids) == 704, "cand_ids offset");
 static_assert(offsetof(LazyHeadScratch, cand_ub) == 262848, "cand_ub offset");
-static_assert(sizeof(LazyHeadScratch) == 524992, "LazyHeadScratch size");
+static_assert(offsetof(LazyHeadScratch, x_scale_hi) == 524992, "x_scale_hi offset");
+static_assert(offsetof(LazyHeadScratch, xq_hi) == 525184, "xq_hi offset");
+static_assert(offsetof(LazyHeadScratch, xq_lo) == 557952, "xq_lo offset");
+static_assert(sizeof(LazyHeadScratch) == 590720, "LazyHeadScratch size");
+
+__device__ __forceinline__ void load_xq_swizzled(const uint32_t* __restrict__ xq_hi,
+                                                 const uint32_t* __restrict__ xq_lo,
+                                                 uint2* __restrict__ xs_hl, int rows, int tid) {
+    // 128 uint4s per row -> 512 uint2s laid out as [row][j=0..3][idx=0..127] (0 SMEM bank conflicts on LDS.64).
+    const int total_u4 = rows * (kDim / 16);
+    const uint4* hi_u4 = reinterpret_cast<const uint4*>(xq_hi);
+    const uint4* lo_u4 = reinterpret_cast<const uint4*>(xq_lo);
+    for (int i = tid; i < total_u4; i += kScanBlock) {
+        const int r = i >> 7;
+        const int idx = i & 127;
+        const uint4 h4 = hi_u4[i];
+        const uint4 l4 = lo_u4[i];
+        xs_hl[(r * 4 + 0) * 128 + idx] = make_uint2(h4.x, l4.x);
+        xs_hl[(r * 4 + 1) * 128 + idx] = make_uint2(h4.y, l4.y);
+        xs_hl[(r * 4 + 2) * 128 + idx] = make_uint2(h4.z, l4.z);
+        xs_hl[(r * 4 + 3) * 128 + idx] = make_uint2(h4.w, l4.w);
+    }
+}
 
 template <int R_MAX>
-__device__ __forceinline__ void scan_q8_body(const uint16_t* __restrict__ x, const uint4* __restrict__ wq,
+__device__ __forceinline__ void scan_q8_body(const uint4* __restrict__ wq,
                                              const float* __restrict__ scale, const float* __restrict__ err,
+                                             const float* __restrict__ wnorm,
                                              LazyHeadScratch* __restrict__ sc, int rows, int vocab) {
-    extern __shared__ __align__(16) uint2 xs_u2[];
+    extern __shared__ __align__(16) uint2 xs_hl[];
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    load_x_swizzled(x, xs_u2, rows, tid);
+    load_xq_swizzled(sc->xq_hi, sc->xq_lo, xs_hl, rows, tid);
 
     __shared__ float s_xnorm[kMaxRows];
+    __shared__ float s_sx_hi[kMaxRows];
+    __shared__ float s_sx_lo[kMaxRows];
+    __shared__ float s_xerr[kMaxRows];
     __shared__ uint32_t s_skip[kMaxRows];
     __shared__ uint32_t s_cur_lb[kScanBlock / 32][R_MAX];
     __shared__ uint64_t s_wsq[kScanBlock / 32][R_MAX];
     if (tid < rows) {
         const float xn = sc->x_norm[tid];
         s_xnorm[tid] = xn;
+        s_sx_hi[tid] = sc->x_scale_hi[tid];
+        s_sx_lo[tid] = sc->x_scale_lo[tid];
+        s_xerr[tid] = sc->x_err[tid];
         s_skip[tid] = (sc->x_nonfinite[tid] != 0u || xn == 0.0f) ? 1u : 0u;
     }
     __syncthreads();
@@ -168,9 +228,14 @@ __device__ __forceinline__ void scan_q8_body(const uint16_t* __restrict__ x, con
     for (int v = vlo; v < vhi; ++v) {
         const float sv = __ldg(scale + v);
         const float ev = __ldg(err + v);
-        float dot[R_MAX];
+        const float wnv = __ldg(wnorm + v);
+        int idot_hi[R_MAX];
+        int idot_lo[R_MAX];
 #pragma unroll
-        for (int r = 0; r < R_MAX; ++r) dot[r] = 0.0f;
+        for (int r = 0; r < R_MAX; ++r) {
+            idot_hi[r] = 0;
+            idot_lo[r] = 0;
+        }
 
         const uint4* wrow = wq + static_cast<size_t>(v) * 128u;
 #pragma unroll 1
@@ -181,15 +246,12 @@ __device__ __forceinline__ void scan_q8_body(const uint16_t* __restrict__ x, con
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uint32_t qw = qwords[j];
-                const float w0 = static_cast<float>(static_cast<int8_t>(qw));
-                const float w1 = static_cast<float>(static_cast<int8_t>(qw >> 8));
-                const float w2 = static_cast<float>(static_cast<int8_t>(qw >> 16));
-                const float w3 = static_cast<float>(static_cast<int8_t>(qw >> 24));
 #pragma unroll
                 for (int r = 0; r < R_MAX; ++r) {
                     if (r < rows) {
-                        const uint2 xp = xs_u2[(r * 4 + j) * 128 + idx];
-                        dot[r] = dot4_f32_bf16(w0, w1, w2, w3, xp.x, xp.y, dot[r]);
+                        const uint2 xhl = xs_hl[(r * 4 + j) * 128 + idx];
+                        idot_hi[r] = __dp4a(static_cast<int>(qw), static_cast<int>(xhl.x), idot_hi[r]);
+                        idot_lo[r] = __dp4a(static_cast<int>(qw), static_cast<int>(xhl.y), idot_lo[r]);
                     }
                 }
             }
@@ -198,10 +260,11 @@ __device__ __forceinline__ void scan_q8_body(const uint16_t* __restrict__ x, con
 #pragma unroll
         for (int r = 0; r < R_MAX; ++r) {
             if (r < rows && s_skip[r] == 0u) {
-                const float sum = sum_warp_down(dot[r]);
+                const int shi = sum_warp_down_i32(idot_hi[r]);
+                const int slo = sum_warp_down_i32(idot_lo[r]);
                 if (lane == 0) {
-                    const float sq = sum * sv;
-                    const float m = ev * s_xnorm[r];
+                    const float sq = sv * fmaf(static_cast<float>(shi), s_sx_hi[r], static_cast<float>(slo) * s_sx_lo[r]);
+                    const float m = ev * s_xnorm[r] + wnv * s_xerr[r] + 1.0e-4f * fabsf(sq);
                     const float lb = sq - m;
                     const float ub = sq + m;
                     const uint32_t lb_ord = ordered(lb);
@@ -307,14 +370,18 @@ __device__ __forceinline__ void draft_q8_body(const uint16_t* __restrict__ x, co
 
 using namespace flashnext_lazy_head;
 
-// Kernel 0: per-row ||x||_2, non-finite check, and CUDA-graph-safe scratch resets.
+// Kernel 0: per-row ||x||_2, non-finite check, 2-term INT8 activation quantizer (xq_hi + xq_lo), and scratch resets.
 extern "C" __global__ void __launch_bounds__(256) fn_lazy_head_prep(const uint16_t* __restrict__ x,
                                                                     LazyHeadScratch* __restrict__ sc, int rows) {
     flashnext_pdl::enter();
     const int r = blockIdx.x;
     if (r >= rows) return;
     __shared__ float part[kScanBlock / 32];
+    __shared__ float part_mx[kScanBlock / 32];
     __shared__ uint32_t flags[kScanBlock / 32];
+    __shared__ float s_sx_hi;
+    __shared__ float s_sx_lo;
+    __shared__ uint32_t s_done;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -322,31 +389,40 @@ extern "C" __global__ void __launch_bounds__(256) fn_lazy_head_prep(const uint16
     const uint4* xrow = reinterpret_cast<const uint4*>(x + static_cast<size_t>(r) * kDim);
     const uint4 x4 = xrow[tid];
     const uint32_t words[4] = {x4.x, x4.y, x4.z, x4.w};
+    float xf[8];
     float sq = 0.0f;
+    float mx = 0.0f;
     uint32_t nf = 0u;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const float a = bflo(words[i]);
         const float b = bfhi(words[i]);
+        xf[2 * i] = a;
+        xf[2 * i + 1] = b;
         if (!isfinite(a) || !isfinite(b)) nf = 1u;
         sq = fmaf(a, a, sq);
         sq = fmaf(b, b, sq);
+        mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
     }
     sq = sum_warp_down(sq);
+    mx = max_warp_down(mx);
     nf = __any_sync(0xffffffffu, nf != 0u) ? 1u : 0u;
     if (lane == 0) {
         part[wid] = sq;
+        part_mx[wid] = mx;
         flags[wid] = nf;
     }
     __syncthreads();
     if (wid == 0) {
         float tot = (lane < (kScanBlock / 32)) ? part[lane] : 0.0f;
+        float gmx = (lane < (kScanBlock / 32)) ? part_mx[lane] : 0.0f;
         uint32_t any_nf = (lane < (kScanBlock / 32)) ? flags[lane] : 0u;
         tot = sum_warp_down(tot);
+        gmx = max_warp_down(gmx);
         any_nf = __any_sync(0xffffffffu, any_nf != 0u) ? 1u : 0u;
         if (lane == 0) {
             const float norm = sqrtf(tot);
-            if (!isfinite(norm)) any_nf = 1u;
+            if (!isfinite(norm) || !isfinite(gmx)) any_nf = 1u;
             sc->x_nonfinite[r] = any_nf;
             sc->x_norm[r] = any_nf ? 0.0f : norm;
             sc->g_best_lb[r] = ordered(-INFINITY);
@@ -356,24 +432,88 @@ extern "C" __global__ void __launch_bounds__(256) fn_lazy_head_prep(const uint16
             sc->fallback_flag[r] = any_nf;
             sc->out_id[r] = 0u;
             sc->out_val[r] = any_nf ? NAN : -INFINITY;
+            const uint32_t skip = (any_nf != 0u || norm == 0.0f || gmx == 0.0f) ? 1u : 0u;
+            s_done = skip;
+            const float sx_hi = skip ? 0.0f : (gmx / 127.0f);
+            s_sx_hi = sx_hi;
+            sc->x_scale_hi[r] = sx_hi;
+            if (skip) {
+                sc->x_scale_lo[r] = 0.0f;
+                sc->x_err[r] = 0.0f;
+            }
         }
+    }
+    __syncthreads();
+    if (s_done != 0u) return;
+
+    // Pass 1: quantize hi INT8 term and compute exact residual max.
+    const float sx_hi = s_sx_hi;
+    const float inv_hi = 1.0f / sx_hi;
+    int qh[8];
+    float rem[8];
+    float rmx = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qh[i] = clamp127(xf[i] * inv_hi);
+        rem[i] = xf[i] - sx_hi * static_cast<float>(qh[i]);
+        rmx = fmaxf(rmx, fabsf(rem[i]));
+    }
+    const size_t xq_base = static_cast<size_t>(r) * (kDim / 4) + static_cast<size_t>(tid) * 2u;
+    sc->xq_hi[xq_base] = pack4_s8(qh[0], qh[1], qh[2], qh[3]);
+    sc->xq_hi[xq_base + 1] = pack4_s8(qh[4], qh[5], qh[6], qh[7]);
+
+    rmx = max_warp_down(rmx);
+    if (lane == 0) part_mx[wid] = rmx;
+    __syncthreads();
+    if (wid == 0) {
+        float grmx = (lane < (kScanBlock / 32)) ? part_mx[lane] : 0.0f;
+        grmx = max_warp_down(grmx);
+        if (lane == 0) {
+            const float sx_lo = (grmx > 0.0f) ? (grmx / 127.0f) : 0.0f;
+            s_sx_lo = sx_lo;
+            sc->x_scale_lo[r] = sx_lo;
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: quantize lo INT8 residual term and accumulate exact residual L2 norm ||x - x_q||_2.
+    const float sx_lo = s_sx_lo;
+    const float inv_lo = (sx_lo > 0.0f) ? (1.0f / sx_lo) : 0.0f;
+    int ql[8];
+    float dx_sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        ql[i] = (inv_lo > 0.0f) ? clamp127(rem[i] * inv_lo) : 0;
+        const float dx = rem[i] - sx_lo * static_cast<float>(ql[i]);
+        dx_sq = fmaf(dx, dx, dx_sq);
+    }
+    sc->xq_lo[xq_base] = pack4_s8(ql[0], ql[1], ql[2], ql[3]);
+    sc->xq_lo[xq_base + 1] = pack4_s8(ql[4], ql[5], ql[6], ql[7]);
+
+    dx_sq = sum_warp_down(dx_sq);
+    if (lane == 0) part[wid] = dx_sq;
+    __syncthreads();
+    if (wid == 0) {
+        float tot_dx = (lane < (kScanBlock / 32)) ? part[lane] : 0.0f;
+        tot_dx = sum_warp_down(tot_dx);
+        if (lane == 0) sc->x_err[r] = sqrtf(tot_dx) * 1.005f + 1.0e-5f;
     }
 }
 
-// Kernel 1: certified Q8-row proxy scan (specialized for rows=1, <=8, <=16 -> 0 spills).
-extern "C" __global__ void __launch_bounds__(256, 3) fn_lazy_head_scan_q8(const uint16_t* __restrict__ x,
-                                                                          const uint4* __restrict__ wq,
+// Kernel 1: certified Q8xQ8 __dp4a proxy scan (specialized for rows=1, <=8, <=16 -> 0 spills).
+extern "C" __global__ void __launch_bounds__(256, 3) fn_lazy_head_scan_q8(const uint4* __restrict__ wq,
                                                                           const float* __restrict__ scale,
                                                                           const float* __restrict__ err,
+                                                                          const float* __restrict__ wnorm,
                                                                           LazyHeadScratch* __restrict__ sc,
                                                                           int rows, int vocab) {
     flashnext_pdl::enter();
     if (rows == 1)
-        scan_q8_body<1>(x, wq, scale, err, sc, 1, vocab);
+        scan_q8_body<1>(wq, scale, err, wnorm, sc, 1, vocab);
     else if (rows <= 8)
-        scan_q8_body<8>(x, wq, scale, err, sc, rows, vocab);
+        scan_q8_body<8>(wq, scale, err, wnorm, sc, rows, vocab);
     else
-        scan_q8_body<16>(x, wq, scale, err, sc, rows, vocab);
+        scan_q8_body<16>(wq, scale, err, wnorm, sc, rows, vocab);
 }
 
 // Kernel 2: exact top-1 pivot + certified BF16-rounded rescore (0-ULP tie-break vs qmmf + fn_row_best_sum).

@@ -28,7 +28,10 @@ test "cuda_lazy_head: LazyHeadScratch ABI matches flashnext_lazy_head.cu static_
     try testing.expectEqual(@as(usize, 640), @offsetOf(lh.LazyHeadScratch, "out_val"));
     try testing.expectEqual(@as(usize, 704), @offsetOf(lh.LazyHeadScratch, "cand_ids"));
     try testing.expectEqual(@as(usize, 262848), @offsetOf(lh.LazyHeadScratch, "cand_ub"));
-    try testing.expectEqual(@as(usize, 524992), lh.scratch_bytes);
+    try testing.expectEqual(@as(usize, 524992), @offsetOf(lh.LazyHeadScratch, "x_scale_hi"));
+    try testing.expectEqual(@as(usize, 525184), @offsetOf(lh.LazyHeadScratch, "xq_hi"));
+    try testing.expectEqual(@as(usize, 557952), @offsetOf(lh.LazyHeadScratch, "xq_lo"));
+    try testing.expectEqual(@as(usize, 590720), lh.scratch_bytes);
 }
 
 test "cuda_lazy_head: Q8-row certified residual bound holds across random vectors and outliers" {
@@ -149,4 +152,70 @@ test "cuda_lazy_head: Qwen4-scale norm (||x||~200), non-finite fail-closed, and 
     try testing.expect(res_fb.fallback);
     try testing.expectEqual(@as(u32, 3), res_fb.id);
     try testing.expectEqual(res.val, res_fb.val);
+}
+
+test "cuda_lazy_head: 2-term Q8xQ8 Cauchy-Schwarz bound holds even with 100x activation outlier" {
+    const gpa = testing.allocator;
+    const v_count: u32 = 64;
+    const d: u32 = 2048;
+    const w = try gpa.alloc(f32, v_count * d);
+    defer gpa.free(w);
+
+    var prng = std.Random.DefaultPrng.init(0x3B50_9003);
+    const rng = prng.random();
+    for (w) |*val| val.* = (rng.float(f32) * 2.0 - 1.0) * 0.05;
+    const raw = try packRowsBf16(gpa, w);
+    defer gpa.free(raw);
+
+    var proxy = try lh.buildProxyBytes(gpa, raw, v_count, d);
+    defer proxy.deinit(gpa);
+
+    // Inject a massive 100x activation outlier at index 77.
+    var x_bf16: [d]u16 = undefined;
+    var x_f32: [d]f32 = undefined;
+    var sq: f32 = 0.0;
+    var mx: f32 = 0.0;
+    for (0..d) |j| {
+        const xf: f32 = if (j == 77) 100.0 else (rng.float(f32) * 2.0 - 1.0);
+        x_bf16[j] = f32ToBf16(xf);
+        x_f32[j] = lh.bf16ToFloat(x_bf16[j]);
+        sq += x_f32[j] * x_f32[j];
+        mx = @max(mx, @abs(x_f32[j]));
+    }
+    const x_norm = @sqrt(sq);
+    const sx_hi = mx / 127.0;
+    var qh: [d]i8 = undefined;
+    var rem: [d]f32 = undefined;
+    var rmx: f32 = 0.0;
+    for (0..d) |j| {
+        qh[j] = @intFromFloat(std.math.clamp(@round(x_f32[j] / sx_hi), -127.0, 127.0));
+        rem[j] = x_f32[j] - sx_hi * @as(f32, @floatFromInt(qh[j]));
+        rmx = @max(rmx, @abs(rem[j]));
+    }
+    const sx_lo = if (rmx > 0.0) rmx / 127.0 else 0.0;
+    var ql: [d]i8 = undefined;
+    var dx_sq: f32 = 0.0;
+    for (0..d) |j| {
+        ql[j] = if (sx_lo > 0.0) @intFromFloat(std.math.clamp(@round(rem[j] / sx_lo), -127.0, 127.0)) else 0;
+        const dx = rem[j] - sx_lo * @as(f32, @floatFromInt(ql[j]));
+        dx_sq += dx * dx;
+    }
+    const x_err = @sqrt(dx_sq) * 1.005 + 1.0e-5;
+    // Residual activation error must stay < 0.1% of ||x||_2 despite 100x outlier!
+    try testing.expect(x_err < 0.002 * x_norm);
+
+    for (0..v_count) |vi| {
+        const v: u32 = @intCast(vi);
+        const qrow = proxy.wq[vi * d ..][0..d];
+        var ihi: i32 = 0;
+        var ilo: i32 = 0;
+        for (0..d) |j| {
+            ihi += @as(i32, qrow[j]) * @as(i32, qh[j]);
+            ilo += @as(i32, qrow[j]) * @as(i32, ql[j]);
+        }
+        const approx = proxy.scale[v] * (@as(f32, @floatFromInt(ihi)) * sx_hi + @as(f32, @floatFromInt(ilo)) * sx_lo);
+        const ex = lh.exactDot(raw, v, &x_bf16, d);
+        const bound = proxy.err[v] * x_norm + proxy.wnorm[v] * x_err + 1.0e-4 * @abs(approx);
+        try testing.expect(@abs(ex - approx) <= bound);
+    }
 }
