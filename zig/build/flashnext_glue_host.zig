@@ -51,4 +51,6 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const msg_starts_run = b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} }));
     b.step("test-flashnext-message-starts-host", "Flash Next's proven message starts, cut plan, budget and cache-off parity").dependOn(&msg_starts_run.step);
     all.dependOn(&msg_starts_run.step);
+    const host_cache = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_host_cache_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "cuda", .module = cuda }} });
+    b.step("test-flashnext-host-cache-host", "WP-2A2 pinned slab pool and async copy-stream DMA contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_cache })).step);
 }
