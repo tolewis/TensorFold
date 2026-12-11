@@ -14,6 +14,11 @@ const CPtr = ?*const anyopaque; // cuMemcpyHtoDAsync_v2 address type
 /// TF_FLASHNEXT_HOST_CACHE, the registered 0-or-1 flag the wiring hook reads.
 pub const flag_name: [:0]const u8 = "TF_FLASHNEXT_HOST_CACHE";
 
+/// TF_FLASHNEXT_HOST_CACHE_PREWARM_MIB, the optional integer-MiB knob WP-3C adds.
+pub const prewarm_flag_name: [:0]const u8 = "TF_FLASHNEXT_HOST_CACHE_PREWARM_MIB";
+/// Unset or blank defaults to 8192 MiB = 512 slabs of 16 MiB, covering every cold prefill.
+pub const default_prewarm_mib: usize = 8192;
+
 /// `TF_FLASHNEXT_HOST_CACHE` parsing: explicit "0"/"false" turns the pool off, explicit
 /// "1"/"true" turns it on, unset or blank applies the model default (on for single-rank
 /// qwen4_moe, off for the 125B shape and every tp > 1).
@@ -38,6 +43,29 @@ pub fn enabledFrom(raw: ?[]const u8, is_qwen4_moe: bool, tp: usize) bool {
 /// Pinned slab size: 16 MiB keeps fragmentation low while one slab still keeps the PCIe
 /// Gen 3 x16 DMA (~12.5 GB/s) saturated on its own.
 pub const slab_bytes: usize = 16 * 1024 * 1024;
+
+/// WP-3C pre-warm parse: null or whitespace falls back to `default_prewarm_mib`, a base-10
+/// count is parsed, a parse error still falls back to the default, "0" disables the
+/// pre-warm, and the slab count clamps to `max_slabs`. A huge value wraps want_bytes to
+/// maxInt instead of failing, still clamped by max_slabs.
+pub fn prewarmSlabs(raw: ?[]const u8, max_slabs: usize) usize {
+    const trimmed = std.mem.trim(u8, raw orelse "", " \t\r\n");
+    const mib = if (trimmed.len == 0)
+        default_prewarm_mib
+    else
+        std.fmt.parseInt(usize, trimmed, 10) catch default_prewarm_mib;
+    if (mib == 0) return 0;
+    const want_bytes = std.math.mul(usize, mib, 1024 * 1024) catch std.math.maxInt(usize);
+    const want_slabs = want_bytes / slab_bytes;
+    return @min(max_slabs, want_slabs);
+}
+
+/// Reads TF_FLASHNEXT_HOST_CACHE_PREWARM_MIB from the environment and runs it through
+/// `prewarmSlabs`, clamped to `max_slabs`.
+pub fn prewarmSlabsEnv(max_slabs: usize) usize {
+    const raw = std.c.getenv(prewarm_flag_name) orelse return prewarmSlabs(null, max_slabs);
+    return prewarmSlabs(std.mem.sliceTo(raw, 0), max_slabs);
+}
 /// Every async D2H/H2D copy stays at or below 8 MiB so the copy engine pipelines two transfers.
 pub const chunk_bytes: usize = 8 * 1024 * 1024;
 
@@ -98,11 +126,22 @@ pub const SlabPool = struct {
     free_list: std.ArrayListUnmanaged([*]align(1) u8) = .empty,
 
     pub fn init(d: *const cuda.Driver, gpa: std.mem.Allocator, budget_bytes: usize) Error!SlabPool {
+        // Unit tests assert exact mock cuMemHostAlloc counts, so under `is_test` the init
+        // leaves every free_list empty and the tests drive `prewarm` explicitly instead.
+        const max_slabs = @max(1, budget_bytes / slab_bytes);
+        return initWithPrewarm(d, gpa, budget_bytes, if (@import("builtin").is_test) 0 else prewarmSlabsEnv(max_slabs));
+    }
+
+    /// WP-3C: builds the pool and pre-allocates `prewarm_target_slabs` pinned slabs into the
+    /// free_list up to the budget, returning the finished pool. cuMemHostAlloc moves off the
+    /// request critical path: everyone gets their slabs from the free_list, every when the
+    /// budget holds.
+    pub fn initWithPrewarm(d: *const cuda.Driver, gpa: std.mem.Allocator, budget_bytes: usize, prewarm_target_slabs: usize) Error!SlabPool {
         const copy_stream = try cuda.Stream.init(d, true); // CU_STREAM_NON_BLOCKING
         const max_slabs = @max(1, budget_bytes / slab_bytes);
         var free_list: std.ArrayListUnmanaged([*]align(1) u8) = .empty;
         free_list.ensureTotalCapacity(gpa, max_slabs) catch {};
-        return .{
+        var pool: SlabPool = .{
             .d = d,
             .gpa = gpa,
             .copy_stream = copy_stream,
@@ -113,6 +152,39 @@ pub const SlabPool = struct {
             .max_slabs = max_slabs,
             .free_list = free_list,
         };
+        const warm = pool.prewarm(prewarm_target_slabs);
+        if (!@import("builtin").is_test and warm > 0) {
+            const gib: f64 = 1024.0 * 1024.0 * 1024.0;
+            const warm_f: f64 = @floatFromInt(warm);
+            const pinned_gib: f64 = warm_f * @as(f64, @floatFromInt(slab_bytes)) / gib;
+            std.log.info("flashnext: host cache pre-warmed {d} slabs ({d:.1} GiB pinned RAM)", .{ warm_f, pinned_gib });
+        }
+        return pool;
+    }
+
+    /// WP-3C: fills free_list with `target_slabs` pre-pinned 16 MiB slabs (CU_MEMHOSTALLOC_
+    /// PORTABLE, same flag acquire uses) and returns how many slabs are warm. Fail-soft: a
+    /// cuMemHostAlloc failure stops the pre-warm cleanly, keeping every already-pinned slab;
+    /// init never fails from a partial pre-warm. Does not run under is_test via `init`.
+    pub fn prewarm(pool: *SlabPool, target_slabs: usize) usize {
+        const target = @min(pool.max_slabs, target_slabs);
+        var warm: usize = 0;
+        while (warm < target) : (warm += 1) {
+            var raw: Ptr = null;
+            // Direct result compare: a failed cuMemHostAlloc stops the pre-warm without the
+            // driver's error log line and without failing init (fail-soft per WP-3C).
+            if (pool.d.api.cuMemHostAlloc(&raw, slab_bytes, abi.host_alloc_portable) != abi.success)
+                break;
+            const ptr: [*]align(1) u8 = @ptrCast(@alignCast(raw orelse break));
+            pool.free_list.append(pool.gpa, ptr) catch break;
+            pool.allocated_slabs += 1;
+            madvHuge(ptr);
+        }
+        if (warm < target) std.log.warn(
+            "flashnext: host cache pre-warm stopped early: {d} of {d} slabs pinned",
+            .{ warm, target },
+        );
+        return warm;
     }
 
     fn needSlabs(n_bytes: usize) usize {

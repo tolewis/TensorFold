@@ -25,6 +25,7 @@ const Log = struct {
     var alloc_calls: usize = 0;
     var free_calls: usize = 0;
     var event_calls: usize = 0;
+    var fail_alloc_at: usize = 0; // partial-OOM mock: fail cuMemHostAlloc exactly on this call number
     var dev: DevStore = .{}; // the fake device the H2D restores write into
     var sentinels: [8]u8 = .{ 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61 }; // distinct per-handle sentinels
     fn add(e: Entry) void {
@@ -41,6 +42,7 @@ const Log = struct {
         alloc_calls = 0;
         free_calls = 0;
         event_calls = 0;
+        fail_alloc_at = 0;
         dev_reset();
     }
     fn find(kind: Kind, from: usize, match: ?struct { event: u64 = 0, stream: u64 = 0, dst: u64 = 0, src: u64 = 0 }) usize {
@@ -84,6 +86,11 @@ const DevStore = struct {
 
 const DEV_BASE = DevStore.DEV_BASE;
 
+// Zig 0.17's std.c has no setenv/unsetenv, so the test declares the libc pair itself
+// (the extern name IS the C symbol name: c_setenv would fail the link as undefined).
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 fn makeDriver() cuda.Driver {
     var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
     d.api.cuStreamCreate = fakeStreamCreate;
@@ -92,6 +99,8 @@ fn makeDriver() cuda.Driver {
     d.api.cuStreamSynchronize = fakeStreamSync;
     d.api.cuMemHostAlloc = fakeHostAlloc;
     d.api.cuMemFreeHost = fakeFreeHost;
+    d.api.cuGetErrorName = fakeGetErrorName;
+    d.api.cuGetErrorString = fakeGetErrorString;
     d.api.cuEventCreate = fakeEventCreate;
     d.api.cuEventRecord = fakeEventRecord;
     d.api.cuEventSynchronize = fakeEventSync;
@@ -121,6 +130,7 @@ fn fakeWaitEvent(stream: abi.Stream, event: abi.Event, flags: c_uint) callconv(.
 fn fakeHostAlloc(p: *Ptr, len: usize, flags: c_uint) callconv(.c) abi.Result {
     Log.add(.{ .kind = .host_alloc, .bytes = len, .flags = flags });
     Log.alloc_calls += 1;
+    if (Log.fail_alloc_at != 0 and Log.fail_alloc_at == Log.alloc_calls) return 1; // partial OOM: fail this one call only
     const raw = std.testing.allocator.alloc(u8, len) catch return 1;
     fake_host_alloc_count += 1;
     fake_host_allocs[fake_host_alloc_count - 1] = raw;
@@ -175,6 +185,14 @@ fn fakeEventSync(event: abi.Event) callconv(.c) abi.Result {
 }
 fn fakeEventDestroy(_: abi.Event) callconv(.c) abi.Result {
     Log.add(.{ .kind = .event_destroy });
+    return abi.success;
+}
+fn fakeGetErrorName(_: abi.Result, s: *?[*:0]const u8) callconv(.c) abi.Result {
+    s.* = "CUDA_ERROR_MOCK";
+    return abi.success;
+}
+fn fakeGetErrorString(_: abi.Result, s: *?[*:0]const u8) callconv(.c) abi.Result {
+    s.* = "mock failure";
     return abi.success;
 }
 
@@ -416,4 +434,73 @@ test "host cache: deinit frees every free_list slab and destroys the streams and
     try testing.expectEqual(@as(usize, 1), frees); // exactly one cuMemFreeHost per free slab
     try testing.expectEqual(@as(usize, 1), Log.free_calls);
     try testing.expect(destroys >= 5); // stream destroy + four event destroys
+}
+
+test "host cache: WP-3C prewarmSlabs parses null, blank, 0, 128, 8192, clamps to max_slabs" {
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabs(null, 1024)); // unset: default 8192 MiB
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabs("", 1024));
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabs(" \t\r\n", 1024)); // blank: default
+    try testing.expectEqual(@as(usize, 0), cache.prewarmSlabs("0", 1024)); // "0" disables the pre-warm
+    try testing.expectEqual(@as(usize, 8), cache.prewarmSlabs("128", 1024)); // 128 MiB = 8 slabs
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabs("8192", 1024)); // 8192 MiB = 512 slabs
+    try testing.expectEqual(@as(usize, 10), cache.prewarmSlabs("160", 10)); // clamps to max_slabs
+    try testing.expectEqual(@as(usize, 0), cache.prewarmSlabs("0", 0)); // max_slabs = 0 pins nothing
+    try testing.expectEqual(@as(usize, 16), cache.prewarmSlabs("256", 16));
+    try testing.expectEqual(@as(usize, 1024), cache.prewarmSlabs("17592186044416", 1024)); // huge want_bytes (2^44 MiB -> 2^64) wraps to maxInt, clamped
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabs("-8", 1024)); // invalid text falls back to the default
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabs("junk", 1024));
+    try testing.expectEqual(@as(usize, 256), cache.prewarmSlabs("4096", 256));
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabs("8192", std.math.maxInt(usize)));
+}
+
+test "host cache: WP-3C prewarmSlabsEnv reads TF_FLASHNEXT_HOST_CACHE_PREWARM_MIB" {
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabsEnv(1024)); // unset: default 8192 MiB = 512 slabs
+    _ = setenv(cache.prewarm_flag_name, "128", 1);
+    try testing.expectEqual(@as(usize, 8), cache.prewarmSlabsEnv(1024)); // 128 MiB = 8 slabs
+    _ = setenv(cache.prewarm_flag_name, "0", 1);
+    try testing.expectEqual(@as(usize, 0), cache.prewarmSlabsEnv(1024)); // "0" disables the pre-warm
+    _ = setenv(cache.prewarm_flag_name, "   ", 1);
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabsEnv(1024)); // blank: default
+    _ = setenv(cache.prewarm_flag_name, "junk", 1);
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabsEnv(1024));
+    _ = unsetenv(cache.prewarm_flag_name);
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabsEnv(std.math.maxInt(usize)));
+    _ = setenv(cache.prewarm_flag_name, "65536", 1); // 64 GiB requested: clamp to max_slabs = 4096
+    try testing.expectEqual(@as(usize, 4096), cache.prewarmSlabsEnv(4096));
+    _ = unsetenv(cache.prewarm_flag_name);
+    try testing.expectEqual(@as(usize, 512), cache.prewarmSlabsEnv(512)); // clamp to exactly one budget
+}
+
+test "host cache: WP-3C prewarm(4) pre-stages slabs and a four-slab save pins nothing new" {
+    Log.reset();
+    var d = makeDriver();
+    var pool = try cache.SlabPool.init(&d, testing.allocator, 4 * slab); // max_slabs = 4
+    defer pool.deinit();
+    try testing.expectEqual(@as(usize, 0), Log.alloc_calls); // is_test: init leaves the pool cold
+    try testing.expectEqual(@as(usize, 0), pool.free_list.items.len);
+    const warm = pool.prewarm(4);
+    try testing.expectEqual(@as(usize, 4), warm); // four warm slabs land in free_list
+    try testing.expectEqual(@as(usize, 4), Log.alloc_calls);
+    try testing.expectEqual(@as(usize, 4), pool.free_list.items.len);
+    try testing.expectEqual(@as(usize, 4), pool.allocated_slabs);
+    const compute = cuda.Stream.borrowed(&d, @ptrCast(&Log.sentinels[2]));
+    const regions = [_]cache.Region{.{ .dev_ptr = DEV_BASE, .bytes = 4 * slab, .mutable = false }};
+    var buf = try pool.saveAsync(compute, &regions, 4 * slab); // four-slab snapshot
+    try testing.expectEqual(@as(usize, 4), Log.alloc_calls); // 0 additional cuMemHostAlloc calls
+    try pool.release(&buf); // the four slabs return, nothing unpins
+    try testing.expectEqual(@as(usize, 0), Log.free_calls);
+    try testing.expectEqual(@as(usize, 4), pool.free_list.items.len);
+    try testing.expectEqual(@as(usize, 4), pool.allocated_slabs); // still pinned: the pool never unpins
+}
+
+test "host cache: WP-3C partial-OOM prewarm stops cleanly and deinit frees exactly the warm slabs" {
+    Log.reset();
+    var d = makeDriver();
+    Log.fail_alloc_at = 4; // the 4th cuMemHostAlloc fails: mock partial OOM
+    var pool = try cache.SlabPool.initWithPrewarm(&d, testing.allocator, 8 * slab, 8);
+    try testing.expectEqual(@as(usize, 3), pool.allocated_slabs); // three warm slabs survive
+    try testing.expectEqual(@as(usize, 3), pool.free_list.items.len);
+    try testing.expectEqual(@as(usize, 4), Log.alloc_calls); // four calls: three succeed, the fourth fails
+    pool.deinit(); // frees every warm slab exactly once: zero leaks
+    try testing.expectEqual(@as(usize, 3), Log.free_calls);
 }
