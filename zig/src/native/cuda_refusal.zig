@@ -125,6 +125,7 @@ pub fn family(comptime F: type, o: api.Open) ?[]const u8 {
     if (loopFlags(o)) |why| return why;
     // the prompt cache keeps the extra passes' slots (cuda_snap.zig Extra); their disk images do not exist yet
     if (o.loop_adapter != null and F != qwen35.native and (o.loop_passes orelse 2) > 1 and o.learn_conversations) return "--loop-adapter at two passes or more keeps its prompt states in memory only: serve without --learn-conversations";
+    if (@hasDecl(F, "learnRefusal")) if (F.learnRefusal(o)) |why| return why;
     return null;
 }
 
@@ -359,6 +360,12 @@ test "--learn-conversations opens Nemotron, GLM-5.3-Flash and a family whose sta
     try std.testing.expect(family(nemotron.native, .{ .dir = "d", .model_type = "nemotron_h", .learn_conversations = true }) == null);
     try std.testing.expect(family(@import("glm_cuda").native, .{ .dir = "d", .model_type = "glm5_next", .learn_conversations = true }) == null);
     try std.testing.expect(family(@import("glm_cuda").native_dsa, .{ .dir = "d", .model_type = "glm_moe_dsa", .learn_conversations = true }) == null);
+    // Flash Next FP8 KV, DFlash2 drafter, and qwen4_moe default pinned host-RAM cache keep states in memory only.
+    try std.testing.expectStringStartsWith(family(@import("flashnext").native, .{ .dir = "d", .model_type = "qwen4_exp", .kv8 = true, .learn_conversations = true }) orelse "", "--kv-cache fp8");
+    const q4 = @import("flashnext").qwen4_moe_native;
+    try std.testing.expectStringStartsWith(family(q4, .{ .dir = "d", .model_type = "qwen4_moe", .drafter = "/d", .learn_conversations = true }) orelse "", "--drafter");
+    try std.testing.expectStringStartsWith(family(q4, .{ .dir = "d", .model_type = "qwen4_moe", .learn_conversations = true }) orelse "", "TF_FLASHNEXT_HOST_CACHE");
+    try std.testing.expect(family(q4, .{ .dir = "d", .model_type = "qwen4_moe", .kv8 = true, .drafter = "/d" }) == null);
 }
 
 test "CUDA MTP controls respect window and probability bounds" {

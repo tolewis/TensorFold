@@ -72,6 +72,16 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
         };
         pub const warm_quiet: u64 = 150 * std.time.ns_per_ms; // warm turns: a reply's background pass waits for quiet
         pub const takes_drafter = flashnext_geom.isQwen4Moe(S);
+        /// Refusals for disk conversation states (--learn-conversations / --spill-gib / #3619 default spill).
+        /// Checked by native/cuda_refusal.zig and spill_default.shape before weight load.
+        pub fn learnRefusal(o: @import("engine_api").Open) ?[]const u8 {
+            if (!o.learn_conversations) return null;
+            if (o.kv8) return "--kv-cache fp8 keeps Flash Next prompt states in memory only: serve without --learn-conversations";
+            if (o.drafts and o.drafter != null) return "--drafter keeps DFlash2 prompt states in memory only: serve without --learn-conversations";
+            if (@import("cuda_host_cache.zig").enabled(flashnext_geom.isQwen4Moe(S), o.tp) and (o.prompt_cache_gib == null or o.prompt_cache_gib.? > 0))
+                return "TF_FLASHNEXT_HOST_CACHE keeps Flash Next prompt states in pinned host memory only: serve with TF_FLASHNEXT_HOST_CACHE=0 or without --learn-conversations";
+            return null;
+        }
         pub const Options = struct { vision: ?@import("cuda_images.zig").NS(S).Limits = null, context: usize, drafts: bool, drafter: ?[]const u8 = null, drafter_bits: u8 = 4, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, loop_adapter: ?[]const u8 = null, loop_passes: usize = 2, loop_cd_omega: ?f32 = null, loop_cd_ref_first: ?bool = null, prompt_cache_gib: ?f64 = null, kv8: bool = false };
         /// Living Weights' learner (--slide): lessons put neurons in each layer's pocket beside its shared expert.
         pub const slide = slide_mod.Slide(Tri);
