@@ -34,7 +34,13 @@ __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const 
       for (int j = 0; j < NTW; ++j) {
         const uint32_t word = comp(st.w[m], j);
         float p[4] = {0.f, 0.f, 0.f, 0.f};
+#if TF_FP_NATIVE
+        uint32_t b0, b1;
+        tf_common::e2m1_pairs(word, h, b0, b1);
+        mma(p, a0, a1, a2, a3, b0, b1);
+#else
         mma(p, a0, a1, a2, a3, fp4pair(word, 8 * h), fp4pair(word, 8 * h + 4));
+#endif
         const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
         const int sh = (j & 1) * 16;
         const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
@@ -49,8 +55,36 @@ __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const 
     }
 }
 
-#if __CUDA_ARCH__ == 1210
-// GB10's register form of Ring: two k32 stages held in registers, each refilled as soon as it has been summed.
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+// Blackwell sm_120 (RTX 5090) & sm_121 (GB10) zero-SMEM register Ring: two k32 stages in registers.
+// On sm_120, stream cold NVFP4 expert weights/scales with L1::evict_first + L2::evict_first + L2::256B
+// so 18 GiB of cold routed weights never evict hot dense weights or KV cache from the 96 MiB L2.
+__device__ __forceinline__ uint4 ld_expert_v4(const uint4* p) {
+#if __CUDA_ARCH__ == 1200
+  uint4 r;
+  uint64_t pol;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+  asm("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
+  return r;
+#else
+  return tf_common::ld_nc(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 ld_expert_v2(const uint2* p) {
+#if __CUDA_ARCH__ == 1200
+  uint2 r;
+  uint64_t pol;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+  asm("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;\n"
+      : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol));
+  return r;
+#else
+  return tf_common::ld_nc2(p);
+#endif
+}
+
 #define TF_RING_STORAGE
 template <int M, int WARPS, typename Word>
 struct Ring {
@@ -60,10 +94,10 @@ struct Ring {
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       if constexpr (sizeof(Word) == 16)
-        st.w[m] = tf_common::ld_nc(b + m * BLOCK4 + lane);
+        st.w[m] = ld_expert_v4(b + m * BLOCK4 + lane);
       else
-        st.w[m] = tf_common::ld_nc2(reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
-      st.s[m] = tf_common::ld_nc(b + m * BLOCK4 + 32 + t);
+        st.w[m] = ld_expert_v2(reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
+      st.s[m] = ld_expert_v4(b + m * BLOCK4 + 32 + t);
     }
     const uint2 zero = make_uint2(0u, 0u);
     const int k0 = g * 32 + 4 * t;
@@ -244,7 +278,13 @@ __device__ __forceinline__ void compute_half(float (&acc)[M][2][4], const Half<M
       for (int jj = 0; jj < 2; ++jj) {
         const uint32_t word = jj ? st.w[m].y : st.w[m].x;
         float p[4] = {0.f, 0.f, 0.f, 0.f};
+#if TF_FP_NATIVE
+        uint32_t b0, b1;
+        tf_common::e2m1_pairs(word, h, b0, b1);
+        mma(p, a0, a1, a2, a3, b0, b1);
+#else
         mma(p, a0, a1, a2, a3, fp4pair(word, 8 * h), fp4pair(word, 8 * h + 4));
+#endif
         const int sh = jj * 16;
         const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
         float(&a)[4] = acc[m][jj];

@@ -363,7 +363,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* Q, const typena
     __shared__ float red_m[4][QR], red_l[4][QR];
     __shared__ int key_ids[NB][TK];
     __shared__ long long key_at[PAGED ? NB : 1][PAGED ? TK : 1];
-    const int r = blockIdx.x, hk = blockIdx.y, c = blockIdx.z;
+    const int r = FUSE ? (gridDim.x - 1 - blockIdx.x) : blockIdx.x, hk = blockIdx.y, c = blockIdx.z;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     int n = POS0[0] + r + 1;
     bool sparse = false;

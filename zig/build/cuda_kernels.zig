@@ -134,10 +134,10 @@ pub const kernels = [_]Kernel{
     .{ .name = "fp8_experts", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 }, // fp8/experts.cu device code, fp8_experts_v6
     .{ .name = "exlr8", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 lane projections, the Metal kernels' order
     .{ .name = "exlr8_dense", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 dense matrices by row, the Metal order
-    .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80 },
+    .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 },
     .{ .name = "experts_bf16", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: grouped bf16 experts on the plan, mma fragment blocks
     .{ .name = "experts_mxfp4", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
-    .{ .name = "nvfp4_experts", .flags = &.{"-O3"}, .min_sm = 80 }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
+    .{ .name = "nvfp4_experts", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
     .{ .name = "nvfp4_experts32", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: GLM's routed experts at block 32 with csf0 scales
     .{ .name = "rank_sum", .flags = &.{"-O3"} }, // ours: the rank-order sum of a reduce-scatter (rank_scatter.zig)
     .{ .name = "lane_gemv", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: qmm_group's arithmetic, a column tile's K slices in one CTA
@@ -357,8 +357,8 @@ test "profile: arch-specific kernels take sm_<n>a from sm_120 on, others plain, 
     try std.testing.expect(anyImage(&.{volta}, "70,86"));
 }
 
-test "native_fp units: exactly fp8_experts, qmmf and prompt16 (without the flag native-fp only skips)" {
-    const want = [_][]const u8{ "fp8_experts", "qmmf", "prompt16" };
+test "native_fp units: fp8_experts, nvfp4_experts_tile, nvfp4_experts, qmmf and prompt16" {
+    const want = [_][]const u8{ "fp8_experts", "nvfp4_experts_tile", "nvfp4_experts", "qmmf", "prompt16" };
     var seen: usize = 0;
     for (kernels) |k| {
         if (!k.native_fp) continue;

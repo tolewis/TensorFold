@@ -470,7 +470,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// hcWriteback then hcNormalize with `scale` into `norm`, one block a row.
             pub fn hcWritebackNorm(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, eps: f32, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
-                if (dims != 2560 or streams != 4) return error.RowShape;
+                if ((dims != 2560 and dims != 2048) or dims != wt.dims or streams != 4) return error.RowShape;
                 var a: cuda.Args = .{};
                 const grid: [3]usize = .{ rows, 1, 1 };
                 switch (mode) {

@@ -21,9 +21,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_FUSE", true) catch true;
         }
 
+        /// Toggle decode-width (n < 64) writeback+norm fusion via TF_FLASHNEXT_HC_DECODE_FUSE (default ON).
+        pub fn decodeFuseOn() bool {
+            const raw = std.c.getenv("TF_FLASHNEXT_HC_DECODE_FUSE") orelse return true;
+            return !std.mem.eql(u8, std.mem.span(raw), "0");
+        }
+
         /// Whether hc_w's read-out takes its normed rows from the writeback.
         pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
-            return n >= 64 and hc_w.down.isNative() and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
+            const width_ok = n >= 64 or (n > 0 and decodeFuseOn());
+            return width_ok and hc_w.down.isNative() and std.meta.eql(keep, parts.HcKeep{}) and (dims == 2560 or dims == 2048) and
                 streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
         }
 

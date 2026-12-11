@@ -40,7 +40,12 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
     if (f < NF) {
       const int m = f / (2 * NTW), h = (f / NTW) & 1, j = f % NTW;
       const uint32_t word = comp(st.w[m], j);
+#if TF_FP_NATIVE
+      uint32_t b0, b1;
+      tf_common::e2m1_pairs(word, h, b0, b1);
+#else
       const uint32_t b0 = fp4pair(word, 8 * h), b1 = fp4pair(word, 8 * h + 4);
+#endif
       const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
       const int sh = (j & 1) * 16;
       sc[f & 1][0] = e4m3f((sw >> sh) & 0xFFu);
