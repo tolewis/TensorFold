@@ -1,6 +1,6 @@
-//! WP-2B1 lazy lm_head CUDA runtime wrapper: loads flashnext_lazy_head.fatbin, builds & uploads the
-//! Q4-G32 proxy (~319 MiB for V=248320, D=2048), and launches the 4-kernel certified greedy argmax
-//! pipeline or the BF16 DFlash2 draft-logits kernel (reusing the same Q4 codes with 0 extra VRAM).
+//! WP-3B certified Q8-row lazy lm_head CUDA runtime wrapper: loads flashnext_lazy_head.fatbin, builds &
+//! uploads the Q8-row proxy (~510.6 MiB for V=248320, D=2048), and launches the certified BF16-rounded
+//! greedy argmax pipeline (with fast 680-block parallel fallback) or the Q8 DFlash2 draft-logits kernel.
 const std = @import("std");
 const cuda = @import("cuda");
 const lh = @import("cuda_lazy_head.zig");
@@ -11,9 +11,10 @@ pub const LazyHead = struct {
     scan_fn: cuda.Function,
     rescore_fn: cuda.Function,
     fallback_fn: cuda.Function,
+    fallback_finish_fn: cuda.Function,
     draft_logits_fn: cuda.Function,
     wq: cuda.DeviceBuffer,
-    sz: cuda.DeviceBuffer,
+    scale: cuda.DeviceBuffer,
     err: cuda.DeviceBuffer,
     scratch: cuda.DeviceBuffer,
     vocab: u32,
@@ -31,22 +32,22 @@ pub const LazyHead = struct {
         const scan_fn = try mod.function(lh.scan_symbol);
         const rescore_fn = try mod.function(lh.rescore_symbol);
         const fallback_fn = try mod.function(lh.fallback_symbol);
+        const fallback_finish_fn = try mod.function(lh.fallback_finish_symbol);
         const draft_logits_fn = try mod.function(lh.draft_logits_symbol);
-        // Allow up to max_rows=16 dynamic SMEM (65,536 B for scan, 69,632 B for draft_logits).
         try scan_fn.allowDynamicShared(lh.scanSmem(lh.max_rows));
         try draft_logits_fn.allowDynamicShared(lh.draftSmem(lh.max_rows));
 
         var wq = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(proxy.wq));
         errdefer wq.free();
-        var sz = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(proxy.sz));
-        errdefer sz.free();
+        var scale = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(proxy.scale));
+        errdefer scale.free();
         var err_buf = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(proxy.err));
         errdefer err_buf.free();
         var scratch = try cuda.DeviceBuffer.alloc(driver, lh.scratch_bytes);
         errdefer scratch.free();
 
-        const total_mib = @as(f64, @floatFromInt(wq.len + sz.len + err_buf.len + scratch.len)) / (1024.0 * 1024.0);
-        std.log.info("flashnext: TF_FLASHNEXT_LAZY_HEAD=1: Q4-G32 lm_head proxy loaded (V={d}, D={d}, {d:.1} MiB VRAM)", .{ v, lh.dim, total_mib });
+        const total_mib = @as(f64, @floatFromInt(wq.len + scale.len + err_buf.len + scratch.len)) / (1024.0 * 1024.0);
+        std.log.info("flashnext: TF_FLASHNEXT_LAZY_HEAD=1: Q8-row lm_head proxy loaded (V={d}, D={d}, {d:.1} MiB VRAM)", .{ v, lh.dim, total_mib });
 
         return .{
             .mod = mod,
@@ -54,9 +55,10 @@ pub const LazyHead = struct {
             .scan_fn = scan_fn,
             .rescore_fn = rescore_fn,
             .fallback_fn = fallback_fn,
+            .fallback_finish_fn = fallback_finish_fn,
             .draft_logits_fn = draft_logits_fn,
             .wq = wq,
-            .sz = sz,
+            .scale = scale,
             .err = err_buf,
             .scratch = scratch,
             .vocab = v,
@@ -66,21 +68,20 @@ pub const LazyHead = struct {
     pub fn deinit(self: *LazyHead) void {
         self.scratch.free();
         self.err.free();
-        self.sz.free();
+        self.scale.free();
         self.wq.free();
         self.mod.unload();
         self.* = undefined;
     }
 
-    /// Launch the 4-kernel certified greedy argmax pipeline (100% CUDA-graph-capturable).
-    /// `tiled_w` is `e.head_q.w.ptr` (qmmf.packBf16 layout); `x` is `[rows, 2048]` BF16.
+    /// Launch the certified Q8-row greedy argmax pipeline (100% CUDA-graph-capturable).
     pub fn argmax(self: *const LazyHead, stream: cuda.Stream, tiled_w: u64, x: u64, rows: usize) !void {
         if (rows == 0 or rows > lh.max_rows) return error.UnexpectedTensor;
         const r32: u32 = @intCast(rows);
         const r_i32: i32 = @intCast(rows);
         const v_i32: i32 = @intCast(self.vocab);
 
-        // Kernel 0: prep (||x||_2, per-group x_sum, non-finite check, scratch resets).
+        // Kernel 0: prep (||x||_2, non-finite check, scratch resets).
         {
             var a: cuda.Args = .{};
             a.add(x);
@@ -88,19 +89,19 @@ pub const LazyHead = struct {
             a.add(r_i32);
             try cuda.launch.launch(self.prep_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = lh.scan_block } }, stream, &a);
         }
-        // Kernel 1: certified Q4-G32 proxy scan.
+        // Kernel 1: certified Q8-row proxy scan.
         {
             var a: cuda.Args = .{};
             a.add(x);
             a.add(self.wq.ptr);
-            a.add(self.sz.ptr);
+            a.add(self.scale.ptr);
             a.add(self.err.ptr);
             a.add(self.scratch.ptr);
             a.add(r_i32);
             a.add(v_i32);
             try cuda.launch.launch(self.scan_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block }, .shared = lh.scanSmem(r32) }, stream, &a);
         }
-        // Kernel 2: exact top-1 pivot + certified BF16 rescore.
+        // Kernel 2: exact BF16-rounded top-1 pivot + certified rescore.
         {
             var a: cuda.Args = .{};
             a.add(tiled_w);
@@ -110,7 +111,7 @@ pub const LazyHead = struct {
             a.add(v_i32);
             try cuda.launch.launch(self.rescore_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = lh.scan_block } }, stream, &a);
         }
-        // Kernel 3: always-launched fail-closed exact BF16 rescan (~1.5 us early-out when not triggered).
+        // Kernel 3a: parallel 680-block fail-closed exact BF16 fallback (< 1.5 us early-out when not triggered).
         {
             var a: cuda.Args = .{};
             a.add(tiled_w);
@@ -118,11 +119,17 @@ pub const LazyHead = struct {
             a.add(self.scratch.ptr);
             a.add(r_i32);
             a.add(v_i32);
-            try cuda.launch.launch(self.fallback_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = lh.scan_block } }, stream, &a);
+            try cuda.launch.launch(self.fallback_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block } }, stream, &a);
+        }
+        // Kernel 3b: unpack parallel fallback winner into out_id / out_val if triggered.
+        {
+            var a: cuda.Args = .{};
+            a.add(self.scratch.ptr);
+            a.add(r_i32);
+            try cuda.launch.launch(self.fallback_finish_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = 32 } }, stream, &a);
         }
     }
 
-    /// Synchronize `stream` and download the `rows` exact greedy token IDs, failing closed on non-finite logits.
     pub fn downloadArgmax(self: *const LazyHead, stream: cuda.Stream, rows: usize, out_ids: []u32) !void {
         if (rows == 0 or rows > lh.max_rows or out_ids.len < rows) return error.UnexpectedTensor;
         try stream.synchronize();
@@ -138,14 +145,14 @@ pub const LazyHead = struct {
         }
     }
 
-    /// Launch the Q4-G32 DFlash2 draft-logits kernel writing BF16 `[rows, V]` into `out_bf16` (CUDA-graph-safe).
+    /// Launch Q8-row DFlash2 draft logits writing BF16 `[rows, V]` into `out_bf16`.
     pub fn draftLogits(self: *const LazyHead, stream: cuda.Stream, x: u64, out_bf16: u64, rows: usize) !void {
         if (rows == 0 or rows > lh.max_rows) return error.UnexpectedTensor;
         const r32: u32 = @intCast(rows);
         var a: cuda.Args = .{};
         a.add(x);
         a.add(self.wq.ptr);
-        a.add(self.sz.ptr);
+        a.add(self.scale.ptr);
         a.add(out_bf16);
         a.add(@as(i32, @intCast(rows)));
         a.add(@as(i32, @intCast(self.vocab)));
