@@ -78,20 +78,27 @@ __device__ __forceinline__ float sum_warp_down(float v) {
     return v;
 }
 
-__device__ __forceinline__ float dot4_s8_bf16(uint32_t qw, uint32_t x01, uint32_t x23, float d) {
-    d = fmaf(static_cast<float>(static_cast<int8_t>(qw)), bflo(x01), d);
-    d = fmaf(static_cast<float>(static_cast<int8_t>(qw >> 8)), bfhi(x01), d);
-    d = fmaf(static_cast<float>(static_cast<int8_t>(qw >> 16)), bflo(x23), d);
-    d = fmaf(static_cast<float>(static_cast<int8_t>(qw >> 24)), bfhi(x23), d);
+__device__ __forceinline__ float dot4_f32_bf16(float w0, float w1, float w2, float w3, uint32_t x01, uint32_t x23, float d) {
+    d = fmaf(w0, bflo(x01), d);
+    d = fmaf(w1, bfhi(x01), d);
+    d = fmaf(w2, bflo(x23), d);
+    d = fmaf(w3, bfhi(x23), d);
     return d;
 }
 
-__device__ __forceinline__ float dot16_s8_bf16(const uint4 q4, const uint4 x0, const uint4 x1, float d) {
-    d = dot4_s8_bf16(q4.x, x0.x, x0.y, d);
-    d = dot4_s8_bf16(q4.y, x0.z, x0.w, d);
-    d = dot4_s8_bf16(q4.z, x1.x, x1.y, d);
-    d = dot4_s8_bf16(q4.w, x1.z, x1.w, d);
-    return d;
+__device__ __forceinline__ void load_x_swizzled(const uint16_t* __restrict__ x, uint2* __restrict__ xs_u2, int rows, int tid) {
+    // 256 uint4s per row -> 512 uint2s laid out as [row][j=0..3][idx=0..127] so lane reads have 0 SMEM bank conflicts.
+    const int total_u4 = rows * (kDim / 8);
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    for (int i = tid; i < total_u4; i += kScanBlock) {
+        const int r = i >> 8;
+        const int local = i & 255;
+        const int idx = local >> 1;
+        const int half = local & 1;
+        const uint4 v = x_u4[i];
+        xs_u2[(r * 4 + half * 2) * 128 + idx] = make_uint2(v.x, v.y);
+        xs_u2[(r * 4 + half * 2 + 1) * 128 + idx] = make_uint2(v.z, v.w);
+    }
 }
 
 __device__ __forceinline__ float exact_col64(const uint16_t* tiled, unsigned v, unsigned base, const float* xs) {
@@ -128,23 +135,31 @@ template <int R_MAX>
 __device__ __forceinline__ void scan_q8_body(const uint16_t* __restrict__ x, const uint4* __restrict__ wq,
                                              const float* __restrict__ scale, const float* __restrict__ err,
                                              LazyHeadScratch* __restrict__ sc, int rows, int vocab) {
-    extern __shared__ __align__(16) uint4 xs_u4[];
+    extern __shared__ __align__(16) uint2 xs_u2[];
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    // Load x[0..rows-1] BF16 into SMEM (256 uint4s = 4096 B per row).
-    const int total_u4 = rows * (kDim / 8);
-    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
-    for (int i = tid; i < total_u4; i += kScanBlock) xs_u4[i] = x_u4[i];
+    load_x_swizzled(x, xs_u2, rows, tid);
 
     __shared__ float s_xnorm[kMaxRows];
-    __shared__ uint32_t s_nf[kMaxRows];
+    __shared__ uint32_t s_skip[kMaxRows];
+    __shared__ uint32_t s_cur_lb[kScanBlock / 32][R_MAX];
+    __shared__ uint64_t s_wsq[kScanBlock / 32][R_MAX];
     if (tid < rows) {
-        s_xnorm[tid] = sc->x_norm[tid];
-        s_nf[tid] = sc->x_nonfinite[tid];
+        const float xn = sc->x_norm[tid];
+        s_xnorm[tid] = xn;
+        s_skip[tid] = (sc->x_nonfinite[tid] != 0u || xn == 0.0f) ? 1u : 0u;
     }
     __syncthreads();
+
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+            s_cur_lb[wid][r] = (r < rows && s_skip[r] == 0u) ? __ldcg(&sc->g_best_lb[r]) : ordered(-INFINITY);
+            s_wsq[wid][r] = 0ull;
+        }
+    }
 
     const int gw = blockIdx.x * (kScanBlock / 32) + wid;
     const int vlo = static_cast<int>((static_cast<int64_t>(gw) * vocab) / kScanWarps);
@@ -160,21 +175,29 @@ __device__ __forceinline__ void scan_q8_body(const uint16_t* __restrict__ x, con
         const uint4* wrow = wq + static_cast<size_t>(v) * 128u;
 #pragma unroll 1
         for (int k = 0; k < 4; ++k) {
-            const uint4 q4 = ld_stream_v4(wrow + static_cast<size_t>(k * 32 + lane));
-            const int col_u4 = (k * 32 + lane) * 2;
+            const int idx = k * 32 + lane;
+            const uint4 q4 = ld_stream_v4(wrow + static_cast<size_t>(idx));
+            const uint32_t qwords[4] = {q4.x, q4.y, q4.z, q4.w};
 #pragma unroll
-            for (int r = 0; r < R_MAX; ++r) {
-                if (r < rows) {
-                    const uint4 x0 = xs_u4[r * 256 + col_u4];
-                    const uint4 x1 = xs_u4[r * 256 + col_u4 + 1];
-                    dot[r] = dot16_s8_bf16(q4, x0, x1, dot[r]);
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t qw = qwords[j];
+                const float w0 = static_cast<float>(static_cast<int8_t>(qw));
+                const float w1 = static_cast<float>(static_cast<int8_t>(qw >> 8));
+                const float w2 = static_cast<float>(static_cast<int8_t>(qw >> 16));
+                const float w3 = static_cast<float>(static_cast<int8_t>(qw >> 24));
+#pragma unroll
+                for (int r = 0; r < R_MAX; ++r) {
+                    if (r < rows) {
+                        const uint2 xp = xs_u2[(r * 4 + j) * 128 + idx];
+                        dot[r] = dot4_f32_bf16(w0, w1, w2, w3, xp.x, xp.y, dot[r]);
+                    }
                 }
             }
         }
 
 #pragma unroll
         for (int r = 0; r < R_MAX; ++r) {
-            if (r < rows && s_nf[r] == 0u) {
+            if (r < rows && s_skip[r] == 0u) {
                 const float sum = sum_warp_down(dot[r]);
                 if (lane == 0) {
                     const float sq = sum * sv;
@@ -182,20 +205,47 @@ __device__ __forceinline__ void scan_q8_body(const uint16_t* __restrict__ x, con
                     const float lb = sq - m;
                     const float ub = sq + m;
                     const uint32_t lb_ord = ordered(lb);
-                    const uint32_t prev_ord = atomicMax(&sc->g_best_lb[r], lb_ord);
-                    const float best_lb = unorder(prev_ord > lb_ord ? prev_ord : lb_ord);
+                    uint32_t clb = s_cur_lb[wid][r];
+                    if (lb_ord > clb) {
+                        const uint32_t prev_ord = atomicMax(&sc->g_best_lb[r], lb_ord);
+                        clb = prev_ord > lb_ord ? prev_ord : lb_ord;
+                        s_cur_lb[wid][r] = clb;
+                    }
                     const uint64_t sq_pack = (static_cast<uint64_t>(ordered(sq)) << 32) | static_cast<uint64_t>(~static_cast<uint32_t>(v));
-                    atomicMax(reinterpret_cast<unsigned long long*>(&sc->g_best_sq[r]), static_cast<unsigned long long>(sq_pack));
-                    const float thresh = best_lb - bf16_slack(best_lb);
-                    if (!(ub < thresh)) {
-                        const uint32_t idx = atomicAdd(&sc->cand_cnt[r], 1u);
-                        if (idx < static_cast<uint32_t>(kMaxCand)) {
-                            sc->cand_ids[static_cast<size_t>(r) * kMaxCand + idx] = static_cast<uint32_t>(v);
-                            sc->cand_ub[static_cast<size_t>(r) * kMaxCand + idx] = ub;
+                    if (sq_pack > s_wsq[wid][r]) s_wsq[wid][r] = sq_pack;
+
+                    float cur_f = unorder(clb);
+                    if (!(ub < cur_f - bf16_slack(cur_f))) {
+                        const uint32_t g_ord = __ldcg(&sc->g_best_lb[r]);
+                        if (g_ord > clb) {
+                            clb = g_ord;
+                            s_cur_lb[wid][r] = clb;
+                        }
+                        cur_f = unorder(clb);
+                        if (!(ub < cur_f - bf16_slack(cur_f))) {
+                            const uint32_t idx_c = atomicAdd(&sc->cand_cnt[r], 1u);
+                            if (idx_c < static_cast<uint32_t>(kMaxCand)) {
+                                sc->cand_ids[static_cast<size_t>(r) * kMaxCand + idx_c] = static_cast<uint32_t>(v);
+                                sc->cand_ub[static_cast<size_t>(r) * kMaxCand + idx_c] = ub;
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    // Flush per-warp best proxy pivot once per block via SMEM reduction (680 atomics total instead of 2M).
+    __syncthreads();
+    if (tid < R_MAX && tid < rows && s_skip[tid] == 0u) {
+        uint64_t b = 0ull;
+#pragma unroll
+        for (int w = 0; w < (kScanBlock / 32); ++w) {
+            if (s_wsq[w][tid] > b) b = s_wsq[w][tid];
+        }
+        if (b != 0ull) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&sc->g_best_sq[tid]),
+                      static_cast<unsigned long long>(b));
         }
     }
 }
@@ -204,13 +254,11 @@ template <int R_MAX>
 __device__ __forceinline__ void draft_q8_body(const uint16_t* __restrict__ x, const uint4* __restrict__ wq,
                                               const float* __restrict__ scale, __nv_bfloat16* __restrict__ out,
                                               int rows, int vocab) {
-    extern __shared__ __align__(16) uint4 xs_u4[];
+    extern __shared__ __align__(16) uint2 xs_u2[];
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int total_u4 = rows * (kDim / 8);
-    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
-    for (int i = tid; i < total_u4; i += kScanBlock) xs_u4[i] = x_u4[i];
+    load_x_swizzled(x, xs_u2, rows, tid);
     __syncthreads();
 
     const int gw = blockIdx.x * (kScanBlock / 32) + wid;
@@ -226,14 +274,22 @@ __device__ __forceinline__ void draft_q8_body(const uint16_t* __restrict__ x, co
         const uint4* wrow = wq + static_cast<size_t>(v) * 128u;
 #pragma unroll 1
         for (int k = 0; k < 4; ++k) {
-            const uint4 q4 = ld_stream_v4(wrow + static_cast<size_t>(k * 32 + lane));
-            const int col_u4 = (k * 32 + lane) * 2;
+            const int idx = k * 32 + lane;
+            const uint4 q4 = ld_stream_v4(wrow + static_cast<size_t>(idx));
+            const uint32_t qwords[4] = {q4.x, q4.y, q4.z, q4.w};
 #pragma unroll
-            for (int r = 0; r < R_MAX; ++r) {
-                if (r < rows) {
-                    const uint4 x0 = xs_u4[r * 256 + col_u4];
-                    const uint4 x1 = xs_u4[r * 256 + col_u4 + 1];
-                    dot[r] = dot16_s8_bf16(q4, x0, x1, dot[r]);
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t qw = qwords[j];
+                const float w0 = static_cast<float>(static_cast<int8_t>(qw));
+                const float w1 = static_cast<float>(static_cast<int8_t>(qw >> 8));
+                const float w2 = static_cast<float>(static_cast<int8_t>(qw >> 16));
+                const float w3 = static_cast<float>(static_cast<int8_t>(qw >> 24));
+#pragma unroll
+                for (int r = 0; r < R_MAX; ++r) {
+                    if (r < rows) {
+                        const uint2 xp = xs_u2[(r * 4 + j) * 128 + idx];
+                        dot[r] = dot4_f32_bf16(w0, w1, w2, w3, xp.x, xp.y, dot[r]);
+                    }
                 }
             }
         }
@@ -333,6 +389,13 @@ extern "C" __global__ void __launch_bounds__(256) fn_lazy_head_rescore_bf16(cons
     const int lane = tid & 31;
 
     if (sc->x_nonfinite[r] != 0u || sc->fallback_flag[r] != 0u) return;
+    if (sc->x_norm[r] == 0.0f) {
+        if (tid == 0) {
+            sc->out_id[r] = 0u;
+            sc->out_val[r] = 0.0f;
+        }
+        return;
+    }
     const uint32_t cnt = sc->cand_cnt[r];
     if (cnt == 0u || cnt > static_cast<uint32_t>(kMaxCand)) {
         if (tid == 0) sc->fallback_flag[r] = 1u;

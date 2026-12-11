@@ -60,36 +60,8 @@ __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const 
     }
 }
 
-#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
-// Blackwell sm_120 (RTX 5090) & sm_121 (GB10) zero-SMEM register Ring: two k32 stages in registers.
-// On sm_120, stream cold NVFP4 expert weights/scales with L1::evict_first + L2::evict_first + L2::256B
-// so 18 GiB of cold routed weights never evict hot dense weights or KV cache from the 96 MiB L2.
-__device__ __forceinline__ uint4 ld_expert_v4(const uint4* p) {
-#if __CUDA_ARCH__ == 1200
-  uint4 r;
-  uint64_t pol;
-  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
-  asm("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
-      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
-  return r;
-#else
-  return tf_common::ld_nc(p);
-#endif
-}
-
-__device__ __forceinline__ uint2 ld_expert_v2(const uint2* p) {
-#if __CUDA_ARCH__ == 1200
-  uint2 r;
-  uint64_t pol;
-  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
-  asm("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;\n"
-      : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol));
-  return r;
-#else
-  return tf_common::ld_nc2(p);
-#endif
-}
-
+#if __CUDA_ARCH__ == 1210
+// GB10's register form of Ring: two k32 stages held in registers, each refilled as soon as it has been summed.
 #define TF_RING_STORAGE
 template <int M, int WARPS, typename Word>
 struct Ring {
@@ -99,10 +71,10 @@ struct Ring {
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       if constexpr (sizeof(Word) == 16)
-        st.w[m] = ld_expert_v4(b + m * BLOCK4 + lane);
+        st.w[m] = tf_common::ld_nc(b + m * BLOCK4 + lane);
       else
-        st.w[m] = ld_expert_v2(reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
-      st.s[m] = ld_expert_v4(b + m * BLOCK4 + 32 + t);
+        st.w[m] = tf_common::ld_nc2(reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
+      st.s[m] = tf_common::ld_nc(b + m * BLOCK4 + 32 + t);
     }
     const uint2 zero = make_uint2(0u, 0u);
     const int k0 = g * 32 + 4 * t;
@@ -136,6 +108,23 @@ struct Ring {
 };
 #else
 #define TF_RING_STORAGE __shared__
+// 16B/8B async copies with 256B L2 prefetch on Hopper/Blackwell (keeps 4-stage GDDR7 pipeline).
+__device__ __forceinline__ void cp16_w(void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(tf_common::smem(dst)), "l"(src));
+#else
+  tf_common::cp16(dst, src);
+#endif
+}
+
+__device__ __forceinline__ void cp8_w(void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 8;\n" ::"r"(tf_common::smem(dst)), "l"(src));
+#else
+  tf_common::cp8(dst, src);
+#endif
+}
+
 // A warp's ring of D shared k32 stages, filled by cp.async: the next D - 1 groups load while one group sums.
 template <int M, int WARPS, typename Word>
 struct Ring {
@@ -152,10 +141,10 @@ struct Ring {
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       if constexpr (sizeof(Word) == 16)
-        tf_common::cp16(&w[wi][d][m][lane], b + m * BLOCK4 + lane);
+        cp16_w(&w[wi][d][m][lane], b + m * BLOCK4 + lane);
       else
-        tf_common::cp8(&w[wi][d][m][lane], reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
-      if (lane < 4) tf_common::cp16(&s[wi][d][m][lane], b + m * BLOCK4 + 32 + lane);
+        cp8_w(&w[wi][d][m][lane], reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
+      if (lane < 4) cp16_w(&s[wi][d][m][lane], b + m * BLOCK4 + 32 + lane);
     }
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
