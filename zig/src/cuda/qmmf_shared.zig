@@ -3,6 +3,7 @@ const q = @import("qmmf.zig");
 const launch = @import("launch.zig");
 const Stream = @import("stream.zig").Stream;
 pub const symbols = [4][:0]const u8{ "tf_qmmf_shared16_half", "tf_qmmf_shared16", "tf_qmmf_shared32", "tf_qmmf_shared64" };
+pub const quarter_symbol: [:0]const u8 = "tf_qmmf_shared16_quarter";
 pub const fp4_symbols = [4][:0]const u8{ "tf_qmmf_shared16_fp4_half", "tf_qmmf_shared16_fp4", "tf_qmmf_shared32_fp4", "tf_qmmf_shared64_fp4" };
 
 /// Eligible when BF16 or FP4, one K slice, and aligned strides (`ldx`, `ldy`); else fall back.
@@ -16,9 +17,10 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
     if (!eligible(l, m, w, ldx, ldy)) return error.StridedLaneNotSupported;
     const bm: usize = q.bucket(m);
     const rows = (m + bm - 1) / bm;
-    const half = bm == 16 and rows * ((w.n + 63) / 64) < l.half_below;
+    const quarter = bm == 16 and w.mode == .bf16 and l.shared_down_quarter != null and l.quarter_below > 0 and rows * ((w.n + 31) / 32) < l.quarter_below;
+    const half = !quarter and bm == 16 and rows * ((w.n + 63) / 64) < l.half_below;
     const index: usize = if (half) 0 else if (bm == 16) 1 else if (bm == 32) 2 else 3;
-    const cols: usize = if (half) 32 else 64;
+    const cols: usize = if (quarter) 16 else if (half) 32 else 64;
     const band = @max(1, @min(rows, (12 << 20) / (bm * w.k * 2)));
     var a: launch.Args = .{};
     a.add(x);
@@ -27,10 +29,11 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
     a.add(w.scale);
     a.add(y);
     for ([_]usize{ m, w.n, w.k, w.npad, if (m == 1) w.k else ldx, band, ldy }) |v| a.add(@as(i32, @intCast(v)));
-    try launch.launch(if (w.mode == .fp4) l.shared_down_fp4[index] else l.shared_down[index], .{
+    try launch.launch(if (quarter) l.shared_down_quarter.? else if (w.mode == .fp4) l.shared_down_fp4[index] else l.shared_down[index], .{
         .grid = .{ .x = @intCast(rows * ((w.n + cols - 1) / cols)) },
-        .block = .{ .x = 128 },
-        .shared = if (half) q.halfShared(w.mode) else q.sharedBytes(w.mode, @intCast(bm)),
+        .block = .{ .x = if (quarter) @import("qmmf_quarter.zig").threads else 128 },
+        .shared = if (quarter) @import("qmmf_quarter.zig").shared else if (half) q.halfShared(w.mode) else q.sharedBytes(w.mode, @intCast(bm)),
+        .pdl = l.pdl,
     }, s, &a);
 }
 
@@ -61,6 +64,8 @@ test "shared down stride: geometry, output address and stride match the contiguo
     l.clusters = true;
     l.pdl = false;
     l.half_below = 96;
+    l.quarter_below = 0;
+    l.shared_down_quarter = null;
     for (&l.shared_down, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(101 + i) };
     for (&l.shared_down_fp4, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(201 + i) };
     const s: Stream = .{ .d = &d, .handle = null };

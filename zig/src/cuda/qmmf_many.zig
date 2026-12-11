@@ -7,6 +7,7 @@ pub const Many = struct { w: q.Weight, out: u64 };
 pub const Part = extern struct { codes: u64, scales: u64, out: u64, scale: f32, n: i32, npad: i32, tiles: i32 };
 pub const Parts = extern struct { p: [4]Part, count: i32 };
 pub const symbols = [6][:0]const u8{ "tf_qmmf_many16", "tf_qmmf_many16c", "tf_qmmf_many32", "tf_qmmf_many32c", "tf_qmmf_many64", "tf_qmmf_many64c" };
+pub const bf16_symbols = [4][:0]const u8{ "tf_qmmf_many16_bf16_q", "tf_qmmf_many16c_bf16_q", "tf_qmmf_many16_bf16_h", "tf_qmmf_many16c_bf16_h" };
 comptime {
     std.debug.assert(@sizeOf(Part) == 40 and @sizeOf(Parts) == 168);
 }
@@ -26,11 +27,19 @@ pub fn locate(counts: []const usize, block: usize) ?struct { part: usize, tile: 
     return null;
 }
 
+fn bf16Cols(l: q.Lane, parts: []const Many, sk: usize) usize {
+    if (l.quarter_below == 0) return 32;
+    var blocks32: usize = 0;
+    for (parts) |part| blocks32 += (part.w.n + 31) / 32;
+    return if (blocks32 * sk < l.quarter_below) 16 else 32;
+}
+
 pub fn eligible(l: q.Lane, rows: usize, parts: []const Many) bool {
     if (rows == 0 or rows > 128 or parts.len < 2 or parts.len > 4) return false;
     const first = parts[0].w;
     const sk = q.slices(first);
-    if (first.mode != .fp4 or first.k == 0 or first.k % 64 != 0) return false;
+    const mode_ok = first.mode == .fp4 or (first.mode == .bf16 and rows <= 16);
+    if (!mode_ok or first.k == 0 or first.k % 64 != 0) return false;
     if (sk == 0 or sk > 8 or sk & (sk - 1) != 0 or first.k / 64 % sk != 0 or (sk > 1 and !l.clusters)) return false;
     for (parts, 0..) |part, i| {
         const w = part.w;
@@ -56,6 +65,30 @@ pub fn matmulMany(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts: 
     const row_tiles = (rows + bm - 1) / bm;
     var descriptors: Parts = std.mem.zeroes(Parts);
     var total: usize = 0;
+    if (w.mode == .bf16) {
+        const cols = bf16Cols(l, parts, p.sk);
+        const quarter = cols == 16;
+        for (parts, 0..) |part, i| {
+            const count = row_tiles * ((part.w.n + cols - 1) / cols);
+            descriptors.p[i] = .{ .codes = part.w.codes, .scales = 0, .out = part.out, .scale = part.w.scale, .n = @intCast(part.w.n), .npad = @intCast(part.w.npad), .tiles = @intCast(count) };
+            total += count;
+        }
+        descriptors.count = @intCast(parts.len);
+        const band = @max(1, @min(row_tiles, (12 << 20) / (bm * w.k * 2)));
+        var args: launch.Args = .{};
+        args.add(x);
+        args.add(descriptors);
+        for ([_]usize{ rows, w.k, p.sk, if (rows == 1) w.k else ldx, band }) |v| args.add(@as(i32, @intCast(v)));
+        const idx: usize = (if (quarter) @as(usize, 0) else 2) + @intFromBool(p.cluster);
+        try launch.launch(l.many_bf16[idx], .{
+            .grid = .{ .x = @intCast(total), .z = p.sk },
+            .block = .{ .x = if (quarter) @import("qmmf_quarter.zig").threads else 128 },
+            .shared = if (quarter) @import("qmmf_quarter.zig").shared else q.halfShared(.bf16),
+            .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
+            .pdl = l.pdl,
+        }, s, &args);
+        return;
+    }
     for (parts, 0..) |part, i| {
         const count = tiles(rows, part.w.n);
         descriptors.p[i] = .{ .codes = part.w.codes, .scales = part.w.scales, .out = part.out, .scale = part.w.scale, .n = @intCast(part.w.n), .npad = @intCast(part.w.npad), .tiles = @intCast(count) };

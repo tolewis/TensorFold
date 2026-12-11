@@ -118,6 +118,41 @@ TF_QMMF_MANY(tf_qmmf_many32c, 32, true)
 TF_QMMF_MANY(tf_qmmf_many64, 64, false)
 TF_QMMF_MANY(tf_qmmf_many64c, 64, true)
 #undef TF_QMMF_MANY
+
+// WP-3E: BF16 grouped decode (BM=16) with quarter (BN=16, 64 threads) and half (BN=32, 128 threads) tiles.
+template <int BN, int WN, bool CLUSTER>
+__device__ __forceinline__ void qmmf_many_bf16_body(const __nv_bfloat16* x, ManyParts parts,
+                                                    int M, int K, int SK, int ldx, int group) {
+    constexpr int MODE = BF16, BM = 16, WM = 1, STAGES = 4;
+    constexpr bool F32 = false, FUSE = false;
+    int local_tile = int(blockIdx.x);
+    const ManyPart* selected = nullptr;
+    for (int i = 0; i < parts.count && i < 4; ++i) {
+        if (local_tile < parts.p[i].tiles) { selected = &parts.p[i]; break; }
+        local_tile -= parts.p[i].tiles;
+    }
+    if (selected == nullptr) return;
+    const unsigned char* w = selected->codes;
+    const uint8_t* bs = nullptr;
+    void* out = selected->out;
+    float* part = nullptr;
+    const float scale = selected->scale;
+    const int N = selected->n, npad = selected->npad;
+#define TF_QMMF_GROUPED
+#include "qmmf_body.cuh"
+#undef TF_QMMF_GROUPED
+}
+
+#define TF_QMMF_MANY_BF16(NAME, BN, WN, CLUSTER) \
+extern "C" __global__ void __launch_bounds__((WN) * 32) NAME( \
+        const __nv_bfloat16* x, ManyParts parts, int M, int K, int SK, int ldx, int group) { \
+    qmmf_many_bf16_body<BN, WN, CLUSTER>(x, parts, M, K, SK, ldx, group); \
+}
+TF_QMMF_MANY_BF16(tf_qmmf_many16_bf16_q, 16, 2, false)
+TF_QMMF_MANY_BF16(tf_qmmf_many16c_bf16_q, 16, 2, true)
+TF_QMMF_MANY_BF16(tf_qmmf_many16_bf16_h, 32, 4, false)
+TF_QMMF_MANY_BF16(tf_qmmf_many16c_bf16_h, 32, 4, true)
+#undef TF_QMMF_MANY_BF16
 #include "qmmf_fp4_wide.cuh"
 
 // A real altered-order control: the same operands and slices, K16 groups accumulated in reverse.
@@ -143,6 +178,7 @@ extern "C" __global__ void __launch_bounds__((WN) * 32) NAME( \
     qmmf_body<BF16, BM, BN, 1, WN, 4, true, false, false>( \
         x, w, nullptr, scale, out, nullptr, M, N, K, 1, npad, ldx, group, ldy); \
 }
+TF_SHARED_DOWN(tf_qmmf_shared16_quarter, 16, 16, 2)
 TF_SHARED_DOWN(tf_qmmf_shared16_half, 16, 32, 4)
 TF_SHARED_DOWN(tf_qmmf_shared16, 16, 64, 4)
 TF_SHARED_DOWN(tf_qmmf_shared32, 32, 64, 4)
