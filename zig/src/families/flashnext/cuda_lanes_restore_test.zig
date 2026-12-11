@@ -102,6 +102,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             self.lanes = .empty;
             self.parts = .{};
             self.kv = .{};
+            self.host_snaps = false;
+            self.host_cache = null;
             defer self.lanes.deinit(a);
             var kept: snap.Snap = .{ .rank_id = 99, .buf = undefined, .at = 2, .history = .{ 8, 9 }, .head = with_head };
             kept.buf.ptr = 0x100;

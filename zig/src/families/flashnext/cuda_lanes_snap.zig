@@ -9,6 +9,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const snap = @import("cuda_snap.zig").NS(S);
         const parts = @import("cuda_batch_state.zig").NS(S);
         const dflash2 = @import("cuda_dflash2.zig").NS(S);
+        const host_cache = @import("cuda_host_cache.zig");
+
+        fn dflashRegions(dl: anytype) [2 * @typeInfo(@TypeOf(dl.k)).array.len]host_cache.Region {
+            var out: [2 * @typeInfo(@TypeOf(dl.k)).array.len]host_cache.Region = undefined;
+            for (dl.k, dl.v, 0..) |k, v, i| {
+                out[2 * i] = .{ .dev_ptr = k.ptr, .bytes = k.len, .mutable = true };
+                out[2 * i + 1] = .{ .dev_ptr = v.ptr, .bytes = v.len, .mutable = true };
+            }
+            return out;
+        }
 
         /// Minimum free VRAM kept when pre-allocating an in-pass snapshot before prompt-cache eviction runs.
         const inpass_headroom: usize = 256 << 20;
@@ -48,7 +58,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
                     // --loop-adapter and --drafter: in-pass marks hold model slots only; passes cut at marks instead
                     const shared = self.kv.share; // TF_KV_SHARE: states keep in pool pages, never a pass's buffer
-                    const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused and self.engine.loop == null and self.dflash == null and !shared;
+                    const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused and self.engine.loop == null and self.dflash == null and !shared and !self.host_snaps;
                     for (if (shared) l.shared.marks else s.reuse.marks) |m| if (m > at and m < stop0) {
                         if (inpass and n < parts.max_marks) {
                             const need = snap.bytesMode(m, self.head != null and l.draft != null, l.seq.heads, l.seq.kv8);
@@ -120,6 +130,21 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     if (self.dflash != null) if (l.dflash) |*dl| {
                         if (dl.end != at) return error.NotAtMark;
                     };
+                    if (self.host_cache) |*hc| {
+                        var df_buf: [2 * 5]host_cache.Region = undefined;
+                        var df_slice: ?[]const host_cache.Region = null;
+                        if (self.dflash != null) if (l.dflash) |*dl| {
+                            const rings = dflashRegions(dl);
+                            df_buf = rings;
+                            df_slice = df_buf[0..rings.len];
+                        };
+                        const saved = try snap.saveHost(self.gpa, hc, self.stream, &l.seq, mtp_d, df_slice);
+                        if (self.dflash != null) if (l.dflash) |*dl| {
+                            saved.dflash_from = dl.from;
+                            saved.dflash_end = dl.end;
+                        };
+                        return saved;
+                    }
                     const saved = try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, mtp_d);
                     errdefer snap.drop(self.gpa, self.stream, saved);
                     if (self.dflash != null) if (l.dflash) |*dl| {
@@ -141,10 +166,31 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const saved = s.reuse.saved orelse return;
                     const kept: *snap.Snap = @ptrCast(@alignCast(saved));
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
+                    const has_df_state = kept.dflash_buf != null or kept.host_dflash;
                     if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len) {
                         s.reuse_failed = true;
-                    } else if (l.dflash != null and (kept.dflash_buf == null or kept.dflash_end != kept.at)) {
+                    } else if (l.dflash != null and (!has_df_state or kept.dflash_end != kept.at)) {
                         s.reuse_failed = true;
+                    } else if (kept.host != null) {
+                        const hc = &(self.host_cache orelse return error.SnapShape);
+                        var df_buf: [2 * 5]host_cache.Region = undefined;
+                        var df_slice: ?[]const host_cache.Region = null;
+                        if (l.dflash) |*dl| {
+                            const rings = dflashRegions(dl);
+                            df_buf = rings;
+                            df_slice = df_buf[0..rings.len];
+                        }
+                        if (snap.restoreHost(self.gpa, hc, self.stream, &l.seq, mtp_d, kept, df_slice)) |_| {
+                            if (l.dflash) |*dl| {
+                                dl.from = kept.dflash_from;
+                                dl.end = kept.dflash_end;
+                            }
+                            l.filled = kept.at;
+                            s.cached = @intCast(kept.at);
+                        } else |err| switch (err) {
+                            error.SequenceTooShort, error.NoHeadState => s.reuse_failed = true,
+                            else => return err,
+                        }
                     } else if (if (self.ranks) |r| r.restore(&l.seq, mtp_d, kept) else snap.restore(self.stream, &l.seq, mtp_d, kept)) |_| {
                         if (l.dflash) |*dl| {
                             try dl.restoreRings(self.stream, kept.dflash_buf.?.ptr, kept.dflash_from, kept.dflash_end);
@@ -169,8 +215,25 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const l = try self.lane(s);
                     const kept: *snap.Snap = @ptrCast(@alignCast(saved));
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
-                    if (l.dflash != null and (kept.dflash_buf == null or kept.dflash_end != kept.at)) return error.NoHeadState;
+                    const has_df_state = kept.dflash_buf != null or kept.host_dflash;
+                    if (l.dflash != null and (!has_df_state or kept.dflash_end != kept.at)) return error.NoHeadState;
                     if (self.ranks) |r| return r.restore(&l.seq, mtp_d, kept);
+                    if (kept.host != null) {
+                        const hc = &(self.host_cache orelse return error.SnapShape);
+                        var df_buf: [2 * 5]host_cache.Region = undefined;
+                        var df_slice: ?[]const host_cache.Region = null;
+                        if (l.dflash) |*dl| {
+                            const rings = dflashRegions(dl);
+                            df_buf = rings;
+                            df_slice = df_buf[0..rings.len];
+                        }
+                        try snap.restoreHost(self.gpa, hc, self.stream, &l.seq, mtp_d, kept, df_slice);
+                        if (l.dflash) |*dl| {
+                            dl.from = kept.dflash_from;
+                            dl.end = kept.dflash_end;
+                        }
+                        return;
+                    }
                     try snap.restore(self.stream, &l.seq, mtp_d, kept);
                     if (l.dflash) |*dl| {
                         try dl.restoreRings(self.stream, kept.dflash_buf.?.ptr, kept.dflash_from, kept.dflash_end);
@@ -182,7 +245,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const self = of(ptr);
                     if (self.ranks) |r| return r.dropSaved(@ptrCast(@alignCast(saved)));
                     if (self.kv.share) return share.drop(self, @ptrCast(@alignCast(saved)));
-                    snap.drop(self.gpa, self.stream, @ptrCast(@alignCast(saved)));
+                    const kept: *snap.Snap = @ptrCast(@alignCast(saved));
+                    snap.dropHost(self.gpa, if (self.host_cache) |*hc| hc else null, self.stream, kept);
                 }
             };
         }

@@ -94,10 +94,14 @@ pub const SlabPool = struct {
     restore_event: cuda.Event,
     max_slabs: usize,
     allocated_slabs: usize = 0,
+    restore_pending: bool = false,
     free_list: std.ArrayListUnmanaged([*]align(1) u8) = .empty,
 
     pub fn init(d: *const cuda.Driver, gpa: std.mem.Allocator, budget_bytes: usize) Error!SlabPool {
         const copy_stream = try cuda.Stream.init(d, true); // CU_STREAM_NON_BLOCKING
+        const max_slabs = @max(1, budget_bytes / slab_bytes);
+        var free_list: std.ArrayListUnmanaged([*]align(1) u8) = .empty;
+        free_list.ensureTotalCapacity(gpa, max_slabs) catch {};
         return .{
             .d = d,
             .gpa = gpa,
@@ -106,7 +110,8 @@ pub const SlabPool = struct {
             .done_event = try cuda.Event.init(d, false),
             .mutable_done_event = try cuda.Event.init(d, false),
             .restore_event = try cuda.Event.init(d, false),
-            .max_slabs = @max(1, budget_bytes / slab_bytes),
+            .max_slabs = max_slabs,
+            .free_list = free_list,
         };
     }
 
@@ -157,7 +162,14 @@ pub const SlabPool = struct {
     /// runs here, so a repeat save pays 0 ms pinning latency.
     pub fn release(pool: *SlabPool, buf: *HostBuf) Error!void {
         if (buf.save_pending) try pool.waitEvent(buf.done);
-        pool.free_list.appendSlice(pool.gpa, buf.slabs) catch {};
+        if (pool.restore_pending) {
+            try pool.waitEvent(pool.restore_event);
+            pool.restore_pending = false;
+        }
+        pool.free_list.appendSlice(pool.gpa, buf.slabs) catch {
+            for (buf.slabs) |slab| _ = pool.d.api.cuMemFreeHost(@ptrCast(slab));
+            pool.allocated_slabs -|= buf.slabs.len;
+        };
         pool.gpa.free(buf.slabs); // the slab-pointer slice itself is owned by the acquire
         buf.* = empty;
     }
@@ -216,6 +228,11 @@ pub const SlabPool = struct {
         total_bytes: usize,
     ) Error!HostBuf {
         var buf = try pool.acquire(total_bytes);
+        errdefer {
+            _ = pool.d.api.cuStreamSynchronize(pool.copy_stream.handle);
+            pool.reclaimFree(buf.slabs, buf.slabs.len);
+            pool.gpa.free(buf.slabs);
+        }
         const d = pool.d;
         const api = d.api;
         try d.check(api.cuEventRecord(pool.ready_event.handle, compute_stream.handle), "cuEventRecord");
@@ -251,10 +268,11 @@ pub const SlabPool = struct {
         var base: usize = 0; // slab byte offset matching the save's contiguous layout
         for (regions) |region| {
             if (region.bytes == 0) continue; // a 0-byte region copies nothing
-            try pool.copyHtoD(buf, base, region.dev_ptr, region.bytes);
+            if (region.dev_ptr != 0) try pool.copyHtoD(buf, base, region.dev_ptr, region.bytes);
             base += region.bytes;
         }
         try d.check(api.cuEventRecord(pool.restore_event.handle, pool.copy_stream.handle), "cuEventRecord");
+        pool.restore_pending = true;
         try d.check(api.cuStreamWaitEvent(compute_stream.handle, pool.restore_event.handle, 0), "cuStreamWaitEvent");
     }
 

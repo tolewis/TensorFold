@@ -110,6 +110,8 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
             draft_kind: ?[]const u8 = null, // published drafter kind ("DFlash2" when loaded with --drafter)
             engine_paged: bool = false, // TF_KV_SHARE: the engine's own stream a pool lane, its window as pages
             kv_share: @import("cuda_lanes_share.zig").NS(S).Decision = .cannot, // on: the host keeps prompts here
+            /// TF_FLASHNEXT_HOST_CACHE: kept prompt states live in pinned host RAM (0 GPU VRAM spent on prompt cache).
+            host_snaps: bool = false,
         };
         /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
         pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
@@ -194,6 +196,9 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
             lay: living.Layout = undefined,
             kv: kvl.State = .{},
             pens: pens.Rows = .{}, // presence and frequency penalties' device staging (cuda_penalties.zig)
+            /// TF_FLASHNEXT_HOST_CACHE: pre-allocated pinned host-RAM prompt-cache slab pool (single-rank).
+            host_snaps: bool = false,
+            host_cache: ?@import("cuda_host_cache.zig").SlabPool = null,
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
@@ -382,6 +387,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
             cuda.completion.drain(own.engine.driver, own.stream, "flashnext: release did not drain");
             var it = own.lanes.valueIterator();
             while (it.next()) |l| dropLane(own, l);
+            if (own.host_cache) |*hc| hc.deinit();
             own.lanes.deinit(own.gpa);
             own.parts.deinit(own.gpa);
             own.engine.round_graph.clear();
@@ -401,6 +407,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
 
         fn dropLane(self: *Cuda, l: *Lane) void {
             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
+            if (self.host_cache) |*hc| cuda.completion.drain(self.engine.driver, hc.copy_stream, "flashnext: host-cache copy stream did not drain");
             snaps.dropPrepared(self, l);
             if (l.dflash) |*dl| dl.deinit();
             l.shared.deinit(self.gpa);

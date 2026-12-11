@@ -31,6 +31,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     r.engine.chunk = 16;
                     r.engine.round_graph = .{};
                     r.engine.heads = .full;
+                    r.engine.kv8 = false;
+                    r.engine.fp8 = null;
                     r.engine.loop = null;
                     r.engine.carve = null;
                     r.ids = .{1};
@@ -47,6 +49,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     r.self.lanes = .empty;
                     r.self.parts = .{};
                     r.self.kv = .{};
+                    r.self.host_snaps = false;
+                    r.self.host_cache = null;
                 }
 
                 fn deinit(r: *@This()) void {

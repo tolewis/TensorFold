@@ -99,8 +99,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
                 /// A state from a stream that did not draft lacks the head's rows: off disk.
                 pub fn whole(c: *const Target, st: *const State) bool {
-                    // a state with --loop-adapter extra slots has no disk image (partsOf names model layers)
-                    return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full) and std.meta.eql(st.extra, snap.no_extra);
+                    // a state with --loop-adapter extra slots or host-RAM slabs has no disk image (partsOf names model layers)
+                    return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full) and std.meta.eql(st.extra, snap.no_extra) and st.host == null;
                 }
 
                 /// What else the states depend on: whether the MTP head's rows are part of them.

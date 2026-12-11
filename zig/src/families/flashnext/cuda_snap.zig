@@ -12,6 +12,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const pages = @import("cuda_pages.zig").NS(S);
         const sizes = @import("cuda_seq_bytes.zig").NS(S);
         const Heads = @import("cuda_heads.zig").NS(S).Heads;
+        const host_cache = @import("cuda_host_cache.zig");
 
         const index_row = wt.index_dim * 2;
         const tail_bytes = wt.ple_tail_n * wt.wide * 2;
@@ -76,6 +77,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             dflash_buf: ?cuda.DeviceBuffer = null,
             dflash_from: u64 = 0,
             dflash_end: u64 = 0,
+            /// Pre-allocated pinned host-RAM slabs (WP-2A2); null when `buf` lives in GPU VRAM.
+            host: ?host_cache.HostBuf = null,
+            /// True when `host` carries the DFlash2 K/V rings in its mutable prefix.
+            host_dflash: bool = false,
+            /// Bytes occupied by DFlash2 K/V rings inside `host` (0 unless `host_dflash`).
+            host_dflash_bytes: usize = 0,
         };
 
         /// Where a kept state's pieces sit in its buffer (move's order).
@@ -285,6 +292,146 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var store: [2 * @typeInfo(@TypeOf(ring.k)).array.len]W.Part = undefined;
             for (ring.k, ring.v, 0..) |k, v, i| store[2 * i ..][0..2].* = .{ .{ .live = k.ptr, .len = k.len }, .{ .live = v.ptr, .len = v.len } };
             return W.each(&store, &.{}, kept, Copy{ .s = stream, .out = out }, Copy.run);
+        }
+
+        const Collect = struct {
+            gpa: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(host_cache.Region),
+            fn run(c: Collect, live: u64, _: u64, n: usize) anyerror!void {
+                if (n == 0) return;
+                try c.list.append(c.gpa, .{ .dev_ptr = live, .bytes = n, .mutable = false });
+            }
+        };
+
+        /// Canonical WP-2A2 host-slab region order: ALL mutable device regions (conv, state, tail, optional
+        /// DFlash2 rings) first so `mutable_done_event` frees compute_stream in ~5 ms, then all immutable
+        /// append-only attention/indexer/head rows in canonical layer order (compatible across paged & contiguous).
+        fn buildHostRegions(
+            gpa: std.mem.Allocator,
+            seq: *prompt.Seq,
+            d: ?*Draft,
+            at: usize,
+            dflash_rings: ?[]const host_cache.Region,
+            skip_dflash_bytes: usize,
+            out: *std.ArrayListUnmanaged(host_cache.Region),
+        ) !usize {
+            var total: usize = 0;
+            const conv_b = sizes.convBytes(seq.heads);
+            for (seq.conv) |b| {
+                try out.append(gpa, .{ .dev_ptr = b.ptr, .bytes = conv_b, .mutable = true });
+                total += conv_b;
+            }
+            const state_b = sizes.stateBytes(seq.heads);
+            for (seq.state) |b| {
+                try out.append(gpa, .{ .dev_ptr = b.ptr, .bytes = state_b, .mutable = true });
+                total += state_b;
+            }
+            try out.append(gpa, .{ .dev_ptr = seq.tail.ptr, .bytes = tail_bytes, .mutable = true });
+            total += tail_bytes;
+            if (dflash_rings) |rings| {
+                for (rings) |r| {
+                    try out.append(gpa, .{ .dev_ptr = r.dev_ptr, .bytes = r.bytes, .mutable = true });
+                    total += r.bytes;
+                }
+            } else if (skip_dflash_bytes > 0) {
+                try out.append(gpa, .{ .dev_ptr = 0, .bytes = skip_dflash_bytes, .mutable = true });
+                total += skip_dflash_bytes;
+            }
+            var store: [max_parts]W.Part = undefined;
+            var of: [max_parts]u8 = undefined;
+            const ps = try parts(seq, d, at, &store, &of);
+            const ids: []const u32 = if (seq.paged) |*pg| pg.ids else &.{};
+            const collect: Collect = .{ .gpa = gpa, .list = out };
+            for (ps, of[0..ps.len]) |p, pi| {
+                if (!notRows(pi)) {
+                    try W.each((&p)[0..1], ids, .{ .base = 0 }, collect, Collect.run);
+                    total += p.len;
+                }
+            }
+            return total;
+        }
+
+        /// WP-2A2 async host-RAM snapshot save: copies mutable regions first on `pool.copy_stream`,
+        /// gates `stream` on `mutable_done_event` (~5 ms), and streams immutable KV pages overlapped.
+        pub fn saveHost(
+            gpa: std.mem.Allocator,
+            pool: *host_cache.SlabPool,
+            stream: cuda.Stream,
+            seq: *prompt.Seq,
+            d: ?*Draft,
+            dflash_rings: ?[]const host_cache.Region,
+        ) !*Snap {
+            const at = seq.fed;
+            if (d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
+            var regions: std.ArrayListUnmanaged(host_cache.Region) = .empty;
+            defer regions.deinit(gpa);
+            const total = try buildHostRegions(gpa, seq, d, at, dflash_rings, 0, &regions);
+            var df_bytes: usize = 0;
+            if (dflash_rings) |rings| for (rings) |r| {
+                df_bytes += r.bytes;
+            };
+            const x = extraOf(seq);
+            std.debug.assert(total == bytesOfMode(at, d != null, seq.heads, x, seq.kv8) + df_bytes);
+            var hbuf = try pool.saveAsync(stream, regions.items, total);
+            errdefer pool.release(&hbuf) catch {};
+            try pool.waitForDeviceReuse(stream, &hbuf);
+            const snap = try gpa.create(Snap);
+            errdefer gpa.destroy(snap);
+            snap.* = .{
+                .buf = .{ .d = pool.d, .ptr = 0, .len = 0, .borrowed = true },
+                .at = at,
+                .history = seq.history,
+                .head = d != null,
+                .heads = seq.heads,
+                .kv8 = seq.kv8,
+                .extra = x,
+                .host = hbuf,
+                .host_dflash = dflash_rings != null,
+                .host_dflash_bytes = df_bytes,
+            };
+            return snap;
+        }
+
+        /// WP-2A2 async host-RAM snapshot restore: queues H2D on `pool.copy_stream` and orders `stream`
+        /// behind `restore_event` without blocking the host CPU thread.
+        pub fn restoreHost(
+            gpa: std.mem.Allocator,
+            pool: *host_cache.SlabPool,
+            stream: cuda.Stream,
+            seq: *prompt.Seq,
+            d: ?*Draft,
+            snap: *const Snap,
+            dflash_rings: ?[]const host_cache.Region,
+        ) !void {
+            if (snap.at > seq.cap) return error.SequenceTooShort;
+            if (!snap.heads.eql(seq.heads)) return error.SnapShape;
+            if (snap.kv8 != seq.kv8) return error.SnapShape;
+            if (!std.meta.eql(snap.extra, extraOf(seq))) return error.SnapShape;
+            if (d) |h| if (!snap.head or snap.at > h.cap) return error.NoHeadState;
+            if (dflash_rings != null and !snap.host_dflash) return error.NoHeadState;
+            const hbuf = &(snap.host orelse return error.SnapShape);
+            var regions: std.ArrayListUnmanaged(host_cache.Region) = .empty;
+            defer regions.deinit(gpa);
+            const skip_df = if (dflash_rings == null and snap.host_dflash) snap.host_dflash_bytes else 0;
+            _ = try buildHostRegions(gpa, seq, d, snap.at, dflash_rings, skip_df, &regions);
+            try pool.restoreAsync(stream, hbuf, regions.items);
+            seq.history = snap.history;
+            seq.fed = snap.at;
+            if (d) |h| {
+                h.reset();
+                h.len = snap.at;
+            }
+        }
+
+        /// Release a snapshot backed either by `pool` (host slabs) or GPU VRAM.
+        pub fn dropHost(gpa: std.mem.Allocator, pool: ?*host_cache.SlabPool, stream: cuda.Stream, snap: *Snap) void {
+            if (snap.host) |*hbuf| {
+                if (pool) |p| p.release(hbuf) catch {};
+                if (snap.dflash_buf) |*b| b.free();
+                gpa.destroy(snap);
+                return;
+            }
+            drop(gpa, stream, snap);
         }
 
         pub fn drop(gpa: std.mem.Allocator, stream: cuda.Stream, snap: *Snap) void {

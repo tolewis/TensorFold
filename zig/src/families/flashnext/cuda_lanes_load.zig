@@ -75,6 +75,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             own.* = .{ .gpa = gpa, .context = o.context, .engine = undefined, .glue = undefined, .stream = undefined, .logits = undefined, .device = ctx.device, .io = io };
             // fixed-size lane buffers reused across streams (cuda_lane_parts.zig; TF_FLASHNEXT_LANE_PARTS=0 off)
             own.parts.on = try @import("sys").environment.read(bool, "TF_FLASHNEXT_LANE_PARTS", true);
+            // WP-2A2: pinned host-RAM prompt cache pool (default on for single-rank qwen4_moe unless cache=0 or TF_KV_SHARE)
+            const hc_mod = @import("cuda_host_cache.zig");
+            const want_host_cache = hc_mod.enabled(flashnext_geom.isQwen4Moe(S), o.tp) and !share and (o.prompt_cache_gib == null or o.prompt_cache_gib.? > 0);
+            own.host_snaps = want_host_cache;
+            if (want_host_cache) {
+                const cap_gib = @min(@max(o.prompt_cache_gib orelse 24.0, 1.0), 512.0);
+                // +512 MiB slab-rounding headroom so SlabPool never rejects a snapshot already admitted by prompt_cache.Store
+                const cap_bytes: usize = @as(usize, @intFromFloat(cap_gib * @as(f64, 1 << 30))) + (512 << 20);
+                own.host_cache = try hc_mod.SlabPool.init(driver, gpa, cap_bytes);
+                std.log.info("flashnext: TF_FLASHNEXT_HOST_CACHE=1: pinned host-RAM prompt cache ({d:.1} GiB, 16 MiB slabs, async copy stream)", .{cap_gib});
+            }
+            errdefer if (own.host_cache) |*hc| hc.deinit();
             own.stream = try cuda.Stream.init(driver, true);
             errdefer own.stream.deinit();
             own.glue = try Glue.load(driver);
@@ -209,6 +221,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .layout = own.kv.layout,
                 .engine_paged = share,
                 .kv_share = decision,
+                .host_snaps = own.host_snaps,
                 .vision = own.vision,
                 .backend = own.backend(),
                 .facts = facts,
