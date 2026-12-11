@@ -19,7 +19,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const scratch_fields = [_][]const u8{
             "ids",  "meta", "resid", "x",    "xc", "dyn", "q_raw",  "k_raw", "v_raw", "q",   "kb",  "vb",  "part",
             "attn", "y",    "yc",    "gate", "up", "act", "logits", "hid",   "tval",  "tid", "seq", "fcx", "hctx",
-            "ck",   "cv",
+            "ck",   "cv",   "tpv",   "tpi",
         };
 
         pub fn scratchSizes() [scratch_fields.len]usize {
@@ -56,6 +56,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 a * cfg.hidden * bf,
                 a * cfg.kv_width * bf,
                 a * cfg.kv_width * bf,
+                d * cfg.topk_splits * cfg.top_k * 4, // tpv: the top-k's slice picks, f32
+                d * cfg.topk_splits * cfg.top_k * 4, // tpi: their ids, u32
             };
         }
 
@@ -119,6 +121,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             hctx: cuda.DeviceBuffer,
             ck: cuda.DeviceBuffer,
             cv: cuda.DeviceBuffer,
+            tpv: cuda.DeviceBuffer,
+            tpi: cuda.DeviceBuffer,
             qmm_part: cuda.DeviceBuffer,
 
             pub fn init(d: *const cuda.Driver, need_qmm_part: bool) !Scratch {

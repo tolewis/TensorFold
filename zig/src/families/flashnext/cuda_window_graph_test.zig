@@ -395,5 +395,30 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
             try t.expectEqual(base, sharedKey(&lanes));
         }
+
+        test "shared window keys: settle parity buckets each lane's state/spare direction into its own graph slot" {
+            try @import("sys").environment.setenv("TF_FLASHNEXT_WINDOW_GRAPH_PARITY", "1");
+            defer @import("sys").environment.unsetenv("TF_FLASHNEXT_WINDOW_GRAPH_PARITY");
+            try t.expect(wg.retainSettleGraphs());
+            var d: cuda.Driver = undefined;
+            const q0: Seq = .at(1, 0x1000_0000);
+            const q1: Seq = .at(2, 0x2000_0000);
+            var b0: [2 * linear_n + 4 * attn_n]cuda.DeviceBuffer = undefined;
+            var b1: [2 * linear_n + 4 * attn_n]cuda.DeviceBuffer = undefined;
+            var lanes = [_]parts.Lane{ laneOf(&d, &q0, &b0), laneOf(&d, &q1, &b1) };
+            const base = sharedKey(&lanes);
+            // the first layer's state pointer below and above the another direction: each takes its own bucket
+            var keep: parts.Keep = .{};
+            keep.layers[0].state_out = lanes[0].seq.state[0].ptr + 1;
+            lanes[0].keep = &keep;
+            const above = sharedKey(&lanes);
+            keep.layers[0].state_out = lanes[0].seq.state[0].ptr - 1;
+            const below = sharedKey(&lanes);
+            try t.expect(!std.meta.eql(base, above));
+            try t.expect(!std.meta.eql(base, below));
+            try t.expect(!std.meta.eql(above, below));
+            lanes[0].keep = null;
+            try t.expectEqual(base, sharedKey(&lanes));
+        }
     };
 }

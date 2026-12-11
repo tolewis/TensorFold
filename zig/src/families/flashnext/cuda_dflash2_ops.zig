@@ -14,6 +14,7 @@ pub const AttendArgs = extern struct {
     window: u32,
     ring: u32,
     chunks: u32,
+    block: u32 = cfg.block_size,
     scale: f32,
 };
 pub const ActArgs = extern struct { count: u32 };
@@ -37,6 +38,8 @@ pub const Kernels = struct {
     merge_fn: cuda.Function,
     silu_fn: cuda.Function,
     topk_fn: cuda.Function,
+    topk_part_fn: cuda.Function,
+    topk_merge_fn: cuda.Function,
     walk_fn: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
@@ -55,6 +58,8 @@ pub const Kernels = struct {
             .merge_fn = try mod.function("tf_fn_df2_attend_merge"),
             .silu_fn = try mod.function("tf_fn_df2_silu_mul"),
             .topk_fn = try mod.function("tf_fn_df2_topk16"),
+            .topk_part_fn = try mod.function("tf_fn_df2_topk16_part"),
+            .topk_merge_fn = try mod.function("tf_fn_df2_topk16_merge"),
             .walk_fn = try mod.function("tf_fn_df2_walk"),
         };
     }
@@ -149,7 +154,7 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, ring_
     a.add(meta);
     a.add(a_in);
     a.add(part);
-    try go(k.attend_fn, s, .{ .x = cfg.kv_heads * 2, .y = a_in.rows, .z = a_in.chunks }, 32, &a);
+    try go(k.attend_fn, s, .{ .x = cfg.kv_heads, .y = a_in.rows, .z = a_in.chunks }, 128, &a);
     var m: cuda.Args = .{};
     m.add(part);
     m.add(a_in);
@@ -167,14 +172,22 @@ pub fn silu(k: *const Kernels, s: cuda.Stream, gate: u64, up: u64, out: u64, cou
     try go(k.silu_fn, s, .{ .x = @intCast((count + 255) / 256) }, 256, &a);
 }
 
-pub fn topk(k: *const Kernels, s: cuda.Stream, logits: u64, vals: u64, ids: u64, rows: usize) !void {
-    if (rows == 0 or rows > cfg.draft_rows) return error.DFlash2Shape;
+pub fn topk(k: *const Kernels, s: cuda.Stream, logits: u64, part_vals: u64, part_ids: u64, vals: u64, ids: u64, rows: usize) !void {
+    if (rows == 0 or rows != cfg.draft_rows) return error.DFlash2Shape;
+    const shape: TopkArgs = .{ .rows = @intCast(rows), .vocab = cfg.vocab, .k = cfg.top_k, .stride = cfg.vocab };
     var a: cuda.Args = .{};
     a.add(logits);
-    a.add(TopkArgs{ .rows = @intCast(rows), .vocab = cfg.vocab, .k = cfg.top_k, .stride = cfg.vocab });
-    a.add(vals);
-    a.add(ids);
-    try go(k.topk_fn, s, .{ .x = @intCast(rows) }, 256, &a);
+    a.add(shape);
+    a.add(part_vals);
+    a.add(part_ids);
+    try go(k.topk_part_fn, s, .{ .x = cfg.topk_splits, .y = @intCast(rows) }, 256, &a);
+    var m: cuda.Args = .{};
+    m.add(part_vals);
+    m.add(part_ids);
+    m.add(shape);
+    m.add(vals);
+    m.add(ids);
+    try go(k.topk_merge_fn, s, .{ .x = @intCast(rows) }, 32, &m);
 }
 
 pub fn walk(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pred_cb: u64, succ_cb: u64, seq: u64, c: *const cfg.Config) !void {

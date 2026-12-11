@@ -10,6 +10,7 @@ pub const Pins = struct {
     ranks: []const u8 = "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
     tokenizer: []const u8 = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
     template: []const u8 = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+    template_alt: []const u8 = "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
 };
 
 /// The file a load stopped at and the SHA-256 it must have; empty when no pinned file was being read.
@@ -55,13 +56,17 @@ fn matches(bytes: []const u8, hex: []const u8) bool {
     return std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), hex);
 }
 
-fn checked(a: Allocator, io: std.Io, path: []const u8, expected: []const u8, limit: usize, why: *Why) ![]u8 {
+fn checkedOneOf(a: Allocator, io: std.Io, path: []const u8, expected: []const u8, alt: ?[]const u8, limit: usize, why: *Why) ![]u8 {
     why.* = .{ .path = path, .pin = expected };
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit));
     errdefer a.free(bytes);
-    if (!matches(bytes, expected)) return error.Qwen4TokenizerDigest;
+    if (!matches(bytes, expected) and (alt == null or !matches(bytes, alt.?))) return error.Qwen4TokenizerDigest;
     why.* = .{};
     return bytes;
+}
+
+fn checked(a: Allocator, io: std.Io, path: []const u8, expected: []const u8, limit: usize, why: *Why) ![]u8 {
+    return checkedOneOf(a, io, path, expected, null, limit, why);
 }
 
 /// Paths for the pinned config with no ordinary tokenizer; a tokenizer-compat/ copy stands for a bundled file.
@@ -100,7 +105,7 @@ pub fn loadAt(a: Allocator, io: std.Io, model_dir: []const u8, exe: ?[]const u8,
     a.free(try checked(a, io, p.ranks, pins.ranks, 8 << 20, why));
     return .{
         .json = try checked(a, io, p.json, pins.tokenizer, 24 << 20, why),
-        .jinja = try checked(a, io, p.jinja, pins.template, 64 << 10, why),
+        .jinja = try checkedOneOf(a, io, p.jinja, pins.template, if (std.mem.eql(u8, pins.template, (Pins{}).template)) pins.template_alt else null, 64 << 10, why),
     };
 }
 

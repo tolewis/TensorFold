@@ -161,6 +161,7 @@ pub fn run(h: *LaneHost) void {
         const rows = step(h, at);
         if (counted) used +|= rows;
         between(h);
+        if (rows == std.math.maxInt(u64)) break; // waiting on a lane or non-progressing step: let decoders run first
     }
     if (first != null or (budget > 0 and used >= budget)) return; // one long step a visit at most, as before
     const at = pick(h, .long) orelse return;
@@ -176,8 +177,9 @@ fn policyRun(h: *LaneHost) void {
             if (burst == h.info_.lanes and (runnable(h) > 0 or pick(h, .long) != null)) break;
             burst += 1;
         }
-        _ = step(h, at);
+        const rows = step(h, at);
         between(h);
+        if (rows == std.math.maxInt(u64)) break; // waiting on a lane or non-progressing step: let decoders run first
     }
     if (!due(h)) return; // TENSORFOLD_PREFILL_SHARE's debt, per visit
     const at = oldestLong(h) orelse return;

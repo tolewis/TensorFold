@@ -4,6 +4,7 @@ const core = @import("core");
 const cuda = @import("cuda");
 const cfg = @import("cuda_dflash2_config.zig");
 const projection = @import("cuda_projection.zig");
+const cuda_mtp_mxfp8 = @import("cuda_mtp_mxfp8.zig");
 
 pub const tensor_count: usize = 6 + 15 * cfg.layers_n; // 81
 const Projection = projection.Projection;
@@ -91,6 +92,13 @@ pub const Weights = struct {
         return projection.dense(gpa, d, t);
     }
 
+    fn putLinearMode(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, comptime fmt: []const u8, args: anytype, n: usize, k: usize, mxfp8: bool) !Projection {
+        var name: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&name, fmt, args);
+        const t = try ck.expect(text, .bf16, &.{ n, k });
+        return if (mxfp8) cuda_mtp_mxfp8.project(gpa, d, t.bytes, n, k) else projection.dense(gpa, d, t);
+    }
+
     /// Raw arena bytes needed for norms, conv base kernels, and selector codebooks (each 256-byte aligned).
     pub fn rawArenaBytes() usize {
         const a = std.mem.alignForward;
@@ -107,31 +115,46 @@ pub const Weights = struct {
         return total + cfg.layers_n * per_layer;
     }
 
-    /// Total device bytes for all 81 tensors of a Flash Next DFlash2 checkpoint.
-    pub fn deviceBytes() u64 {
+    /// Total device bytes for all 81 tensors of a Flash Next DFlash2 checkpoint under `mxfp8` (or BF16 when false).
+    pub fn deviceBytesMode(mxfp8: bool) u64 {
         var linear_bytes: u64 = 0;
-        const add = struct {
+        const addBf16 = struct {
             fn f(acc: *u64, n: usize, k: usize) void {
                 acc.* += @as(u64, cuda.nvfp4.padded(n)) * k * 2;
             }
         }.f;
-        add(&linear_bytes, cfg.hidden, cfg.taps_n * cfg.hidden); // fc
-        add(&linear_bytes, cfg.rank, cfg.hidden); // hidden_proj
+        const addLayer = struct {
+            fn f(acc: *u64, n: usize, k: usize, use_mxfp8: bool) void {
+                const pn: u64 = cuda.nvfp4.padded(n);
+                acc.* += if (use_mxfp8) pn * k + pn * (k / 32) else pn * k * 2;
+            }
+        }.f;
+        addBf16(&linear_bytes, cfg.hidden, cfg.taps_n * cfg.hidden); // fc
+        addBf16(&linear_bytes, cfg.rank, cfg.hidden); // hidden_proj
         for (0..cfg.layers_n) |_| {
-            add(&linear_bytes, cfg.query_width, cfg.hidden); // q_proj
-            add(&linear_bytes, cfg.kv_width, cfg.hidden); // k_proj
-            add(&linear_bytes, cfg.kv_width, cfg.hidden); // v_proj
-            add(&linear_bytes, cfg.hidden, cfg.query_width); // o_proj
-            add(&linear_bytes, cfg.intermediate, cfg.hidden); // gate_proj
-            add(&linear_bytes, cfg.intermediate, cfg.hidden); // up_proj
-            add(&linear_bytes, cfg.hidden, cfg.intermediate); // down_proj
-            add(&linear_bytes, cfg.dyn_width, cfg.hidden); // attn_conv.proj
-            add(&linear_bytes, cfg.dyn_width, cfg.hidden); // mlp_conv.proj
+            addLayer(&linear_bytes, cfg.query_width, cfg.hidden, mxfp8); // q_proj
+            addLayer(&linear_bytes, cfg.kv_width, cfg.hidden, mxfp8); // k_proj
+            addLayer(&linear_bytes, cfg.kv_width, cfg.hidden, mxfp8); // v_proj
+            addLayer(&linear_bytes, cfg.hidden, cfg.query_width, mxfp8); // o_proj
+            addLayer(&linear_bytes, cfg.intermediate, cfg.hidden, mxfp8); // gate_proj
+            addLayer(&linear_bytes, cfg.intermediate, cfg.hidden, mxfp8); // up_proj
+            addLayer(&linear_bytes, cfg.hidden, cfg.intermediate, mxfp8); // down_proj
+            addBf16(&linear_bytes, cfg.dyn_width, cfg.hidden); // attn_conv.proj
+            addBf16(&linear_bytes, cfg.dyn_width, cfg.hidden); // mlp_conv.proj
         }
         return rawArenaBytes() + linear_bytes;
     }
 
+    /// Total device bytes for all 81 tensors of a Flash Next DFlash2 checkpoint (BF16).
+    pub fn deviceBytes() u64 {
+        return deviceBytesMode(false);
+    }
+
     pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint) !Weights {
+        return loadMode(gpa, d, ck, false);
+    }
+
+    pub fn loadMode(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, mxfp8: bool) !Weights {
         var w: Weights = .{ .arena = try cuda.DeviceBuffer.alloc(d, rawArenaBytes()) };
         errdefer w.deinit();
         w.fc = try putLinear(gpa, d, ck, "fc.weight", .{}, cfg.hidden, cfg.taps_n * cfg.hidden);
@@ -159,13 +182,13 @@ pub const Weights = struct {
                 .mlp_conv = .{ .base = try w.putRaw(ck, "layers.{d}.mlp_conv.base_kernel", .{i}, &.{ 2, 2, cfg.hidden }), .proj = Projection.empty(d) },
             };
             errdefer l.free();
-            l.q_proj = try putLinear(gpa, d, ck, "layers.{d}.self_attn.q_proj.weight", .{i}, cfg.query_width, cfg.hidden);
-            l.k_proj = try putLinear(gpa, d, ck, "layers.{d}.self_attn.k_proj.weight", .{i}, cfg.kv_width, cfg.hidden);
-            l.v_proj = try putLinear(gpa, d, ck, "layers.{d}.self_attn.v_proj.weight", .{i}, cfg.kv_width, cfg.hidden);
-            l.o_proj = try putLinear(gpa, d, ck, "layers.{d}.self_attn.o_proj.weight", .{i}, cfg.hidden, cfg.query_width);
-            l.gate_proj = try putLinear(gpa, d, ck, "layers.{d}.mlp.gate_proj.weight", .{i}, cfg.intermediate, cfg.hidden);
-            l.up_proj = try putLinear(gpa, d, ck, "layers.{d}.mlp.up_proj.weight", .{i}, cfg.intermediate, cfg.hidden);
-            l.down_proj = try putLinear(gpa, d, ck, "layers.{d}.mlp.down_proj.weight", .{i}, cfg.hidden, cfg.intermediate);
+            l.q_proj = try putLinearMode(gpa, d, ck, "layers.{d}.self_attn.q_proj.weight", .{i}, cfg.query_width, cfg.hidden, mxfp8);
+            l.k_proj = try putLinearMode(gpa, d, ck, "layers.{d}.self_attn.k_proj.weight", .{i}, cfg.kv_width, cfg.hidden, mxfp8);
+            l.v_proj = try putLinearMode(gpa, d, ck, "layers.{d}.self_attn.v_proj.weight", .{i}, cfg.kv_width, cfg.hidden, mxfp8);
+            l.o_proj = try putLinearMode(gpa, d, ck, "layers.{d}.self_attn.o_proj.weight", .{i}, cfg.hidden, cfg.query_width, mxfp8);
+            l.gate_proj = try putLinearMode(gpa, d, ck, "layers.{d}.mlp.gate_proj.weight", .{i}, cfg.intermediate, cfg.hidden, mxfp8);
+            l.up_proj = try putLinearMode(gpa, d, ck, "layers.{d}.mlp.up_proj.weight", .{i}, cfg.intermediate, cfg.hidden, mxfp8);
+            l.down_proj = try putLinearMode(gpa, d, ck, "layers.{d}.mlp.down_proj.weight", .{i}, cfg.hidden, cfg.intermediate, mxfp8);
             l.attn_conv.proj = try putLinear(gpa, d, ck, "layers.{d}.attention_conv.kernel_projection.weight", .{i}, cfg.dyn_width, cfg.hidden);
             l.mlp_conv.proj = try putLinear(gpa, d, ck, "layers.{d}.mlp_conv.kernel_projection.weight", .{i}, cfg.dyn_width, cfg.hidden);
             w.layers[i] = l;

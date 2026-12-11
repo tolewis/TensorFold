@@ -185,6 +185,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     h.geometry(.at(l.pos + l.rows, l.seq.cap));
                     h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits });
                     if (taps.count > 0) h.values(&[_]u64{l.taps});
+                    if (retainSettleGraphs()) {
+                        if (l.keep) |keep| if (l.seq.state.len != 0) {
+                            for (keep.layers) |layer| {
+                                if (layer.state_out == 0) continue;
+                                h.fixed(@intFromBool(l.seq.state[0].ptr < layer.state_out));
+                                break;
+                            }
+                        };
+                    }
                     h.keep(l.keep);
                     rows += l.rows;
                 }

@@ -29,6 +29,8 @@ pub const block_size: usize = 8;
 pub const draft_rows: usize = block_size - 1; // 7
 pub const rank: usize = 256;
 pub const top_k: usize = 16;
+/// Vocabulary slices of the drafter's two-pass top-k (tf_fn_df2_topk16_part and _merge): one a lane of the merge.
+pub const topk_splits: usize = 32;
 pub const window_size: usize = 2048;
 pub const ring_size: usize = std.mem.alignForward(usize, window_size + block_size, 128); // 2176
 pub const vocab: usize = qwen4.vocab; // 248320

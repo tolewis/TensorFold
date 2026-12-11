@@ -66,7 +66,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 var ck = try core.Checkpoint.openModel(gpa, io, dir);
                 defer ck.close();
                 defer ck.release();
-                var loaded = try weights_mod.Weights.load(gpa, driver, &ck);
+                const weights_mode = if (std.c.getenv("TF_FLASHNEXT_DFLASH2_WEIGHTS")) |raw| blk: {
+                    const m = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+                    break :blk if (m.len == 0) true else std.mem.eql(u8, m, "mxfp8") or std.mem.eql(u8, m, "1");
+                } else true;
+                var loaded = try weights_mod.Weights.loadMode(gpa, driver, &ck, weights_mode);
                 errdefer loaded.deinit();
                 var kernels = try ops.Kernels.load(driver);
                 errdefer kernels.unload();
@@ -84,7 +88,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .verify_ops = verify_ops,
                     .chunk_cap = e.chunk,
                 };
-                std.log.info("flashnext CUDA DFlash2: loaded {s} (block={d}, top_k={d}, taps={any}, weights={d:.1} MiB)", .{ dir, config.block, config.top_k, config.taps, @as(f64, @floatFromInt(weights_mod.Weights.deviceBytes())) / (1024.0 * 1024.0) });
+                std.log.info("flashnext CUDA DFlash2: loaded {s} (block={d}, top_k={d}, taps={any}, weights={s} {d:.1} MiB)", .{ dir, config.block, config.top_k, config.taps, if (weights_mode) "mxfp8" else "bf16", @as(f64, @floatFromInt(weights_mod.Weights.deviceBytesMode(weights_mode))) / (1024.0 * 1024.0) });
                 return self;
             }
 
@@ -241,6 +245,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .window = cfg.window_size,
                     .ring = cfg.ring_size,
                     .chunks = chunk_count,
+                    .block = cfg.block_size,
                     .scale = 1.0 / @sqrt(128.0),
                 };
                 for (self.loaded.layers, 0..) |layer, i| {
@@ -267,7 +272,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const x_draft = s.x.ptr + cfg.hidden * 2;
                 try self.linear(e, stream, e.head_q.native.?, x_draft, s.logits.ptr, cfg.draft_rows);
                 try self.linear(e, stream, self.loaded.hidden_proj.native.?, x_draft, s.hid.ptr, cfg.draft_rows);
-                try ops.topk(&self.kernels, stream, s.logits.ptr, s.tval.ptr, s.tid.ptr, cfg.draft_rows);
+                try ops.topk(&self.kernels, stream, s.logits.ptr, s.tpv.ptr, s.tpi.ptr, s.tval.ptr, s.tid.ptr, cfg.draft_rows);
                 try ops.walk(&self.kernels, stream, s.tval.ptr, s.tid.ptr, s.hid.ptr, self.loaded.pred_cb, self.loaded.succ_cb, s.seq.ptr, &self.config);
             }
 
