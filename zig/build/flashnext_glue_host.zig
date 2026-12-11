@@ -53,4 +53,6 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     all.dependOn(&msg_starts_run.step);
     const host_cache = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_host_cache_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "cuda", .module = cuda }} });
     b.step("test-flashnext-host-cache-host", "WP-2A2 pinned slab pool and async copy-stream DMA contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_cache })).step);
+    const gdn_wy = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_gdn_wy_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
+    b.step("test-flashnext-gdn-wy-host", "WP-2A4 chunked-WY GDN prefill math and contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gdn_wy })).step);
 }
