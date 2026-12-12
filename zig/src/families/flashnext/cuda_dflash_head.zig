@@ -66,7 +66,7 @@ pub const Nvfp4Encoded = struct {
     }
 };
 
-fn maxAbsSlice(raw_bf16: []const u8, r0: usize, r1: usize, k: usize, out_max: *f32) void {
+pub fn maxAbsSlice(raw_bf16: []const u8, r0: usize, r1: usize, k: usize, out_max: *f32) void {
     var m: f32 = 0.0;
     for (r0..r1) |r| {
         const base = r * k;
@@ -78,7 +78,7 @@ fn maxAbsSlice(raw_bf16: []const u8, r0: usize, r1: usize, k: usize, out_max: *f
     out_max.* = m;
 }
 
-fn encodeNvfp4Slice(raw_bf16: []const u8, r0: usize, r1: usize, k: usize, global_scale: f32, codes: []u8, scales: []u8) void {
+pub fn encodeNvfp4Slice(raw_bf16: []const u8, r0: usize, r1: usize, k: usize, global_scale: f32, codes: []u8, scales: []u8) void {
     const groups = k / 16;
     const half_k = k / 2;
     const denom = 6.0 * global_scale;
@@ -185,7 +185,7 @@ fn mxfp8ExponentFor(top: f32) i32 {
     return std.math.clamp(e, -126, 127);
 }
 
-fn encodeMxfp8Slice(raw_bf16: []const u8, r0: usize, r1: usize, k: usize, codes: []u8, scales: []u8) void {
+pub fn encodeMxfp8Slice(raw_bf16: []const u8, r0: usize, r1: usize, k: usize, codes: []u8, scales: []u8) void {
     const g_per_row = k / mxfp8_group;
     for (r0..r1) |r| {
         for (0..g_per_row) |rg| {

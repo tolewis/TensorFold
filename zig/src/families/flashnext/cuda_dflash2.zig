@@ -55,6 +55,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             scratch: Scratch,
             verify_ops: verify_mod.Verify,
             chunk_cap: usize = mtp.base_rows,
+            // WP4-D3: the pinned staging + one event make the drafted-seq readback a single
+            // blocking host wait per round (an async copy + one cuEventSynchronize), never a
+            // stream.synchronize plus a blocking cuMemcpyDtoH pair.
+            seq_evt: cuda.abi.Event = null,
+            seq_pin: cuda.memory.HostBuffer = undefined,
             // Load-time measured costs for core/lanes depth & shared-round pricing.
             step_ms: f64 = 0,
             window_costs: [max_timed_windows]lanes.config.Cost = undefined,
@@ -72,6 +77,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 } else true;
                 var loaded = try weights_mod.Weights.loadMode(gpa, driver, &ck, weights_mode);
                 errdefer loaded.deinit();
+                var seq_pin = try cuda.memory.HostBuffer.alloc(driver, cfg.block_size * 4);
+                errdefer seq_pin.free();
+                var seq_evt: cuda.abi.Event = null;
+                try driver.check(driver.api.cuEventCreate(&seq_evt, 2), "cuEventCreate");
+                errdefer _ = driver.api.cuEventDestroy_v2(seq_evt);
                 var kernels = try ops.Kernels.load(driver);
                 errdefer kernels.unload();
                 var scratch = try Scratch.init(driver, !e.batch_k.native_lane.clusters);
@@ -87,6 +97,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .scratch = scratch,
                     .verify_ops = verify_ops,
                     .chunk_cap = e.chunk,
+                    .seq_evt = seq_evt,
+                    .seq_pin = seq_pin,
                 };
                 std.log.info("flashnext CUDA DFlash2: loaded {s} (block={d}, top_k={d}, taps={any}, weights={s} {d:.1} MiB)", .{ dir, config.block, config.top_k, config.taps, if (weights_mode) "mxfp8" else "bf16", @as(f64, @floatFromInt(weights_mod.Weights.deviceBytesMode(weights_mode))) / (1024.0 * 1024.0) });
                 return self;
@@ -94,10 +106,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             pub fn deinit(self: *Drafter) void {
                 self.verify_ops.deinit(self.gpa);
+                if (self.seq_evt != null) _ = self.seq_pin.d.api.cuEventDestroy_v2(self.seq_evt);
+                self.seq_pin.free();
                 self.scratch.deinit();
                 self.kernels.unload();
                 self.loaded.deinit();
                 self.gpa.destroy(self);
+            }
+
+            /// The one blocking host wait per draft round (WP4-D3): device seq to pinned staging
+            /// plus one event synchronize over the enqueued block graph. Never cuStreamSynchronize.
+            pub fn readbackSeq(d: *const cuda.Driver, stream: cuda.Stream, seq: cuda.DeviceBuffer, stage: []u8, event: cuda.abi.Event) !void {
+                try seq.downloadAsync(0, stage, stream.handle);
+                try d.check(d.api.cuEventRecord(event, stream.handle), "cuEventRecord");
+                try d.check(d.api.cuEventSynchronize(event), "cuEventSynchronize");
             }
 
             /// Model facts for a Flash Next CUDA engine serving with this DFlash2 drafter.
@@ -310,6 +332,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try s.ids.uploadAsync(0, std.mem.sliceAsBytes(&ids), stream.handle);
                 try s.seq.uploadAsync(0, std.mem.asBytes(&pending), stream.handle);
                 try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
+                // All three tiny H2D payloads go through copy_source's pinned staging (cuMemHostAlloc),
+                // so cuMemcpyHtoDAsync keeps its async path instead of a hidden pageable stall.
                 if (!window_graph.enabled()) return self.encodeBlockBody(e, stream, lane, chunk_count);
                 if (lane.graph_exec == null or lane.graph_chunks != chunk_count) {
                     lane.clearGraph();
@@ -383,7 +407,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     var best_ms: f64 = std.math.inf(f64);
                     for (0..4) |run| {
                         const t0 = nowMs(e.io);
-                        if (e.lazy_head) |*lh| if (w <= @import("cuda_lazy_head.zig").max_dispatch_rows) {
+                        if (e.lazy_head) |*lh| if (w <= @import("cuda_lazy_head.zig").maxDispatchRows()) {
                             try self.verifyMode(Tri, tri, e, stream, &seq, &d, &lane, probe_ids[0..w], true);
                             try lh.downloadArgmax(stream, w, sampled[0..w]);
                         } else {
@@ -417,9 +441,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (lane.end != anchor) return error.DraftContextGap;
                 if (pending >= cfg.vocab) return error.DraftToken;
                 try self.encodeBlock(e, stream, lane, pending, anchor);
-                try stream.synchronize();
+                // One blocking wait per round: an async copy into pinned staging plus one event
+                // synchronize over the block graph (the irreducible commit). Zero stream.synchronize.
+                try Drafter.readbackSeq(stream.d, stream, self.scratch.seq, self.seq_pin.bytes, self.seq_evt);
                 var seq: [cfg.block_size]u32 = undefined;
-                try self.scratch.seq.download(0, std.mem.sliceAsBytes(&seq));
+                @memcpy(std.mem.asBytes(&seq), self.seq_pin.bytes[0..@sizeOf(@TypeOf(seq))]);
                 for (0..depth) |j| {
                     const tok = seq[1 + j];
                     if (tok >= cfg.vocab) break;

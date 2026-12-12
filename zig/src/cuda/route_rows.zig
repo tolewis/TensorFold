@@ -69,12 +69,35 @@ pub const RouteRows = struct {
     topk_fn: Function,
     topk_warp_fn: Function,
     topk_warp_ep_fn: Function,
+    plan_q4_mod: Module = undefined,
+    logits_q4_fn: Function = undefined,
+    topk_plan_q4_fn: Function = undefined,
+    has_plan_q4: bool = false,
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.route_rows);
         errdefer mod.unload();
-        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .mid32_fn = try mod.function("tf_route_logits_m32"), .mid64_fn = try mod.function("tf_route_logits_m64"), .slice_fn = try mod.function("tf_route_logits_slice"), .fused_fn = try mod.function("tf_route_fused_decode"), .fused_v2_fn = try mod.function("tf_route_fused_decode_v2"), .topk_fn = try mod.function("tf_route_topk"), .topk_warp_fn = try mod.function("tf_route_topk_warp"), .topk_warp_ep_fn = try mod.function("tf_route_topk_warp_ep") };
+        var plan_q4_mod = try Module.load(d, kernels.route_plan_fused_sm120);
+        errdefer plan_q4_mod.unload();
+        const r: RouteRows = .{
+            .mod = mod,
+            .logits_fn = try mod.function("tf_route_logits"),
+            .few_fn = try mod.function("tf_route_logits_few"),
+            .wide_fn = try mod.function("tf_route_logits_wide"),
+            .mid32_fn = try mod.function("tf_route_logits_m32"),
+            .mid64_fn = try mod.function("tf_route_logits_m64"),
+            .slice_fn = try mod.function("tf_route_logits_slice"),
+            .fused_fn = try mod.function("tf_route_fused_decode"),
+            .fused_v2_fn = try mod.function("tf_route_fused_decode_v2"),
+            .topk_fn = try mod.function("tf_route_topk"),
+            .topk_warp_fn = try mod.function("tf_route_topk_warp"),
+            .topk_warp_ep_fn = try mod.function("tf_route_topk_warp_ep"),
+            .plan_q4_mod = plan_q4_mod,
+            .logits_q4_fn = try plan_q4_mod.function("tf_route_logits_q4"),
+            .topk_plan_q4_fn = try plan_q4_mod.function("tf_topk_plan_fused_q4"),
+            .has_plan_q4 = true,
+        };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
         try r.mid32_fn.allowDynamicShared(mid32_shared);
@@ -86,7 +109,65 @@ pub const RouteRows = struct {
     }
 
     pub fn unload(g: *RouteRows) void {
+        if (g.has_plan_q4) g.plan_q4_mod.unload();
         g.mod.unload();
+    }
+
+    /// WP4-D4: 129-CTA 2-expert/CTA decode router GEMM + PDL-chained single-CTA fused Top-K & MoE plan.
+    /// 0-ULP bit/integer-exact to tf_route_logits_slice + tf_route_topk_warp + tf_plan_kernel_wm.
+    pub fn routeTopkPlanQ4(
+        g: *const RouteRows,
+        s: Stream,
+        x: u64,
+        x_ld: usize,
+        w: u64,
+        out: u64,
+        picks: u64,
+        wts: u64,
+        rows: usize,
+        d: usize,
+        ne: usize,
+        nl: usize,
+        top_k: usize,
+        slots: usize,
+        shared: bool,
+        e_plan: usize,
+        tile: usize,
+        members: u64,
+        items: u64,
+        counts: u64,
+    ) !void {
+        const need_logits = ne + @intFromBool(shared);
+        const need_slots = top_k + @intFromBool(shared);
+        if (!g.has_plan_q4 or rows == 0 or rows > 16 or d % 64 != 0 or x_ld % 8 != 0 or x % 16 != 0 or w % 16 != 0) return error.RowShape;
+        if (ne == 0 or ne > warp_experts or top_k == 0 or top_k > warp_picks or top_k > ne or slots != need_slots or nl < need_logits) return error.RowShape;
+        if (e_plan == 0 or e_plan > warp_experts or tile == 0 or rows * slots > warp_experts) return error.RowShape;
+        var a1: launch_.Args = .{};
+        a1.add(x);
+        a1.add(@as(i32, @intCast(x_ld)));
+        a1.add(w);
+        a1.add(out);
+        for ([_]usize{ rows, d, nl }) |v| a1.add(@as(i32, @intCast(v)));
+        try launch_.launch(g.logits_q4_fn, .{
+            .pdl = g.pdl,
+            .grid = .{ .x = 1, .y = @intCast((nl + 1) / 2), .z = 1 },
+            .block = .{ .x = 32, .y = 1, .z = 1 },
+        }, s, &a1);
+
+        var a2: launch_.Args = .{};
+        a2.add(out);
+        for ([_]usize{ nl, ne, top_k }) |v| a2.add(@as(i32, @intCast(v)));
+        a2.add(picks);
+        a2.add(wts);
+        for ([_]usize{ slots, @intFromBool(shared), rows, e_plan, tile }) |v| a2.add(@as(i32, @intCast(v)));
+        a2.add(members);
+        a2.add(items);
+        a2.add(counts);
+        try launch_.launch(g.topk_plan_q4_fn, .{
+            .pdl = g.pdl,
+            .grid = .{ .x = 1, .y = 1, .z = 1 },
+            .block = .{ .x = 512, .y = 1, .z = 1 },
+        }, s, &a2);
     }
 
     /// Router logits using mid-batch 32x16 / 64x16 tiles for 17..128 rows (exact K-ascending MMA order).

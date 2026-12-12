@@ -47,7 +47,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         const shared = n > 1 and cap > 1;
                         const can_lazy: bool = blk: {
                             const lh_opt = self.engine.lazy_head;
-                            if (lh_opt == null or rows > lazy_head.max_dispatch_rows or parts.verifyHostLogits()) break :blk false;
+                            if (lh_opt == null or rows > lazy_head.maxDispatchRows() or parts.verifyHostLogits()) break :blk false;
                             for (drafted[at..][0..n]) |wi| if (!isPureGreedy(wins[wi])) break :blk false;
                             break :blk true;
                         };

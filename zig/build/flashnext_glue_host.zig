@@ -47,6 +47,9 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     all.dependOn(&loop_cd_run.step);
     b.step("test-flashnext-loop-contract-host", "LoopCD kernel contract: fn_loop_cd emulated on the CPU through the gates references, and its planted faults").dependOn(&loop_cd_run.step);
     b.step("test-flashnext-glue-contract-host", "The flashnext prompt contract's served row range and its state alias").dependOn(&run.step);
+    // WP4-D5: c=2 adaptive chunk + TF_NVFP4_EVICT_FIRST flag host checks (no GPU)
+    const c2_conc = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_c2_conc_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "core", .module = core }} });
+    b.step("test-flashnext-c2-conc-host", "WP4-D5 c=2 adaptive chunk pieces and the PDL/EVICT flag constants, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c2_conc })).step);
     const msg_starts = b.createModule(.{ .root_source_file = b.path("zig/src/native/flashnext_message_starts_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "engine_api", .module = family.import_table.get("engine_api").? }, .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda }, .{ .name = "flashnext", .module = family } } });
     const msg_starts_run = b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} }));
     b.step("test-flashnext-message-starts-host", "Flash Next's proven message starts, cut plan, budget and cache-off parity").dependOn(&msg_starts_run.step);
@@ -60,6 +63,8 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const dflash_head = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_dflash_head_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } } });
     b.step("test-flashnext-dflash-head-host", "WP-3A quantized DFlash2 draft lm_head encoder contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dflash_head })).step);
     b.step("test-nvfp4-w4a4-host", "NVFP4 W4A4 expert tiles: quantizer, fragment and scale layout against the real packer, launch ABI, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"w4a4:"} })).step);
+    const dense_quant = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_dense_quant_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } } });
+    b.step("test-flashnext-dense-quant-host", "WP4-D1 load-time MXFP8/NVFP4 dense projection encoders and sm_12x wave-balanced split-K, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dense_quant })).step);
     const lazy_head = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_lazy_head_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
     b.step("test-flashnext-lazy-head-host", "WP-3B lazy lm_head Q8-row certification and BF16-rounded rescore contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lazy_head })).step);
     const prompt_fp8 = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"qmmf prompt fp8:"} }));
@@ -69,4 +74,17 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     b.step("test-flashnext-ttft-dflash-host", "WP4-P5 deferred prompt-end snapshot gates and the DFlash2 draft-depth audit, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ttft_dflash })).step);
     const hc_qsa = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_hc_qsa_prefill_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "cuda", .module = cuda }} });
     b.step("test-flashnext-hc-qsa-prefill-host", "WP4-P4 BM=64 HC prefill and packed-8-bit-V FP8 QSA attention reference contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hc_qsa })).step);
+    const skinny_run = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"qmmf skinny:"} }));
+    b.step("test-qmmf-skinny-host", "WP4-D2 SM120 skinny BF16 LDG.E.NA.128 warp-GEMV and fused shared-expert SwiGLU without a GPU").dependOn(&skinny_run.step);
+    all.dependOn(&skinny_run.step);
+    // WP4-D3: the DFlash2 PDL launch-attribute and zero-extra-sync readback contract.
+    const dflash_pdl = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_dflash2_pdl_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
+    var pdl_imports = family.import_table.iterator();
+    while (pdl_imports.next()) |e| dflash_pdl.addImport(e.key_ptr.*, e.value_ptr.*);
+    const dflash_pdl_step = b.step("test-flashnext-dflash2-pdl-host", "WP4-D3 DFlash2 PDL launches carry the opt-in attribute; readback keeps exactly one event sync per round");
+    dflash_pdl_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dflash_pdl, .filters = &.{"Flash Next DFlash2 PDL"} })).step);
+    const hc_route_fuse = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_hc_route_fuse_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "cuda", .module = cuda }} });
+    const hc_route_run = b.addRunArtifact(b.addTest(.{ .root_module = hc_route_fuse }));
+    b.step("test-flashnext-hc-route-fuse-host", "WP4-D4 SM120 cluster-DSMEM HC pre-mix and 129-CTA fused route+topk+plan parity, without a GPU").dependOn(&hc_route_run.step);
+    all.dependOn(&hc_route_run.step);
 }

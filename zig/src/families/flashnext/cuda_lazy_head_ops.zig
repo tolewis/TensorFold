@@ -9,16 +9,22 @@ pub const LazyHead = struct {
     mod: cuda.Module,
     prep_fn: cuda.Function,
     scan_fn: cuda.Function,
+    scan_tc_fn: cuda.Function = undefined,
     rescore_fn: cuda.Function,
     fallback_fn: cuda.Function,
     fallback_finish_fn: cuda.Function,
     draft_logits_fn: cuda.Function,
+    use_tc: bool = false,
     wq: cuda.DeviceBuffer,
     scale: cuda.DeviceBuffer,
     err: cuda.DeviceBuffer,
     wnorm: cuda.DeviceBuffer,
     scratch: cuda.DeviceBuffer,
     vocab: u32,
+    /// WP4-D3: TF_FLASHNEXT_PDL opt-in; adds the programmatic launch attribute on
+    /// prep -> scan_q8 -> rescore so the SM prologues overlap while each kernel still
+    /// reads each predecessor's outputs only after enter()'s griddepcontrol.wait.
+    pdl: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, driver: *const cuda.Driver, raw_bf16: []const u8, vocab: usize) !LazyHead {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -31,10 +37,12 @@ pub const LazyHead = struct {
         errdefer mod.unload();
         const prep_fn = try mod.function(lh.prep_symbol);
         const scan_fn = try mod.function(lh.scan_symbol);
+        const scan_tc_fn = try mod.function(lh.scan_tc_symbol);
         const rescore_fn = try mod.function(lh.rescore_symbol);
         const fallback_fn = try mod.function(lh.fallback_symbol);
         const fallback_finish_fn = try mod.function(lh.fallback_finish_symbol);
         const draft_logits_fn = try mod.function(lh.draft_logits_symbol);
+        const use_tc = lh.tcEnabledEnv();
         try scan_fn.allowDynamicShared(lh.scanSmem(lh.max_rows));
         try draft_logits_fn.allowDynamicShared(lh.draftSmem(lh.max_rows));
 
@@ -50,22 +58,25 @@ pub const LazyHead = struct {
         errdefer scratch.free();
 
         const total_mib = @as(f64, @floatFromInt(wq.len + scale.len + err_buf.len + wnorm_buf.len + scratch.len)) / (1024.0 * 1024.0);
-        std.log.info("flashnext: TF_FLASHNEXT_LAZY_HEAD=1: Q8-row __dp4a lm_head proxy loaded (V={d}, D={d}, {d:.1} MiB VRAM)", .{ v, lh.dim, total_mib });
+        std.log.info("flashnext: TF_FLASHNEXT_LAZY_HEAD=1: Q8-row {s} lm_head proxy loaded (V={d}, D={d}, {d:.1} MiB VRAM, max_dispatch_rows={d})", .{ if (use_tc) "m16n8k32-TC" else "__dp4a", v, lh.dim, total_mib, if (use_tc) lh.max_rows else lh.max_dispatch_rows });
 
         return .{
             .mod = mod,
             .prep_fn = prep_fn,
             .scan_fn = scan_fn,
+            .scan_tc_fn = scan_tc_fn,
             .rescore_fn = rescore_fn,
             .fallback_fn = fallback_fn,
             .fallback_finish_fn = fallback_finish_fn,
             .draft_logits_fn = draft_logits_fn,
+            .use_tc = use_tc,
             .wq = wq,
             .scale = scale,
             .err = err_buf,
             .wnorm = wnorm_buf,
             .scratch = scratch,
             .vocab = v,
+            .pdl = try @import("cuda_pdl.zig").read(driver),
         };
     }
 
@@ -92,9 +103,9 @@ pub const LazyHead = struct {
             a.add(x);
             a.add(self.scratch.ptr);
             a.add(r_i32);
-            try cuda.launch.launch(self.prep_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = lh.scan_block } }, stream, &a);
+            try cuda.launch.launch(self.prep_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = lh.scan_block }, .pdl = self.pdl }, stream, &a);
         }
-        // Kernel 1: certified Q8xQ8 __dp4a proxy scan.
+        // Kernel 1: certified Q8xQ8 proxy scan (m16n8k32 Tensor Core for rows>=2 when TF_FLASHNEXT_LAZY_HEAD_TC=1).
         {
             var a: cuda.Args = .{};
             a.add(self.wq.ptr);
@@ -104,7 +115,11 @@ pub const LazyHead = struct {
             a.add(self.scratch.ptr);
             a.add(r_i32);
             a.add(v_i32);
-            try cuda.launch.launch(self.scan_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block }, .shared = lh.scanSmem(r32) }, stream, &a);
+            if (self.use_tc and rows >= 2) {
+                try cuda.launch.launch(self.scan_tc_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block }, .pdl = self.pdl }, stream, &a);
+            } else {
+                try cuda.launch.launch(self.scan_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block }, .shared = lh.scanSmem(r32), .pdl = self.pdl }, stream, &a);
+            }
         }
         // Kernel 2: exact BF16-rounded top-1 pivot + certified rescore.
         {
@@ -114,7 +129,7 @@ pub const LazyHead = struct {
             a.add(self.scratch.ptr);
             a.add(r_i32);
             a.add(v_i32);
-            try cuda.launch.launch(self.rescore_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = lh.scan_block } }, stream, &a);
+            try cuda.launch.launch(self.rescore_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = lh.scan_block }, .pdl = self.pdl }, stream, &a);
         }
         // Kernel 3a: parallel 680-block fail-closed exact BF16 fallback (< 1.5 us early-out when not triggered).
         {
@@ -124,14 +139,14 @@ pub const LazyHead = struct {
             a.add(self.scratch.ptr);
             a.add(r_i32);
             a.add(v_i32);
-            try cuda.launch.launch(self.fallback_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block } }, stream, &a);
+            try cuda.launch.launch(self.fallback_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block }, .pdl = self.pdl }, stream, &a);
         }
         // Kernel 3b: unpack parallel fallback winner into out_id / out_val if triggered.
         {
             var a: cuda.Args = .{};
             a.add(self.scratch.ptr);
             a.add(r_i32);
-            try cuda.launch.launch(self.fallback_finish_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = 32 } }, stream, &a);
+            try cuda.launch.launch(self.fallback_finish_fn, .{ .grid = .{ .x = r32 }, .block = .{ .x = 32 }, .pdl = self.pdl }, stream, &a);
         }
     }
 
@@ -161,6 +176,6 @@ pub const LazyHead = struct {
         a.add(out_bf16);
         a.add(@as(i32, @intCast(rows)));
         a.add(@as(i32, @intCast(self.vocab)));
-        try cuda.launch.launch(self.draft_logits_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block }, .shared = lh.draftSmem(r32) }, stream, &a);
+        try cuda.launch.launch(self.draft_logits_fn, .{ .grid = .{ .x = lh.scan_grid }, .block = .{ .x = lh.scan_block }, .shared = lh.draftSmem(r32), .pdl = self.pdl }, stream, &a);
     }
 };

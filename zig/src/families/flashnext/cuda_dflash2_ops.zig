@@ -41,6 +41,8 @@ pub const Kernels = struct {
     topk_part_fn: cuda.Function,
     topk_merge_fn: cuda.Function,
     walk_fn: cuda.Function,
+    /// WP4-D3: TF_FLASHNEXT_PDL opt-in; each block-graph launch carries it.
+    pdl: bool = false,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -61,6 +63,7 @@ pub const Kernels = struct {
             .topk_part_fn = try mod.function("tf_fn_df2_topk16_part"),
             .topk_merge_fn = try mod.function("tf_fn_df2_topk16_merge"),
             .walk_fn = try mod.function("tf_fn_df2_walk"),
+            .pdl = try @import("cuda_pdl.zig").read(d),
         };
     }
 
@@ -70,8 +73,8 @@ pub const Kernels = struct {
     }
 };
 
-fn go(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.Args) !void {
-    try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, a);
+fn go(pd: bool, f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.Args) !void {
+    try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads }, .pdl = pd }, s, a);
 }
 
 pub fn embed(k: *const Kernels, s: cuda.Stream, ids: u64, table: u64, out: u64, rows: usize) !void {
@@ -81,7 +84,7 @@ pub fn embed(k: *const Kernels, s: cuda.Stream, ids: u64, table: u64, out: u64, 
     a.add(table);
     a.add(EmbedArgs{ .rows = @intCast(rows), .width = cfg.hidden });
     a.add(out);
-    try go(k.embed_fn, s, .{ .x = @intCast(rows) }, 256, &a);
+    try go(k.pdl, k.embed_fn, s, .{ .x = @intCast(rows) }, 256, &a);
 }
 
 pub fn norm16(k: *const Kernels, s: cuda.Stream, x: u64, weight: u64, out: u64, rows: usize, c: *const cfg.Config) !void {
@@ -91,7 +94,7 @@ pub fn norm16(k: *const Kernels, s: cuda.Stream, x: u64, weight: u64, out: u64, 
     a.add(weight);
     a.add(NormArgs{ .rows = @intCast(rows), .width = cfg.hidden, .eps = c.eps, .add = 0 });
     a.add(out);
-    try go(k.norm16_fn, s, .{ .x = @intCast(rows) }, 256, &a);
+    try go(k.pdl, k.norm16_fn, s, .{ .x = @intCast(rows) }, 256, &a);
 }
 
 pub fn norm(k: *const Kernels, s: cuda.Stream, residual: u64, x: u64, weight: u64, out: u64, rows: usize, add: bool, c: *const cfg.Config) !void {
@@ -102,7 +105,7 @@ pub fn norm(k: *const Kernels, s: cuda.Stream, residual: u64, x: u64, weight: u6
     a.add(weight);
     a.add(NormArgs{ .rows = @intCast(rows), .width = cfg.hidden, .eps = c.eps, .add = @intFromBool(add) });
     a.add(out);
-    try go(k.norm_fn, s, .{ .x = @intCast(rows) }, 256, &a);
+    try go(k.pdl, k.norm_fn, s, .{ .x = @intCast(rows) }, 256, &a);
 }
 
 pub fn conv(k: *const Kernels, s: cuda.Stream, x: u64, dyn: u64, base: u64, out: u64, rows: usize, side: u32) !void {
@@ -113,7 +116,7 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, x: u64, dyn: u64, base: u64, out:
     a.add(base);
     a.add(ConvArgs{ .rows = @intCast(rows), .width = cfg.hidden, .block = cfg.block_size, .groups = cfg.conv_groups, .side = side });
     a.add(out);
-    try go(k.conv_fn, s, .{ .x = (cfg.hidden + 255) / 256, .y = @intCast(rows) }, 256, &a);
+    try go(k.pdl, k.conv_fn, s, .{ .x = (cfg.hidden + 255) / 256, .y = @intCast(rows) }, 256, &a);
 }
 
 pub fn ctxKv(k: *const Kernels, s: cuda.Stream, kr: u64, vr: u64, kw: u64, ring_k: u64, ring_v: u64, rows: usize, pos0: u64, c: *const cfg.Config) !void {
@@ -125,7 +128,7 @@ pub fn ctxKv(k: *const Kernels, s: cuda.Stream, kr: u64, vr: u64, kw: u64, ring_
     a.add(CtxArgs{ .rows = @intCast(rows), .pos0 = @intCast(pos0), .ring = cfg.ring_size, .eps = c.eps, .theta = c.theta });
     a.add(ring_k);
     a.add(ring_v);
-    try go(k.ctx_kv_fn, s, .{ .x = cfg.kv_heads, .y = @intCast(rows) }, 32, &a);
+    try go(k.pdl, k.ctx_kv_fn, s, .{ .x = cfg.kv_heads, .y = @intCast(rows) }, 32, &a);
 }
 
 pub fn blockQkv(k: *const Kernels, s: cuda.Stream, qr: u64, kr: u64, vr: u64, qw: u64, kw: u64, meta: u64, q: u64, kb: u64, vb: u64, c: *const cfg.Config) !void {
@@ -140,7 +143,7 @@ pub fn blockQkv(k: *const Kernels, s: cuda.Stream, qr: u64, kr: u64, vr: u64, qw
     a.add(q);
     a.add(kb);
     a.add(vb);
-    try go(k.block_qkv_fn, s, .{ .x = cfg.q_heads + cfg.kv_heads, .y = cfg.block_size }, 32, &a);
+    try go(k.pdl, k.block_qkv_fn, s, .{ .x = cfg.q_heads + cfg.kv_heads, .y = cfg.block_size }, 32, &a);
 }
 
 pub fn attend(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, ring_k: u64, ring_v: u64, meta: u64, part: u64, out: u64, a_in: AttendArgs) !void {
@@ -154,12 +157,12 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, ring_
     a.add(meta);
     a.add(a_in);
     a.add(part);
-    try go(k.attend_fn, s, .{ .x = cfg.kv_heads, .y = a_in.rows, .z = a_in.chunks }, 128, &a);
+    try go(k.pdl, k.attend_fn, s, .{ .x = cfg.kv_heads, .y = a_in.rows, .z = a_in.chunks }, 128, &a);
     var m: cuda.Args = .{};
     m.add(part);
     m.add(a_in);
     m.add(out);
-    try go(k.merge_fn, s, .{ .x = cfg.q_heads, .y = a_in.rows }, 32, &m);
+    try go(k.pdl, k.merge_fn, s, .{ .x = cfg.q_heads, .y = a_in.rows }, 32, &m);
 }
 
 pub fn silu(k: *const Kernels, s: cuda.Stream, gate: u64, up: u64, out: u64, count: usize) !void {
@@ -169,7 +172,7 @@ pub fn silu(k: *const Kernels, s: cuda.Stream, gate: u64, up: u64, out: u64, cou
     a.add(up);
     a.add(ActArgs{ .count = @intCast(count) });
     a.add(out);
-    try go(k.silu_fn, s, .{ .x = @intCast((count + 255) / 256) }, 256, &a);
+    try go(k.pdl, k.silu_fn, s, .{ .x = @intCast((count + 255) / 256) }, 256, &a);
 }
 
 pub fn topk(k: *const Kernels, s: cuda.Stream, logits: u64, part_vals: u64, part_ids: u64, vals: u64, ids: u64, rows: usize) !void {
@@ -180,14 +183,14 @@ pub fn topk(k: *const Kernels, s: cuda.Stream, logits: u64, part_vals: u64, part
     a.add(shape);
     a.add(part_vals);
     a.add(part_ids);
-    try go(k.topk_part_fn, s, .{ .x = cfg.topk_splits, .y = @intCast(rows) }, 256, &a);
+    try go(k.pdl, k.topk_part_fn, s, .{ .x = cfg.topk_splits, .y = @intCast(rows) }, 256, &a);
     var m: cuda.Args = .{};
     m.add(part_vals);
     m.add(part_ids);
     m.add(shape);
     m.add(vals);
     m.add(ids);
-    try go(k.topk_merge_fn, s, .{ .x = @intCast(rows) }, 32, &m);
+    try go(k.pdl, k.topk_merge_fn, s, .{ .x = @intCast(rows) }, 32, &m);
 }
 
 pub fn walk(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pred_cb: u64, succ_cb: u64, seq: u64, c: *const cfg.Config) !void {
@@ -199,5 +202,5 @@ pub fn walk(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pr
     a.add(succ_cb);
     a.add(WalkArgs{ .slots = cfg.draft_rows, .rank = cfg.rank, .top = cfg.top_k, .vocab = cfg.vocab, .softcap = c.softcap });
     a.add(seq);
-    try go(k.walk_fn, s, .{ .x = 1 }, 256, &a);
+    try go(k.pdl, k.walk_fn, s, .{ .x = 1 }, 256, &a);
 }

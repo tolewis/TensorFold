@@ -68,6 +68,85 @@ pub fn pinned(w: Weight, sk: u32) error{BadSplit}!Weight {
     return out;
 }
 
+/// TF_QMMF_WAVE_SPLITK=1: resident blocks an SM the wave model assumes (two a SM: 340 on a 170-SM RTX 5090).
+pub const wave_fill: usize = 2;
+
+/// The launch a decode call of 16 rows or fewer makes, as `tile` picks it: 64-column blocks, or 32 (MXFP8, BF16) or 16 (BF16) when few.
+pub const Wave = struct {
+    sms: usize,
+    half_below: usize,
+    quarter_below: usize,
+
+    /// The shipped thresholds for a device (Lane.load: half tiles below two blocks an SM, BF16 quarter tiles below 128).
+    pub fn forDevice(sms: usize) !Wave {
+        const half = try halfBelow(sms);
+        return .{ .sms = sms, .half_below = half, .quarter_below = if (sms >= 96 and half != 0) quarter_below_default else 0 };
+    }
+
+    /// Blocks a 16-row call of `n` outputs launches with `sk` K slices.
+    pub fn blocks(w: Wave, mode: Mode, n: usize, sk: usize) usize {
+        const b64 = (n + 63) / 64;
+        const b32 = (n + 31) / 32;
+        if (mode == .bf16 and w.quarter_below != 0 and b32 * sk < w.quarter_below) return (n + 15) / 16 * sk;
+        if ((mode == .bf16 or mode == .mxfp8) and w.half_below != 0 and b64 * sk < w.half_below) return b32 * sk;
+        return b64 * sk;
+    }
+
+    /// Modelled time of the call in units of one unsliced block: whole waves of `wave_fill` blocks an SM, a slice's share of K, a small price a slice.
+    pub fn cost(w: Wave, mode: Mode, n: usize, sk: usize) f64 {
+        const slots = wave_fill * w.sms;
+        const waves = (w.blocks(mode, n, sk) + slots - 1) / slots;
+        return @as(f64, @floatFromInt(waves)) / @as(f64, @floatFromInt(sk)) + 0.01 * @as(f64, @floatFromInt(sk - 1));
+    }
+};
+
+/// Whether `sk` slices a K of `k` the way `pinned` allows: a power of two to 8 dividing the groups, leaving 8 or more a slice.
+pub fn validSlices(k: usize, sk: u32) bool {
+    const groups = k / group;
+    return k % group == 0 and sk != 0 and sk <= 8 and sk & (sk - 1) == 0 and groups % sk == 0 and (sk == 1 or groups / sk >= 8);
+}
+
+/// A slice count that fills whole waves, from the shape and the device alone (never the row count, so a row's bits stay put).
+/// Keeps `base` unless the best valid count models at least 5% faster.
+pub fn waveSplitK(mode: Mode, n: usize, k: usize, w: Wave, base: u32) u32 {
+    var best = base;
+    var best_cost = w.cost(mode, n, base);
+    const limit = best_cost * 0.95;
+    var sk: u32 = 1;
+    while (sk <= 8) : (sk *= 2) {
+        if (!validSlices(k, sk)) continue;
+        const c = w.cost(mode, n, sk);
+        if (c < limit and c < best_cost) {
+            best = sk;
+            best_cost = c;
+        }
+    }
+    return best;
+}
+
+/// TF_QMMF_WAVE_SPLITK (default 0): sm_12x decode projections pin their slices to fill whole waves.
+pub fn waveSplitEnabled() !bool {
+    return @import("sys").environment.read(bool, "TF_QMMF_WAVE_SPLITK", false);
+}
+
+/// `w` with its slices wave-balanced on this device when TF_QMMF_WAVE_SPLITK=1 and the device is sm_12x; else `w` untouched.
+/// A weight already pinned (a tensor-parallel cut), or one that is not BF16, MXFP8 or NVFP4, keeps its slices.
+pub fn waveWeight(d: *const Driver, w: Weight) !Weight {
+    if (w.sk != 0 or w.n == 0 or !(w.mode == .bf16 or w.mode == .mxfp8 or w.mode == .fp4)) return w;
+    if (!try waveSplitEnabled()) return w;
+    var dev: abi.Device = 0;
+    try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+    var major: c_int = 0;
+    try d.check(d.api.cuDeviceGetAttribute(&major, .compute_capability_major, dev), "cuDeviceGetAttribute");
+    if (major < 12) return w;
+    var sms: c_int = 0;
+    try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
+    const base = splitK(w.n, w.k);
+    const sk = waveSplitK(w.mode, w.n, w.k, try Wave.forDevice(@intCast(@max(sms, 1))), base);
+    if (sk == base) return w;
+    return pinned(w, sk) catch w;
+}
+
 /// The base tile and slice meeting from shapes alone; Lane may enlarge a BF16 prompt tile on sm_12x.
 pub const Plan = struct { bm: u32, sk: u32, fused: bool, cluster: bool, reduce: bool };
 
@@ -205,11 +284,14 @@ pub const Lane = struct {
     shared_down: [4]Function = undefined,
     shared_down_quarter: ?Function = null,
     shared_down_fp4: [4]Function = undefined,
+    shared_down_mxfp8: [4]Function = undefined,
     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
     fuse_split_n: usize = 0,
     fuse_s: [2][2][2]Function = undefined, // by halfModeIndex, Out, row tile 16 then 32: the fused form at decode rows
     fuse_s_fp4: quant.FuseFp4 = undefined,
     many: [6]Function = undefined,
+    many_fp4_half: [2]Function = undefined, // FP4 32-col half tile, plain then clustered
+    many_mxfp8: [4]Function = undefined, // MXFP8 64-col then 32-col half tile, each plain then clustered
     many_bf16: [4]Function = undefined, // quarter 16-col then half 32-col, each plain then clustered
     prompt: ?[2][2]Function = null, // BF16: Out, then plain / fused; loadPrompt() fills it on sm_12x
     prompt_quant: ?quant.PromptSet = null,
@@ -220,6 +302,7 @@ pub const Lane = struct {
     bf16_narrow48_wk4: ?Function = null, // BF16 N<=48 SK=4 fused narrow tail GEMM (sm_80+)
     bf16_narrow48_wk2: ?Function = null, // BF16 N<=48 SK=2 fused narrow tail GEMM (sm_80+)
     bf16_prompt_k64: ?Function = null, // BF16 64x128 BK=64 fused prompt tile GEMM (sm_80+)
+    skinny: ?@import("qmmf_skinny.zig").Set = null, // WP4-D2: TF_QMMF_SKINNY_NA128 / TF_FLASHNEXT_SHARED_FUSE
     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
 
@@ -258,6 +341,10 @@ pub const Lane = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(sharedBytes(.fp4, 64));
         }
+        for (@import("qmmf_shared.zig").mxfp8_symbols, &l.shared_down_mxfp8) |name, *f| {
+            f.* = try mod.function(name);
+            try f.allowDynamicShared(sharedBytes(.mxfp8, 64));
+        }
         inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ 16, 32 }, 0..) |bm, bi| {
             const f = try mod.function(symbol(mode, bm, false, true, wide));
             try f.allowDynamicShared(sharedBytes(mode, bm));
@@ -267,6 +354,14 @@ pub const Lane = struct {
         inline for (@import("qmmf_many.zig").symbols, 0..) |name, i| {
             l.many[i] = try mod.function(name);
             try l.many[i].allowDynamicShared(sharedBytes(.fp4, row_tiles[i / 2]));
+        }
+        inline for (@import("qmmf_many.zig").fp4_half_symbols, 0..) |name, i| {
+            l.many_fp4_half[i] = try mod.function(name);
+            try l.many_fp4_half[i].allowDynamicShared(halfShared(.fp4));
+        }
+        inline for (@import("qmmf_many.zig").mxfp8_symbols, 0..) |name, i| {
+            l.many_mxfp8[i] = try mod.function(name);
+            try l.many_mxfp8[i].allowDynamicShared(if (i < 2) sharedBytes(.mxfp8, 16) else halfShared(.mxfp8));
         }
         inline for (@import("qmmf_many.zig").bf16_symbols, 0..) |name, i| {
             l.many_bf16[i] = try mod.function(name);
@@ -293,6 +388,9 @@ pub const Lane = struct {
         try @import("qmmf_half.zig").apply(&l, d);
         try @import("qmmf_wide.zig").apply(&l, d);
         try @import("qmmf_prompt_fp8.zig").apply(&l, d);
+        if (capability_major >= 8 and @import("qmmf_skinny.zig").on()) {
+            l.skinny = try @import("qmmf_skinny.zig").Set.load(d, capability_major, l.pdl);
+        }
         return l;
     }
 
@@ -301,6 +399,7 @@ pub const Lane = struct {
 
     pub fn unload(l: *Lane) void {
         if (l.prompt_fp8) |*pf| pf.unload();
+        if (l.skinny) |*sk| sk.unload();
         l.mod.unload();
     }
 
@@ -331,6 +430,11 @@ pub const Lane = struct {
         if (m >= 256 and l.prompt_fp8 != null) {
             if (try @import("qmmf_prompt_fp8.zig").tryLaunch(l, s, x, ldx, m, w, y, out)) return;
         }
+        if (l.skinny) |sk_const| if (sk_const.enable_na128 and @import("qmmf_skinny.zig").eligible(m, w, ldx) and x % 16 == 0) {
+            var sk = sk_const;
+            sk.pdl = l.pdl;
+            return sk.matmul(s, x, ldx, m, w, y, out, part);
+        };
         const p = planFor(m, w, l.clusters);
         if (p.reduce and part == 0) return error.MissingLanePart;
         try l.tile(s, x, ldx, m, w, y, out, part, p);

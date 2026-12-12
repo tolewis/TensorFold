@@ -29,7 +29,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Whether hc_w's read-out takes its normed rows from the writeback.
         pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
-            const width_ok = n >= 64 or (n > 0 and decodeFuseOn());
+            const cluster_pre = pass.k.forms.hc_pre_fuse and dims == 2048 and if (pass.tri.own) |g| g.clusters else false;
+            const width_ok = n >= 64 or (n > 0 and (cluster_pre or decodeFuseOn()));
             return width_ok and hc_w.down.isNative() and std.meta.eql(keep, parts.HcKeep{}) and (dims == 2560 or dims == 2048) and
                 streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
         }

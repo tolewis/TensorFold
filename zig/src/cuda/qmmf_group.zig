@@ -18,21 +18,28 @@ comptime {
 }
 
 /// The instance a group takes: its mode and column tile (64, 32 half, or 16 quarter).
-pub const Kind = enum { fp4, fp8, bf16, bf16_half, bf16_quarter };
-const kinds = [5]Kind{ .fp4, .fp8, .bf16, .bf16_half, .bf16_quarter };
+/// Indices 0..4 keep their ABI slots (fp4, fp8, bf16, bf16_half, bf16_quarter).
+pub const Kind = enum { fp4, fp8, bf16, bf16_half, bf16_quarter, fp4_half, mxfp8, mxfp8_half };
+const kinds = [8]Kind{ .fp4, .fp8, .bf16, .bf16_half, .bf16_quarter, .fp4_half, .mxfp8, .mxfp8_half };
 
-const symbols = [5][2][:0]const u8{
+const symbols = [8][2][:0]const u8{
     .{ "tf_qmmf_group_fp4", "tf_qmmf_group_fp4_c" },
     .{ "tf_qmmf_group_fp8", "tf_qmmf_group_fp8_c" },
     .{ "tf_qmmf_group_bf16", "tf_qmmf_group_bf16_c" },
     .{ "tf_qmmf_group_bf16_half", "tf_qmmf_group_bf16_half_c" },
     .{ "tf_qmmf_group_bf16_quarter", "tf_qmmf_group_bf16_quarter_c" },
+    .{ "tf_qmmf_group_fp4_half", "tf_qmmf_group_fp4_half_c" },
+    .{ "tf_qmmf_group_mxfp8", "tf_qmmf_group_mxfp8_c" },
+    .{ "tf_qmmf_group_mxfp8_half", "tf_qmmf_group_mxfp8_half_c" },
 };
 
 fn shared(kind: Kind) u32 {
     return switch (kind) {
         .fp4 => q.sharedBytes(.fp4, 16),
+        .fp4_half => q.halfShared(.fp4),
         .fp8 => q.sharedBytes(.fp8, 16),
+        .mxfp8 => q.sharedBytes(.mxfp8, 16),
+        .mxfp8_half => q.halfShared(.mxfp8),
         .bf16 => q.sharedBytes(.bf16, 16),
         .bf16_half => q.halfShared(.bf16),
         .bf16_quarter => @import("qmmf_quarter.zig").shared,
@@ -47,7 +54,7 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
     if (ws.len < 2 or ws.len > most or ws.len != outs.len or m == 0 or m > max_rows) return null;
     if (!l.clusters or l.fuse_split_n != 0) return null; // pre-sm_90 slices meet in reduce_kernel; fused calls differ
     const mode = ws[0].mode;
-    if (mode != .fp4 and mode != .fp8 and mode != .bf16) return null;
+    if (mode != .fp4 and mode != .fp8 and mode != .mxfp8 and mode != .bf16) return null;
     var cols_pick: ?u32 = null;
     var widest: u32 = 1;
     for (ws, 0..) |w, i| {
@@ -56,7 +63,8 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
         const p = q.planFor(m, w, l.clusters);
         if (p.bm != 16 or p.fused or p.reduce or p.cluster != (p.sk > 1) or l.usesPrompt(m, w)) return null;
         const qt = w.mode == .bf16 and l.half_below != 0 and l.quarter_below != 0 and l.quarter_below <= l.half_below and ((w.n + 31) / 32) * p.sk < l.quarter_below;
-        const h = !qt and q.halfModeIndex(w.mode) != null and ((w.n + 63) / 64) * p.sk < l.half_below;
+        const half_eligible = q.halfModeIndex(w.mode) != null or (w.mode == .fp4 and l.half_n != null);
+        const h = !qt and half_eligible and ((w.n + 63) / 64) * p.sk < l.half_below;
         const c: u32 = if (qt) 16 else if (h) 32 else 64;
         if (cols_pick) |prev| if (prev != c) return null;
         cols_pick = c;
@@ -72,8 +80,9 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
         first += (tiles * sk + widest - 1) / widest * widest; // a cluster never spans two projections
     }
     const kind: Kind = switch (mode) {
-        .fp4 => .fp4,
+        .fp4 => if (cols == 32) .fp4_half else .fp4,
         .fp8 => .fp8,
+        .mxfp8 => if (cols == 32) .mxfp8_half else .mxfp8,
         else => if (cols == 16) .bf16_quarter else if (cols == 32) .bf16_half else .bf16,
     };
     return .{ .kind = kind, .cluster = widest, .blocks = first, .segs = segs };
@@ -81,7 +90,7 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
 
 /// The grouped instances, from the lane's module.
 pub const Group = struct {
-    fns: [5][2]Function,
+    fns: [8][2]Function,
 
     pub fn load(l: *const q.Lane) !Group {
         var g: Group = undefined;

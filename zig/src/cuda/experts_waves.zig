@@ -10,10 +10,18 @@ const Rows = experts.Rows;
 const Layer = experts.Layer;
 
 /// nvfp4_expert_waves<2, 2, 4> (SwiGLU gate-up), <1, 0, 4> (fp32 down), nvfp4_expert_half<2, 2, 4>: fns 4, 5, 6.
+/// The EV=false default mangles carry Lb0E (EV now occupies the fourth template slot of the kernels).
 pub const symbols = [3][:0]const u8{
-    "_ZN16tf_nvfp4_experts18nvfp4_expert_wavesILi2ELi2ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
-    "_ZN16tf_nvfp4_experts18nvfp4_expert_wavesILi1ELi0ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
-    "_ZN16tf_nvfp4_experts17nvfp4_expert_halfILi2ELi2ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+    "_ZN16tf_nvfp4_experts18nvfp4_expert_wavesILi2ELi2ELi4ELb0EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+    "_ZN16tf_nvfp4_experts18nvfp4_expert_wavesILi1ELi0ELi4ELb0EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+    "_ZN16tf_nvfp4_experts17nvfp4_expert_halfILi2ELi2ELi4ELb0EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+};
+/// WP4-D5: the L2::evict_first twin of each entry (EV=true), same signature; loaded in order when
+/// TF_NVFP4_EVICT_FIRST=1 opts the decode cold expert bytes into the cache-streaming policy.
+pub const evict_first_symbols = [3][:0]const u8{
+    "_ZN16tf_nvfp4_experts18nvfp4_expert_wavesILi2ELi2ELi4ELb1EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+    "_ZN16tf_nvfp4_experts18nvfp4_expert_wavesILi1ELi0ELi4ELb1EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+    "_ZN16tf_nvfp4_experts17nvfp4_expert_halfILi2ELi2ELi4ELb1EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
 };
 const first = 4;
 
@@ -31,11 +39,12 @@ pub fn run(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: P
     const nb = (if (gate) l.width else l.dims) / Nvfp4Experts.cols;
     const classic = e.resident[if (gate) 0 else 1] * e.warps;
     const fi = pick(gate, items, nb, e.resident[first + 2] * e.warps, classic) orelse return e.run(s, epi, in, l, p, out, items, skip);
-    return entry(e, fi, s, in, l, p, out, items, skip);
+    return entry(e, fi, s, in, l, p, out, items, skip, e.evict_first);
 }
 
 /// Entry `fi` (4 waves gate-up, 5 waves down, 6 half gate-up) on a 16-pair plan of at most `items` items.
-pub fn entry(e: *const Nvfp4Experts, fi: usize, s: Stream, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
+/// `tf_evict` opts every entry into the L2::evict_first twin launched side by side with the base.
+pub fn entry(e: *const Nvfp4Experts, fi: usize, s: Stream, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32, tf_evict: bool) !void {
     const gate = fi != first + 1;
     const kg = (if (gate) l.dims else l.width) / 32;
     const nb = (if (gate) l.width else l.dims) / Nvfp4Experts.cols;
@@ -54,7 +63,8 @@ pub fn entry(e: *const Nvfp4Experts, fi: usize, s: Stream, in: Rows, l: Layer, p
     a.add(@as(i32, @intCast(if (gate) l.width else l.dims)));
     a.add(if (gate) l.limit else @as(f32, 0.0));
     a.add(skip);
-    try launch_.launch(e.fns[fi], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = @intCast(e.warps * 32), .y = 1, .z = 1 } }, s, &a);
+    const f = if (tf_evict) e.evict[fi - first] else e.fns[fi];
+    try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = @intCast(e.warps * 32), .y = 1, .z = 1 }, .pdl = e.pdl }, s, &a);
 }
 
 test "two warps a unit only while every half unit fits the resident warps" {

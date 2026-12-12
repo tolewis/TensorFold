@@ -101,6 +101,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             routed_plan: bool = false, // TF_FLASHNEXT_ROUTED_PLAN
             gdn_chain_tpr: bool = false, // TF_FLASHNEXT_GDN_CHAIN_TPR
             hc_fuse: bool = true, // TF_FLASHNEXT_HC_FUSE
+            hc_pre_fuse: bool = false, // TF_FLASHNEXT_HC_PRE_FUSE
+            route_plan_fuse: bool = false, // TF_FLASHNEXT_ROUTE_PLAN_FUSE
             in_pass: bool = true, // TF_FLASHNEXT_KEEP_INPASS
             readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
             fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
@@ -109,6 +111,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             tfq5_mma: bool = false, // TF_FLASHNEXT_TFQ5_MMA
             w4a4_prefill: bool = false, // TF_FLASHNEXT_W4A4_PREFILL
             hc_prefill_fast: bool = false, // TF_FLASHNEXT_HC_PREFILL_FAST
+            shared_fuse: bool = false, // TF_FLASHNEXT_SHARED_FUSE
 
             pub fn resolve() Forms {
                 return .{
@@ -118,6 +121,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .routed_plan = routedPlan(),
                     .gdn_chain_tpr = @import("cuda_gdn.zig").NS(S).chainTpr(),
                     .hc_fuse = @import("cuda_batch_hc.zig").NS(S).on(),
+                    .hc_pre_fuse = @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_PRE_FUSE", false) catch false,
+                    .route_plan_fuse = @import("sys").environment.read(bool, "TF_FLASHNEXT_ROUTE_PLAN_FUSE", false) catch false,
                     .in_pass = @import("cuda_lanes_snap.zig").NS(S).keepInPass(),
                     .readout_rows = @import("cuda_chunk.zig").NS(S).readoutTileRows(),
                     .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
@@ -126,6 +131,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .tfq5_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ5_MMA", false) catch false,
                     .w4a4_prefill = @import("sys").environment.read(bool, "TF_FLASHNEXT_W4A4_PREFILL", false) catch false,
                     .hc_prefill_fast = @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_PREFILL_FAST", false) catch false,
+                    .shared_fuse = cuda.qmmf_skinny.sharedFuseOn(),
                 };
             }
 
@@ -243,6 +249,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k.native_lane = try cuda.qmmf.Lane.load(d, cap / 10); // the current device: its tiles
                 errdefer k.native_lane.unload();
                 k.native_lane.pdl = k.pdl;
+                if (k.forms.shared_fuse and k.native_lane.skinny == null and cap >= 80) {
+                    k.native_lane.skinny = try cuda.qmmf_skinny.Set.load(d, cap / 10, k.pdl);
+                }
+                if (k.native_lane.skinny) |*sk| sk.pdl = k.pdl;
                 const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
                 if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
                 const sms = try currentSmCount(d);

@@ -457,6 +457,12 @@ pub const Tri = struct {
             int("x_stride", x_stride),
         }, &.{ ci("D", 2560), ci("NE", 513), ci("BM", 16), ci("BLOCK_E", 32), ci("BK", 256) });
     }
+
+    /// WP4-D4: 129-CTA router logits + PDL-chained fused Top-K & MoE plan on native Qwen4 decode.
+    pub fn routeTopkPlanQ4(t: Tri, x: u64, x_ld: usize, w: u64, out: u64, picks: u64, wts: u64, rows: usize, slots: usize, e_plan: usize, tile: usize, plan: cuda.grouped.Plan) !void {
+        const g = t.own orelse return error.NativeGlueRequired;
+        return g.routeTopkPlanQ4(t.s, x, x_ld, w, out, picks, wts, rows, slots, e_plan, tile, plan);
+    }
 };
 
 test {

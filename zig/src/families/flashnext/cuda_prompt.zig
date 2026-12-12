@@ -98,6 +98,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             chunk: usize,
             /// Rows a lane's prompt pass takes while another stream decodes: TF_FLASHNEXT_CHUNK.
             busy_chunk: usize = batch.default_chunk,
+            /// WP4-D5 c=2 adaptive shrink: TF_FLASHNEXT_CHUNK_CONC (0: no shrink, pass keeps its chunk).
+            conc_chunk: usize = 0,
             /// The heads every model layer holds on this rank, which caches take.
             heads: Heads = .full,
             /// FP8 E4M3 attention caches (`--kv-cache fp8`): inline scales, indexer stays bf16.
@@ -236,6 +238,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
                 e.heads = e.layers[0].heads;
                 for (e.layers[0..e.n_layers]) |*l| if (!l.heads.eql(e.heads)) return error.UnexpectedTensor;
+                @import("cuda_dense_quant.zig").logOnce();
                 if (learned > 0) std.log.info("flashnext: the folder's Living Weights pockets hold {d} learned neurons beside the shared experts", .{learned});
                 e.store.loaded(); // every layer is on the device: no pinned staging, borrowed plane or open shard while serving
                 e.ngram = try ple.Ngram.init(gpa, io, e.model_dir);
@@ -251,6 +254,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.scores = null;
                 e.chunk = chunk;
                 e.busy_chunk = busy;
+                e.conc_chunk = try @import("cuda_chunk.zig").NS(S).chunkConcRows();
                 e.prof = null;
                 if (batch.Kernels.roundProfile()) e.prof = try round_prof.Prof.init(driver, stream.*);
                 return e;

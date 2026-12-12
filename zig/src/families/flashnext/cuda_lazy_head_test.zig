@@ -219,3 +219,162 @@ test "cuda_lazy_head: 2-term Q8xQ8 Cauchy-Schwarz bound holds even with 100x act
         try testing.expect(@abs(ex - approx) <= bound);
     }
 }
+
+test "cuda_lazy_head: TF_FLASHNEXT_LAZY_HEAD_TC flag parsing and vg tile partition cover every vocab row once" {
+    try testing.expect(!lh.tcEnabled(null));
+    try testing.expect(!lh.tcEnabled("0"));
+    try testing.expect(!lh.tcEnabled("false"));
+    try testing.expect(lh.tcEnabled("1"));
+    try testing.expect(lh.tcEnabled("true"));
+    try testing.expectEqualStrings("fn_lazy_head_scan_q8_tc", lh.scan_tc_symbol);
+
+    const gpa = testing.allocator;
+    for ([_]usize{ 1, 7, 127, 128, 129, 1000, 248320, 248321 }) |vocab| {
+        const seen = try gpa.alloc(u32, vocab);
+        defer gpa.free(seen);
+        @memset(seen, 0);
+        const total_vg = (vocab + 127) / 128;
+        const grid: usize = lh.scan_grid;
+        for (0..grid) |b| {
+            const vg_lo = (b * total_vg) / grid;
+            const vg_hi = ((b + 1) * total_vg) / grid;
+            for (vg_lo..vg_hi) |vg| {
+                for (0..8) |wid| {
+                    for (0..16) |col| {
+                        const v = vg * 128 + wid * 16 + col;
+                        if (v < vocab) seen[v] += 1;
+                    }
+                }
+            }
+        }
+        for (seen) |c| try testing.expectEqual(@as(u32, 1), c);
+    }
+}
+
+test "cuda_lazy_head: m16n8k32 XOR-swizzle and ldmatrix.x4 CPU emulation matches scalar s8 dots bit-for-bit" {
+    const gpa = testing.allocator;
+    const rows: usize = 16;
+    const n_cols: usize = 16; // 2 N8 tiles processed by one warp
+    const k_dim: usize = lh.dim; // 2048
+
+    var prng = std.Random.DefaultPrng.init(0x5090_120A);
+    const rng = prng.random();
+
+    const a_hi = try gpa.alloc(i8, rows * k_dim);
+    defer gpa.free(a_hi);
+    const a_lo = try gpa.alloc(i8, rows * k_dim);
+    defer gpa.free(a_lo);
+    const b_mat = try gpa.alloc(i8, n_cols * k_dim);
+    defer gpa.free(b_mat);
+
+    for (a_hi) |*v| v.* = rng.intRangeAtMost(i8, -127, 127);
+    for (a_lo) |*v| v.* = rng.intRangeAtMost(i8, -127, 127);
+    for (b_mat) |*v| v.* = rng.intRangeAtMost(i8, -127, 127);
+
+    // Emulate scan_q8_tc_body's exact SMEM XOR-swizzle, ldmatrix.m8n8.x4, and mma.m16n8k32 lane ownership.
+    var d_hi: [2][32][4]i32 = @splat(@splat(@splat(0)));
+    var d_lo: [2][32][4]i32 = @splat(@splat(@splat(0)));
+    var s_a: [2][16 * 8][16]i8 = undefined;
+    var s_b: [2][8 * 8][16]i8 = undefined;
+
+    for (0..16) |kc| {
+        // Load A_hi and A_lo with exact swizzle: r * 8 + (c ^ (r & 7))
+        for (0..16) |r| {
+            for (0..8) |c| {
+                const swz = r * 8 + (c ^ (r & 7));
+                @memcpy(&s_a[0][swz], a_hi[r * k_dim + kc * 128 + c * 16 ..][0..16]);
+                @memcpy(&s_a[1][swz], a_lo[r * k_dim + kc * 128 + c * 16 ..][0..16]);
+            }
+        }
+        // Load B0 (cols 0..7) and B1 (cols 8..15) with exact swizzle: r * 8 + (c ^ r)
+        for (0..2) |t| {
+            for (0..8) |r| {
+                for (0..8) |c| {
+                    const swz = r * 8 + (c ^ r);
+                    @memcpy(&s_b[t][swz], b_mat[(t * 8 + r) * k_dim + kc * 128 + c * 16 ..][0..16]);
+                }
+            }
+        }
+        for (0..2) |pair| {
+            // ldmatrix.m8n8.x4 on s_b[t]: lane supplies b_row_lm = lane & 7, b_col = pair*4 + (lane >> 3)
+            var b_frags: [2][4][8][16]i8 = undefined;
+            for (0..2) |t| {
+                for (0..32) |lane| {
+                    const m_idx = lane >> 3;
+                    const r_in_m = lane & 7;
+                    const b_col = pair * 4 + m_idx;
+                    const b_idx = r_in_m * 8 + (b_col ^ r_in_m);
+                    b_frags[t][m_idx][r_in_m] = s_b[t][b_idx];
+                }
+            }
+            for (0..2) |sub| {
+                const ks = pair * 2 + sub;
+                // ldmatrix.m8n8.x4 on s_a[term]: lane supplies a_row_lm = (lane&7) + ((lane>>3)&1)*8, a_col = ks*2 + (lane>>4)
+                var a_frags: [2][4][8][16]i8 = undefined;
+                for (0..2) |term| {
+                    for (0..32) |lane| {
+                        const m_idx = lane >> 3;
+                        const r_in_m = lane & 7;
+                        const a_row_lm = r_in_m + ((lane >> 3) & 1) * 8;
+                        const a_col = ks * 2 + (lane >> 4);
+                        const a_idx = a_row_lm * 8 + (a_col ^ (a_row_lm & 7));
+                        a_frags[term][m_idx][r_in_m] = s_a[term][a_idx];
+                    }
+                }
+                // mma.m16n8k32.row.col.s32.s8.s8.s32 semantics:
+                // A[0..15, 0..31] from a_frags[term], B[0..7, 0..31] from b_frags[t][sub*2 .. sub*2+1]
+                for (0..32) |lane| {
+                    const r0 = lane >> 2;
+                    const c0 = (lane & 3) * 2;
+                    for (0..2) |t| {
+                        for (0..2) |dh| {
+                            const row_local = r0;
+                            const m_a_lo: usize = if (dh == 0) 0 else 1;
+                            const m_a_hi: usize = if (dh == 0) 2 else 3;
+                            for (0..2) |dc| {
+                                const col_local = c0 + dc;
+                                var sum_hi: i32 = 0;
+                                var sum_lo: i32 = 0;
+                                for (0..16) |kk| {
+                                    const w0: i32 = b_frags[t][sub * 2][col_local][kk];
+                                    const w1: i32 = b_frags[t][sub * 2 + 1][col_local][kk];
+                                    sum_hi += @as(i32, a_frags[0][m_a_lo][row_local][kk]) * w0 + @as(i32, a_frags[0][m_a_hi][row_local][kk]) * w1;
+                                    sum_lo += @as(i32, a_frags[1][m_a_lo][row_local][kk]) * w0 + @as(i32, a_frags[1][m_a_hi][row_local][kk]) * w1;
+                                }
+                                d_hi[t][lane][dh * 2 + dc] += sum_hi;
+                                d_lo[t][lane][dh * 2 + dc] += sum_lo;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify every single (row, col) in 16 x 16 matches the scalar integer dot product bit-for-bit!
+    for (0..32) |lane| {
+        const r0 = lane >> 2;
+        const r1 = r0 + 8;
+        const c_off = (lane & 3) * 2;
+        for (0..2) |t| {
+            for (0..2) |dc| {
+                const col = t * 8 + c_off + dc;
+                var ref_hi0: i32 = 0;
+                var ref_lo0: i32 = 0;
+                var ref_hi1: i32 = 0;
+                var ref_lo1: i32 = 0;
+                for (0..k_dim) |k| {
+                    const w: i32 = b_mat[col * k_dim + k];
+                    ref_hi0 += @as(i32, a_hi[r0 * k_dim + k]) * w;
+                    ref_lo0 += @as(i32, a_lo[r0 * k_dim + k]) * w;
+                    ref_hi1 += @as(i32, a_hi[r1 * k_dim + k]) * w;
+                    ref_lo1 += @as(i32, a_lo[r1 * k_dim + k]) * w;
+                }
+                try testing.expectEqual(ref_hi0, d_hi[t][lane][dc]);
+                try testing.expectEqual(ref_lo0, d_lo[t][lane][dc]);
+                try testing.expectEqual(ref_hi1, d_hi[t][lane][2 + dc]);
+                try testing.expectEqual(ref_lo1, d_lo[t][lane][2 + dc]);
+            }
+        }
+    }
+}
