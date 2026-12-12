@@ -1,4 +1,4 @@
-//! Chunked-WY (C = 64) GDN prefill: flashnext_gdn_wy.cu fatbin hook constants, scratch sizing, launch
+//! Chunked-WY (C = 32) GDN prefill: flashnext_gdn_wy.cu fatbin hook constants, scratch sizing, launch
 //! config, and the exact CPU reference math. Layout contract matches flashnext_batch.cu exactly:
 //!   qn, kn: [rows][nk][dk]; v: [rows][nv][dv]; gb: [rows][nv][2] with gb[..., 0] = g and gb[..., 1] = beta;
 //!   state: [nv][dv][dk] row-major; ys: [rows][nv][dv].
@@ -9,12 +9,12 @@
 
 const std = @import("std");
 
-pub const chunk: usize = 64; // C tokens per chunk
+pub const chunk: usize = 32; // C tokens per chunk (LeanSonic #762: C = 32 cuts A^-1 cond and fits 2+ CTAs/SM)
 pub const nk: usize = 16; // key heads
 pub const nv: usize = 32; // value heads
 pub const dk: usize = 128; // key dim
 pub const dv: usize = 128; // value dim
-pub const dv_tile: usize = 32; // Kernel 2 value-dim slice; grid y = dv / dv_tile = 4
+pub const dv_tile: usize = 16; // Kernel 2 value-dim slice; grid y = dv / dv_tile = 8 -> 256 CTAs on 170 SMs
 
 /// fatbin symbols the lead's cuda.Module.load looks up.
 pub const prep_symbol: [:0]const u8 = "fn_gdn_wy_prep";
@@ -37,7 +37,7 @@ pub fn nChunks(rows: usize) u32 {
     return if (rows == 0) 0 else @intCast((rows - 1) / chunk + 1);
 }
 
-/// Launch config exactly as in the .cu: prep (n_chunks, nv, 1) x 256, recur (nv, dv/dv_tile, 1) x 128.
+/// Launch config exactly as in the .cu: prep (n_chunks, nv, 1) x 256, recur (nv, dv/dv_tile, 1) x 64.
 pub fn gridPrep(n_chunks: u32) [3]c_int {
     return [_]c_int{ @intCast(n_chunks), @intCast(nv), 1 };
 }
@@ -51,11 +51,11 @@ pub fn blockDimPrep() c_int {
 }
 
 pub fn blockDimRecur() c_int {
-    return 128;
+    return 64;
 }
 
-/// Kernel 2 SMEM per block: sSt dv_tile x dk (16 KB) + sUc chunk x dv_tile (8 KB).
-pub const recur_smem_bytes: usize = (dv_tile * dk + chunk * dv_tile) * 4; // sSt 16384 + sUc 8192 = 24576 (ptxas)
+/// Kernel 2 SMEM per block: sSt dv_tile x (dk + 4) (8448 B) + sUc chunk x (dv_tile + 4) (2560 B).
+pub const recur_smem_bytes: usize = (dv_tile * (dk + 4) + chunk * (dv_tile + 4)) * 4; // 8448 + 2560 = 11008
 
 /// fp32 scratch per (chunk, hv) header: 2 x [chunk][dk] + [chunk][chunk] + [chunk] + G_end entry.
 pub const scratch_per_header: usize = (2 * chunk * dk + chunk * chunk + chunk + 1) * 4;

@@ -51,7 +51,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try cuda.launch.launch(if (form == .chain_to) g.chain_to else g.chain, .{ .pdl = self.k.pdl, .grid = .{ .x = h.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, self.stream, &a);
         }
 
-        /// Chunked-WY TF32 Tensor-Core GDN prefill (WP-2A4), tiled in 1024-row (16-chunk) scratch slabs.
+        /// Chunked-WY TF32 Tensor-Core GDN prefill (WP-2A4 / WP4-P3), tiled in 1024-row (C = 32 x 32 = 32-chunk)
+        /// scratch slabs.
         pub fn wy(self: anytype, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, rows: usize, ys: u64) !void {
             const wy_mod = @import("cuda_gdn_wy.zig");
             const w = &self.k.gdn_wy.?;
@@ -103,7 +104,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 rc.add(dst_state);
                 rc.add(cint(nc));
                 rc.add(cint(slab_rows));
-                try cuda.launch.launch(w.recur, .{ .pdl = self.k.pdl, .grid = .{ .x = wy_mod.nv, .y = wy_mod.dv / wy_mod.dv_tile }, .block = .{ .x = 128 } }, self.stream, &rc);
+                try cuda.launch.launch(w.recur, .{ .pdl = self.k.pdl, .grid = .{ .x = wy_mod.nv, .y = wy_mod.dv / wy_mod.dv_tile }, .block = .{ .x = 64 } }, self.stream, &rc);
             }
         }
 

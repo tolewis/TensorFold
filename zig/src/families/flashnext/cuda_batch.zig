@@ -267,6 +267,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
                     }
                     // every row's conv, norms and gates, the recurrence, then the gated norm
+                    // Precedence (WP4-P3): with TF_FLASHNEXT_GDN_WY=1 the WY path wins over both the
+                    // parallel-V chain and the serial one, and never double-loads with TF_FLASHNEXT_GDN_VSPLIT.
                     const wy = self.lanes.len == 0 and n >= 64 and !marks.inPass(self) and keep.log == 0 and h.eql(.full) and self.k.gdn_wy != null;
                     const vsplit = !wy and self.lanes.len == 0 and n >= 64 and keep.log == 0 and h.eql(.full) and self.k.gdn_vsplit != null;
                     const fused = !wy and !vsplit and self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;

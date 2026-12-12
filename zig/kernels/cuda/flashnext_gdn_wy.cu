@@ -1,26 +1,44 @@
-// Standalone high-SM chunked-WY Tensor-Core GDN prefill kernels (WP-2A4), C = 64 tokens/chunk.
+// Standalone high-SM chunked-WY Tensor-Core GDN prefill kernels (WP-2A4 / WP4-P3), C = 32 tokens/chunk.
 // Kernel 1 (fn_gdn_wy_prep, grid = (n_chunks, NV, 1), block = 256): per-chunk parallel dense builds of
 // A = I + tril(beta_s * exp(G_s - G_j) * (k_s . k_j)), M = tril(exp(G_t - G_s) * (q_t . k_s)), the unit
-// lower-triangular inverse T = A^-1, W = T @ (diag(beta e^G) K), U = T @ (diag(beta) V), G_buf(G_t log <= 0) and
-// G_end[e^{G_{L-1}}], all fp32. Kernel 2 (fn_gdn_wy_recur, grid = (NV, DV/32, 1) = (32, 4, 1), block = 128)
-// walks the chunks with tf32 mma.sync.aligned.m16n8k8 GEMMs per 32-value-dim slice, writes ys_out with
-// the exact bf() rounding of fn_gdn_rows, and writes state_out from the carried 32 x 128 state tile.
+// lower-triangular inverse T = A^-1, W = T @ (diag(beta e^G) K), U = T @ (diag(beta) V), G_buf(G_t log <= 0)
+// and G_end[e^{G_{L-1}}], all fp32. K and Q tiles (32 x dk) live in SMEM with a +4-float row stride (132)
+// so every A/M/T/W dot reads the tile bank-conflict free (stride 128 aliases all rows onto the same
+// 32 banks); sT carries +4 padding (C + 4 = 36); sBE/sPRE stay exact zeros on padded rows. Total static
+// SMEM = sT 4608 + sK 16896 + sQ 16896 + 128 = 38528 B, well under the ptxas per-block static limit.
+// Kernel 2 (fn_gdn_wy_recur, grid = (NV, DV/16, 1) = (32, 8, 1) = 256 CTAs on 170 SMs, block = 64)
+// walks the chunks with tf32 mma.sync.aligned.m16n8k8 GEMMs per 16-value-dim slice (dv_tile = 16: the
+// CTA count fills all SMs and halves the per-CTA state SMEM to 16 x (dk + 4)), writes ys_out with the
+// exact bf() rounding of fn_gdn_rows, and writes state_out from the carried state tile.
 //
 // Exact contract from flashnext_batch.cu gdn_rows (value head hv, key head hk = hv / (NV / NK)):
 //   per row r: S *= g[r]; kv[dv] = sum_dk S[dv][dk] k[r][dk]; delta[dv] = (v[dv] - kv[dv]) * beta;
 //   S[dv][dk] += k[dk] * delta[dv]; ys_out[r][dv] = bf(sum_dk S[dv][dk] q[r][dk]).
-// Chunked-WY with G_t = sum_{i<=t} log g_i: every exponential is exp(G_t) or exp(G_t - G_s) with a
-// non-positive exponent (g_i in (0, 1] makes G_t <= 0 monotonically), so nothing can overflow. Padded
-// rows carry exact zeros on U/W/M/G_buf, so a tail chunk L < 64 needs no special cases in Kernel 2.
+// Chunked-WY with G_t = sum_{i<=t} log g_i: every exponential is exp(G_t) or exp(G_t - G_j) with a
+// non-positive exponent (g_i in (0, 1] makes G_t <= 0 monotonically), so nothing can overflow. The
+// difference exp(G_s - G_j) underflows cleanly to +0 below about -103.9 (a fused-multiply-free direct
+// difference, never exp(G_s) / exp(G_j): a 0/0 cannot appear, even for g ~ 1e-4 rows where G ~ -9.2/chunk).
+// Padded rows carry exact zeros on U/W/M/G_buf, so a tail chunk L < C (L = 1..31) needs no special
+// cases in Kernel 2: guarded row loads turn K into 0 for s >= L and sUc rows s >= L are exact zeros.
+// Audit (Wave4 WP4-P3): g near 0 is clamped to log(1e-30) ~ -69 (never -Inf); beta enters only as a
+// plain multiplier (any [0, 2] value legal); exp(G_s - G_j) is always a direct difference under a
+// non-positive exponent, so exp(-103.9) underflows to +0 with no 0/0 NaN path; the forward-substitution
+// inverse T = A^-1 sums into per-thread registers before the barrier split, so each read precedes its
+// write in program order.
 
 #include <stdint.h>
 #include "flashnext_pdl.cuh"
 
-#define GDN_WY_CHUNK 64 // C tokens per chunk
-#define GDN_WY_NK 16   // key heads
-#define GDN_WY_NV 32   // value heads
-#define GDN_WY_DK 128  // key dim
-#define GDN_WY_DV 128  // value dim
+#define GDN_WY_CHUNK 32     // C tokens per chunk (C = 32: A^-1 cond number and mma A-frag rows)
+#define GDN_WY_NK 16       // key heads
+#define GDN_WY_NV 32       // value heads
+#define GDN_WY_DK 128      // key dim
+#define GDN_WY_DV 128      // value dim
+#define GDN_WY_DV_TILE 16  // Kernel 2 value-dim slice: grid y = DV / DV_TILE = 8 -> 256 CTAs
+#define GDN_WY_TILE_STRIDE 132 // 128 + 4: kills the 32-way row alias on sK/sK Q/sSt
+#define GDN_WY_SUC_STRIDE 20   // dv_tile + 4: sUc dv columns (16 rows of dv + 4 pad; old stride 32 aliased
+                               // the mma B reads 4-8 way)
+#define GDN_WY_ST_STRIDE 36    // C + 4: sT columns
 
 static __device__ __forceinline__ float gdn_wy_bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
@@ -49,6 +67,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_prep(
         int n_chunks, int rows) {
     flashnext_pdl::enter();
     const int C = GDN_WY_CHUNK, dk = GDN_WY_DK, dv = GDN_WY_DV, nk = GDN_WY_NK, nv = GDN_WY_NV;
+    const int KS = GDN_WY_TILE_STRIDE; // sK/sQ row strides (dk + 4)
     const int r0 = blockIdx.x * C;
     const int hv = blockIdx.y, hk = hv / (nv / nk);
     const int L = (rows - r0) < C ? (rows - r0) : C; // tail guard, L >= 1
@@ -62,9 +81,19 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_prep(
     float* wM = M_buf + (size_t)chunk_hv * C * C;
     float* wG = G_buf + (size_t)chunk_hv * C;
 
-    __shared__ float sT[C][C]; // A, then T = A^-1 in place
-    __shared__ float sBE[C];  // beta_t (exact zeros on padded rows)
-    __shared__ float sPRE[C]; // prefix G_t = sum_{i<=t} log g_i (<= 0)
+    __shared__ float sT[C][GDN_WY_ST_STRIDE]; // A, then T = A^-1 in place (+4 padding)
+    __shared__ float sK[C][KS];   // the chunk's key rows (hk head), padded stride
+    __shared__ float sQ[C][KS];  // the chunk's query rows (hk head), padded stride
+    __shared__ float sBE[C];     // beta_t (exact zeros on padded rows)
+    __shared__ float sPRE[C];   // prefix G_t = sum_{i<=t} log g_i (<= 0)
+
+    // ---- (0) stage the K and Q tiles: 2 x C * dk floats over 256 threads ----
+#pragma unroll
+    for (int i = t; i < C * dk; i += 256) {
+        const int s = i >> 7, cc = i & (dk - 1);
+        sK[s][cc] = (s < L) ? K[(size_t)s * nk * dk + cc] : 0.0f; // tail-chunk guard: rows >= L never read
+        sQ[s][cc] = (s < L) ? Q[(size_t)s * nk * dk + cc] : 0.0f; // (the lead's OOB catch: kn ends at rows)
+    }
 
     // ---- (1) raw log decay and beta of the chunk's rows ----
     if (t < C) {
@@ -87,11 +116,9 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_prep(
         const int s = e / C, j = e % C;
         float a = (s == j) ? 1.0f : 0.0f;
         if (j < s && s < L) {
-            const float* ks = K + (size_t)s * nk * dk;
-            const float* kj = K + (size_t)j * nk * dk;
             float dot = 0.0f;
 #pragma unroll
-            for (int i = 0; i < dk; ++i) dot = dot + ks[i] * kj[i];
+            for (int i = 0; i < dk; ++i) dot = dot + sK[s][i] * sK[j][i];
             a = sBE[s] * expf(sPRE[s] - sPRE[j]) * dot;
         }
         sT[s][j] = a;
@@ -119,11 +146,9 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_prep(
         const int p = e / C, q2 = e % C;
         float mm = 0.0f;
         if (q2 <= p && p < L) {
-            const float* ks = K + (size_t)q2 * nk * dk;
-            const float* qt = Q + (size_t)p * nk * dk;
             float dot = 0.0f;
 #pragma unroll
-            for (int i = 0; i < dk; ++i) dot = dot + qt[i] * ks[i];
+            for (int i = 0; i < dk; ++i) dot = dot + sQ[p][i] * sK[q2][i];
             mm = expf(sPRE[p] - sPRE[q2]) * dot;
         }
         wM[(size_t)p * C + q2] = mm;
@@ -136,7 +161,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_prep(
         if (s < L) {
             for (int j = 0; j <= s; ++j) {
                 const float tj = sT[s][j];
-                w = w + tj * expf(sPRE[j]) * sBE[j] * K[(size_t)j * nk * dk + cc];
+                w = w + tj * expf(sPRE[j]) * sBE[j] * sK[j][cc];
                 u = u + tj * sBE[j] * V[(size_t)j * nv * dv + cc];
             }
         }
@@ -148,8 +173,11 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_wy_prep(
     for (int s = t; s < C; s += blockDim.x) wG[s] = sPRE[s]; // raw log G_t <= 0, exact 0 on padded rows
 }
 
-// ---- Kernel 2: fn_gdn_wy_recur — block 128 (4 warps), grid (NV, DV/32, 1), DV_TILE = 32 ----
-extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_wy_recur(
+// ---- Kernel 2: fn_gdn_wy_recur — block 64 (2 warps, one m16 tile each = C), grid (NV, DV/DV_TILE, 1)
+// = (32, 8, 1); DV_TILE = 16.
+// SMEM: sSt 16 x (dk + 4) = 16 x 132 x 4 = 8448 B + sUc 32 x (dv_tile + 4) = 32 x 20 x 4 = 2560 B;
+// total 11008 B per block >= 4-8 CTAs/SM on sm_120, and the 32 x 8 = 256 CTAs fill all 170 SMs.
+extern "C" __global__ void __launch_bounds__(64) fn_gdn_wy_recur(
         const float* __restrict__ qn, const float* __restrict__ kn,
         const float* __restrict__ gbuf, const float* __restrict__ gend_buf,
         const float* __restrict__ w_buf, const float* __restrict__ u_buf,
@@ -157,24 +185,28 @@ extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_wy_recur(
         float* __restrict__ ys_out, float* __restrict__ state_out, int n_chunks, int rows) {
     flashnext_pdl::enter();
     const int C = GDN_WY_CHUNK, dk = GDN_WY_DK, dv = GDN_WY_DV, nk = GDN_WY_NK, nv = GDN_WY_NV;
-    const int dv0 = blockIdx.y * 32;
+    const int dvt = GDN_WY_DV_TILE, SU = GDN_WY_SUC_STRIDE;
+    const int dv0 = blockIdx.y * dvt; // 0, 16, ..., 112
     const int hv = blockIdx.x, hk = hv / (nv / nk);
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int s0 = warp * 16;     // this warp's m16 row tile inside the 64-row chunk
-    const int g = lane >> 2;     // fragment group base row/col 0..7
+    const int g = lane >> 2;    // fragment group base row/col 0..7
     const int f2 = (lane & 3) * 2; // fragment column 2t
-    const int tt = lane & 3;     // A-fragment column t (t = lane & 3)
+    const int tt = lane & 3;    // A-fragment column t (t = lane & 3)
 
-    __shared__ float sSt[32][dk]; // 16 KB: carried DV_TILE x DK state slice (rows dv0..dv0+31)
-    __shared__ float sUc[C][32]; // 8 KB: u_chunk [64 rows][32 dv]
+    __shared__ float sSt[dvt][dk + 4]; // 8.25 KB: carried DV_TILE x DK state slice (rows dv0..dv0+15)
+    __shared__ float sUc[C][SU];     // 9 KB: u_chunk [64 rows][16 dv + 4 pad] — dv column = dg col index
     const float* const Kbase = kn + (size_t)hk * dk;  // + (r0 + s) * nk * dk
     const float* const Qbase = qn + (size_t)hk * dk; // + (r0 + t) * nk * dk
 
     // ---- (0) incoming state slice: state_in ((size_t)hv * dv + (dv0 + r)) * dk + c ----
     {
         const float* st = state_in + ((size_t)hv * dv + dv0) * dk;
-        float* sFlat = &sSt[0][0];
-        for (int i = t; i < 32 * dk; i += 128) sFlat[i] = st[i];
+#pragma unroll
+        for (int i = t; i < dvt * dk; i += 64) { // i = r * dk + c over the packed layout; block = 64
+            const int r = i >> 7, cc = i & (dk - 1);
+            sSt[r][cc] = st[i];
+        }
     }
     __syncthreads();
 
@@ -185,17 +217,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_wy_recur(
         const float* U = u_buf + (size_t)(c * nv + hv) * C * dk;
         const float* Mb = m_buf + (size_t)(c * nv + hv) * C * C;
         const float* Gv = gbuf + (size_t)(c * nv + hv) * C; // raw G_t logs (<= 0), exact 0 on padded rows
-        const float Gend_log = gend_buf[c * nv + hv];     // raw G_{L-1} <= 0
-        const float Gend = expf(Gend_log);                 // e^{G_{L-1}} in (0, 1]
+        const float Gend_log = gend_buf[c * nv + hv];      // raw G_{L-1} <= 0
+        const float Gend = expf(Gend_log);                   // e^{G_{L-1}} in (0, 1]
         const int row_g = r0 + s0 + g, row_g8 = r0 + s0 + g + 8;
         const bool ok_g = row_g < rows, ok_g8 = row_g8 < rows;
         const float sGg = expf(Gv[s0 + g]), sGg8 = expf(Gv[s0 + g + 8]); // e^{G_t} Qdec scales, (0, 1]
         const float* Mr = Mb + (size_t)s0 * C;
         const float* Wr = W + (size_t)s0 * dk;
 
-        // ---- (a) u_chunk = U - W @ S^T: m16 rows s0..s0+15 per warp, four n8 tiles (32 dv), k = dk ----
+        // ---- (a) u_chunk = U - W @ S^T: each warp's m16 rows s0 = warp * 16 (2 warps cover C = 32),
+        // two n8 tiles (dv_tile 16), k = dk ----
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < 2; ++nt) {
             const int n8 = nt * 8;
             float d[4];
             d[0] = -U[(size_t)(s0 + g) * dk + dv0 + n8 + f2];
@@ -223,7 +256,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_wy_recur(
 
         // ---- (b) O = e^G Q @ S^T + M @ u_chunk; bf() rounded ys_out stores, guarded against the tail ----
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < 2; ++nt) {
             const int n8 = nt * 8;
             float o[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             const float* qr = Qbase + (size_t)row_g * nk * dk;
@@ -240,7 +273,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_wy_recur(
                 gdn_wy_mma(o, a0, a1, a2, a3, b0, b1);
             }
 #pragma unroll
-            for (int k8 = 0; k8 < 8; ++k8) { // M @ u_chunk: k = s
+            for (int k8 = 0; k8 < GDN_WY_CHUNK / 8; ++k8) { // M @ u_chunk: k = s (C rows)
                 const int dg = k8 * 8;
                 const uint32_t m0 = gdn_wy_tf32(Mr[g * C + dg + tt]);
                 const uint32_t m1 = gdn_wy_tf32(Mr[(g + 8) * C + dg + tt]);
@@ -264,9 +297,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_wy_recur(
         __syncthreads(); // all warps must finish reading sSt in (b) before (c) updates sSt in place
 
         // ---- (c) S = e^{G_{L-1}} S + u^T @ Kdec; Kdec[s][dk] = e^{G_{L-1}-G_s} k_s ----
-        // Per warp: m16 dv rows moff..moff+15, eight n8 tiles over noff..noff+63 dk cols, k = s (64).
-        const int moff = (warp & 1) * 16;   // warps 0/2 rows 0..15, warps 1/3 rows 16..31
-        const int noff = (warp >> 1) * 64; // each m16 pair covers 64 dk cols
+        // dv_tile = 16 rows: each warp owns the same m16 row tile (sSt rows 0..15) and eight n8 tiles
+        // over its own 64 dk columns (noff = warp * 64); k = C/8 = 4 stages.
+        const int moff = 0;      // dv rows live in rows 0..15 for both warps
+        const int noff = warp * 64; // warps cover dk columns 0..63 and 64..127
         for (int n8 = 0; n8 < 8; ++n8) {
             const int dc = noff + n8 * 8;
             float d2[4];
@@ -275,7 +309,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_wy_recur(
             d2[2] = Gend * sSt[moff + g + 8][dc + f2];
             d2[3] = Gend * sSt[moff + g + 8][dc + f2 + 1];
 #pragma unroll
-            for (int k8 = 0; k8 < 8; ++k8) { // k = s: rows dg..dg+7 (zeros stay beyond L)
+            for (int k8 = 0; k8 < GDN_WY_CHUNK / 8; ++k8) { // k = s: rows dg..dg+7 (zeros stay beyond L)
                 const int dg = k8 * 8;
                 const int sA = dg + tt, sB = dg + tt + 4;
                 const bool inA = sA < L, inB = sB < L;
@@ -299,10 +333,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) fn_gdn_wy_recur(
         __syncthreads(); // the next chunk's GEMM1 reads sSt and sUc; the carried state is now in SMEM
     }
 
-    // ---- final state write: rows dv0..dv0+31, all dk, back out to state_out ----
-    for (int i = t; i < 32 * dk; i += 128) {
-        const float* sFlat = &sSt[0][0];
+    // ---- final state write: rows dv0..dv0+15, all dk, back out to state_out ----
+    {
         float* st = state_out + ((size_t)hv * dv + dv0) * dk;
-        st[i] = sFlat[i];
+#pragma unroll
+        for (int i = t; i < dvt * dk; i += 64) {
+            const int r = i >> 7, cc = i & (dk - 1);
+            st[i] = sSt[r][cc];
+        }
     }
 }
