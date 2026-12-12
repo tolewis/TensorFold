@@ -150,6 +150,24 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(mt) }, stream, &b);
         }
 
+        /// WP4-P4 BM=64 fused down over rows [0, n) on fn_hcn_down_bm64_q4 (256 threads, BN=128, 18432 B smem).
+        pub fn fusedDownBm64(f: cuda.Function, stream: cuda.Stream, h: u64, pss: u64, scale: u64, down: cuda.qmmf.Weight, part: u64, n: usize, e: f32) !void {
+            var a: cuda.Args = .{};
+            for ([_]u64{ h, pss, scale, down.codes, part }) |v| a.add(v);
+            for ([_]usize{ n, down.n, down.k, cuda.qmmf.slices(down), dims, dims / 256, streams }) |v| a.add(cint(v));
+            a.add(e);
+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 64) * cdiv(down.n, 128)) }, .block = .{ .x = 256 }, .shared = tk.hcn_bm64_down_smem }, stream, &a);
+        }
+
+        /// WP4-P4 BM=64 fused up+mix over rows [0, n) on fn_hcn_up_bm64_q4 (256 threads, 32768 B smem -> 3 CTAs/SM).
+        pub fn fusedUpMixBm64(f: cuda.Function, stream: cuda.Stream, act: u64, up: cuda.qmmf.Weight, h: u64, pss: u64, scale: u64, mixed: u64, xsm: u64, n: usize, e: f32) !void {
+            var b: cuda.Args = .{};
+            for ([_]u64{ act, up.codes, h, pss, scale, mixed, xsm }) |v| b.add(v);
+            for ([_]usize{ n, dims, dims / 256 }) |v| b.add(cint(v));
+            b.add(e);
+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 64) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcn_bm64_up_smem }, stream, &b);
+        }
+
         /// Rows [r0, r0 + n) of the BF16 read-out in three launches.
         pub fn readoutFused(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Scratch, hc_w: HcW, r0: usize, n: usize) !void {
             const down = hc_w.down.native orelse return error.UnexpectedTensor;
@@ -160,6 +178,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const act = s.act + r0 * low * 2;
             const xs_act = s.xs_act + r0 * (low / 32) * 4;
             const inj = if (hc_w.has_inj == 1) s.inj + r0 * streams * 2 else act;
+            if (n >= 64 and low == 256 and streams == 4 and down.k % 64 == 0 and k.tiles.hcn_bm64_down != null and k.tiles.hcn_bm64_up != null) {
+                try fusedDownBm64(k.tiles.hcn_bm64_down.?, stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
+                try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+                try fusedUpMixBm64(k.tiles.hcn_bm64_up.?, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);
+                return;
+            }
             const di = pickDown(n, k.tiles.sms);
             try fusedDown(k.tiles.hcn_down[di], tk.hcn_down_mt[di], stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
             try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);

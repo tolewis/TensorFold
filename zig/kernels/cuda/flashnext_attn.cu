@@ -709,6 +709,25 @@ extern "C" __global__ void __launch_bounds__(128)
                                            IDW, QSA, pg);
 }
 
+// WP4-P4 opt-in packed-8-bit-V fused FP8 prefill (TF_FLASHNEXT_ATTN_V8=1): 18560 B dynamic SMEM -> 4 CTAs/SM.
+extern "C" __global__ void __launch_bounds__(128, 4)
+    fn_attn_fused_fp8_v8(const __nv_bfloat16* Q, const uint8_t* KC, const uint8_t* VC,
+                         const int* POS0, float* OUT, const int* IDS,
+                         const int* NKR, const int* SPR, int H, int HK, int G, int CH, float SCALE,
+                         int IDW, int QSA) {
+    flashnext_pdl::enter();
+    attn_fused_fp8_v8_body<false>(Q, KC, VC, POS0, OUT, IDS, NKR, SPR, H, HK, G, CH, SCALE, IDW, QSA);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+    fn_attn_fused_fp8_v8_paged(const __nv_bfloat16* Q, const uint8_t* KC,
+                               const uint8_t* VC, const int* POS0, float* OUT,
+                               const int* IDS, const int* NKR, const int* SPR, int H,
+                               int HK, int G, int CH, float SCALE, int IDW, int QSA, Pg pg) {
+    flashnext_pdl::enter();
+    attn_fused_fp8_v8_body<true>(Q, KC, VC, POS0, OUT, IDS, NKR, SPR, H, HK, G, CH, SCALE, IDW, QSA, pg);
+}
+
 extern "C" __global__ void __launch_bounds__(128)
     fn_attn_chunks_one_fp8_paged(const __nv_bfloat16* Q, const uint8_t* KC,
                                  const uint8_t* VC, const int* POS0, float* PO,

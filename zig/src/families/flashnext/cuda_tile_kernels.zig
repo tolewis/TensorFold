@@ -23,6 +23,12 @@ pub const hcn_down_names = [_][:0]const u8{ "fn_hcn_down2", "fn_hcn_down3", "fn_
 pub const hcn_down_mt = [_]usize{ 2, 3, 4 };
 pub const hcn_up_name: [:0]const u8 = "fn_hcn_up3";
 pub const hcn_up_mt: usize = 3;
+/// WP4-P4 Blackwell sm_120a BM=64 HC read-out tiles (TF_FLASHNEXT_HC_PREFILL_FAST=1, Qwen4-35B-A3B).
+pub const hcn_bm64_down_name: [:0]const u8 = "fn_hcn_down_bm64_q4";
+pub const hcn_bm64_up_name: [:0]const u8 = "fn_hcn_up_bm64_q4";
+pub const hcn_bm64_down_smem: u32 = 2 * 64 * 128 + 64 * 8 * 4; // 18432 B (2 stages + rinv_s)
+pub const hcn_bm64_up_smem: u32 = 64 * 256 * 2; // 32768 B (As reused for 4x64x32 mix terms -> 3 CTAs/SM)
+pub const hcn_bm64_min_capability: u32 = 120;
 
 /// hcn::DnShape's shared bytes: three stages of 16 * mt rows of 64 columns, and the rows' scales.
 pub fn hcnDownSmem(mt: usize) u32 {
@@ -44,6 +50,9 @@ pub const TileKernels = struct {
     hcn_mod: cuda.Module,
     hcn_down: [hcn_down_names.len]cuda.Function,
     hcn_up: cuda.Function,
+    hcn_bm64_mod: ?cuda.Module = null,
+    hcn_bm64_down: ?cuda.Function = null,
+    hcn_bm64_up: ?cuda.Function = null,
     /// The device's SMs, over which the fused read-out picks its down tile.
     sms: usize,
     fexp_mod: cuda.Module,
@@ -85,6 +94,9 @@ pub const TileKernels = struct {
         }
         k.hcn_up = try k.hcn_mod.function(hcn_up_name);
         try k.hcn_up.allowDynamicShared(hcnUpSmem(hcn_up_mt));
+        k.hcn_bm64_mod = null;
+        k.hcn_bm64_down = null;
+        k.hcn_bm64_up = null;
         var dev: c_int = 0;
         var sms: c_int = 0;
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
@@ -93,7 +105,21 @@ pub const TileKernels = struct {
         return k;
     }
 
+    /// Load WP4-P4 sm_120a BM=64 HC prefill tiles when opted in via TF_FLASHNEXT_HC_PREFILL_FAST=1.
+    pub fn loadBm64(k: *TileKernels, d: *const cuda.Driver) !void {
+        var mod = try cuda.Module.load(d, cuda.kernels.flashnext_hcn_bm64_sm120);
+        errdefer mod.unload();
+        const down = try mod.function(hcn_bm64_down_name);
+        try down.allowDynamicShared(hcn_bm64_down_smem);
+        const up = try mod.function(hcn_bm64_up_name);
+        try up.allowDynamicShared(hcn_bm64_up_smem);
+        k.hcn_bm64_mod = mod;
+        k.hcn_bm64_down = down;
+        k.hcn_bm64_up = up;
+    }
+
     pub fn unload(k: *TileKernels) void {
+        if (k.hcn_bm64_mod) |*m| m.unload();
         k.hcn_mod.unload();
         k.hcf_mod.unload();
         k.fexp_mod.unload();

@@ -5,7 +5,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         //! Flash Next's FP8 E4M3 KV-cache glue kernels (fn_attn_*_fp8*), loaded from the same attn module as cuda_glue.zig.
         //! Same argument lists as the BF16 forms except KC and VC are uint8_t* holding inline-scale rows of NKV*256+16 bytes.
 
-        const std = @import("std");
         const cuda = @import("cuda");
         const wt = @import("cuda_prompt_wt.zig").NS(S);
         const Heads = @import("cuda_heads.zig").NS(S).Heads;
@@ -31,6 +30,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return (tile_heads + 32) * (tile_head_dim + 8) * 2 + tile_heads * (32 + 8) * 2;
         }
 
+        /// WP4-P4 packed-8-bit-V dynamic SMEM (18560 B -> 4 CTAs/SM on sm_120): qs + v_codes[32][272] + ps + v_sc.
+        pub fn v8Smem() u32 {
+            return tile_heads * (tile_head_dim + 8) * 2 + 32 * (tile_head_dim + 16) + tile_heads * (32 + 8) * 2 + 32 * 4;
+        }
+
+        /// Opt-in TF_FLASHNEXT_ATTN_V8=1 (default OFF) routes fused FP8 prefill attention to packed-8-bit-V 4-CTA/SM kernels.
+        pub fn attnV8On() bool {
+            const raw = std.c.getenv("TF_FLASHNEXT_ATTN_V8") orelse return false;
+            return std.mem.eql(u8, std.mem.span(raw), "1");
+        }
+
         /// The native kernels, by their extern "C" names (FP8 variants).
         const FnsFp8 = struct {
             prep: cuda.Function,
@@ -45,6 +55,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             chunks_ahead_paged: cuda.Function,
             chunks_one_paged: cuda.Function,
             fused_paged: cuda.Function,
+            fused_v8: cuda.Function,
+            fused_v8_paged: cuda.Function,
             chunks_lanes: cuda.Function,
         };
 
@@ -54,11 +66,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             attn: cuda.Module,
             f: FnsFp8,
             pdl: bool = false,
+            attn_v8: bool = false,
 
             pub fn load(d: *const cuda.Driver) !Fp8 {
                 if (!cuda.kernels.available) return error.BuiltWithoutKernels;
                 var g: Fp8 = undefined;
                 g.pdl = try @import("cuda_pdl.zig").read(d);
+                g.attn_v8 = attnV8On();
                 g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
                 errdefer g.attn.unload();
                 g.f = .{
@@ -74,6 +88,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .chunks_ahead_paged = try g.attn.function("fn_attn_chunks_ahead_fp8_paged"),
                     .chunks_one_paged = try g.attn.function("fn_attn_chunks_one_fp8_paged"),
                     .fused_paged = try g.attn.function("fn_attn_fused_fp8_paged"),
+                    .fused_v8 = try g.attn.function("fn_attn_fused_fp8_v8"),
+                    .fused_v8_paged = try g.attn.function("fn_attn_fused_fp8_v8_paged"),
                     .chunks_lanes = try g.attn.function("fn_attn_chunks_fp8_lanes"),
                 };
                 try g.f.chunks.allowDynamicShared(chunkSmem(1));
@@ -84,6 +100,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try g.f.chunks_lanes.allowDynamicShared(chunkSmem(2));
                 try g.f.chunks_one_paged.allowDynamicShared(oneSmem());
                 try g.f.fused_paged.allowDynamicShared(oneSmem());
+                try g.f.fused_v8.allowDynamicShared(v8Smem());
+                try g.f.fused_v8_paged.allowDynamicShared(v8Smem());
                 return g;
             }
 
@@ -145,6 +163,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, 1 });
                 if (pg.pt != 0) a.add(pg);
+                if (g.attn_v8) {
+                    return g.go(if (pg.pt != 0) g.f.fused_v8_paged else g.f.fused_v8, s, .{ rows, kv, 1 }, 128, v8Smem(), &a);
+                }
                 try g.go(if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
             }
 

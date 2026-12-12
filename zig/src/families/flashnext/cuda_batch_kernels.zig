@@ -108,6 +108,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             tfq3_mma: bool = false, // TF_FLASHNEXT_TFQ3_MMA
             tfq5_mma: bool = false, // TF_FLASHNEXT_TFQ5_MMA
             w4a4_prefill: bool = false, // TF_FLASHNEXT_W4A4_PREFILL
+            hc_prefill_fast: bool = false, // TF_FLASHNEXT_HC_PREFILL_FAST
 
             pub fn resolve() Forms {
                 return .{
@@ -124,6 +125,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .tfq3_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ3_MMA", false) catch false,
                     .tfq5_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ5_MMA", false) catch false,
                     .w4a4_prefill = @import("sys").environment.read(bool, "TF_FLASHNEXT_W4A4_PREFILL", false) catch false,
+                    .hc_prefill_fast = @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_PREFILL_FAST", false) catch false,
                 };
             }
 
@@ -262,6 +264,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer if (k.expert_tile) |*tile| tile.unload();
                 if (k.forms.w4a4_prefill and cap >= cuda.nvfp4_w4a4.min_capability) k.w4a4 = try cuda.nvfp4_w4a4.W4a4.load(d);
                 errdefer if (k.w4a4) |*w| w.unload();
+                if (k.forms.hc_prefill_fast and flashnext_geom.isQwen4Moe(S) and cap >= tk.hcn_bm64_min_capability) try k.tiles.loadBm64(d);
                 if (k.forms.gdn_wy and flashnext_geom.isQwen4Moe(S)) k.gdn_wy = try GdnWy.load(d);
                 errdefer if (k.gdn_wy) |*w| w.deinit();
                 if (k.forms.gdn_vsplit and flashnext_geom.isQwen4Moe(S)) k.gdn_vsplit = try GdnVsplit.load(d);

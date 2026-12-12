@@ -117,6 +117,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "flashnext_hcf", .flags = glue, .min_sm = 80 }, // ours: the hyper-connection read-out's prompt tiles, fn_hc's bits
     .{ .name = "flashnext_hcn", .flags = glue, .min_sm = 80 }, // ours: the BF16 read-out's prompt tiles, the normalize folded in
     .{ .name = "flashnext_hcn_qwen4", .flags = &.{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true", "-DFLASHNEXT_LOWG=4" }, .src = "flashnext_hcn", .min_sm = 80 }, // the same tiles at the Qwen4-35B-A3B shape's 256-wide low rank
+    .{ .name = "flashnext_hcn_bm64_sm120", .flags = &.{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true" }, .min_sm = 120 }, // WP4-P4: BM=64 HC prefill tiles (TF_FLASHNEXT_HC_PREFILL_FAST=1, Qwen4-35B-A3B)
     .{ .name = "flashnext_loop", .flags = glue, .min_sm = 80 }, // ours: the looped overlay's entry, mixers and low-rank adds
     .{ .name = "flashnext_fexp", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: prompt pairs' experts on expert_rows' factored arithmetic
     .{ .name = "w4a8_prefill", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: prompt matmuls, int8 activations on MLX affine 4-bit weights
