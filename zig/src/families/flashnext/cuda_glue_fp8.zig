@@ -153,21 +153,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try g.go(f, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
             }
 
-            /// Attention over 512-key chunks; `qsa` the sparse form (NCH 5, rows' key lists), else dense (NCH 3).
+            /// Attention over `ch`-key chunks (CH 512 default; 256 or 128 split sparse); sparse NCH bumps to
+            /// cover the full key list, and the grid's z scales with chunks * (512 / CH).
             pub fn attnChunks(g: *const Fp8, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize, qsa: bool, pg: Pg) !void {
                 const kv: usize = h.kv;
                 const group = h.q / kv;
                 if (group > tile_heads) return error.RowShape;
                 var a: cuda.Args = .{};
                 ptrs(&a, &.{ q, kc, vc, pos, po, pm, pl, ids, nk, sparse });
-                ints(&a, &.{ h.q, kv, group, 512, if (qsa) wt.nch else wt.dense_nch });
+                const ch_k = glue.chSparse();
+                const ch = if (qsa and ch_k != 0) ch_k else 512;
+                const nch = if (qsa) (if (ch < 512) glue.narrowTier(wt.nch, ch) else wt.nch) else wt.dense_nch;
+                const grid_z = if (qsa and ch < 512) @min(nch, chunks * (512 / ch)) else chunks;
+                ints(&a, &.{ h.q, kv, group, ch, nch });
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, @intFromBool(qsa) });
                 if (pg.pt != 0) a.add(pg);
                 const ahead = rows <= ahead_rows;
                 const f = if (ahead) g.f.chunks_ahead else g.f.chunks_one;
                 const paged = if (ahead) g.f.chunks_ahead_paged else g.f.chunks_one_paged;
-                try g.go(if (pg.pt != 0) paged else f, s, .{ rows, kv, chunks }, 128, if (ahead) chunkSmem(2) else oneSmem(), &a);
+                try g.go(if (pg.pt != 0) paged else f, s, .{ rows, kv, grid_z }, 128, if (ahead) chunkSmem(2) else oneSmem(), &a);
             }
 
             /// Prompt rows' attention with every chunk merged in the program (fn_attn_fused_fp8).
@@ -201,15 +206,21 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             /// attnChunks (sparse, the next tile ahead) over the round's rows, up to `chunks` chunks a row.
+            /// A narrowed sparse chunk (CH env) scales CHUNKS and NCH: z = chunks * (512 / CH), NCH tier bumped
+            /// to the rounding ceil for the idw-key coverage the launch must cover.
             pub fn attnChunksLanes(g: *const Fp8, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, kv: usize, chunks: usize) !void {
                 const group = wt.q_heads / kv;
                 if (group > tile_heads) return error.RowShape;
                 var a: cuda.Args = .{};
                 ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nk, sparse });
-                ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
+                const ch_k = glue.chSparse();
+                const ch = if (ch_k != 0) ch_k else 512;
+                const nch_l = if (ch < 512) glue.narrowTier(wt.nch, ch) else wt.nch;
+                const grid_z = if (ch < 512) @min(nch_l, chunks * (512 / ch)) else chunks;
+                ints(&a, &.{ wt.q_heads, kv, group, ch, nch_l });
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, 1 });
-                try g.go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
+                try g.go(g.f.chunks_lanes, s, .{ rows, kv, grid_z }, 128, chunkSmem(2), &a);
             }
         };
     };

@@ -32,6 +32,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const proj_n = wt.proj_n;
         const out_k = wt.out_k;
         const nch = wt.nch;
+        /// The sparse NCH tier po/pm/pl need with TF_FLASHNEXT_ATTN_FP8_CH narrowing the chunk width (0: default 5).
+        fn nchQsa() usize {
+            const raw = std.c.getenv("TF_FLASHNEXT_ATTN_FP8_CH") orelse return nch;
+            const v = std.mem.span(raw);
+            if (std.mem.eql(u8, v, "256")) return cdiv(nch * 512, 256);
+            if (std.mem.eql(u8, v, "128")) return cdiv(nch * 512, 128);
+            return nch;
+        }
         const ple_layer = wt.ple_layer;
         const ple_tail_n = wt.ple_tail_n;
         const state_n = wt.state_n;
@@ -397,7 +405,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 n += cap * proj_row * 2 + partRows(cap) * dims * 4 + cap * gdn.value_dim * (2 + 4 + 4) + cap * (gdn.value_dim / 32) * 4;
                 n += cap * (2 * gdn.nk * gdn.dk + 2 * gdn.nv) * 4;
                 n += cap * q_heads * head_dim * 2 + cap * index_heads * index_dim * 2;
-                n += att_rows * nch * q_heads * (head_dim + 2) * 4 + cap * out_k * 2 * 2 + cap * (out_k / 32) * 4;
+                n += att_rows * nchQsa() * q_heads * (head_dim + 2) * 4 + cap * out_k * 2 * 2 + cap * (out_k / 32) * 4;
                 n += fused_rows * (idw + 2) * 4 + lanes_bytes;
                 n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
                 n += cap * z.shared * 6 + cap * dims * 4;
@@ -452,9 +460,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.ggb = try s.add(gpa, d, cap * gdn.nv * 2 * 4);
                 s.q = try s.add(gpa, d, cap * q_heads * head_dim * 2);
                 s.iq = try s.add(gpa, d, cap * index_heads * index_dim * 2);
-                s.po = try s.add(gpa, d, att_rows * nch * q_heads * head_dim * 4);
-                s.pm = try s.add(gpa, d, att_rows * nch * q_heads * 4);
-                s.pl = try s.add(gpa, d, att_rows * nch * q_heads * 4);
+                s.po = try s.add(gpa, d, att_rows * nchQsa() * q_heads * head_dim * 4);
+                s.pm = try s.add(gpa, d, att_rows * nchQsa() * q_heads * 4);
+                s.pl = try s.add(gpa, d, att_rows * nchQsa() * q_heads * 4);
                 s.qids = try s.add(gpa, d, fused_rows * idw * 4);
                 s.qnk = try s.add(gpa, d, fused_rows * 4);
                 s.qspr = try s.add(gpa, d, fused_rows * 4);

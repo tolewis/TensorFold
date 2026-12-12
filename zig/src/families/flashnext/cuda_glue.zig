@@ -23,6 +23,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// Rows up to which attention reads the next tile ahead.
         pub const ahead_rows = 16;
 
+        /// TF_FLASHNEXT_ATTN_FP8_CH: the narrow chunk width (0 = default OFF, the Wave-5 512-key form).
+        pub fn chSparse() usize {
+            const raw = std.c.getenv("TF_FLASHNEXT_ATTN_FP8_CH") orelse return 0;
+            const v = std.mem.span(raw);
+            if (std.mem.eql(u8, v, "256")) return 256;
+            if (std.mem.eql(u8, v, "128")) return 128;
+            return 0;
+        }
+
+        /// The scratch tier (NCH) for a narrowed sparse chunk: scales the 512-key tier (5 → old*512/CH) exactly.
+        pub fn narrowTier(nch_base: usize, ch: usize) usize {
+            return cdiv(nch_base * 512, ch);
+        }
+
         fn int(x: usize) c_int {
             return @intCast(x);
         }
@@ -279,21 +293,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try g.go(f, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
             }
 
-            /// Attention over 512-key chunks; `qsa` the sparse form (NCH 5, rows' key lists), else dense (NCH 3).
+            /// Attention over `ch`-key chunks (CH 512 by default; 256 or 128 split sparse); sparse NCH
+            /// bumps by narrowTier so its nch tier covers full idw key lists.
             pub fn attnChunks(g: *const Glue, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize, qsa: bool, pg: Pg) !void {
                 const kv: usize = h.kv;
                 const group = h.q / kv;
                 if (group > tile_heads) return error.RowShape;
                 var a: cuda.Args = .{};
                 ptrs(&a, &.{ q, kc, vc, pos, po, pm, pl, ids, nk, sparse });
-                ints(&a, &.{ h.q, kv, group, 512, if (qsa) wt.nch else wt.dense_nch });
+                const ch_k = chSparse();
+                const ch = if (qsa and ch_k != 0) ch_k else 512;
+                const nch = if (qsa) (if (ch < 512) narrowTier(wt.nch, ch) else wt.nch) else wt.dense_nch;
+                const grid_z = if (qsa and ch < 512) @min(nch, chunks * (512 / ch)) else chunks;
+                ints(&a, &.{ h.q, kv, group, ch, nch });
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, @intFromBool(qsa) });
                 if (pg.pt != 0) a.add(pg);
                 const ahead = rows <= ahead_rows;
                 const f = if (ahead) g.f.chunks_ahead else g.f.chunks_one;
                 const paged = if (ahead) g.f.chunks_ahead_paged else g.f.chunks_one_paged;
-                try g.go(if (pg.pt != 0) paged else f, s, .{ rows, kv, chunks }, 128, if (ahead) chunkSmem(2) else oneSmem(), &a);
+                try g.go(if (pg.pt != 0) paged else f, s, .{ rows, kv, grid_z }, 128, if (ahead) chunkSmem(2) else oneSmem(), &a);
             }
 
             /// Prompt rows' attention with every chunk merged in the program (fn_attn_fused): out bf16, attnChunks then
@@ -313,7 +332,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pub fn attnMerge(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads, qsa: bool) !void {
                 var a: cuda.Args = .{};
                 ptrs(&a, &.{ po, pm, pl, pos, out, nk, sparse });
-                ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512, if (qsa) wt.nch else wt.dense_nch, @intFromBool(qsa) });
+                const ch_k = chSparse();
+                const ch_m = if (qsa and ch_k != 0) ch_k else 512;
+                const nch_m = if (qsa and ch_m < 512) narrowTier(wt.nch, ch_m) else if (qsa) wt.nch else wt.dense_nch;
+                ints(&a, &.{ h.q, h.kv, h.q / h.kv, ch_m, nch_m, @intFromBool(qsa) });
                 try g.go(g.f.merge, s, .{ rows, h.q, 1 }, tile_head_dim, 0, &a);
             }
 
@@ -321,7 +343,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pub fn attnMergeGate(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, proj: u64, out: u64, xs: u64, nk: u64, sparse: u64, rows: usize, h: Heads, pair_width: usize, qsa: bool) !void {
                 var a: cuda.Args = .{};
                 ptrs(&a, &.{ po, pm, pl, pos, proj, out, xs, nk, sparse });
-                ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512, if (qsa) wt.nch else wt.dense_nch, @intFromBool(qsa), pair_width });
+                const ch_k = chSparse();
+                const ch_m = if (qsa and ch_k != 0) ch_k else 512;
+                const nch_m = if (qsa and ch_m < 512) narrowTier(wt.nch, ch_m) else if (qsa) wt.nch else wt.dense_nch;
+                ints(&a, &.{ h.q, h.kv, h.q / h.kv, ch_m, nch_m, @intFromBool(qsa), pair_width });
                 try g.go(g.f.merge_gate, s, .{ rows, h.q, 1 }, tile_head_dim, 0, &a);
             }
 
@@ -382,22 +407,30 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             /// attnChunks (sparse, the next tile ahead) over the round's rows, up to `chunks` chunks a row.
+            /// A narrowed sparse chunk (CH env) scales NCH with chunks * (512 / CH), ceiling for idw keys.
             pub fn attnChunksLanes(g: *const Glue, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, kv: usize, chunks: usize) !void {
                 const group = wt.q_heads / kv;
                 if (group > tile_heads) return error.RowShape;
                 var a: cuda.Args = .{};
                 ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nk, sparse });
-                ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
+                const ch_k = chSparse();
+                const ch = if (ch_k != 0) ch_k else 512;
+                const nch_l = if (ch < 512) narrowTier(wt.nch, ch) else wt.nch;
+                const grid_z = if (ch < 512) @min(nch_l, chunks * (512 / ch)) else chunks;
+                ints(&a, &.{ wt.q_heads, kv, group, ch, nch_l });
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, 1 });
-                try g.go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
+                try g.go(g.f.chunks_lanes, s, .{ rows, kv, grid_z }, 128, chunkSmem(2), &a);
             }
 
-            /// attnMerge (sparse) over the round's rows.
+            /// attnMerge (sparse) over the round's rows. CH env narrows the chunk; the NCH bumps to cover.
             pub fn attnMergeLanes(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, li: u64, out: u64, nk: u64, sparse: u64, rows: usize, kv: usize) !void {
                 var a: cuda.Args = .{};
                 ptrs(&a, &.{ po, pm, pl, li, out, nk, sparse });
-                ints(&a, &.{ wt.q_heads, kv, wt.q_heads / kv, 512, wt.nch, 1 });
+                const ch_k = chSparse();
+                const ch = if (ch_k != 0) ch_k else 512;
+                const nch_l = if (ch < 512) narrowTier(wt.nch, ch) else wt.nch;
+                ints(&a, &.{ wt.q_heads, kv, wt.q_heads / kv, ch, nch_l, 1 });
                 try g.go(g.f.merge_lanes, s, .{ rows, wt.q_heads, 1 }, tile_head_dim, 0, &a);
             }
 
