@@ -16,6 +16,7 @@ pub const default_vocab: u32 = 248320;
 
 pub const env_flag: [:0]const u8 = "TF_FLASHNEXT_LAZY_HEAD";
 pub const tc_env_flag: [:0]const u8 = "TF_FLASHNEXT_LAZY_HEAD_TC";
+pub const pinned_sync_env_flag: [:0]const u8 = "TF_FLASHNEXT_LAZY_PINNED_SYNC";
 pub const fatbin_symbol: [:0]const u8 = "flashnext_lazy_head";
 pub const default_enabled: bool = false;
 pub const default_tc_enabled: bool = false;
@@ -46,6 +47,49 @@ pub fn tcEnabled(flag: ?[]const u8) bool {
 pub fn tcEnabledEnv() bool {
     const raw = std.c.getenv(tc_env_flag) orelse return default_tc_enabled;
     return tcEnabled(std.mem.span(raw));
+}
+
+/// WP6-4: lazy lm_head argmax readback copies out_id+out_val with one async copy into pinned
+/// host memory plus one event synchronize instead of blocking cuMemcpyDtoH with driver sync overhead.
+pub const default_pinned_sync_enabled: bool = false;
+
+pub fn pinnedSyncEnabled(flag: ?[]const u8) bool {
+    const s = flag orelse return default_pinned_sync_enabled;
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+pub fn pinnedSyncEnabledEnv() bool {
+    const raw = std.c.getenv(pinned_sync_env_flag) orelse return default_pinned_sync_enabled;
+    return pinnedSyncEnabled(std.mem.sliceTo(raw, 0));
+}
+
+/// Pinned staging covers both out_id and out_val: one async copy of rows * 8 bytes each.
+pub fn pinnedSyncBytesPerRow(comptime rows: u32) usize {
+    return @as(usize, rows) * (@as(comptime_int, @sizeOf(u32)) + @as(comptime_int, @sizeOf(f32)));
+}
+
+/// The LazyHead scratch's out_id + out_val region: max rows each, contiguous in the struct.
+pub const pinnedSyncBytes: usize = 2 * max_rows * 4;
+
+/// Bytes of the out_id array alone (64): out_val begins exactly there, contiguous with it.
+pub fn pinnedSyncIdBytes() usize {
+    return max_rows * 4;
+}
+
+test "WP6-4: TF_FLASHNEXT_LAZY_PINNED_SYNC defaults OFF and reads 1/true as on" {
+    try std.testing.expectEqual(default_pinned_sync_enabled, false);
+    try std.testing.expectEqual(false, pinnedSyncEnabled(null));
+    try std.testing.expectEqual(true, pinnedSyncEnabled("1"));
+    try std.testing.expectEqual(true, pinnedSyncEnabled("true"));
+    try std.testing.expectEqual(false, pinnedSyncEnabled("0"));
+    try std.testing.expectEqual(false, pinnedSyncEnabled("maybe"));
+}
+
+test "WP6-4: pinned staging covers out_id and out_val contiguously (one async copy)" {
+    try std.testing.expectEqual(@as(usize, 8), pinnedSyncBytesPerRow(1));
+    try std.testing.expectEqual(@as(usize, 128), pinnedSyncBytesPerRow(max_rows));
+    try std.testing.expectEqual(@as(usize, 128), pinnedSyncBytes);
+    try std.testing.expectEqual(@offsetOf(LazyHeadScratch, "out_val"), @offsetOf(LazyHeadScratch, "out_id") + max_rows * 4);
 }
 
 /// Effective verify-row dispatch cap: 16 rows when INT8 Tensor-Core scan is opted in, else 8 rows.
