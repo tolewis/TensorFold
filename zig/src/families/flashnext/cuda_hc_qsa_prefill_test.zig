@@ -10,7 +10,7 @@ const std = @import("std");
 const testing = std.testing;
 const tk = @import("cuda_tile_kernels.zig");
 const geom = @import("cuda_shape.zig");
-const glue_fp8 = @import("cuda_glue_fp8.zig").NS(geom.qwen4_35b_a3b);
+const glue_fp8 = @import("cuda_glue_fp8.zig").NS(geom.qwen4_moe);
 
 const sm120_max_smem_per_sm: usize = 101_376; // 99 KiB configurable SMEM on sm_120
 
