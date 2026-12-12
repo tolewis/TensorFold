@@ -205,64 +205,79 @@ pub fn encodeNvfp4(gpa: std.mem.Allocator, raw_bf16: []const u8, n: usize, k: us
 pub fn decodeSplit(gpa: std.mem.Allocator, driver: ?*const cuda.Driver, rows: []const usize, bytes: []const u8, k: usize, names: []const []const u8) !?projection.Projection {
     if (rows.len == 0 or rows.len != names.len or names.len > 6 or k == 0 or k % 64 != 0) return error.UnexpectedTensor;
     var total: usize = 0;
-    for (rows) |n| total = try std.math.add(usize, total, n);
+    for (rows) |n| {
+        if (n == 0) return error.UnexpectedTensor;
+        total = try std.math.add(usize, total, n);
+    }
     if (bytes.len != try std.math.mul(usize, total, k) * 2) return error.UnexpectedTensor;
-    for (rows) |n| if (!eligible(n, k)) return null; // parts too small for the lane stay as stored (the fallback path)
+    if (!eligible(total, k)) return null;
     const zero: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 };
     var p = projection.Projection{ .w = zero, .s = zero, .b = zero, .n = total, .k = k, .native = null, .parts = undefined, .parts_len = 0, .affine8 = null };
-    p.n = total;
-    p.k = k;
     // the sentinel native.n == 0 keeps isSplitParts true, so laneParts routes each part's own weight
     p.native = .{ .mode = .fp4, .codes = 0, .scales = 0, .scale = 1.0, .n = 0, .k = @intCast(k), .npad = 0, .act = 0, .sk = 0 };
+    errdefer if (driver != null) p.free();
     var at: usize = 0;
-    for (rows, names) |n, name| {
-        const raw = bytes[at..][0 .. n * k * 2];
-        const npad = cuda.nvfp4.padded(n);
+    var i: usize = 0;
+    while (i < rows.len) {
+        if (p.parts_len >= p.parts.len) return error.UnexpectedTensor;
+        const control = isControlPart(names[i], rows[i]);
+        // Coalesce contiguous control parts (e.g. in_proj_b[32] + in_proj_a[32] -> one 64-row MXFP8 tile).
+        // MXFP8 has per-32-element group scales so concatenating rows is bit-exact and avoids an extra launch.
+        var part_n: usize = rows[i];
+        i += 1;
+        if (control) {
+            while (i < rows.len and isControlPart(names[i], rows[i])) : (i += 1) {
+                part_n += rows[i];
+            }
+        }
+        const raw = bytes[at..][0 .. part_n * k * 2];
+        const npad = cuda.nvfp4.padded(part_n);
         if (driver == null) {
-            // tests: build each part's weight without an uploading device
             p.parts[p.parts_len] = .{
-                .w = cuda.DeviceBuffer{ .d = undefined, .ptr = 0, .len = 0 },
-                .s = cuda.DeviceBuffer{ .d = undefined, .ptr = 0, .len = 0 },
-                .weight = if (isControlPart(name, n)) cuda.mxfp8.weight(0, 0, n, k) else cuda.nvfp4.weight(0, 0, 1.0, n, k),
+                .w = zero,
+                .s = zero,
+                .weight = if (control) cuda.mxfp8.weight(0, 0, part_n, k) else cuda.nvfp4.weight(0, 0, 1.0, part_n, k),
             };
             p.parts_len += 1;
-            at += n * k * 2;
+            at += part_n * k * 2;
             continue;
         }
-        if (isControlPart(name, n)) {
-            var enc = try dh.encodeMxfp8(gpa, raw, n, k);
+        if (control) {
+            var enc = try encodeMxfp8(gpa, raw, part_n, k, workersFor(part_n, k));
             defer enc.deinit(gpa);
             const codes = try gpa.alloc(u8, npad * k);
-            errdefer gpa.free(codes);
+            defer gpa.free(codes);
             const scales = try gpa.alloc(u8, npad * k / 32);
-            errdefer gpa.free(scales);
-            cuda.mxfp8.packCodes(codes, enc.codes, n, k);
-            cuda.mxfp8.packScales(scales, enc.scales, n, k);
-            const w = try cuda.DeviceBuffer.fromHost(driver.?, codes);
+            defer gpa.free(scales);
+            cuda.mxfp8.packCodes(codes, enc.codes, part_n, k);
+            cuda.mxfp8.packScales(scales, enc.scales, part_n, k);
+            var w = try cuda.DeviceBuffer.fromHost(driver.?, codes);
+            errdefer w.free();
             const s = try cuda.DeviceBuffer.fromHost(driver.?, scales);
-            p.parts[p.parts_len] = .{ .w = w, .s = s, .weight = cuda.mxfp8.weight(w.ptr, s.ptr, n, k) };
+            p.parts[p.parts_len] = .{ .w = w, .s = s, .weight = cuda.mxfp8.weight(w.ptr, s.ptr, part_n, k) };
             p.parts_len += 1;
             _ = tensors_n.fetchAdd(1, .monotonic);
-            _ = from_n.fetchAdd(n * k * 2, .monotonic);
+            _ = from_n.fetchAdd(part_n * k * 2, .monotonic);
             _ = to_n.fetchAdd(npad * k + npad * k / 32, .monotonic);
         } else {
-            var enc = try dh.encodeNvfp4(gpa, raw, n, k); // per-part global scale from this part's amax
+            var enc = try encodeNvfp4(gpa, raw, part_n, k, workersFor(part_n, k)); // per-part global scale from this part's amax
             defer enc.deinit(gpa);
             const words = try gpa.alloc(u32, npad / 64 * (k / 64) * 512);
-            errdefer gpa.free(words);
+            defer gpa.free(words);
             const scales = try gpa.alloc(u8, npad * (k / 16));
-            errdefer gpa.free(scales);
-            cuda.nvfp4.packWords(words, enc.codes, n, k);
-            cuda.nvfp4.packScales(scales, enc.scales, n, k);
-            const w = try cuda.DeviceBuffer.fromHost(driver.?, std.mem.sliceAsBytes(words));
+            defer gpa.free(scales);
+            cuda.nvfp4.packWords(words, enc.codes, part_n, k);
+            cuda.nvfp4.packScales(scales, enc.scales, part_n, k);
+            var w = try cuda.DeviceBuffer.fromHost(driver.?, std.mem.sliceAsBytes(words));
+            errdefer w.free();
             const s = try cuda.DeviceBuffer.fromHost(driver.?, scales);
-            p.parts[p.parts_len] = .{ .w = w, .s = s, .weight = cuda.nvfp4.weight(w.ptr, s.ptr, enc.global_scale, n, k) };
+            p.parts[p.parts_len] = .{ .w = w, .s = s, .weight = cuda.nvfp4.weight(w.ptr, s.ptr, enc.global_scale, part_n, k) };
             p.parts_len += 1;
             _ = tensors_n.fetchAdd(1, .monotonic);
-            _ = from_n.fetchAdd(n * k * 2, .monotonic);
+            _ = from_n.fetchAdd(part_n * k * 2, .monotonic);
             _ = to_n.fetchAdd(npad * (k / 2) + npad * (k / 16), .monotonic);
         }
-        at += n * k * 2;
+        at += part_n * k * 2;
     }
     return p;
 }

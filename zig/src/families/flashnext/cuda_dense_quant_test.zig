@@ -297,6 +297,23 @@ test "dense quant: split-decode keeps stitched GDN part accuracy where one share
     try testing.expectEqual(split.?.parts[0].weight.mode, qmmf.Mode.fp4);
     try testing.expectEqual(split.?.parts[1].weight.mode, qmmf.Mode.mxfp8);
     try testing.expect(err_joint <= err_own * 1.25 + 0.01);
+
+    // Real Qwen4-35B GDN layout: [qkv, z, b(32), a(32)] coalesces b+a into one 64-row MXFP8 tile.
+    const gdn_rows = [_]usize{ 192, 192, 32, 32 };
+    const gdn_names = [_][]const u8{ ".in_proj_qkv", ".in_proj_z", ".in_proj_b", ".in_proj_a" };
+    const gdn_raw = try gpa.alloc(u8, (192 + 192 + 32 + 32) * k * 2);
+    defer gpa.free(gdn_raw);
+    @memset(gdn_raw, 0);
+    var gdn_split = try dq.decodeSplit(gpa, null, &gdn_rows, gdn_raw, k, &gdn_names);
+    defer if (gdn_split) |*p| p.free();
+    try testing.expect(gdn_split != null);
+    try testing.expectEqual(@as(u8, 3), gdn_split.?.parts_len);
+    try testing.expectEqual(qmmf.Mode.fp4, gdn_split.?.parts[0].weight.mode);
+    try testing.expectEqual(@as(usize, 192), gdn_split.?.parts[0].weight.n);
+    try testing.expectEqual(qmmf.Mode.fp4, gdn_split.?.parts[1].weight.mode);
+    try testing.expectEqual(@as(usize, 192), gdn_split.?.parts[1].weight.n);
+    try testing.expectEqual(qmmf.Mode.mxfp8, gdn_split.?.parts[2].weight.mode);
+    try testing.expectEqual(@as(usize, 64), gdn_split.?.parts[2].weight.n);
 }
 
 test "dense quant: resident bytes drop 1.94x for MXFP8 and 3.55x for NVFP4, and match the packed planes" {
