@@ -214,6 +214,7 @@ pub const Lane = struct {
     prompt: ?[2][2]Function = null, // BF16: Out, then plain / fused; loadPrompt() fills it on sm_12x
     prompt_quant: ?quant.PromptSet = null,
     prompt_k32: ?[2]Function = null, // Out; unsplit BF16 prompt calls, loadPrompt() fills it on sm_12x
+    prompt_fp8: ?@import("qmmf_prompt_fp8.zig").Set = null, // TF_QMMF_PROMPT_FP8_TC=1 on sm_120/121
     prompt_sms: usize = 0, // the device's SMs: the tile runs when its blocks fill more than half of them
     bf16_narrow8: ?Function = null, // BF16 N<=8 split-K FP32 narrow tail GEMM (sm_80+)
     bf16_narrow48_wk4: ?Function = null, // BF16 N<=48 SK=4 fused narrow tail GEMM (sm_80+)
@@ -291,6 +292,7 @@ pub const Lane = struct {
         }
         try @import("qmmf_half.zig").apply(&l, d);
         try @import("qmmf_wide.zig").apply(&l, d);
+        try @import("qmmf_prompt_fp8.zig").apply(&l, d);
         return l;
     }
 
@@ -298,6 +300,7 @@ pub const Lane = struct {
     pub const loadPrompt = @import("qmmf_prompt.zig").loadPrompt;
 
     pub fn unload(l: *Lane) void {
+        if (l.prompt_fp8) |*pf| pf.unload();
         l.mod.unload();
     }
 
@@ -325,6 +328,9 @@ pub const Lane = struct {
 
     /// matmul() writing y as `out` says: bf16, or fp32.
     pub fn matmulOut(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, part: u64) !void {
+        if (m >= 256 and l.prompt_fp8 != null) {
+            if (try @import("qmmf_prompt_fp8.zig").tryLaunch(l, s, x, ldx, m, w, y, out)) return;
+        }
         const p = planFor(m, w, l.clusters);
         if (p.reduce and part == 0) return error.MissingLanePart;
         try l.tile(s, x, ldx, m, w, y, out, part, p);
@@ -500,4 +506,5 @@ test {
     _ = @import("qmmf_many.zig");
     _ = @import("qmmf_quant.zig");
     _ = @import("qmmf_quarter.zig");
+    _ = @import("qmmf_prompt_fp8.zig");
 }
