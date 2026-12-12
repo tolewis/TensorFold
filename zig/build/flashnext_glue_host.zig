@@ -59,6 +59,8 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     b.step("test-flashnext-gdn-vsplit-host", "WP-3D parallel-V bit-exact GDN prefill math and contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gdn_vsplit })).step);
     const dflash_head = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_dflash_head_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } } });
     b.step("test-flashnext-dflash-head-host", "WP-3A quantized DFlash2 draft lm_head encoder contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dflash_head })).step);
+    const dense_quant = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_dense_quant_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } } });
+    b.step("test-flashnext-dense-quant-host", "WP4-D1 load-time MXFP8/NVFP4 dense projection encoders and sm_12x wave-balanced split-K, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dense_quant })).step);
     const lazy_head = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_lazy_head_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
     b.step("test-flashnext-lazy-head-host", "WP-3B lazy lm_head Q8-row certification and BF16-rounded rescore contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lazy_head })).step);
 }

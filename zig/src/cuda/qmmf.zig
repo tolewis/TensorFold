@@ -68,6 +68,85 @@ pub fn pinned(w: Weight, sk: u32) error{BadSplit}!Weight {
     return out;
 }
 
+/// TF_QMMF_WAVE_SPLITK=1: resident blocks an SM the wave model assumes (two a SM: 340 on a 170-SM RTX 5090).
+pub const wave_fill: usize = 2;
+
+/// The launch a decode call of 16 rows or fewer makes, as `tile` picks it: 64-column blocks, or 32 (MXFP8, BF16) or 16 (BF16) when few.
+pub const Wave = struct {
+    sms: usize,
+    half_below: usize,
+    quarter_below: usize,
+
+    /// The shipped thresholds for a device (Lane.load: half tiles below two blocks an SM, BF16 quarter tiles below 128).
+    pub fn forDevice(sms: usize) !Wave {
+        const half = try halfBelow(sms);
+        return .{ .sms = sms, .half_below = half, .quarter_below = if (sms >= 96 and half != 0) quarter_below_default else 0 };
+    }
+
+    /// Blocks a 16-row call of `n` outputs launches with `sk` K slices.
+    pub fn blocks(w: Wave, mode: Mode, n: usize, sk: usize) usize {
+        const b64 = (n + 63) / 64;
+        const b32 = (n + 31) / 32;
+        if (mode == .bf16 and w.quarter_below != 0 and b32 * sk < w.quarter_below) return (n + 15) / 16 * sk;
+        if ((mode == .bf16 or mode == .mxfp8) and w.half_below != 0 and b64 * sk < w.half_below) return b32 * sk;
+        return b64 * sk;
+    }
+
+    /// Modelled time of the call in units of one unsliced block: whole waves of `wave_fill` blocks an SM, a slice's share of K, a small price a slice.
+    pub fn cost(w: Wave, mode: Mode, n: usize, sk: usize) f64 {
+        const slots = wave_fill * w.sms;
+        const waves = (w.blocks(mode, n, sk) + slots - 1) / slots;
+        return @as(f64, @floatFromInt(waves)) / @as(f64, @floatFromInt(sk)) + 0.01 * @as(f64, @floatFromInt(sk - 1));
+    }
+};
+
+/// Whether `sk` slices a K of `k` the way `pinned` allows: a power of two to 8 dividing the groups, leaving 8 or more a slice.
+pub fn validSlices(k: usize, sk: u32) bool {
+    const groups = k / group;
+    return k % group == 0 and sk != 0 and sk <= 8 and sk & (sk - 1) == 0 and groups % sk == 0 and (sk == 1 or groups / sk >= 8);
+}
+
+/// A slice count that fills whole waves, from the shape and the device alone (never the row count, so a row's bits stay put).
+/// Keeps `base` unless the best valid count models at least 5% faster.
+pub fn waveSplitK(mode: Mode, n: usize, k: usize, w: Wave, base: u32) u32 {
+    var best = base;
+    var best_cost = w.cost(mode, n, base);
+    const limit = best_cost * 0.95;
+    var sk: u32 = 1;
+    while (sk <= 8) : (sk *= 2) {
+        if (!validSlices(k, sk)) continue;
+        const c = w.cost(mode, n, sk);
+        if (c < limit and c < best_cost) {
+            best = sk;
+            best_cost = c;
+        }
+    }
+    return best;
+}
+
+/// TF_QMMF_WAVE_SPLITK (default 0): sm_12x decode projections pin their slices to fill whole waves.
+pub fn waveSplitEnabled() !bool {
+    return @import("sys").environment.read(bool, "TF_QMMF_WAVE_SPLITK", false);
+}
+
+/// `w` with its slices wave-balanced on this device when TF_QMMF_WAVE_SPLITK=1 and the device is sm_12x; else `w` untouched.
+/// A weight already pinned (a tensor-parallel cut), or one that is not BF16, MXFP8 or NVFP4, keeps its slices.
+pub fn waveWeight(d: *const Driver, w: Weight) !Weight {
+    if (w.sk != 0 or w.n == 0 or !(w.mode == .bf16 or w.mode == .mxfp8 or w.mode == .fp4)) return w;
+    if (!try waveSplitEnabled()) return w;
+    var dev: abi.Device = 0;
+    try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+    var major: c_int = 0;
+    try d.check(d.api.cuDeviceGetAttribute(&major, .compute_capability_major, dev), "cuDeviceGetAttribute");
+    if (major < 12) return w;
+    var sms: c_int = 0;
+    try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
+    const base = splitK(w.n, w.k);
+    const sk = waveSplitK(w.mode, w.n, w.k, try Wave.forDevice(@intCast(@max(sms, 1))), base);
+    if (sk == base) return w;
+    return pinned(w, sk) catch w;
+}
+
 /// The base tile and slice meeting from shapes alone; Lane may enlarge a BF16 prompt tile on sm_12x.
 pub const Plan = struct { bm: u32, sk: u32, fused: bool, cluster: bool, reduce: bool };
 
