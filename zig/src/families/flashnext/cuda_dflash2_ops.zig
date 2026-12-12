@@ -38,6 +38,14 @@ pub fn graphAbsorbFlag() bool {
 pub fn fastFlag() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_DFLASH_FAST", false) catch false;
 }
+/// WP6-5b: TF_FLASHNEXT_DFLASH_MANY: group q/k/v and gate/up into one matmulMany launch (default off).
+pub fn manyFlag() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_DFLASH_MANY", false) catch false;
+}
+/// WP6-5b: TF_FLASHNEXT_DFLASH_CONV_VEC: always take the vectorized conv, keeping attendFused off (default off).
+pub fn convVecFlag() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_DFLASH_CONV_VEC", false) catch false;
+}
 
 pub fn chunks(keys: u32) !u32 {
     if (keys == 0 or keys > cfg.window_size + cfg.block_size) return error.DFlash2Shape;

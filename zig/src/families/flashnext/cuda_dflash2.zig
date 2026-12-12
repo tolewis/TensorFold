@@ -346,13 +346,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return exec;
             }
 
+            /// WP6-5b (TF_FLASHNEXT_DFLASH_MANY=1): a compatible projection group runs as one
+            /// grouped matmulMany launch; when the grouped form is not eligible, the members
+            /// keep their own self.linear launches (scratch per linear's partBytes).
+            fn manyGroup(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, x: u64, rows: usize, members: []const cuda.qmmf.Many) !void {
+                if (cuda.qmmf.manyEligible(e.batch_k.native_lane, rows, members)) {
+                    try e.batch_k.native_lane.matmulMany(stream, x, members[0].w.k, rows, members, self.scratch.qmm_part.ptr);
+                } else {
+                    for (members) |p| try self.linear(e, stream, p.w, x, p.out, rows);
+                }
+            }
+
             fn absorbGraphCaptureBody(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, rows: usize) !void {
                 const s = &self.scratch;
                 try self.linear(e, stream, self.loaded.fc.native.?, lane.taps.ptr, s.fcx.ptr, rows);
                 try ops.norm16(&self.kernels, stream, s.fcx.ptr, self.loaded.hidden_norm, s.hctx.ptr, rows, &self.config);
                 for (self.loaded.layers, 0..) |layer, i| {
-                    try self.linear(e, stream, layer.k_proj.native.?, s.hctx.ptr, s.ck.ptr, rows);
-                    try self.linear(e, stream, layer.v_proj.native.?, s.hctx.ptr, s.cv.ptr, rows);
+                    if (ops.manyFlag()) try self.manyGroup(e, stream, s.hctx.ptr, rows, &.{ .{ .w = layer.k_proj.native.?, .out = s.ck.ptr }, .{ .w = layer.v_proj.native.?, .out = s.cv.ptr } }) else {
+                        try self.linear(e, stream, layer.k_proj.native.?, s.hctx.ptr, s.ck.ptr, rows);
+                        try self.linear(e, stream, layer.v_proj.native.?, s.hctx.ptr, s.cv.ptr, rows);
+                    }
                     try ops.ctxKvMeta(&self.kernels, stream, s.ck.ptr, s.cv.ptr, layer.k_norm, lane.absorb_meta_dev.ptr, lane.k[i].ptr, lane.v[i].ptr, rows, &self.config);
                 }
             }
@@ -384,25 +397,31 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .scale = 1.0 / @sqrt(128.0),
                 };
                 const fast = ops.fastFlag();
+                const many = ops.manyFlag();
+                const conv_vec = ops.convVecFlag();
                 for (self.loaded.layers, 0..) |layer, i| {
                     try ops.norm(&self.kernels, stream, s.resid.ptr, s.yc.ptr, layer.in_norm, s.x.ptr, cfg.block_size, i > 0, &self.config);
                     try self.linear(e, stream, layer.attn_conv.proj.native.?, s.x.ptr, s.dyn.ptr, cfg.block_size);
-                    if (fast) try ops.convVec(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.attn_conv.base, s.xc.ptr, cfg.block_size, 0, cfg.hidden, cfg.conv_groups) else try ops.conv(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.attn_conv.base, s.xc.ptr, cfg.block_size, 0);
-                    try self.linear(e, stream, layer.q_proj.native.?, s.xc.ptr, s.q_raw.ptr, cfg.block_size);
-                    try self.linear(e, stream, layer.k_proj.native.?, s.xc.ptr, s.k_raw.ptr, cfg.block_size);
-                    try self.linear(e, stream, layer.v_proj.native.?, s.xc.ptr, s.v_raw.ptr, cfg.block_size);
+                    if (fast or conv_vec) try ops.convVec(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.attn_conv.base, s.xc.ptr, cfg.block_size, 0, cfg.hidden, cfg.conv_groups) else try ops.conv(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.attn_conv.base, s.xc.ptr, cfg.block_size, 0);
+                    if (many) try self.manyGroup(e, stream, s.xc.ptr, cfg.block_size, &.{ .{ .w = layer.q_proj.native.?, .out = s.q_raw.ptr }, .{ .w = layer.k_proj.native.?, .out = s.k_raw.ptr }, .{ .w = layer.v_proj.native.?, .out = s.v_raw.ptr } }) else {
+                        try self.linear(e, stream, layer.q_proj.native.?, s.xc.ptr, s.q_raw.ptr, cfg.block_size);
+                        try self.linear(e, stream, layer.k_proj.native.?, s.xc.ptr, s.k_raw.ptr, cfg.block_size);
+                        try self.linear(e, stream, layer.v_proj.native.?, s.xc.ptr, s.v_raw.ptr, cfg.block_size);
+                    }
                     try ops.blockQkv(&self.kernels, stream, s.q_raw.ptr, s.k_raw.ptr, s.v_raw.ptr, layer.q_norm, layer.k_norm, s.meta.ptr, s.q.ptr, s.kb.ptr, s.vb.ptr, &self.config);
                     if (fast) try ops.attendFused(&self.kernels, stream, s.q.ptr, s.kb.ptr, s.vb.ptr, lane.k[i].ptr, lane.v[i].ptr, s.meta.ptr, s.attn.ptr, a) else try ops.attend(&self.kernels, stream, s.q.ptr, s.kb.ptr, s.vb.ptr, lane.k[i].ptr, lane.v[i].ptr, s.meta.ptr, s.part.ptr, s.attn.ptr, a);
                     try self.linear(e, stream, layer.o_proj.native.?, s.attn.ptr, s.y.ptr, cfg.block_size);
                     if (fast) try ops.convVec(&self.kernels, stream, s.y.ptr, s.dyn.ptr, layer.attn_conv.base, s.yc.ptr, cfg.block_size, 1, cfg.hidden, cfg.conv_groups) else try ops.conv(&self.kernels, stream, s.y.ptr, s.dyn.ptr, layer.attn_conv.base, s.yc.ptr, cfg.block_size, 1);
                     try ops.norm(&self.kernels, stream, s.resid.ptr, s.yc.ptr, layer.post_norm, s.x.ptr, cfg.block_size, true, &self.config);
                     try self.linear(e, stream, layer.mlp_conv.proj.native.?, s.x.ptr, s.dyn.ptr, cfg.block_size);
-                    if (fast) try ops.convVec(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.mlp_conv.base, s.xc.ptr, cfg.block_size, 0, cfg.hidden, cfg.conv_groups) else try ops.conv(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.mlp_conv.base, s.xc.ptr, cfg.block_size, 0);
-                    try self.linear(e, stream, layer.gate_proj.native.?, s.xc.ptr, s.gate.ptr, cfg.block_size);
-                    try self.linear(e, stream, layer.up_proj.native.?, s.xc.ptr, s.up.ptr, cfg.block_size);
+                    if (fast or conv_vec) try ops.convVec(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.mlp_conv.base, s.xc.ptr, cfg.block_size, 0, cfg.hidden, cfg.conv_groups) else try ops.conv(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.mlp_conv.base, s.xc.ptr, cfg.block_size, 0);
+                    if (many) try self.manyGroup(e, stream, s.xc.ptr, cfg.block_size, &.{ .{ .w = layer.gate_proj.native.?, .out = s.gate.ptr }, .{ .w = layer.up_proj.native.?, .out = s.up.ptr } }) else {
+                        try self.linear(e, stream, layer.gate_proj.native.?, s.xc.ptr, s.gate.ptr, cfg.block_size);
+                        try self.linear(e, stream, layer.up_proj.native.?, s.xc.ptr, s.up.ptr, cfg.block_size);
+                    }
                     try ops.silu(&self.kernels, stream, s.gate.ptr, s.up.ptr, s.act.ptr, cfg.block_size * cfg.intermediate);
                     try self.linear(e, stream, layer.down_proj.native.?, s.act.ptr, s.y.ptr, cfg.block_size);
-                    if (fast) try ops.convVec(&self.kernels, stream, s.y.ptr, s.dyn.ptr, layer.mlp_conv.base, s.yc.ptr, cfg.block_size, 1, cfg.hidden, cfg.conv_groups) else try ops.conv(&self.kernels, stream, s.y.ptr, s.dyn.ptr, layer.mlp_conv.base, s.yc.ptr, cfg.block_size, 1);
+                    if (fast or conv_vec) try ops.convVec(&self.kernels, stream, s.y.ptr, s.dyn.ptr, layer.mlp_conv.base, s.yc.ptr, cfg.block_size, 1, cfg.hidden, cfg.conv_groups) else try ops.conv(&self.kernels, stream, s.y.ptr, s.dyn.ptr, layer.mlp_conv.base, s.yc.ptr, cfg.block_size, 1);
                 }
                 try ops.norm(&self.kernels, stream, s.resid.ptr, s.yc.ptr, self.loaded.norm, s.x.ptr, cfg.block_size, true, &self.config);
                 const x_draft = s.x.ptr + cfg.hidden * 2;

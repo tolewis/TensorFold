@@ -9,7 +9,14 @@ const cfg = @import("cuda_dflash2_config.zig");
 const envc = @import("sys").env;
 const env = @import("sys").environment;
 
-const flag_names = [_][:0]const u8{ "TF_FLASHNEXT_DFLASH_STREAMS", "TF_FLASHNEXT_DFLASH_GRAPH_ABSORB", "TF_FLASHNEXT_DFLASH_FAST" };
+const flag_names = [_][:0]const u8{ "TF_FLASHNEXT_DFLASH_STREAMS", "TF_FLASHNEXT_DFLASH_GRAPH_ABSORB", "TF_FLASHNEXT_DFLASH_FAST", "TF_FLASHNEXT_DFLASH_MANY", "TF_FLASHNEXT_DFLASH_CONV_VEC" };
+
+test "Flash Next DFlash2 multi: WP6-5b flags default off" {
+    // Every new flag defaults off (env unset) when its flag function runs.
+    for (flag_names[3..5]) |name| _ = envc.unsetenv(name);
+    try t.expect(!ops.manyFlag());
+    try t.expect(!ops.convVecFlag());
+}
 
 fn flag(name: [:0]const u8) bool {
     return env.read(bool, name, false) catch false;
@@ -41,6 +48,23 @@ test "Flash Next DFlash2 multi: env flags default off and parse" {
     _ = envc.setenv(flag_names[0], "1", 1);
     try t.expect(flag(flag_names[0]));
     _ = envc.unsetenv(flag_names[0]);
+}
+
+test "Flash Next DFlash2 multi: WP6-5b flags default off and parse" {
+    for ([_][:0]const u8{ "TF_FLASHNEXT_DFLASH_MANY", "TF_FLASHNEXT_DFLASH_CONV_VEC", "TF_FLASHNEXT_DFLASH_WIDE_HEAD" }) |name| {
+        _ = envc.unsetenv(name);
+        for ([_][:0]const u8{ "0", "garbage" }) |raw| {
+            _ = envc.setenv(name, raw, 1);
+            try t.expect(!flag(name) or std.mem.eql(u8, raw, "1"));
+        }
+        _ = envc.setenv(name, "1", 1);
+        try t.expect(flag(name));
+        _ = envc.unsetenv(name);
+    }
+    _ = envc.unsetenv("TF_FLASHNEXT_DFLASH_MANY");
+    try t.expect(!ops.manyFlag());
+    _ = envc.unsetenv("TF_FLASHNEXT_DFLASH_CONV_VEC");
+    try t.expect(!ops.convVecFlag());
 }
 
 test "Flash Next DFlash2 multi: facts OFF vs ON with draft_streams" {

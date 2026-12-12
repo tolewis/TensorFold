@@ -137,6 +137,10 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_DENSE_ROWS_COLS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 opts in to column-batched dense_rows variants when available; default 0)" },
     .{ .name = "TF_QMMF_WAVE_SPLITK", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; on sm_12x, pins a weight's K slices so a decode call fills whole waves of the SMs; changes the slice order of the sums it moves)" },
     .{ .name = "TF_QMMF_EXACT_TILE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; experimental fixed-split NVFP4 MLP 16x128 tile on sm_120/121)" },
+    // WP6-5b: the DFlash2 grouped-projection, conv-vector, and draft-head wide flags (all default off).
+    .{ .name = "TF_FLASHNEXT_DFLASH_MANY", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 groups q/k/v and gate/up per block into one matmulMany launch, with eligible checks first)" },
+    .{ .name = "TF_FLASHNEXT_DFLASH_CONV_VEC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 always takes tf_fn_df2_conv_vec in block-8 drafts while keeping attendFused gated on TF_FLASHNEXT_DFLASH_FAST)" },
+    .{ .name = "TF_FLASHNEXT_DFLASH_WIDE_HEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 widens tf_qmmf_fp4_wide_order_control to the FP4 draft_head's 16-row tile on sm_120/121)" },
     .{ .name = "TF_QMMF_PROMPT_FP8_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables Blackwell sm_120a W8A8 FP8 Tensor-Core dense prefill GEMM for M >= 256)" },
     .{ .name = "TF_QMMF_SKINNY_NA128", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables SM120 LDG.E.NA.128 warp-GEMV for skinny BF16 projections M<=16, N<=1024)" },
     .{ .name = "TF_NVFP4_EVICT_FIRST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 selects L2::evict_first cp.async decode twins for cold routed NVFP4 expert bytes)" },
