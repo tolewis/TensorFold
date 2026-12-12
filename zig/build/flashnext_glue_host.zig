@@ -47,6 +47,9 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     all.dependOn(&loop_cd_run.step);
     b.step("test-flashnext-loop-contract-host", "LoopCD kernel contract: fn_loop_cd emulated on the CPU through the gates references, and its planted faults").dependOn(&loop_cd_run.step);
     b.step("test-flashnext-glue-contract-host", "The flashnext prompt contract's served row range and its state alias").dependOn(&run.step);
+    // WP4-D5: c=2 adaptive chunk + TF_NVFP4_EVICT_FIRST flag host checks (no GPU)
+    const c2_conc = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_c2_conc_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core } } });
+    b.step("test-flashnext-c2-conc-host", "WP4-D5 c=2 adaptive chunk pieces and the PDL/EVICT flag constants, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c2_conc })).step);
     const msg_starts = b.createModule(.{ .root_source_file = b.path("zig/src/native/flashnext_message_starts_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "engine_api", .module = family.import_table.get("engine_api").? }, .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda }, .{ .name = "flashnext", .module = family } } });
     const msg_starts_run = b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} }));
     b.step("test-flashnext-message-starts-host", "Flash Next's proven message starts, cut plan, budget and cache-off parity").dependOn(&msg_starts_run.step);

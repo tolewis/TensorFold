@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 #include "experts.cuh"
+// WP4-D5: the guarded Flash Next entry (griddepcontrol launch + wait) for the decode Ring kernels.
+#include "flashnext_pdl.cuh"
 #include "common/fp_pairs.cuh"
 
 namespace tf_nvfp4_experts {
@@ -63,7 +65,8 @@ __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const 
 #if __CUDA_ARCH__ == 1210
 // GB10's register form of Ring: two k32 stages held in registers, each refilled as soon as it has been summed.
 #define TF_RING_STORAGE
-template <int M, int WARPS, typename Word>
+// WP4-D5: EV marks the opt-in L2::evict_first ring; GB10's form has no cp.async copies, so EV stands there unused.
+template <int M, int WARPS, typename Word, bool EV = false>
 struct Ring {
   __device__ __forceinline__ void load(Stage<M, Word>& st, int g, int lane, int t, int jh, const uint4* blk,
                                        const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0, bool v1) {
@@ -109,24 +112,36 @@ struct Ring {
 #else
 #define TF_RING_STORAGE __shared__
 // 16B/8B async copies with 256B L2 prefetch on Hopper/Blackwell (keeps 4-stage GDDR7 pipeline).
-__device__ __forceinline__ void cp16_w(void* dst, const void* src) {
+// WP4-D5: `EV` opts each copy into the hoisted L2::evict_first policy descriptor instead of default retention.
+template <bool EV = false>
+__device__ __forceinline__ void cp16_w(void* dst, const void* src, uint64_t policy) {
 #if __CUDA_ARCH__ >= 900
-  asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(tf_common::smem(dst)), "l"(src));
+  if constexpr (EV)
+    tf_common::cp16_cg_hint(dst, src, policy);
+  else
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(tf_common::smem(dst)), "l"(src));
 #else
+  (void)policy;
   tf_common::cp16(dst, src);
 #endif
 }
 
-__device__ __forceinline__ void cp8_w(void* dst, const void* src) {
+template <bool EV = false>
+__device__ __forceinline__ void cp8_w(void* dst, const void* src, uint64_t policy) {
 #if __CUDA_ARCH__ >= 900
-  asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 8;\n" ::"r"(tf_common::smem(dst)), "l"(src));
+  if constexpr (EV)
+    tf_common::cp8_ca_hint(dst, src, policy);
+  else
+    asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 8;\n" ::"r"(tf_common::smem(dst)), "l"(src));
 #else
+  (void)policy;
   tf_common::cp8(dst, src);
 #endif
 }
 
 // A warp's ring of D shared k32 stages, filled by cp.async: the next D - 1 groups load while one group sums.
-template <int M, int WARPS, typename Word>
+// EV swaps every weight fill of Ring::issue to the policy form; the 4-stage wait schedule is unchanged.
+template <int M, int WARPS, typename Word, bool EV = false>
 struct Ring {
   static constexpr int D = 4;
   Word w[WARPS][D][M][32];   // a lane's words
@@ -135,16 +150,17 @@ struct Ring {
 
   // Group g into stage g % D: words (half jh of each lane's uint4 when Word is uint2), scales, the rows' inputs.
   __device__ __forceinline__ void issue(int g, int wi, int lane, int t, int jh, const uint4* blk,
-                                        const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0, bool v1) {
+                                        const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0, bool v1,
+                                        uint64_t ev_pol) {
     const uint4* b = blk + (size_t)g * (M * BLOCK4);
     const int d = g % D, k0 = g * 32 + 4 * t;
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       if constexpr (sizeof(Word) == 16)
-        cp16_w(&w[wi][d][m][lane], b + m * BLOCK4 + lane);
+        cp16_w<EV>(&w[wi][d][m][lane], b + m * BLOCK4 + lane, ev_pol);
       else
-        cp8_w(&w[wi][d][m][lane], reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
-      if (lane < 4) cp16_w(&s[wi][d][m][lane], b + m * BLOCK4 + 32 + lane);
+        cp8_w<EV>(&w[wi][d][m][lane], reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh, ev_pol);
+      if (lane < 4) cp16_w<EV>(&s[wi][d][m][lane], b + m * BLOCK4 + 32 + lane, ev_pol);
     }
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -157,14 +173,15 @@ struct Ring {
   template <typename Sum>
   __device__ __forceinline__ void run(int KG, int wi, int lane, int t, int jh, const uint4* blk,
                                       const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0, bool v1, Sum sum) {
+    const uint64_t ev_pol = EV ? tf_common::l2_evict_first_policy() : 0ull;
 #pragma unroll
     for (int d = 0; d < D - 1; ++d) {
-      if (d < KG) issue(d, wi, lane, t, jh, blk, x0, x1, v0, v1);
+      if (d < KG) issue(d, wi, lane, t, jh, blk, x0, x1, v0, v1, ev_pol);
       tf_common::cp_commit();
     }
     const uint2 zero = make_uint2(0u, 0u);
     for (int g = 0; g < KG; ++g) {
-      if (g + D - 1 < KG) issue(g + D - 1, wi, lane, t, jh, blk, x0, x1, v0, v1);
+      if (g + D - 1 < KG) issue(g + D - 1, wi, lane, t, jh, blk, x0, x1, v0, v1, ev_pol);
       tf_common::cp_commit();
       tf_common::cp_wait<D - 1>();
       __syncwarp();
@@ -188,13 +205,14 @@ struct Ring {
 #endif
 
 // One unit of the decode form: a warp's 32 columns of item `unit / NB` over all K, then the epilogue.
-template <int M, int EPI, int WARPS>
+// EV selects the L2::evict_first Ring twin; every prior instantiation is EV=false and unchanged.
+template <int M, int EPI, int WARPS, bool EV = false>
 __device__ __forceinline__ void unit_full(int unit, int lane, int gq, int t, int wi,
                                           const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                           const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
                                           const int* __restrict__ items, const int* __restrict__ members,
                                           void* __restrict__ out, int N, float limit, int skip) {
-  TF_RING_STORAGE Ring<M, WARPS, uint4> ring;
+  TF_RING_STORAGE Ring<M, WARPS, uint4, EV> ring;
   const int it = unit / NB, cb = unit - it * NB;
   const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
   if (e == skip) return;
@@ -238,12 +256,15 @@ __global__ void __launch_bounds__(WARPS * 32)
 }
 
 // The decode form's units dealt in equal waves: ceil(units / waves) warps run, the others leave at once.
-template <int M, int EPI, int WARPS>
+// WP4-D5 ships an L2::evict_first twin (EV=true) for cold routed expert bytes; EV=false keeps every
+// existing exported symbol, so the default A/B stays bit-identical to 5913886b2f.
+template <int M, int EPI, int WARPS, bool EV = false>
 __global__ void __launch_bounds__(WARPS * 32)
     nvfp4_expert_waves(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
                        const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
                        const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
                        float limit, int skip) {
+  flashnext_pdl::enter();  // releases the successor grid, then waits before any predecessor output read
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
   const int units = __ldg(counts) * NB;
   if (units == 0) return;  // no items: no wave to divide by
@@ -251,7 +272,7 @@ __global__ void __launch_bounds__(WARPS * 32)
   const int run = (units + waves - 1) / waves, w = blockIdx.x * WARPS + (threadIdx.x >> 5);
   if (w >= run) return;
   for (int unit = w; unit < units; unit += run)
-    unit_full<M, EPI, WARPS>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG, NB, items,
+    unit_full<M, EPI, WARPS, EV>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG, NB, items,
                              members, out, N, limit, skip);
 }
 
@@ -331,13 +352,15 @@ __device__ __forceinline__ void epilogue_half(const float (&acc)[M][2][4], void*
 }
 
 // The decode form with two warps a unit (16 columns each): the same sums, twice the warps for few items.
-template <int M, int EPI, int WARPS>
+// EV selects the L2::evict_first Ring twin, as with nvfp4_expert_waves.
+template <int M, int EPI, int WARPS, bool EV = false>
 __global__ void __launch_bounds__(WARPS * 32)
     nvfp4_expert_half(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
                       const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
                       const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
                       float limit, int skip) {
-  TF_RING_STORAGE Ring<M, WARPS, uint2> ring;
+  flashnext_pdl::enter();  // PDL-aware decode entry (griddepcontrol), same as the waves form
+  TF_RING_STORAGE Ring<M, WARPS, uint2, EV> ring;
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3, wi = threadIdx.x >> 5;
   const int units = __ldg(counts) * NB * 2;
   for (int unit = blockIdx.x * WARPS + wi; unit < units; unit += gridDim.x * WARPS) {
@@ -621,8 +644,12 @@ template __global__ void nvfp4_expert_kernel<1, 1, 4>(const __nv_bfloat16* __res
 
 // Equal waves (SwiGLU gate-up, fp32 down), two warps a unit (SwiGLU gate-up): Flash Next's decode rows, 4 or 1 warps.
 template __global__ void nvfp4_expert_waves<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+// WP4-D5 EV=true twin: the L2::evict_first first-load variant of the gate-up waves decode kernel.
+template __global__ void nvfp4_expert_waves<2, 2, 4, true>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void nvfp4_expert_waves<1, 0, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void nvfp4_expert_waves<1, 0, 4, true>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void nvfp4_expert_half<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void nvfp4_expert_half<2, 2, 4, true>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void nvfp4_expert_half<2, 2, 1>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void nvfp4_expert_waves<2, 2, 1>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void nvfp4_expert_waves<1, 0, 1>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);

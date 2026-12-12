@@ -349,6 +349,9 @@ pub const Fp8Experts = struct {
 pub const Nvfp4Experts = struct {
     mod: Module,
     fns: [7]Function, // by Epi, then relu^2 up, then experts_waves.zig's
+    evict: [3]Function, // WP4-D5: the L2::evict_first decode twins (default path keeps fns)
+    evict_first: bool = false, // WP4-D5: TF_NVFP4_EVICT_FIRST=1 (and warps == 4), cached at load
+    pdl: bool = false, // WP4-D5: TF_FLASHNEXT_PDL=1 and sm_90+: launches programmatic-dependent
     resident: [7]usize, // blocks the grid may hold: per SM times SMs
     prompt_fns: [3]Function, // relu^2 up, SwiGLU gate-up, bf16 sums down
     pair_fns: [2]Function, // paired prompt SwiGLU gate-up and bf16 down, 128 pairs an item
@@ -396,7 +399,7 @@ pub const Nvfp4Experts = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.nvfp4_experts);
         errdefer mod.unload();
-        var e: Nvfp4Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .prompt_fns = undefined, .pair_fns = undefined, .fact_fns = undefined, .fact128_fns = undefined, .warps = warps };
+        var e: Nvfp4Experts = .{ .mod = mod, .fns = undefined, .evict = undefined, .resident = undefined, .prompt_fns = undefined, .pair_fns = undefined, .fact_fns = undefined, .fact128_fns = undefined, .warps = warps };
         for ([_][:0]const u8{ symbols.gate_up, symbols.down_f32, symbols.down_bf16, symbols.up_relu2 } ++ @import("experts_waves.zig").symbols, 0..) |name, i| {
             var narrow: [256]u8 = undefined;
             const selected = if (warps == 1) blk: {
@@ -409,6 +412,15 @@ pub const Nvfp4Experts = struct {
             e.fns[i] = try mod.function(selected);
             e.resident[i] = @max(1, try e.fns[i].occupancy(@intCast(warps * 32), 0)) * sms;
         }
+        // WP4-D5: with TF_NVFP4_EVICT_FIRST=1 (warps==4), swap the decode entries for their L2::evict_first twins
+        // (same signatures, separate symbols); otherwise e.evict mirrors e.fns exactly as before.
+        const evict_first = (try @import("nvfp4.zig").evictFirstRequested()) and warps == 4;
+        e.evict_first = evict_first;
+        for (e.fns[4..7], &e.evict, 0..) |f, *fnt, k| {
+            fnt.* = if (evict_first) try mod.function(@import("experts_waves.zig").evict_first_symbols[k]) else f;
+        }
+        // The PDL launch attribute rides TF_FLASHNEXT_PDL on sm_90+ (abi griddepcontrol, as qmmf_kernel uses)
+        e.pdl = (try @import("sys").environment.read(bool, "TF_FLASHNEXT_PDL", false)) and try d.currentCapability() >= 90;
         for (symbols.prompt, &e.prompt_fns, [3]usize{ 1, 2, 1 }, prompt_wn) |name, *f, parts, wn| {
             f.* = try mod.function(name);
             try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));

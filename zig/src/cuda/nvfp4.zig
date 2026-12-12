@@ -16,6 +16,12 @@ const Stream = stream_.Stream;
 
 pub const group = qmmf.group;
 
+/// WP4-D5: TF_NVFP4_EVICT_FIRST 0 or 1 (default 0 keeps every decoded cell identical); 1 selects the
+/// L2::evict_first cp.async twins of nvfp4_experts.cu for the decode cold expert bytes.
+pub fn evictFirstRequested() !bool {
+    return sys.environment.read(bool, "TF_NVFP4_EVICT_FIRST", false);
+}
+
 /// Rows padded as qmm.pack pads them: whole 128-row blocks.
 pub fn padded(n: usize) usize {
     return (n + 127) / 128 * 128;

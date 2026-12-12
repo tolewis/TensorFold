@@ -34,9 +34,33 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return parseSolo(@import("sys").environment.rawText("TF_FLASHNEXT_CHUNK_SOLO"), busy, lone);
         }
 
+        /// WP4-D5: TF_FLASHNEXT_CHUNK_CONC's rows: 0 when unset or blank (the adaptive shrink off), else
+        /// 1 to batch.max_chunk, the rest refused as BadChunk (the platform row's range matches first).
+        pub fn parseConc(v: ?[]const u8) !usize {
+            const set = @import("sys").environment.parse("TF_FLASHNEXT_CHUNK_CONC", v) catch return error.BadChunk;
+            if (set == null) return 0;
+            const n = set.?;
+            if (n < 1 or n > batch.max_chunk) return error.BadChunk;
+            return @intCast(n);
+        }
+
+        /// chunkConcRows() reads the raw env text through the parseConc reader above.
+        pub fn chunkConcRows() !usize {
+            return parseConc(@import("sys").environment.rawText("TF_FLASHNEXT_CHUNK_CONC"));
+        }
+
         /// The rows the pass of stream `own` takes when it starts: lanes.solo_chunk's rule on the lanes' `filled`.
         pub fn passRows(lanes: anytype, own: anytype, solo: usize, busy: usize) usize {
             return solo_chunk.passRows(lanes, own, "filled", solo, busy);
+        }
+
+        /// WP4-D5 c=2 adaptive shrink: passRows' rows, capped at TF_FLASHNEXT_CHUNK_CONC while any other
+        /// lane actively decodes (filled != null means still filling, which solo_chunk ignores too).
+        pub fn concPassRows(lanes: anytype, own: anytype, solo: usize, busy: usize, conc: usize) usize {
+            const rows = solo_chunk.passRows(lanes, own, "filled", solo, busy);
+            if (conc == 0) return rows;
+            if (solo_chunk.othersDecode(lanes, own, "filled")) return @min(conc, rows);
+            return rows;
         }
 
         /// Rows from which a read-out takes the tiles (default 64, 0 never), read once.
@@ -81,6 +105,30 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             m.getPtr(1).?.filled = null;
             try std.testing.expectEqual(@as(usize, 1536), passRows(&m, 0, 8192, 1536));
             try std.testing.expectEqual(@as(usize, 1536), passRows(&m, 0, 1536, 1536));
+        }
+
+        test "TF_FLASHNEXT_CHUNK_CONC takes 1 to max chunk and refuses the rest" {
+            try std.testing.expectEqual(@as(usize, 0), try parseConc(null));
+            try std.testing.expectEqual(@as(usize, 0), try parseConc(""));
+            try std.testing.expectEqual(@as(usize, 512), try parseConc("512"));
+            try std.testing.expectEqual(@as(usize, 1024), try parseConc("1024"));
+            try std.testing.expectEqual(@as(usize, 16384), try parseConc("16384"));
+            for ([_][]const u8{ "0", "16385", "-1", "1k", "512.5" }) |bad| try std.testing.expectError(error.BadChunk, parseConc(bad));
+        }
+
+        test "concPassRows shrinks beside a decoding lane, keeps the chunk otherwise, and 0 never censors" {
+            const L = struct { filled: ?usize };
+            var m: std.AutoHashMapUnmanaged(u32, L) = .empty;
+            defer m.deinit(std.testing.allocator);
+            try m.put(std.testing.allocator, 0, .{ .filled = 0 });
+            try std.testing.expectEqual(@as(usize, 2048), concPassRows(&m, 0, 2048, 2048, 512)); // only its own lane: unchanged
+            try m.put(std.testing.allocator, 1, .{ .filled = 3072 });
+            try std.testing.expectEqual(@as(usize, 2048), concPassRows(&m, 0, 2048, 2048, 512)); // filling is not decoding
+            m.getPtr(1).?.filled = null;
+            try std.testing.expectEqual(@as(usize, 512), concPassRows(&m, 0, 2048, 2048, 512)); // decoding: 2048 -> 512
+            try std.testing.expectEqual(@as(usize, 2048), concPassRows(&m, 0, 2048, 2048, 0)); // unset never censors
+            try std.testing.expectEqual(@as(usize, 1024), concPassRows(&m, 0, 1024, 1024, 1024)); // solo == busy, conc larger: min keeps 1024
+            try std.testing.expectEqual(@as(usize, 2048), concPassRows(&m, 0, 2048, 2048, 4096)); // conc above rows: min clamps to rows
         }
     };
 }

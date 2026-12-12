@@ -138,6 +138,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_QMMF_WAVE_SPLITK", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; on sm_12x, pins a weight's K slices so a decode call fills whole waves of the SMs; changes the slice order of the sums it moves)" },
     .{ .name = "TF_QMMF_EXACT_TILE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; experimental fixed-split NVFP4 MLP 16x128 tile on sm_120/121)" },
     .{ .name = "TF_QMMF_SKINNY_NA128", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables SM120 LDG.E.NA.128 warp-GEMV for skinny BF16 projections M<=16, N<=1024)" },
+    .{ .name = "TF_NVFP4_EVICT_FIRST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 selects L2::evict_first cp.async decode twins for cold routed NVFP4 expert bytes)" },
     .{ .name = "NCCL_GRAPH_FILE", .scope = .cuda, .kind = .path, .forms = "a path without control characters to an NCCL topology graph XML file" },
     // Qwen 3.5 CUDA and HIP settings, read through this table:
     .{ .name = "TENSORFOLD_MEMORY_RESERVE_GIB", .scope = .cuda, .kind = .real, .forms = "a finite GiB amount (the HIP admission's floor and the memory's size still bound it)" },

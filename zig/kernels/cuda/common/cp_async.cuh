@@ -18,6 +18,38 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem(dst)), "l"(src));
 }
 
+// WP4-D5: the L2::evict_first policy for cache-streaming loads (cold routed expert bytes: they evict the
+// hot dense weights, KV cache and GDN states instead of living in the 96 MiB L2 by default retention).
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+    uint64_t policy = 0;
+#if __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+#endif
+    return policy;
+}
+
+// Same 16-byte copy with the cache descriptor carrying the policy through the existing L2::256B prefetch form.
+__device__ __forceinline__ void cp16_cg_hint(void* dst, const void* src, uint64_t policy) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
+                 ::"r"(smem(dst)), "l"(src), "l"(policy));
+#else
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 ::"r"(smem(dst)), "l"(src), "l"(policy));
+#endif
+}
+
+// The 8-byte ca form on the same policy (Ring issues .ca copies for the shared rows' inputs).
+__device__ __forceinline__ void cp8_ca_hint(void* dst, const void* src, uint64_t policy) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("cp.async.ca.shared.global.L2::cache_hint.L2::256B [%0], [%1], 8, %2;\n"
+                 ::"r"(smem(dst)), "l"(src), "l"(policy));
+#else
+    asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2;\n"
+                 ::"r"(smem(dst)), "l"(src), "l"(policy));
+#endif
+}
+
 __device__ __forceinline__ void cp16z(void* dst, const void* src, bool read) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem(dst)), "l"(src), "r"(read ? 16 : 0));
 }

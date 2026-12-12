@@ -98,6 +98,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             chunk: usize,
             /// Rows a lane's prompt pass takes while another stream decodes: TF_FLASHNEXT_CHUNK.
             busy_chunk: usize = batch.default_chunk,
+            /// WP4-D5 c=2 adaptive shrink: TF_FLASHNEXT_CHUNK_CONC (0: no shrink, pass keeps its chunk).
+            conc_chunk: usize = 0,
             /// The heads every model layer holds on this rank, which caches take.
             heads: Heads = .full,
             /// FP8 E4M3 attention caches (`--kv-cache fp8`): inline scales, indexer stays bf16.
@@ -252,6 +254,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.scores = null;
                 e.chunk = chunk;
                 e.busy_chunk = busy;
+                e.conc_chunk = try @import("cuda_chunk.zig").NS(S).chunkConcRows();
                 e.prof = null;
                 if (batch.Kernels.roundProfile()) e.prof = try round_prof.Prof.init(driver, stream.*);
                 return e;
