@@ -51,4 +51,8 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const msg_starts_run = b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} }));
     b.step("test-flashnext-message-starts-host", "Flash Next's proven message starts, cut plan, budget and cache-off parity").dependOn(&msg_starts_run.step);
     all.dependOn(&msg_starts_run.step);
+    const gdn_wy = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_gdn_wy_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
+    const gdn_wy_run = b.addRunArtifact(b.addTest(.{ .root_module = gdn_wy }));
+    b.step("test-flashnext-gdn-wy-host", "Chunked-WY TF32 Tensor-Core GDN prefill math and contract, without a GPU").dependOn(&gdn_wy_run.step);
+    all.dependOn(&gdn_wy_run.step);
 }
