@@ -27,6 +27,9 @@ pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cud
 pub fn w4a4(k: anytype, pt: usize, epi: cuda.experts.Epi, l: cuda.experts.Layer, rows: usize) ?*const cuda.nvfp4_w4a4.W4a4 {
     if (comptime !@hasField(@typeInfo(@TypeOf(k)).pointer.child, "w4a4")) return null;
     if (pt == 16) return null;
+    if (comptime @hasField(@TypeOf(k.forms), "w4a4_up_only")) {
+        if (k.forms.w4a4_up_only and epi != .up) return null;
+    }
     const w = if (k.w4a4) |*w| w else return null;
     return if (w.takes(cuda.nvfp4_w4a4.min_capability, epi, l, rows)) w else null;
 }

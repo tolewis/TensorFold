@@ -11,4 +11,5 @@ pub const rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_DENSE_QUANT", .scope = .flashnext, .kind = .word, .words = &.{ "off", "mxfp8", "nvfp4", "mxfp8_attn_nvfp4_ffn" }, .forms = "off, mxfp8, nvfp4 or mxfp8_attn_nvfp4_ffn (unset or blank keeps off, the dense BF16 bits as stored; the others re-code the target's GDN, attention and shared-expert linears on CUDA at load, attention as MXFP8 and shared experts as NVFP4 under the last)" },
     // WP4-D5: the opt-in concurrency shrink (c=2): smaller prefill rows only while another stream decodes.
     .{ .name = "TF_FLASHNEXT_CHUNK_CONC", .scope = .flashnext, .kind = .size, .min = 1, .max = 16384, .forms = "a whole prompt-rows count from 1 to 16384 the pass shrinks to when another lane decodes (unset or blank: no shrink, the pass keeps its chunk)" },
+    .{ .name = "TF_FLASHNEXT_W4A4_UP_ONLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 restricts TF_FLASHNEXT_W4A4_PREFILL to RMSNorm-ed gate+up SwiGLU tiles and keeps down_f32 on exact BF16-act FACT128)" },
 };

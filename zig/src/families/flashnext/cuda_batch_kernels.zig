@@ -110,6 +110,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             tfq3_mma: bool = false, // TF_FLASHNEXT_TFQ3_MMA
             tfq5_mma: bool = false, // TF_FLASHNEXT_TFQ5_MMA
             w4a4_prefill: bool = false, // TF_FLASHNEXT_W4A4_PREFILL
+            w4a4_up_only: bool = false, // TF_FLASHNEXT_W4A4_UP_ONLY
             hc_prefill_fast: bool = false, // TF_FLASHNEXT_HC_PREFILL_FAST
             shared_fuse: bool = false, // TF_FLASHNEXT_SHARED_FUSE
 
@@ -130,6 +131,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .tfq3_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ3_MMA", false) catch false,
                     .tfq5_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ5_MMA", false) catch false,
                     .w4a4_prefill = @import("sys").environment.read(bool, "TF_FLASHNEXT_W4A4_PREFILL", false) catch false,
+                    .w4a4_up_only = @import("sys").environment.read(bool, "TF_FLASHNEXT_W4A4_UP_ONLY", false) catch false,
                     .hc_prefill_fast = @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_PREFILL_FAST", false) catch false,
                     .shared_fuse = cuda.qmmf_skinny.sharedFuseOn(),
                 };
