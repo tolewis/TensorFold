@@ -109,10 +109,16 @@ test "qmmf prompt fp8: eligibility gates M >= 256, alignment, mode and scratch c
         try std.testing.expect(!pf8.eligible(512, w_bad, 256, 0x100, 0x200, .bf16));
     }
 
-    // Shape alignment: N % 64 == 0, K % 64 == 0.
+    // HC shape alignment: N spins to the tile's npad multiple of 64, K stays a 64 multiple.
     var bad_n = good_bf16;
-    bad_n.n = 2016; // 2016 % 64 == 32
-    try std.testing.expect(!pf8.eligible(512, bad_n, 2048, 0x100, 0x200, .bf16));
+    bad_n.n = 260; // WP5-6: the HC down's stored rows, padded to npad 384 (a multiple of 64)
+    bad_n.npad = 384;
+    try std.testing.expect(pf8.eligible(512, good_mx, 2048, 0x100, 0x200, .bf16));
+    var bad_np = good_mx;
+    bad_np.n = 260;
+    bad_np.npad = 324; // not a multiple of 64: the tile would overrun K
+    try std.testing.expect(!pf8.eligible(512, bad_np, 2048, 0x100, 0x200, .bf16));
+    try std.testing.expect(pf8.eligible(512, bad_n, 2048, 0x100, 0x200, .bf16));
 
     var bad_k = good_bf16;
     bad_k.k = 2080; // 2080 % 64 == 32

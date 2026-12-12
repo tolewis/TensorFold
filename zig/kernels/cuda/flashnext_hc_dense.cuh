@@ -79,3 +79,27 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_dense_mix8(const __nv_bf
         XSM[static_cast<long long>(r) * (D / 32) + group] = sum;
     }
 }
+
+// fn_hc_dense_mix8 with 128-column blocks, 4 warps a block, one warp per 32-col group: the same ops, four times the blocks.
+extern "C" __global__ void __launch_bounds__(128) fn_hc_dense_mix_fast(const __nv_bfloat16* UP, const __nv_bfloat16* NORMED,
+                                                                        __nv_bfloat16* MIXED, float* XSM, int D, int SS) { flashnext_pdl::enter();
+    __shared__ float row[4][32];
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int group = blockIdx.y * 4 + warp, d = group * 32 + lane;
+    if (group >= D / 32) return;
+    float total = 0.0f;
+    for (int stream = 0; stream < SS; ++stream) {
+        const long long at = (static_cast<long long>(r) * SS + stream) * D + d;
+        const float value = rbf(__fmul_rn(bsig(bf(UP[at])), bf(NORMED[at])));
+        total = __fadd_rn(total, value);
+    }
+    const float mixed = rbf(__fdiv_rn(total, static_cast<float>(SS)));
+    MIXED[static_cast<long long>(r) * D + d] = __float2bfloat16_rn(mixed);
+    row[warp][lane] = mixed;
+    __syncwarp();
+    if (lane == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < 32; ++i) sum = __fadd_rn(sum, row[warp][i]);
+        XSM[static_cast<long long>(r) * (D / 32) + group] = sum;
+    }
+}

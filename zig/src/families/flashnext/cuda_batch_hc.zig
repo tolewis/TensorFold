@@ -35,6 +35,30 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
         }
 
+        /// WP5-6: the fast glue takes only the mxfp8 shape: flag 1, both weights re-coded, a 128-div dims cover the fill
+        pub fn useFast(hc_w: wt.HcW, dims_: usize, streams_: usize) bool {
+            _ = streams_;
+            if (dims_ % 128 != 0) return false;
+            if (!@import("cuda_hc_mxfp8.zig").mixFastOn()) return false;
+            const dq = hc_w.down.native orelse return false;
+            const uq = hc_w.up.native orelse return false;
+            return dq.mode == .mxfp8 and uq.mode == .mxfp8;
+        }
+
+        test "WP5-6 useFast routes MXFP8 HC lines only: BF16 HC keeps the stock fuse path, MXFP8 HC takes the read-out lane" {
+            const cuda = @import("cuda");
+            const zero: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 };
+            const bf = wt.HcW{ .scale = zero, .down = .{ .w = zero, .s = zero, .b = zero, .n = low, .k = wide, .native = cuda.modelopt.bf16Weight(0, low, wide) }, .up = .{ .w = zero, .s = zero, .b = zero, .n = wide, .k = low, .native = cuda.modelopt.bf16Weight(0, wide, low) }, .n_down = low, .has_inj = 0 };
+            try std.testing.expect(!useFast(bf, dims, streams));
+            const mx = wt.HcW{ .scale = zero, .down = .{ .w = zero, .s = zero, .b = zero, .n = 320, .k = wide, .native = cuda.mxfp8.weight(0, 0, 320, wide) }, .up = .{ .w = zero, .s = zero, .b = zero, .n = wide, .k = low, .native = cuda.mxfp8.weight(0, 0, wide, low) }, .n_down = 320, .has_inj = 1 };
+            try std.testing.expect(!useFast(mx, dims, streams));
+            var half = mx;
+            half.up.native = cuda.modelopt.bf16Weight(0, wide, low);
+            try std.testing.expect(!useFast(half, dims, streams));
+            const none = wt.HcW{ .scale = zero, .down = .{ .w = zero, .s = zero, .b = zero, .n = low, .k = wide }, .up = .{ .w = zero, .s = zero, .b = zero, .n = wide, .k = low }, .n_down = low, .has_inj = 0 };
+            try std.testing.expect(!useFast(none, dims, streams));
+        }
+
         /// Whether a prompt pass's rows take tiles.readoutFused.
         pub fn promptFused(pass: anytype, hc_w: wt.HcW, n: usize) bool {
             return pass.k.forms.readout_fused and pass.hooks.prompt and n >= tiles.fused_rows and tiles.nativeFused(hc_w);
@@ -108,7 +132,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const inj_ptr = if (hc_w.has_inj == 1) inj else act;
             try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
             try pass.k.projectionMatmul(pass.stream, act, low, n, hc_w.up, s.hc_up, s.native_part, .bf16);
-            try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
+            if (useFast(hc_w, dims, streams)) try pass.tri.hcDenseMixFast(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams) else try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
         }
 
         test "fused read-out: on takes the tiles from 768 rows and 0 keeps the five launches" {
