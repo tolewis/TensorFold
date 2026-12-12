@@ -36,7 +36,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const moe = b.step("test-moetile-host", "Shared down slot fixtures, launch dispatch and contract records without a GPU");
     all.dependOn(moe);
     moe.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{ "shared down stride", "experts FACT layout" } })).step);
-    moe.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "K32 family dispatch", "FACT_ROWS 128" } })).step);
+    moe.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "K32 family dispatch", "FACT_ROWS 128", "W4A4 dispatch" } })).step);
     const fixtures = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/moetile_tests.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core }, .{ .name = "flashnext", .module = family } } });
     moe.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fixtures })).step);
     const root = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/contract_flashnext_glue_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core }, .{ .name = "flashnext", .module = family } } });
@@ -59,6 +59,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     b.step("test-flashnext-gdn-vsplit-host", "WP-3D parallel-V bit-exact GDN prefill math and contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gdn_vsplit })).step);
     const dflash_head = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_dflash_head_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } } });
     b.step("test-flashnext-dflash-head-host", "WP-3A quantized DFlash2 draft lm_head encoder contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dflash_head })).step);
+    b.step("test-nvfp4-w4a4-host", "NVFP4 W4A4 expert tiles: quantizer, fragment and scale layout against the real packer, launch ABI, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"w4a4:"} })).step);
     const lazy_head = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_lazy_head_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
     b.step("test-flashnext-lazy-head-host", "WP-3B lazy lm_head Q8-row certification and BF16-rounded rescore contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lazy_head })).step);
     const prompt_fp8 = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"qmmf prompt fp8:"} }));

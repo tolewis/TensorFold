@@ -333,6 +333,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_VERIFY_HOST_LOGITS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_FLASHNEXT_PREFILL_MTP_LEAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps only MTP KV/indexer caches during prefill)" },
     .{ .name = "TF_FLASHNEXT_TFQ3_MMA", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses grouped FP16 Tensor-Core MMA kernels for TFQ3 routed MoE prefill)" },
+    .{ .name = "TF_FLASHNEXT_W4A4_PREFILL", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 runs NVFP4 routed-expert prompt tiles on the sm_120a FP4 mma with the rows quantized to NVFP4, from FACT_ROWS rows)" },
     .{ .name = "TF_FLASHNEXT_TFQ5_MMA", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses grouped FP16 Tensor-Core MMA kernels for every TFQ5 routed MoE pass)" },
     .{ .name = "TF_FLASHNEXT_DRAFTS", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 6; clamped to 1 through 15)" },
     .{ .name = "TF_FLASHNEXT_DRAFTS_GREEDY", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 8; clamped to 1 through 15)" },

@@ -133,8 +133,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.busy_chunk,
                 // TF_FLASHNEXT_GDN_FUSED, _GDN_CHAIN_TPR (bit 1) and _ROUTED_PLAN (bit 2)
                 @intFromBool(f.gdn_fused) | @as(u64, @intFromBool(f.gdn_chain_tpr)) << 1 | @as(u64, @intFromBool(f.routed_plan)) << 2,
-                // TF_FLASHNEXT_HC_FUSE, TF_FLASHNEXT_READOUT_FUSED in bit 1, _TFQ3_MMA in bit 2, _TFQ5_MMA in bit 3
-                @intFromBool(f.hc_fuse) | @as(u64, @intFromBool(f.readout_fused)) << 1 | @as(u64, @intFromBool(f.tfq3_mma)) << 2 | @as(u64, @intFromBool(f.tfq5_mma)) << 3,
+                // TF_FLASHNEXT_HC_FUSE, TF_FLASHNEXT_READOUT_FUSED in bit 1, _TFQ3_MMA in bit 2, _TFQ5_MMA in bit 3, _W4A4_PREFILL in bit 4
+                @intFromBool(f.hc_fuse) | @as(u64, @intFromBool(f.readout_fused)) << 1 | @as(u64, @intFromBool(f.tfq3_mma)) << 2 | @as(u64, @intFromBool(f.tfq5_mma)) << 3 | @as(u64, @intFromBool(f.w4a4_prefill)) << 4,
                 @intFromBool(f.in_pass),
                 f.readout_rows,
                 f.fact_rows,

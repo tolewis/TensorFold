@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- Flash Next CUDA: opt-in `TF_FLASHNEXT_W4A4_PREFILL=1` (default off, sm_120/121 only) runs NVFP4 routed-expert prompt tiles on the block-scaled FP4 mma (`m16n8k64`, `kind::mxf4nvf4`) with the rows quantized to NVFP4 (per-row global scale, e4m3 scale a 16), instead of the FACT128 BF16 tiles; the weights are read as stored, with no repack. Activation rounding changes some tokens when on (about 10% rel L2 per projection against bf16 rows); device timing and token checks are still to be measured.
+
 - Qwen4 on CUDA: host-only groundwork for an opt-in concurrency-aware MTP drafting policy (policy snapshots, precedence and caps, with tests); nothing in serving uses it yet and default behaviour is unchanged.
 
 - Hexagon: opt-in standalone Gemma 4 E4B layer 0 value-normalization and KV-cache diagnostic for the CDSP runner; served paths unchanged (#7523). Thanks to @tgerighty.
