@@ -55,6 +55,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
             tfq3_mma: bool = false, // TF_FLASHNEXT_TFQ3_MMA
             tfq5_mma: bool = false, // TF_FLASHNEXT_TFQ5_MMA
+            w4a4_prefill: bool = false, // TF_FLASHNEXT_W4A4_PREFILL
+            w4a4_up_only: bool = false, // TF_FLASHNEXT_W4A4_UP_ONLY
 
             pub fn resolve() Forms {
                 return .{
@@ -68,6 +70,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .readout_fused = @import("readout_fused.zig").on(),
                     .tfq3_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ3_MMA", false) catch false,
                     .tfq5_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ5_MMA", false) catch false,
+                    .w4a4_prefill = @import("sys").environment.read(bool, "TF_FLASHNEXT_W4A4_PREFILL", false) catch false,
+                    .w4a4_up_only = @import("sys").environment.read(bool, "TF_FLASHNEXT_W4A4_UP_ONLY", false) catch false,
                 };
             }
 
@@ -121,6 +125,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// TFQ5 routed experts grouped by expert for passes over cuda.tfq5_prompt.max_pair_rows rows.
             tfq5_grouped: ?cuda.tfq5_prompt.Grouped = null,
             expert_tile: ?cuda.experts_tile.Tile = null,
+            /// Opt-in NVFP4 x NVFP4 routed-expert prompt tiles on sm_120a FP4 mma (TF_FLASHNEXT_W4A4_PREFILL=1).
+            w4a4: ?cuda.nvfp4_w4a4.W4a4 = null,
             /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
             gdn: Gdn,
             gdn_h8: Gdn,
@@ -158,6 +164,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k.pdl = try @import("cuda_pdl.zig").read(d);
                 k.tfq5_grouped = null;
                 k.expert_tile = null;
+                k.w4a4 = null;
                 k.qmm = try cuda.Module.load(d, cuda.kernels.qmm);
                 errdefer k.qmm.unload();
                 k.experts = try cuda.Module.load(d, cuda.kernels.experts);
@@ -195,6 +202,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer if (k.bf16) |*b| b.unload();
                 if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
                 errdefer if (k.expert_tile) |*tile| tile.unload();
+                if (k.forms.w4a4_prefill and cap >= cuda.nvfp4_w4a4.min_capability) k.w4a4 = try cuda.nvfp4_w4a4.W4a4.load(d);
+                errdefer if (k.w4a4) |*w| w.unload();
                 k.sum = try k.batch.function("fn_sum_slices");
                 k.moe_sum = try k.batch.function("fn_moe_sum");
                 k.copy_cols = try k.batch.function("fn_copy_cols");
@@ -279,6 +288,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (k.tfq5) |*t| t.unload();
                 if (k.tfq3) |*t| t.unload();
                 if (k.expert_tile) |*tile| tile.unload();
+                if (k.w4a4) |*w| w.unload();
                 if (k.bf16) |*b| b.unload();
                 k.fp8.unload();
                 k.nvfp4.unload();
