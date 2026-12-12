@@ -309,6 +309,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_HOST_CACHE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1 on the qwen4_moe single-rank shape with a prompt cache, 0 otherwise; explicit 0/1 always wins)" },
     .{ .name = "TF_FLASHNEXT_HOST_CACHE_PREWARM_MIB", .scope = .flashnext, .kind = .size, .forms = "whole MiB of pinned host-RAM slabs to pre-warm at startup (default 8192; 0 disables pre-warm)" },
     .{ .name = "TF_FLASHNEXT_LAZY_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; Q8-row certified lazy lm_head + exact BF16 rescore + fast DFlash2 draft logits on single-rank D=2048)" },
+    .{ .name = "TF_FLASHNEXT_LAZY_HEAD_TC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses INT8 Tensor-Core m16n8k32 certified lazy lm_head scan and unlocks up to 16 verify rows for c=2)" },
     .{ .name = "TF_FLASHNEXT_HC_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_HC_DECODE_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables fused writeback+norm on decode-width rows n < 64)" },
     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },

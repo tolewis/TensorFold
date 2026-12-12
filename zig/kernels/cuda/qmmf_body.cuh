@@ -45,6 +45,13 @@
 #endif
 #endif
     auto stage = [&](int s) { return buf + s * T::STAGE; };
+    auto cp16_w = [](void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 900
+        asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(smem(dst)), "l"(src));
+#else
+        cp16(dst, src);
+#endif
+    };
     auto load = [&](int s, int g, int what = 3) {  // what: 1 the input rows, 2 the weights and scales
         unsigned char* p = stage(s);
         if (what & 1)
@@ -95,30 +102,30 @@
             // half a packed 64-column tile: its n8 tiles 0-3 or 4-7, contiguous in every format's word order
             const int half = (n0 % 64) / 32;
             for (int c = tid; c < T::W / 16; c += T::THREADS)
-                cp16(pw + c * 16, w + (static_cast<size_t>(n0 / 64) * KG + g) * TILE_BYTES + half * (TILE_BYTES / 2) + c * 16);
+                cp16_w(pw + c * 16, w + (static_cast<size_t>(n0 / 64) * KG + g) * TILE_BYTES + half * (TILE_BYTES / 2) + c * 16);
             if constexpr (T::S > 0) {
                 unsigned char* ps = pw + T::W;
                 for (int c = tid; c < T::S / 16; c += T::THREADS)
-                    cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64) * KG + g) * (2 * T::S) + half * T::S + c * 16);
+                    cp16_w(ps + c * 16, bs + (static_cast<size_t>(n0 / 64) * KG + g) * (2 * T::S) + half * T::S + c * 16);
             }
         } else if constexpr (BN == 16) {
             const int quarter = (n0 % 64) / 16;
             for (int c = tid; c < T::W / 16; c += T::THREADS)
-                cp16(pw + c * 16, w + (static_cast<size_t>(n0 / 64) * KG + g) * TILE_BYTES + quarter * (TILE_BYTES / 4) + c * 16);
+                cp16_w(pw + c * 16, w + (static_cast<size_t>(n0 / 64) * KG + g) * TILE_BYTES + quarter * (TILE_BYTES / 4) + c * 16);
         } else {
         for (int c = tid; c < T::W / 16; c += T::THREADS) {
             const int t = c / (TILE_BYTES / 16), off = c % (TILE_BYTES / 16);
-            cp16(pw + c * 16, w + (static_cast<size_t>(n0 / 64 + t) * KG + g) * TILE_BYTES + off * 16);
+            cp16_w(pw + c * 16, w + (static_cast<size_t>(n0 / 64 + t) * KG + g) * TILE_BYTES + off * 16);
         }
         if constexpr (T::S > 0) {
             unsigned char* ps = pw + T::W;
             constexpr int SCALE_TILE = (MODE == FP4 || MODE == FP8G) ? 64 * 4 : 64 * 2;
             for (int c = tid; c < T::S / 16; c += T::THREADS) {
                 if constexpr (MODE == FP4 && BN == 128)
-                    cp16(ps + c * 16, bs + tf_qmmf_wide_layout::offset(n0 / 64, KG, g, c, SCALE_TILE));
+                    cp16_w(ps + c * 16, bs + tf_qmmf_wide_layout::offset(n0 / 64, KG, g, c, SCALE_TILE));
                 else {
                     const int t = c / (SCALE_TILE / 16), off = c % (SCALE_TILE / 16);
-                    cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64 + t) * KG + g) * SCALE_TILE + off * 16);
+                    cp16_w(ps + c * 16, bs + (static_cast<size_t>(n0 / 64 + t) * KG + g) * SCALE_TILE + off * 16);
                 }
             }
         }
@@ -240,8 +247,18 @@
                     b1 = v.y;
                 } else {
                     const uint32_t word = comp(wq[j], kt);
+#if TF_FP_NATIVE
+                    if constexpr (!FUSE) {
+                        b0 = tf_common::e4m3x2(word);
+                        b1 = tf_common::e4m3x2(word >> 16);
+                    } else {
+                        b0 = fp8pair(word & 0xFFFFu);
+                        b1 = fp8pair(word >> 16);
+                    }
+#else
                     b0 = fp8pair(word & 0xFFFFu);
                     b1 = fp8pair(word >> 16);
+#endif
                 }
 #pragma unroll
                 for (int i = 0; i < T::MT; ++i) {

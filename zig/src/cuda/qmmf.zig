@@ -205,11 +205,14 @@ pub const Lane = struct {
     shared_down: [4]Function = undefined,
     shared_down_quarter: ?Function = null,
     shared_down_fp4: [4]Function = undefined,
+    shared_down_mxfp8: [4]Function = undefined,
     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
     fuse_split_n: usize = 0,
     fuse_s: [2][2][2]Function = undefined, // by halfModeIndex, Out, row tile 16 then 32: the fused form at decode rows
     fuse_s_fp4: quant.FuseFp4 = undefined,
     many: [6]Function = undefined,
+    many_fp4_half: [2]Function = undefined, // FP4 32-col half tile, plain then clustered
+    many_mxfp8: [4]Function = undefined, // MXFP8 64-col then 32-col half tile, each plain then clustered
     many_bf16: [4]Function = undefined, // quarter 16-col then half 32-col, each plain then clustered
     prompt: ?[2][2]Function = null, // BF16: Out, then plain / fused; loadPrompt() fills it on sm_12x
     prompt_quant: ?quant.PromptSet = null,
@@ -257,6 +260,10 @@ pub const Lane = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(sharedBytes(.fp4, 64));
         }
+        for (@import("qmmf_shared.zig").mxfp8_symbols, &l.shared_down_mxfp8) |name, *f| {
+            f.* = try mod.function(name);
+            try f.allowDynamicShared(sharedBytes(.mxfp8, 64));
+        }
         inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ 16, 32 }, 0..) |bm, bi| {
             const f = try mod.function(symbol(mode, bm, false, true, wide));
             try f.allowDynamicShared(sharedBytes(mode, bm));
@@ -266,6 +273,14 @@ pub const Lane = struct {
         inline for (@import("qmmf_many.zig").symbols, 0..) |name, i| {
             l.many[i] = try mod.function(name);
             try l.many[i].allowDynamicShared(sharedBytes(.fp4, row_tiles[i / 2]));
+        }
+        inline for (@import("qmmf_many.zig").fp4_half_symbols, 0..) |name, i| {
+            l.many_fp4_half[i] = try mod.function(name);
+            try l.many_fp4_half[i].allowDynamicShared(halfShared(.fp4));
+        }
+        inline for (@import("qmmf_many.zig").mxfp8_symbols, 0..) |name, i| {
+            l.many_mxfp8[i] = try mod.function(name);
+            try l.many_mxfp8[i].allowDynamicShared(if (i < 2) sharedBytes(.mxfp8, 16) else halfShared(.mxfp8));
         }
         inline for (@import("qmmf_many.zig").bf16_symbols, 0..) |name, i| {
             l.many_bf16[i] = try mod.function(name);

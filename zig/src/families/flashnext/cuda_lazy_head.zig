@@ -15,11 +15,14 @@ pub const scan_warps: u32 = scan_grid * (scan_block / 32); // 5440 warps
 pub const default_vocab: u32 = 248320;
 
 pub const env_flag: [:0]const u8 = "TF_FLASHNEXT_LAZY_HEAD";
+pub const tc_env_flag: [:0]const u8 = "TF_FLASHNEXT_LAZY_HEAD_TC";
 pub const fatbin_symbol: [:0]const u8 = "flashnext_lazy_head";
 pub const default_enabled: bool = false;
+pub const default_tc_enabled: bool = false;
 
 pub const prep_symbol: [:0]const u8 = "fn_lazy_head_prep";
 pub const scan_symbol: [:0]const u8 = "fn_lazy_head_scan_q8";
+pub const scan_tc_symbol: [:0]const u8 = "fn_lazy_head_scan_q8_tc";
 pub const rescore_symbol: [:0]const u8 = "fn_lazy_head_rescore_bf16";
 pub const fallback_symbol: [:0]const u8 = "fn_lazy_head_fallback_bf16";
 pub const fallback_finish_symbol: [:0]const u8 = "fn_lazy_head_fallback_finish";
@@ -33,6 +36,21 @@ pub fn enabled(flag: ?[]const u8) bool {
 pub fn enabledEnv() bool {
     const raw = std.c.getenv(env_flag) orelse return default_enabled;
     return enabled(std.mem.span(raw));
+}
+
+pub fn tcEnabled(flag: ?[]const u8) bool {
+    const s = flag orelse return default_tc_enabled;
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+pub fn tcEnabledEnv() bool {
+    const raw = std.c.getenv(tc_env_flag) orelse return default_tc_enabled;
+    return tcEnabled(std.mem.span(raw));
+}
+
+/// Effective verify-row dispatch cap: 16 rows when INT8 Tensor-Core scan is opted in, else 8 rows.
+pub fn maxDispatchRows() u32 {
+    return if (tcEnabledEnv()) max_rows else max_dispatch_rows;
 }
 
 /// Device scratch mirroring LazyHeadScratch in flashnext_lazy_head.cu byte-for-byte (590,720 B).

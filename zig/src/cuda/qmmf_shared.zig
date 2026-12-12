@@ -1,16 +1,17 @@
-//! BF16 and FP4 products with one K slice write FP32 rows directly into a caller's row stride.
+//! BF16, FP4 and MXFP8 products with one K slice write FP32 rows directly into a caller's row stride.
 const q = @import("qmmf.zig");
 const launch = @import("launch.zig");
 const Stream = @import("stream.zig").Stream;
 pub const symbols = [4][:0]const u8{ "tf_qmmf_shared16_half", "tf_qmmf_shared16", "tf_qmmf_shared32", "tf_qmmf_shared64" };
 pub const quarter_symbol: [:0]const u8 = "tf_qmmf_shared16_quarter";
 pub const fp4_symbols = [4][:0]const u8{ "tf_qmmf_shared16_fp4_half", "tf_qmmf_shared16_fp4", "tf_qmmf_shared32_fp4", "tf_qmmf_shared64_fp4" };
+pub const mxfp8_symbols = [4][:0]const u8{ "tf_qmmf_shared16_mxfp8_half", "tf_qmmf_shared16_mxfp8", "tf_qmmf_shared32_mxfp8", "tf_qmmf_shared64_mxfp8" };
 
-/// Eligible when BF16 or FP4, one K slice, and aligned strides (`ldx`, `ldy`); else fall back.
+/// Eligible when BF16, FP4 or MXFP8, one K slice, and aligned strides (`ldx`, `ldy`); else fall back.
 pub fn eligible(l: q.Lane, m: usize, w: q.Weight, ldx: usize, ldy: usize) bool {
     if (m == 0 or w.n == 0 or w.k == 0 or w.k % q.group != 0 or w.npad < w.n or w.npad % 128 != 0) return false;
     if (ldy < w.n or ldx < w.k or (m > 1 and ldx % 8 != 0)) return false; // rows of x load as 16-byte copies
-    return (w.mode == .bf16 or w.mode == .fp4) and q.planFor(m, w, l.clusters).sk == 1;
+    return (w.mode == .bf16 or w.mode == .fp4 or w.mode == .mxfp8) and q.planFor(m, w, l.clusters).sk == 1;
 }
 
 pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, ldy: usize) !void {
@@ -25,11 +26,16 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
     var a: launch.Args = .{};
     a.add(x);
     a.add(w.codes);
-    if (w.mode == .fp4) a.add(w.scales);
+    if (w.mode == .fp4 or w.mode == .mxfp8) a.add(w.scales);
     a.add(w.scale);
     a.add(y);
     for ([_]usize{ m, w.n, w.k, w.npad, if (m == 1) w.k else ldx, band, ldy }) |v| a.add(@as(i32, @intCast(v)));
-    try launch.launch(if (quarter) l.shared_down_quarter.? else if (w.mode == .fp4) l.shared_down_fp4[index] else l.shared_down[index], .{
+    const f = if (quarter) l.shared_down_quarter.? else switch (w.mode) {
+        .fp4 => l.shared_down_fp4[index],
+        .mxfp8 => l.shared_down_mxfp8[index],
+        else => l.shared_down[index],
+    };
+    try launch.launch(f, .{
         .grid = .{ .x = @intCast(rows * ((w.n + cols - 1) / cols)) },
         .block = .{ .x = if (quarter) @import("qmmf_quarter.zig").threads else 128 },
         .shared = if (quarter) @import("qmmf_quarter.zig").shared else if (half) q.halfShared(w.mode) else q.sharedBytes(w.mode, @intCast(bm)),
@@ -68,6 +74,7 @@ test "shared down stride: geometry, output address and stride match the contiguo
     l.shared_down_quarter = null;
     for (&l.shared_down, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(101 + i) };
     for (&l.shared_down_fp4, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(201 + i) };
+    for (&l.shared_down_mxfp8, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(301 + i) };
     const s: Stream = .{ .d = &d, .handle = null };
     const w: q.Weight = .{ .mode = .bf16, .codes = 11, .scales = 0, .n = 2560, .k = 640, .npad = 2560 };
     for ([_]usize{ 1, 16, 17, 32, 64, 65, 4218 }, [_]usize{ 0, 0, 2, 2, 3, 3, 3 }) |rows, i| {
@@ -93,8 +100,19 @@ test "shared down stride: geometry, output address and stride match the contiguo
     try std.testing.expectEqual(@as(usize, 202), Mock.id);
     try std.testing.expectEqual(q.sharedBytes(.fp4, 16), Mock.smem);
     l.half_below = 96;
+    // MXFP8 strided shared down dispatches through shared_down_mxfp8 with scales and exact shared bytes.
+    const w_mx: q.Weight = .{ .mode = .mxfp8, .codes = 11, .scales = 888, .scale = 1.0, .n = 2560, .k = 640, .npad = 2560 };
+    for ([_]usize{ 1, 16, 17, 32, 64, 65, 4218 }, [_]usize{ 0, 0, 2, 2, 3, 3, 3 }) |rows, i| {
+        try l.matmulF32Strided(s, 12, 640, rows, w_mx, 3000, 28160);
+        try std.testing.expectEqual(301 + i, Mock.id);
+        try std.testing.expectEqual(@as(u64, 888), Mock.scales);
+        try std.testing.expectEqual(@as(f32, 1.0), Mock.scale);
+        try std.testing.expectEqual(@as(u64, 3000), Mock.dest);
+        try std.testing.expectEqual(@as(i32, 28160), Mock.stride);
+        try std.testing.expectEqual(if (i == 0) q.halfShared(.mxfp8) else q.sharedBytes(.mxfp8, q.bucket(rows)), Mock.smem);
+    }
     var other = w;
-    other.mode = .mxfp8;
+    other.mode = .fp8;
     try std.testing.expectError(error.StridedLaneNotSupported, l.matmulF32Strided(s, 12, 640, 64, other, 1000, 28160));
     other = w;
     other.k = 6144;

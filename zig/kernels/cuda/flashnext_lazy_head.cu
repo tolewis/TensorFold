@@ -43,17 +43,38 @@ __device__ __forceinline__ float bf16_slack(float val) {
     return 0.008f * fabsf(val) + 1.0e-3f;
 }
 
-__device__ __forceinline__ uint4 ld_stream_v4(const uint4* p) {
+__device__ __forceinline__ uint4 ld_stream_v4_pol(const uint4* p, uint64_t pol) {
     uint4 r;
 #if __CUDA_ARCH__ >= 900
-    uint64_t pol;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
     asm("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
         : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
 #else
+    (void)pol;
     r = __ldg(p);
 #endif
     return r;
+}
+
+__device__ __forceinline__ uint4 ld_stream_v4(const uint4* p) {
+    uint64_t pol = 0ull;
+#if __CUDA_ARCH__ >= 900
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+#endif
+    return ld_stream_v4_pol(p, pol);
+}
+
+__device__ __forceinline__ void ldmatrix_x4_u32(uint32_t (&r)[4], const void* p) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void mma_s8_m16n8k32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
 // 1-to-1 index formula matching cuda.qmmf.packBf16 (zig/src/cuda/qmmf.zig).
@@ -313,6 +334,225 @@ __device__ __forceinline__ void scan_q8_body(const uint4* __restrict__ wq,
     }
 }
 
+__device__ __forceinline__ void eval_tc_elem(int v, int r, int shi, int slo, float sv, float ev, float wnv,
+                                             uint32_t& cur_lb, uint64_t& best_sq, LazyHeadScratch* __restrict__ sc,
+                                             const float* s_xnorm, const float* s_sx_hi, const float* s_sx_lo,
+                                             const float* s_xerr) {
+    const float sq = sv * fmaf(static_cast<float>(shi), s_sx_hi[r], static_cast<float>(slo) * s_sx_lo[r]);
+    const float m = ev * s_xnorm[r] + wnv * s_xerr[r] + 1.0e-4f * fabsf(sq);
+    const float lb = sq - m;
+    const float ub = sq + m;
+    const uint32_t lb_ord = ordered(lb);
+    if (lb_ord > cur_lb) {
+        const uint32_t prev_ord = atomicMax(&sc->g_best_lb[r], lb_ord);
+        cur_lb = prev_ord > lb_ord ? prev_ord : lb_ord;
+    }
+    const uint64_t sq_pack = (static_cast<uint64_t>(ordered(sq)) << 32) | static_cast<uint64_t>(~static_cast<uint32_t>(v));
+    if (sq_pack > best_sq) best_sq = sq_pack;
+
+    float cur_f = unorder(cur_lb);
+    if (!(ub < cur_f - bf16_slack(cur_f))) {
+        const uint32_t g_ord = __ldcg(&sc->g_best_lb[r]);
+        if (g_ord > cur_lb) cur_lb = g_ord;
+        cur_f = unorder(cur_lb);
+        if (!(ub < cur_f - bf16_slack(cur_f))) {
+            const uint32_t idx_c = atomicAdd(&sc->cand_cnt[r], 1u);
+            if (idx_c < static_cast<uint32_t>(kMaxCand)) {
+                sc->cand_ids[static_cast<size_t>(r) * kMaxCand + idx_c] = static_cast<uint32_t>(v);
+                sc->cand_ub[static_cast<size_t>(r) * kMaxCand + idx_c] = ub;
+            }
+        }
+    }
+}
+
+// Certified 2-term Q8xQ8 Tensor-Core proxy scan (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32).
+// Exact integer dot products for rows = 1..16 (zero spills, 25.3 KiB static SMEM, 0 bank conflicts).
+__device__ __forceinline__ void scan_q8_tc_body(const uint4* __restrict__ wq,
+                                                const float* __restrict__ scale, const float* __restrict__ err,
+                                                const float* __restrict__ wnorm,
+                                                LazyHeadScratch* __restrict__ sc, int rows, int vocab) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint4 s_a[2][2][16 * 8];  // [buf][hi/lo][row * 8 + (col ^ (row & 7))]
+    __shared__ __align__(16) uint4 s_b[8][2][8 * 8];   // [wid][tile 0/1][row * 8 + (col ^ row)]
+    __shared__ float s_xnorm[kMaxRows];
+    __shared__ float s_sx_hi[kMaxRows];
+    __shared__ float s_sx_lo[kMaxRows];
+    __shared__ float s_xerr[kMaxRows];
+    __shared__ uint32_t s_skip[kMaxRows];
+    __shared__ uint64_t s_wsq[kScanBlock / 32][kMaxRows];
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < kMaxRows) {
+        if (tid < rows) {
+            const float xn = sc->x_norm[tid];
+            s_xnorm[tid] = xn;
+            s_sx_hi[tid] = sc->x_scale_hi[tid];
+            s_sx_lo[tid] = sc->x_scale_lo[tid];
+            s_xerr[tid] = sc->x_err[tid];
+            s_skip[tid] = (sc->x_nonfinite[tid] != 0u || xn == 0.0f) ? 1u : 0u;
+        } else {
+            s_xnorm[tid] = 0.0f;
+            s_sx_hi[tid] = 0.0f;
+            s_sx_lo[tid] = 0.0f;
+            s_xerr[tid] = 0.0f;
+            s_skip[tid] = 1u;
+        }
+    }
+    __syncthreads();
+
+    const int r0 = lane >> 2;          // 0..7
+    const int r1 = r0 + 8;             // 8..15
+    const int c_off = (lane & 3) * 2;  // 0, 2, 4, 6
+    const bool en0 = (r0 < rows) && (s_skip[r0] == 0u);
+    const bool en1 = (r1 < rows) && (s_skip[r1] == 0u);
+
+    uint32_t cur_lb0 = en0 ? __ldcg(&sc->g_best_lb[r0]) : ordered(-INFINITY);
+    uint32_t cur_lb1 = en1 ? __ldcg(&sc->g_best_lb[r1]) : ordered(-INFINITY);
+    uint64_t best_sq0 = 0ull;
+    uint64_t best_sq1 = 0ull;
+
+    uint64_t evict_pol = 0ull;
+#if __CUDA_ARCH__ >= 900
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+#endif
+
+    const uint4* xq_hi_u4 = reinterpret_cast<const uint4*>(sc->xq_hi);
+    const uint4* xq_lo_u4 = reinterpret_cast<const uint4*>(sc->xq_lo);
+    const int a_term = tid >> 7;        // 0 = hi, 1 = lo
+    const int a_loc = tid & 127;
+    const int a_ld_r = a_loc >> 3;      // 0..15
+    const int a_ld_c = a_loc & 7;       // 0..7
+    const int a_ld_swz = a_ld_r * 8 + (a_ld_c ^ (a_ld_r & 7));
+
+    const int b_ld_r = lane >> 3;       // 0..3
+    const int b_ld_c = lane & 7;        // 0..7
+    const int b_swz0 = b_ld_r * 8 + (b_ld_c ^ b_ld_r);
+    const int b_swz4 = (b_ld_r + 4) * 8 + (b_ld_c ^ (b_ld_r + 4));
+
+    const int a_row_lm = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int a_col_half = lane >> 4;
+    const int b_row_lm = lane & 7;
+    const int b_col_q = lane >> 3;
+
+    const int total_vg = (vocab + 127) / 128;
+    const int vg_lo = static_cast<int>((static_cast<int64_t>(blockIdx.x) * total_vg) / gridDim.x);
+    const int vg_hi = static_cast<int>((static_cast<int64_t>(blockIdx.x + 1) * total_vg) / gridDim.x);
+
+    for (int vg = vg_lo; vg < vg_hi; ++vg) {
+        int d_hi0[4] = {0, 0, 0, 0}, d_lo0[4] = {0, 0, 0, 0};
+        int d_hi1[4] = {0, 0, 0, 0}, d_lo1[4] = {0, 0, 0, 0};
+        const int vbase0 = vg * 128 + wid * 16;
+        const int vbase1 = vbase0 + 8;
+        const int vr00 = vbase0 + b_ld_r;
+        const int vr04 = vbase0 + b_ld_r + 4;
+        const int vr10 = vbase1 + b_ld_r;
+        const int vr14 = vbase1 + b_ld_r + 4;
+
+#pragma unroll 1
+        for (int kc = 0; kc < 16; ++kc) {
+            const int buf = kc & 1;
+            // All 256 threads load one uint4 each -> populates s_a[buf][0] (hi) and s_a[buf][1] (lo).
+            const uint4* src_a = (a_term == 0) ? xq_hi_u4 : xq_lo_u4;
+            s_a[buf][a_term][a_ld_swz] = (a_ld_r < rows)
+                ? __ldg(src_a + static_cast<size_t>(a_ld_r) * 128u + kc * 8 + a_ld_c)
+                : make_uint4(0u, 0u, 0u, 0u);
+            __syncthreads();
+
+            // Issue all 4 streaming 128-bit weight loads per lane for both N8 tiles (max GDDR7 MLP).
+            const size_t k_off = static_cast<size_t>(kc * 8 + b_ld_c);
+            const uint4 q00 = (vr00 < vocab) ? ld_stream_v4_pol(wq + static_cast<size_t>(vr00) * 128u + k_off, evict_pol) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 q04 = (vr04 < vocab) ? ld_stream_v4_pol(wq + static_cast<size_t>(vr04) * 128u + k_off, evict_pol) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 q10 = (vr10 < vocab) ? ld_stream_v4_pol(wq + static_cast<size_t>(vr10) * 128u + k_off, evict_pol) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 q14 = (vr14 < vocab) ? ld_stream_v4_pol(wq + static_cast<size_t>(vr14) * 128u + k_off, evict_pol) : make_uint4(0u, 0u, 0u, 0u);
+            s_b[wid][0][b_swz0] = q00;
+            s_b[wid][0][b_swz4] = q04;
+            s_b[wid][1][b_swz0] = q10;
+            s_b[wid][1][b_swz4] = q14;
+            __syncwarp();
+
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+                uint32_t b0[4], b1[4];
+                const int b_col = pair * 4 + b_col_q;
+                const int b_idx = b_row_lm * 8 + (b_col ^ b_row_lm);
+                ldmatrix_x4_u32(b0, &s_b[wid][0][b_idx]);
+                ldmatrix_x4_u32(b1, &s_b[wid][1][b_idx]);
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int ks = pair * 2 + sub;
+                    const int a_col = ks * 2 + a_col_half;
+                    const int a_idx = a_row_lm * 8 + (a_col ^ (a_row_lm & 7));
+                    uint32_t af[4];
+                    const uint32_t bb0 = sub == 0 ? b0[0] : b0[2];
+                    const uint32_t bb1 = sub == 0 ? b0[1] : b0[3];
+                    const uint32_t cc0 = sub == 0 ? b1[0] : b1[2];
+                    const uint32_t cc1 = sub == 0 ? b1[1] : b1[3];
+                    ldmatrix_x4_u32(af, &s_a[buf][0][a_idx]);
+                    mma_s8_m16n8k32(d_hi0, af, bb0, bb1);
+                    mma_s8_m16n8k32(d_hi1, af, cc0, cc1);
+                    ldmatrix_x4_u32(af, &s_a[buf][1][a_idx]);
+                    mma_s8_m16n8k32(d_lo0, af, bb0, bb1);
+                    mma_s8_m16n8k32(d_lo1, af, cc0, cc1);
+                }
+            }
+        }
+
+        // Epilogue: evaluate both N8 tiles (4 vocab columns per lane, reused across r0 and r1).
+        const int vs[4] = {vbase0 + c_off, vbase0 + c_off + 1, vbase1 + c_off, vbase1 + c_off + 1};
+        const int hi_r0[4] = {d_hi0[0], d_hi0[1], d_hi1[0], d_hi1[1]};
+        const int lo_r0[4] = {d_lo0[0], d_lo0[1], d_lo1[0], d_lo1[1]};
+        const int hi_r1[4] = {d_hi0[2], d_hi0[3], d_hi1[2], d_hi1[3]};
+        const int lo_r1[4] = {d_lo0[2], d_lo0[3], d_lo1[2], d_lo1[3]};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int v = vs[e];
+            if (v < vocab) {
+                const float sv = __ldg(scale + v);
+                const float ev = __ldg(err + v);
+                const float wnv = __ldg(wnorm + v);
+                if (en0) eval_tc_elem(v, r0, hi_r0[e], lo_r0[e], sv, ev, wnv, cur_lb0, best_sq0, sc, s_xnorm, s_sx_hi, s_sx_lo, s_xerr);
+                if (en1) eval_tc_elem(v, r1, hi_r1[e], lo_r1[e], sv, ev, wnv, cur_lb1, best_sq1, sc, s_xnorm, s_sx_hi, s_sx_lo, s_xerr);
+            }
+        }
+    }
+
+    // Reduce best proxy pivot across the 4 lanes sharing (r0, r1), then across warps once per block.
+    unsigned long long b0 = static_cast<unsigned long long>(best_sq0);
+    unsigned long long b1 = static_cast<unsigned long long>(best_sq1);
+    {
+        unsigned long long o0 = __shfl_xor_sync(0xffffffffu, b0, 1);
+        if (o0 > b0) b0 = o0;
+        o0 = __shfl_xor_sync(0xffffffffu, b0, 2);
+        if (o0 > b0) b0 = o0;
+        unsigned long long o1 = __shfl_xor_sync(0xffffffffu, b1, 1);
+        if (o1 > b1) b1 = o1;
+        o1 = __shfl_xor_sync(0xffffffffu, b1, 2);
+        if (o1 > b1) b1 = o1;
+    }
+    if ((lane & 3) == 0) {
+        s_wsq[wid][r0] = static_cast<uint64_t>(b0);
+        s_wsq[wid][r1] = static_cast<uint64_t>(b1);
+    }
+    __syncthreads();
+    if (tid < kMaxRows && tid < rows && s_skip[tid] == 0u) {
+        uint64_t b = 0ull;
+#pragma unroll
+        for (int w = 0; w < (kScanBlock / 32); ++w) {
+            if (s_wsq[w][tid] > b) b = s_wsq[w][tid];
+        }
+        if (b != 0ull) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&sc->g_best_sq[tid]),
+                      static_cast<unsigned long long>(b));
+        }
+    }
+#else
+    scan_q8_body<16>(wq, scale, err, wnorm, sc, rows, vocab);
+#endif
+}
+
 template <int R_MAX>
 __device__ __forceinline__ void draft_q8_body(const uint16_t* __restrict__ x, const uint4* __restrict__ wq,
                                               const float* __restrict__ scale, __nv_bfloat16* __restrict__ out,
@@ -514,6 +754,17 @@ extern "C" __global__ void __launch_bounds__(256, 3) fn_lazy_head_scan_q8(const 
         scan_q8_body<8>(wq, scale, err, wnorm, sc, rows, vocab);
     else
         scan_q8_body<16>(wq, scale, err, wnorm, sc, rows, vocab);
+}
+
+// Kernel 1b: certified Q8xQ8 INT8 Tensor-Core proxy scan (m16n8k32, rows=1..16 -> ~100% GDDR7 roof).
+extern "C" __global__ void __launch_bounds__(256, 3) fn_lazy_head_scan_q8_tc(const uint4* __restrict__ wq,
+                                                                             const float* __restrict__ scale,
+                                                                             const float* __restrict__ err,
+                                                                             const float* __restrict__ wnorm,
+                                                                             LazyHeadScratch* __restrict__ sc,
+                                                                             int rows, int vocab) {
+    flashnext_pdl::enter();
+    scan_q8_tc_body(wq, scale, err, wnorm, sc, rows, vocab);
 }
 
 // Kernel 2: exact top-1 pivot + certified BF16-rounded rescore (0-ULP tie-break vs qmmf + fn_row_best_sum).
