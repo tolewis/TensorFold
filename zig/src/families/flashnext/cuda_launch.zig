@@ -286,6 +286,12 @@ pub const Tri = struct {
         return g.hcDenseMix(t.s, up, norm, mixed, sums, rows, dims, streams);
     }
 
+    /// WP5-6 fast glue: fn_hc_dense_mix_fast — four times the blocks of fn_hc_dense_mix8.
+    pub fn hcDenseMixFast(t: Tri, up: u64, norm: u64, mixed: u64, sums: u64, rows: usize, dims: usize, streams: usize) !void {
+        const g = t.own orelse return error.NativeGlueRequired;
+        return g.hcDenseMixFast(t.s, up, norm, mixed, sums, rows, dims, streams);
+    }
+
     /// glue.hc_reduce_act: split-K sum fused with hc_act. M folds to a constexpr when it is 1.
     pub fn hcReduceAct(t: Tri, part: u64, act: u64, xs: u64, inj: u64, sk: usize, rows: usize, streams: usize, low: usize, ndn: usize, has_inj: usize) !void {
         if (t.glue("_hc_reduce_act")) |g| return g.hcReduceAct(t.s, part, act, xs, inj, sk, rows, streams, low, ndn, has_inj);

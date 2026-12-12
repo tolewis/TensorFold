@@ -87,4 +87,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const hc_route_run = b.addRunArtifact(b.addTest(.{ .root_module = hc_route_fuse }));
     b.step("test-flashnext-hc-route-fuse-host", "WP4-D4 SM120 cluster-DSMEM HC pre-mix and 129-CTA fused route+topk+plan parity, without a GPU").dependOn(&hc_route_run.step);
     all.dependOn(&hc_route_run.step);
+    // WP5-6: TF_FLASHNEXT_HC_QUANT parse/route/encode + fast HC glue unit checks, offline.
+    const hc_mxfp8 = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_hc_mxfp8_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core } } });
+    b.step("test-flashnext-hc-mxfp8-host", "WP5-6 HC quant flags + fast HC mix fast-glue parity, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hc_mxfp8 })).step);
 }

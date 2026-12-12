@@ -12,4 +12,6 @@ pub const rules = [_]Rule{
     // WP4-D5: the opt-in concurrency shrink (c=2): smaller prefill rows only while another stream decodes.
     .{ .name = "TF_FLASHNEXT_CHUNK_CONC", .scope = .flashnext, .kind = .size, .min = 1, .max = 16384, .forms = "a whole prompt-rows count from 1 to 16384 the pass shrinks to when another lane decodes (unset or blank: no shrink, the pass keeps its chunk)" },
     .{ .name = "TF_FLASHNEXT_W4A4_UP_ONLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 restricts TF_FLASHNEXT_W4A4_PREFILL to RMSNorm-ed gate+up SwiGLU tiles and keeps down_f32 on exact BF16-act FACT128)" },
+    .{ .name = "TF_FLASHNEXT_HC_QUANT", .scope = .flashnext, .kind = .word, .words = &.{ "off", "mxfp8" }, .forms = "off or mxfp8 (unset or blank keeps off, every HC down and up as stored; mxfp8 re-codes each HC layer's down and up into MXFP8 on CUDA at load and routes their read-out through the native lane matmuls)" },
+    .{ .name = "TF_FLASHNEXT_HC_MIX_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0: stock fn_hc_dense_mix8; 1 uses the vectorized fn_hc_dense_mix_fast HC read-out glue)" },
 };

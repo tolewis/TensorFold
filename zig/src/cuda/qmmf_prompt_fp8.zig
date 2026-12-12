@@ -97,7 +97,7 @@ pub fn apply(l: *q.Lane, d: *const Driver) !void {
 pub fn eligible(m: usize, w: q.Weight, ldx_eff: usize, x: u64, y: u64, out: q.Out) bool {
     if (m < min_rows) return false;
     if (w.mode != .mxfp8 and w.mode != .bf16) return false;
-    if (w.n < 64 or w.k < 64 or w.n % 64 != 0 or w.k % 64 != 0) return false;
+    if (w.n < 64 or w.k < 64 or w.npad < w.n or w.npad % 64 != 0 or w.k % 64 != 0) return false;
     if (w.npad < w.n or w.npad % 64 != 0) return false;
     if (x % 16 != 0 or ldx_eff < w.k or ldx_eff % 8 != 0) return false;
     if (w.codes % 16 != 0) return false;
