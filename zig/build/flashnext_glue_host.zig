@@ -83,6 +83,12 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     while (pdl_imports.next()) |e| dflash_pdl.addImport(e.key_ptr.*, e.value_ptr.*);
     const dflash_pdl_step = b.step("test-flashnext-dflash2-pdl-host", "WP4-D3 DFlash2 PDL launches carry the opt-in attribute; readback keeps exactly one event sync per round");
     dflash_pdl_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dflash_pdl, .filters = &.{"Flash Next DFlash2 PDL"} })).step);
+    // WP5-1: the multi-stream DFlash2 contracts (flags, facts, slot staging, meta layout, fused refs).
+    const dflash_multi = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_dflash2_multi_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
+    var multi_imports = family.import_table.iterator();
+    while (multi_imports.next()) |e| dflash_multi.addImport(e.key_ptr.*, e.value_ptr.*);
+    const dflash_multi_step = b.step("test-flashnext-dflash2-multi-host", "WP5-1 DFlash2 multi: flags default off, facts gate, slot staging, meta layout, fused/conv refs");
+    dflash_multi_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dflash_multi, .filters = &.{"Flash Next DFlash2 multi"} })).step);
     const hc_route_fuse = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_hc_route_fuse_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "cuda", .module = cuda }} });
     const hc_route_run = b.addRunArtifact(b.addTest(.{ .root_module = hc_route_fuse }));
     b.step("test-flashnext-hc-route-fuse-host", "WP4-D4 SM120 cluster-DSMEM HC pre-mix and 129-CTA fused route+topk+plan parity, without a GPU").dependOn(&hc_route_run.step);

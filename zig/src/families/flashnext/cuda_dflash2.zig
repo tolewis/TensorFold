@@ -34,6 +34,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const max_chunks = state_mod.max_chunks;
         const tap_row_bytes = state_mod.tap_row_bytes;
         const keep_window: usize = cfg.window_size + cfg.block_size; // 2056
+        /// WP5-1: the pipelined draft's per-slot staging bytes (block_size u32 tokens a slot).
+        pub const slot_bytes: usize = cfg.block_size * 4;
+        /// WP5-1: the pipelined draft's max slots (a round takes 32 streams at most).
+        pub const max_slots: usize = ops.max_slots;
         pub const max_timed_windows: usize = mtp.base_rows;
         pub const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55 };
 
@@ -64,6 +68,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             step_ms: f64 = 0,
             window_costs: [max_timed_windows]lanes.config.Cost = undefined,
             timed_windows: usize = 0,
+            /// WP5-1: per-slot pinned staging (max_slots * slot_bytes) the pipelined draft
+            /// copies each lane's seq into; only allocated with TF_FLASHNEXT_DFLASH_STREAMS=1.
+            multi_pin: ?cuda.memory.HostBuffer = null,
+            driver: *const cuda.Driver = undefined,
 
             pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *const cuda.Driver, e: *const prompt.Engine, dir: []const u8) !*Drafter {
                 if (wt.dims != cfg.hidden or wt.vocab != cfg.vocab or !e.table.dense or e.head_q.native == null) return error.UnsupportedDFlash2Target;
@@ -79,6 +87,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer loaded.deinit();
                 var seq_pin = try cuda.memory.HostBuffer.alloc(driver, cfg.block_size * 4);
                 errdefer seq_pin.free();
+                var multi_pin: ?cuda.memory.HostBuffer = null;
+                if (ops.streamsFlag()) multi_pin = try cuda.memory.HostBuffer.alloc(driver, ops.max_slots * slot_bytes);
                 var seq_evt: cuda.abi.Event = null;
                 try driver.check(driver.api.cuEventCreate(&seq_evt, 2), "cuEventCreate");
                 errdefer _ = driver.api.cuEventDestroy_v2(seq_evt);
@@ -99,6 +109,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .chunk_cap = e.chunk,
                     .seq_evt = seq_evt,
                     .seq_pin = seq_pin,
+                    .multi_pin = multi_pin,
+                    .driver = @constCast(driver),
                 };
                 std.log.info("flashnext CUDA DFlash2: loaded {s} (block={d}, top_k={d}, taps={any}, weights={s} {d:.1} MiB)", .{ dir, config.block, config.top_k, config.taps, if (weights_mode) "mxfp8" else "bf16", @as(f64, @floatFromInt(weights_mod.Weights.deviceBytesMode(weights_mode))) / (1024.0 * 1024.0) });
                 return self;
@@ -108,6 +120,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 self.verify_ops.deinit(self.gpa);
                 if (self.seq_evt != null) _ = self.seq_pin.d.api.cuEventDestroy_v2(self.seq_evt);
                 self.seq_pin.free();
+                if (self.multi_pin) |*m| m.free();
                 self.scratch.deinit();
                 self.kernels.unload();
                 self.loaded.deinit();
@@ -120,6 +133,50 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try seq.downloadAsync(0, stage, stream.handle);
                 try d.check(d.api.cuEventRecord(event, stream.handle), "cuEventRecord");
                 try d.check(d.api.cuEventSynchronize(event), "cuEventSynchronize");
+            }
+
+            /// The pipelined draft's one blocking wait: after every lane's async seq copy is queued,
+            /// one cuEventRecord + cuEventSynchronize commits them all, then the host unpacks (WP5-1).
+            pub fn readbackOnce(d: *const cuda.Driver, stream: cuda.Stream, event: cuda.abi.Event) !void {
+                try d.check(d.api.cuEventRecord(event, stream.handle), "cuEventRecord");
+                try d.check(d.api.cuEventSynchronize(event), "cuEventSynchronize");
+            }
+
+            /// The pipelined draft's slot copy: an async seq-to-pinned-slot copy, no event (WP5-1).
+            pub fn downloadSlot(seq: cuda.DeviceBuffer, stage: []u8, handle: cuda.abi.Stream) !void {
+                try seq.downloadAsync(0, stage, handle);
+            }
+
+            /// Unpack one drafted chain out of a pipelined slot's bytes (WP5-1).
+            fn unpackChain(self: *const Drafter, stage: []const u8, depth: usize, out: *mtp.Chain) void {
+                _ = self;
+                out.n = 0;
+                var seq: [cfg.block_size]u32 = undefined;
+                @memcpy(std.mem.asBytes(&seq), stage[0..@sizeOf(@TypeOf(seq))]);
+                for (0..depth) |j| {
+                    const tok = seq[1 + j];
+                    if (tok >= cfg.vocab) break;
+                    out.tokens[out.n] = tok;
+                    out.probs[out.n] = draft_prior[j];
+                    out.n += 1;
+                }
+            }
+
+            /// The pipelined draft's enqueue half (WP5-1): the block graph plus one async seq copy
+            /// into the round's slot staging. No event: the batch commits with one event, after all slots.
+            pub fn draftEnq(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, pending: u32, position: u64, stage: []u8) !void {
+                const depth = @min(@as(usize, 7), cfg.draft_rows);
+                if (depth == 0 or position == 0) return;
+                const anchor = position - 1;
+                if (lane.end != anchor) return error.DraftContextGap;
+                if (pending >= cfg.vocab) return error.DraftToken;
+                try self.encodeBlock(e, stream, lane, pending, anchor);
+                try Drafter.downloadSlot(self.scratch.seq, stage, self.seq_stream_handle(stream));
+            }
+
+            fn seq_stream_handle(self: *const Drafter, stream: cuda.Stream) cuda.abi.Stream {
+                _ = self;
+                return stream.handle;
             }
 
             /// Model facts for a Flash Next CUDA engine serving with this DFlash2 drafter.
@@ -142,7 +199,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .hidden_rows = true,
                     .batch_rows = @intCast(@min(batch_rows, self.chunk_cap)),
                     .max_streams = max_streams,
-                    .draft_streams = false,
+                    .draft_streams = ops.streamsFlag(),
+                    .allocate_shared_drafts = ops.streamsFlag(),
                 };
             }
 
@@ -247,9 +305,61 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (lane.end > want_end) return error.DraftContextGap;
                 if (lane.end > d.fed0) {
                     const done: usize = @intCast(lane.end - d.fed0);
+                    if (ops.graphAbsorbFlag() and keep - done <= cfg.block_size) {
+                        return self.absorbGraphed(e, stream, lane, lane.taps.ptr + done * tap_row_bytes, lane.end, keep - done);
+                    }
                     return self.absorb(e, stream, lane, lane.taps.ptr + done * tap_row_bytes, lane.end, keep - done, 0, false);
                 }
+                if (ops.graphAbsorbFlag() and keep <= cfg.block_size) {
+                    return self.absorbGraphed(e, stream, lane, lane.taps.ptr, @intCast(d.fed0), keep);
+                }
                 return self.absorb(e, stream, lane, lane.taps.ptr, @intCast(d.fed0), keep, 0, false);
+            }
+
+            /// WP5-1: graphed absorb bucket -- per rows, one per-lane capture serves every start via
+            /// the lane's meta buffer (start in device meta, uploaded before each launch). Absorbs the
+            /// rows into lane and ends lane.end at the new rows.
+            fn absorbGraphed(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, src: u64, start: u64, rows: usize) !void {
+                if (rows == 0) return;
+                if (rows > cfg.block_size) return self.absorb(e, stream, lane, src, start, 1, 0, false);
+                const bucket: usize = @intCast(rows);
+                if (lane.absorb_graphs[bucket] == null) {
+                    lane.absorb_graphs[bucket] = try self.absorbGraphCapture(e, stream, lane, src);
+                }
+                try lane.absorb_meta_dev.uploadAsync(0, std.mem.asBytes(&ops.AbsorbMeta{ .start = start, .rows = @intCast(rows), .kp = 0 }), stream.handle);
+                try lane.absorb_graphs[bucket].?.launchOn(stream);
+                lane.end = start + rows;
+            }
+
+            /// The graphed absorb's captured body: fc into fcx, norm16 into hctx, then per layer
+            /// k_proj and v_proj into ck/cv and a meta-launched ctx_kv into the lane's rings.
+            fn absorbGraphCapture(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, src: u64) !cuda.graph.Exec {
+                const s = &self.scratch;
+                try self.linear(e, stream, self.loaded.fc.native.?, src, s.fcx.ptr, cfg.block_size);
+                try ops.norm16(&self.kernels, stream, s.fcx.ptr, self.loaded.hidden_norm, s.hctx.ptr, cfg.block_size, &self.config);
+                try cuda.graph.beginCapture(stream, .thread_local);
+                self.absorbGraphCaptureBody(e, stream, lane) catch |err| {
+                    if (cuda.graph.endCapture(stream)) |g| {
+                        var discarded = g;
+                        discarded.deinit();
+                    } else |_| {}
+                    return err;
+                };
+                var graph = try cuda.graph.endCapture(stream);
+                defer graph.deinit();
+                var exec = try graph.instantiate();
+                errdefer exec.deinit();
+                try exec.upload(stream);
+                return exec;
+            }
+
+            fn absorbGraphCaptureBody(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane) !void {
+                const s = &self.scratch;
+                for (self.loaded.layers, 0..) |layer, i| {
+                    try self.linear(e, stream, layer.k_proj.native.?, s.hctx.ptr, s.ck.ptr, cfg.block_size);
+                    try self.linear(e, stream, layer.v_proj.native.?, s.hctx.ptr, s.cv.ptr, cfg.block_size);
+                    try ops.ctxKvMeta(&self.kernels, stream, s.ck.ptr, s.cv.ptr, layer.k_norm, lane.absorb_meta_dev.ptr, lane.k[i].ptr, lane.v[i].ptr, cfg.block_size, &self.config);
+                }
             }
 
             /// Rollback target verify state to `keep` rows and absorb kept taps into DFlash2 if present.
@@ -444,20 +554,44 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 // One blocking wait per round: an async copy into pinned staging plus one event
                 // synchronize over the block graph (the irreducible commit). Zero stream.synchronize.
                 try Drafter.readbackSeq(stream.d, stream, self.scratch.seq, self.seq_pin.bytes, self.seq_evt);
-                var seq: [cfg.block_size]u32 = undefined;
-                @memcpy(std.mem.asBytes(&seq), self.seq_pin.bytes[0..@sizeOf(@TypeOf(seq))]);
-                for (0..depth) |j| {
-                    const tok = seq[1 + j];
-                    if (tok >= cfg.vocab) break;
-                    out.tokens[out.n] = tok;
-                    out.probs[out.n] = draft_prior[j];
-                    out.n += 1;
-                }
+                self.unpackChain(self.seq_pin.bytes[0..slot_bytes], depth, out);
             }
 
-            /// Service a batch of lane draft requests: rollback kept prefix, absorb kept taps, and run block-8 draft.
+            /// A pipelined draft's one queued lane (WP5-1): everything its enqueue and unpack takes.
+            pub const DraftEnq = struct {
+                lane: *Lane,
+                chain: *mtp.Chain,
+                pending: u32,
+                position: u64,
+                depth: usize,
+                slot: usize,
+            };
+
+            /// The pipelined batch (WP5-1, TF_FLASHNEXT_DFLASH_STREAMS): every lane's block graph plus
+            /// its async seq copy into its own slot stages, then one cuEventSynchronize, then one host
+            /// unpack per lane. One blocking wait per round, not n, when a round drafts several lanes.
+            fn draftBatched(self: *const Drafter, enqs: []const DraftEnq, e: *const prompt.Engine, stream: cuda.Stream) !void {
+                for (enqs) |entry| {
+                    try self.draftEnq(e, stream, entry.lane, entry.pending, entry.position, self.multi_slot_bytes(entry.slot));
+                }
+                try Drafter.readbackOnce(self.driver, stream, self.seq_evt);
+                for (enqs) |entry| self.unpackChain(self.multi_slot_bytes(entry.slot), entry.depth, entry.chain);
+            }
+
+            /// One pipelined slot's staging bytes (WP5-1).
+            inline fn multi_slot_bytes(self: *const Drafter, slot: usize) []u8 {
+                return self.multi_pin.?.bytes[slot * slot_bytes ..][0..slot_bytes];
+            }
+
+            /// Service a batch of lane draft requests: rollback kept prefix, absorb kept taps, and run
+            /// block-8 draft. With TF_FLASHNEXT_DFLASH_STREAMS=1 the 2+ lane rounds pipeline: every lane's
+            /// block graph queues with its async seq copy, one cuEventSynchronize commits them, then every
+            /// chain unpacks (one blocking wait per round, not n).
             pub fn draftRequests(self: *const Drafter, owner: anytype, requests: []const lanes.backend.DraftRequest) !void {
-                for (requests) |r| {
+                const pipelined = ops.streamsFlag() and requests.len >= 2;
+                if (requests.len > ops.max_slots) return error.TreesNotBuilt;
+                var enqs: [ops.max_slots]Drafter.DraftEnq = undefined;
+                for (requests, 0..) |r, ri| {
                     if (r.lanes != null) return error.TreesNotBuilt;
                     const l = try owner.lane(r.stream);
                     const d = if (l.draft) |*x| x else return error.NoDraftHead;
@@ -476,9 +610,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         break :blk owner.value(r.first orelse return error.NoFirstToken);
                     };
                     if (r.position != l.seq.fed + 1) return error.PositionMismatch;
-                    const count = @min(@min(r.depth, cfg.draft_rows), l.seq.cap - l.seq.fed - 1);
-                    try self.draft(owner.engine, owner.stream, dl, pending, r.position, count, &l.chain);
+                    const depth = @min(@min(r.depth, cfg.draft_rows), l.seq.cap - l.seq.fed - 1);
+                    if (pipelined) {
+                        enqs[ri] = .{ .lane = dl, .chain = &l.chain, .pending = pending, .position = r.position, .depth = depth, .slot = ri };
+                        continue;
+                    }
+                    try self.draft(owner.engine, owner.stream, dl, pending, r.position, depth, &l.chain);
                 }
+                if (pipelined) try self.draftBatched(&enqs, owner.engine, owner.stream);
             }
         };
 

@@ -20,6 +20,24 @@ pub const AttendArgs = extern struct {
 pub const ActArgs = extern struct { count: u32 };
 pub const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
 pub const WalkArgs = extern struct { slots: u32, rank: u32, top: u32, vocab: u32, softcap: f32 };
+/// WP5-1: the graphed absorb's per-call meta, uploaded before each graph launch.
+pub const AbsorbMeta = extern struct { start: u64, rows: u32, kp: u32 };
+/// The slot bytes a pipelined draft copies into (block_size u32 tokens).
+pub const slotBytes = cfg.block_size * 4;
+/// The pipelined draft's max slots (a round takes 32 streams at most).
+pub const max_slots = 32;
+/// TP_FLASHNEXT_DFLASH_STREAMS: one commit per pipelined round (default off).
+pub fn streamsFlag() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_DFLASH_STREAMS", false) catch false;
+}
+/// TP_FLASHNEXT_DFLASH_GRAPH_ABSORB: per-lane graphed absorb rows (default off).
+pub fn graphAbsorbFlag() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_DFLASH_GRAPH_ABSORB", false) catch false;
+}
+/// TF_FLASHNEXT_DFLASH_FAST: the fused attention and vectorized conv kernels (default off).
+pub fn fastFlag() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_DFLASH_FAST", false) catch false;
+}
 
 pub fn chunks(keys: u32) !u32 {
     if (keys == 0 or keys > cfg.window_size + cfg.block_size) return error.DFlash2Shape;
@@ -41,6 +59,12 @@ pub const Kernels = struct {
     topk_part_fn: cuda.Function,
     topk_merge_fn: cuda.Function,
     walk_fn: cuda.Function,
+    /// WP5-1: the graphed absorb's ctx_kv_meta kernel (ctx_kv with pos from a device meta buffer).
+    ctx_kv_meta_fn: cuda.Function,
+    /// WP5-1: the single-pass fused attention when TF_FLASHNEXT_DFLASH_FAST=1.
+    fused_fn: cuda.Function,
+    /// WP5-1: the vectorized conv when TF_FLASHNEXT_DFLASH_FAST=1.
+    conv_vec_fn: cuda.Function,
     /// WP4-D3: TF_FLASHNEXT_PDL opt-in; each block-graph launch carries it.
     pdl: bool = false,
 
@@ -63,6 +87,9 @@ pub const Kernels = struct {
             .topk_part_fn = try mod.function("tf_fn_df2_topk16_part"),
             .topk_merge_fn = try mod.function("tf_fn_df2_topk16_merge"),
             .walk_fn = try mod.function("tf_fn_df2_walk"),
+            .ctx_kv_meta_fn = try mod.function("tf_fn_df2_ctx_kv_meta"),
+            .fused_fn = try mod.function("tf_fn_df2_attend_fused"),
+            .conv_vec_fn = try mod.function("tf_fn_df2_conv_vec"),
             .pdl = try @import("cuda_pdl.zig").read(d),
         };
     }
@@ -129,6 +156,49 @@ pub fn ctxKv(k: *const Kernels, s: cuda.Stream, kr: u64, vr: u64, kw: u64, ring_
     a.add(ring_k);
     a.add(ring_v);
     try go(k.pdl, k.ctx_kv_fn, s, .{ .x = cfg.kv_heads, .y = @intCast(rows) }, 32, &a);
+}
+
+/// WP5-1: the graphed absorb's ctx_kv: pos reads the device meta buffer's start + rows, so one
+/// captured graph per rows serves every start without re-capturing.
+pub fn ctxKvMeta(k: *const Kernels, s: cuda.Stream, kr: u64, vr: u64, kw: u64, meta: u64, ring_k: u64, ring_v: u64, rows: usize, c: *const cfg.Config) !void {
+    if (rows == 0 or rows > 256) return error.DFlash2Shape;
+    var a: cuda.Args = .{};
+    a.add(kr);
+    a.add(vr);
+    a.add(kw);
+    a.add(CtxArgs{ .rows = @intCast(rows), .pos0 = 0, .ring = cfg.ring_size, .eps = c.eps, .theta = c.theta });
+    a.add(meta);
+    a.add(ring_k);
+    a.add(ring_v);
+    try go(k.pdl, k.ctx_kv_meta_fn, s, .{ .x = cfg.kv_heads, .y = @intCast(rows) }, 32, &a);
+}
+
+/// WP5-1: one launch, no DRAM partials, no merge pass; each (head, row) CTA holds its warp's
+/// online recursion and merges it in shared memory before the one BF16 store (fast mode).
+pub fn attendFused(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, ring_k: u64, ring_v: u64, meta: u64, out: u64, a_in: AttendArgs) !void {
+    if (a_in.rows == 0 or a_in.rows > cfg.block_size or a_in.chunks == 0) return error.DFlash2Shape;
+    var a: cuda.Args = .{};
+    a.add(q);
+    a.add(kb);
+    a.add(vb);
+    a.add(ring_k);
+    a.add(ring_v);
+    a.add(meta);
+    a.add(a_in);
+    a.add(out);
+    try go(k.pdl, k.fused_fn, s, .{ .x = cfg.kv_heads, .y = a_in.rows }, 128, &a);
+}
+
+/// WP5-1: the vectorized conv (uint4 pieces, 16 bytes per lane step); same math as tf_fn_df2_conv.
+pub fn convVec(k: *const Kernels, s: cuda.Stream, x: u64, dyn: u64, base: u64, out: u64, rows: usize, side: u32, width: u32, groups: u32) !void {
+    if (rows == 0 or rows > cfg.block_size or side > 1) return error.DFlash2Shape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(dyn);
+    a.add(base);
+    a.add(ConvArgs{ .rows = @intCast(rows), .width = width, .block = cfg.block_size, .groups = groups, .side = side });
+    a.add(out);
+    try go(k.pdl, k.conv_vec_fn, s, .{ .x = (width + 2047) / 2048, .y = @intCast(rows) }, 256, &a);
 }
 
 pub fn blockQkv(k: *const Kernels, s: cuda.Stream, qr: u64, kr: u64, vr: u64, qw: u64, kw: u64, meta: u64, q: u64, kb: u64, vb: u64, c: *const cfg.Config) !void {

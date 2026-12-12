@@ -12,4 +12,8 @@ pub const rules = [_]Rule{
     // WP4-D5: the opt-in concurrency shrink (c=2): smaller prefill rows only while another stream decodes.
     .{ .name = "TF_FLASHNEXT_CHUNK_CONC", .scope = .flashnext, .kind = .size, .min = 1, .max = 16384, .forms = "a whole prompt-rows count from 1 to 16384 the pass shrinks to when another lane decodes (unset or blank: no shrink, the pass keeps its chunk)" },
     .{ .name = "TF_FLASHNEXT_W4A4_UP_ONLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 restricts TF_FLASHNEXT_W4A4_PREFILL to RMSNorm-ed gate+up SwiGLU tiles and keeps down_f32 on exact BF16-act FACT128)" },
+    // WP5-1: the three opt-in DFlash2 multi-stream flags (all default off).
+    .{ .name = "TF_FLASHNEXT_DFLASH_STREAMS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 pipelines a 2+ lane round's block drafts: every lane queues, one cuEventSynchronize commits, one host unpack per lane)" },
+    .{ .name = "TF_FLASHNEXT_DFLASH_GRAPH_ABSORB", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 graph-captures block-sized absorbKept absorbs per lane, with each start in the lane's meta buffer)" },
+    .{ .name = "TF_FLASHNEXT_DFLASH_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses tf_fn_df2_attend_fused and tf_fn_df2_conv_vec for the block-8 DFlash2 draft)" },
 };

@@ -155,6 +155,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             end: u64 = 0,
             graph_exec: ?cuda.graph.Exec = null,
             graph_chunks: u32 = 0,
+            /// WP5-1: per rows bucket (1..cfg.block_size) graphed absorb, plus the meta buffer each
+            /// launch uploads before it (TF_FLASHNEXT_DFLASH_GRAPH_ABSORB).
+            absorb_graphs: [cfg.block_size]?cuda.graph.Exec = undefined,
+            absorb_meta_dev: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0, .borrowed = true },
 
             pub fn init(d: *const cuda.Driver, chunk: usize) !Lane {
                 var l: Lane = undefined;
@@ -176,7 +180,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     made += 1;
                 }
                 l.taps = try cuda.DeviceBuffer.alloc(d, l.taps_cap * tap_row_bytes);
+                l.absorb_meta_dev = try cuda.DeviceBuffer.alloc(d, @sizeOf(struct { start: u64, rows: u32, kp: u32 }));
                 return l;
+            }
+
+            /// Free every graphed absorb's execs (WP5-1).
+            pub fn clearAbsorbGraphs(l: *Lane) void {
+                for (&l.absorb_graphs) |*g| if (g.*) |*e| e.deinit();
+                for (&l.absorb_graphs) |*g| g.* = null;
             }
 
             pub fn clearGraph(l: *Lane) void {
@@ -187,6 +198,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             pub fn deinit(l: *Lane) void {
                 l.clearGraph();
+                l.clearAbsorbGraphs();
+                if (l.absorb_meta_dev.len != 0) l.absorb_meta_dev.free();
                 l.taps.free();
                 for (0..cfg.layers_n) |i| {
                     l.k[i].free();

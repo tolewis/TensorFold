@@ -204,6 +204,33 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_conv(
   out[(size_t)r * a.width + ch] = rb(y);
 }
 
+// WP5-1: the vectorized conv. Each thread's uint4 loads bring 8 whole channels of one row at
+// a time; the per-element scalar rounds stay exactly the ones of tf_fn_df2_conv (0 ULP).
+extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_conv_vec(
+    const uint16_t* x, const uint16_t* dyn, const uint16_t* base,
+    ConvArgs a, uint16_t* out) {
+  flashnext_pdl::enter();
+  const int r = blockIdx.y, c0 = (blockIdx.x * 256 + threadIdx.x) * 8;
+  if (r >= (int)a.rows || c0 >= (int)a.width) return;
+  const uint16_t* xr = x + (size_t)r * a.width + c0;
+  const uint16_t* pr = (r % (int)a.block >= 1) ? x + (size_t)(r - 1) * a.width + c0 : nullptr;
+  const uint16_t* d = dyn + (size_t)r * 4 * a.groups + a.side * 2 * a.groups;
+  uint16_t vals[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t c = c0 + i;
+    if (c >= a.width) break;
+    const uint32_t group = c / (a.width / a.groups);
+    const float k0 = bf(rb(bf(base[a.side * 2 * a.width + c]) + bf(d[group])));
+    const float k1 = bf(rb(bf(base[(a.side * 2 + 1) * a.width + c]) + bf(d[a.groups + group])));
+    float y = bf(rb(k0 * bf(xr[i])));
+    if (pr) y = bf(rb(y + bf(rb(k1 * bf(pr[i]))));
+    vals[i] = rb(y);
+  }
+  if (c0 + 8 <= a.width) *reinterpret_cast<uint4*>(out + (size_t)r * a.width + c0) = *reinterpret_cast<uint4*>(vals);
+  else for (int i = 0; i < 8 && c0 + i < a.width; ++i) out[(size_t)r * a.width + c0 + i] = vals[i];
+}
+
 extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_ctx_kv(
     const uint16_t* kr, const uint16_t* vr, const uint16_t* kw,
     CtxArgs a, uint16_t* k_ring, uint16_t* v_ring) {
@@ -212,6 +239,25 @@ extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_ctx_kv(
   const int head = blockIdx.x, row = blockIdx.y;
   if (head >= KVH || row >= (int)a.rows) return;
   const uint32_t pos = a.pos0 + row, slot = pos % a.ring;
+  head_norm_rope(kr + ((size_t)row * KVH + head) * HD, kw, pos, a.eps, a.theta,
+                 k_ring + ((size_t)slot * KVH + head) * HD, nrm);
+  const uint16_t* vs = vr + ((size_t)row * KVH + head) * HD;
+  uint16_t* vd = v_ring + ((size_t)slot * KVH + head) * HD;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) vd[threadIdx.x + 32 * j] = vs[threadIdx.x + 32 * j];
+}
+
+// WP5-1: the graphed absorb's ctx_kv. pos comes from the lane's device meta buffer, so one
+// captured graph per rows count serves every start without re-capturing.
+struct AbsorbMeta { uint64_t start; uint32_t rows, kp; };
+extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_ctx_kv_meta(
+    const uint16_t* kr, const uint16_t* vr, const uint16_t* kw,
+    CtxArgs a, const AbsorbMeta* meta, uint16_t* k_ring, uint16_t* v_ring) {
+  flashnext_pdl::enter();
+  __shared__ float nrm[128];
+  const int head = blockIdx.x, row = blockIdx.y;
+  if (head >= KVH || row >= (int)a.rows) return;
+  const uint32_t pos = (uint32_t)meta->start + meta->kp + row, slot = pos % a.ring;
   head_norm_rope(kr + ((size_t)row * KVH + head) * HD, kw, pos, a.eps, a.theta,
                  k_ring + ((size_t)slot * KVH + head) * HD, nrm);
   const uint16_t* vs = vr + ((size_t)row * KVH + head) * HD;
@@ -389,6 +435,106 @@ extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_attend_merge(
   const size_t qi = ((size_t)row * QH + head) * HD + lane * 4;
   if (total == 0.f) store4(out + qi, {0.f, 0.f, 0.f, 0.f});
   else store4(out + qi, {acc.x / total, acc.y / total, acc.z / total, acc.w / total});
+}
+
+// WP5-1: the one-pass fused attention (TF_FLASHNEXT_DFLASH_FAST). One CTA per (KV head, row);
+// each of the four warps takes WG whole query heads and walks the whole row's keys once with the
+// same per-key recursion as tf_fn_df2_attend, holding its warp's own (m, l, o). A short SMEM pass
+// merges the four warps' bits once per head, then every lane stores its BF16 pieces. No DRAM
+// partials, no merge pass: tf_fn_df2_attend + tf_fn_df2_attend_merge in one launch.
+extern "C" __global__ void __launch_bounds__(WARPS * 32) tf_fn_df2_attend_fused(
+    const uint16_t* q, const uint16_t* kb, const uint16_t* vb,
+    const uint16_t* k_ring, const uint16_t* v_ring, const DraftMeta* meta,
+    AttendArgs a, uint16_t* out) {
+  flashnext_pdl::enter();
+  __shared__ __align__(16) float qs[G][HD];
+  __shared__ __align__(16) float fm[WARPS][G], fl[WARPS][G];
+  __shared__ __align__(16) float fo[WARPS][G][HD];
+  const int kh = blockIdx.x, row = blockIdx.y;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wg = warp * WG;
+  const uint32_t anchor = meta->anchor, from = meta->from, lo = meta->lo, retained = meta->retained, keys = meta->keys;
+  if (kh >= KVH || row >= (int)a.rows) return;
+  const uint32_t in_block = row % a.block, block_row0 = row - in_block;
+  const uint32_t reach = anchor + in_block + 1;
+  const uint32_t row_lo = max(from, reach > a.window ? reach - a.window : 0u);
+  const uint16_t* qh = q + ((size_t)row * QH + kh * G) * HD;
+  for (int i = threadIdx.x; i < G * HD / 4; i += WARPS * 32) {
+    const V4 x = load4(qh + i * 4);
+    *reinterpret_cast<float4*>(&qs[0][0] + i * 4) = make_float4(x.x, x.y, x.z, x.w);
+  }
+  V4 out[WG];
+  float maximum[WG], total[WG];
+#pragma unroll
+  for (int g = 0; g < WG; ++g) { maximum[g] = -CUDART_INF_F; total[g] = 0.f; out[g] = {0.f, 0.f, 0.f, 0.f}; }
+  const uint32_t per_warp = (keys + WARPS - 1) / WARPS;
+  const uint32_t k_lo = warp * per_warp, k_hi = min(keys, k_lo + per_warp);
+  for (uint32_t key = k_lo + lane; key < k_hi; key += 32) {
+    const bool is_ctx = key < retained;
+    const uint32_t krow = is_ctx ? (lo + key) % a.ring : block_row0 + key - retained;
+    const bool live = !is_ctx || lo + key >= row_lo;
+    const uint16_t* kp = (is_ctx ? k_ring : kb) + ((size_t)krow * KVH + kh) * HD;
+    const uint16_t* vp = (is_ctx ? v_ring : vb) + ((size_t)krow * KVH + kh) * HD;
+    for (int wi = 0; wi < WG; ++wi) {
+      const int g = wg + wi;
+      float local = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) local = __fmaf_rn(qs[g][lane * 4 + i], bf(kp[lane * 4 + i]), local);
+      const float score = live ? local * a.scale : -CUDART_INF_F;
+      const bool nan = isnan(maximum[g]) || __any_sync(0xffffffffu, isnan(score));
+      float mx = score;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+      const float next = nan ? CUDART_NAN_F : fmaxf(maximum[g], mx);
+      const float old_w = maximum[g] == -CUDART_INF_F ? 0.f : expf(maximum[g] - next);
+      const float p = live ? expf(score - next) : 0.f;
+      total[g] = __fmaf_rn(total[g], old_w, __shfl_sync(0xffffffffu, p, 0));
+      out[g].x *= old_w;
+      out[g].y *= old_w;
+      out[g].z *= old_w;
+      out[g].w *= old_w;
+      if (live) {
+        out[g].x = __fmaf_rn(p, bf(vp[lane * 4 + 0]), out[g].x);
+        out[g].y = __fmaf_rn(p, bf(vp[lane * 4 + 1]), out[g].y);
+        out[g].z = __fmaf_rn(p, bf(vp[lane * 4 + 2]), out[g].z);
+        out[g].w = __fmaf_rn(p, bf(vp[lane * 4 + 3]), out[g].w);
+      }
+      maximum[g] = next;
+    }
+    __syncwarp();
+  }
+#pragma unroll
+  for (int wi = 0; wi < WG; ++wi) {
+    const int g = wg + wi;
+    if (lane == 0) { fm[warp][g] = maximum[g]; fl[warp][g] = total[g]; }
+    *reinterpret_cast<float4*>(&fo[warp][g][lane * 4]) = make_float4(out[g].x, out[g].y, out[g].z, out[g].w);
+  }
+  __syncthreads();
+  // Merge once per head: out = sum_w exp(m_w - m) fo_w / sum_w exp(m_w - m) * total_w, and store.
+#pragma unroll
+  for (int wi = 0; wi < WG; ++wi) {
+    const int g = wg + wi;
+    const int head = kh * G + g;
+    float m = -CUDART_INF_F;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) m = fmaxf(m, fm[w][g]);
+    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f, tsum = 0.f;
+    for (int w = 0; w < WARPS; ++w) {
+      const float fw = fm[w][g];
+      if (fw == -CUDART_INF_F || isnan(fw)) { o0 = CUDART_NAN_F; o1 = CUDART_NAN_F; o2 = CUDART_NAN_F; o3 = CUDART_NAN_F; tsum = CUDART_NAN_F; }
+      else {
+        const float scale = expf(fw - m);
+        const float4 w0 = *reinterpret_cast<const float4*>(&fo[w][g][lane * 4]);
+        o0 = __fmaf_rn(scale, w0.x, o0);
+        o1 = __fmaf_rn(scale, w0.y, o1);
+        o2 = __fmaf_rn(scale, w0.z, o2);
+        o3 = __fmaf_rn(scale, w0.w, o3);
+        tsum = __fmaf_rn(scale, fl[w][g], tsum);
+      }
+    }
+    uint16_t* target = out + ((size_t)row * QH + head) * HD + lane * 4;
+    if (tsum == 0.f) store4(target, {0.f, 0.f, 0.f, 0.f});
+    else store4(target, {o0 / tsum, o1 / tsum, o2 / tsum, o3 / tsum});
+  }
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_silu_mul(
