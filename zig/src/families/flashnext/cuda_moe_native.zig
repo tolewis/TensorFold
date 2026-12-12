@@ -16,6 +16,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0.
         pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
+            return runEx(self, native, n, pairs, plan, false);
+        }
+
+        /// run() with optional pre-built MoE plan (WP4-D4 fused tf_topk_plan_fused_q4 already populated plan).
+        pub fn runEx(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, preplanned: bool) !void {
             const s = self.s;
             if (native.exl3) |*el| {
                 const ek = if (self.k.exl3) |*t| t else return error.UnsupportedQuantization;
@@ -108,7 +113,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .nvfp4 => {
                     const pt = nvfp4_tile.size(self.k, n);
                     // Keep the interleaved 11-slot scan: only E and the routed launch bound change.
-                    try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+                    if (!preplanned) try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
                     const items = cuda.grouped.maxItems(item_pairs, e, pt);
                     try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
                     try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);

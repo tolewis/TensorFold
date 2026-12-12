@@ -105,6 +105,7 @@ __device__ __forceinline__ void qmmf_many_quant_body(const __nv_bfloat16* x, Man
     float* part = nullptr;
     const float scale = selected->scale;
     const int N = selected->n, npad = selected->npad;
+    (void)npad;
 #define TF_QMMF_WFIRST
 #define TF_QMMF_GROUPED
 #include "qmmf_body.cuh"

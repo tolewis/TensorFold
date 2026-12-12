@@ -423,6 +423,21 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const s = self.s;
                     const n = self.rows;
                     const pairs = n * s.slots;
+                    const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
+                    // WP4-D4: 129-CTA router GEMM + PDL-chained single-CTA fused Top-K & MoE plan for Qwen4 decode.
+                    if (self.k.forms.route_plan_fuse and n > 0 and n <= 16 and self.lora == null and std.meta.eql(keep, LayerKeep{}) and dims == 2048 and experts_n == 256 and s.slots == 9 and self.tri.own != null) {
+                        if (lw.native_experts) |*native| {
+                            if (native.exl3 == null and native.tfq5 == null and native.tfq3 == null and native.world == 1 and native.experts.format == .nvfp4) {
+                                const pt = @import("cuda_nvfp4_tile.zig").size(self.k, n);
+                                if (pt == 16) {
+                                    const routed_only = self.k.forms.routed_plan;
+                                    const e_plan = native.experts.count + @as(usize, @intFromBool(!routed_only));
+                                    try self.tri.routeTopkPlanQ4(s.mixed, dims, lw.router.ptr, s.router_l, s.picks, s.wts, n, s.slots, e_plan, pt, plan);
+                                    return moe_native.runEx(self, native, n, pairs, plan, true);
+                                }
+                            }
+                        }
+                    }
                     try self.copy(keep.moe_x, s.mixed, n * dims * 2);
                     try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
                     if (self.lora) |at| try loop_pass.router(self, at);
@@ -430,7 +445,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     try self.copy(keep.moe_ids, s.picks, pairs * 4);
                     try self.copy(keep.moe_wts, s.wts, pairs * 4);
                     const e = experts_n + 1;
-                    const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
                     if (lw.native_experts) |*native| return moe_native.run(self, native, n, pairs, plan);
                     if (n >= 64) {
                         // prompt rows on 64-pair factored tiles, expert_rows' bits

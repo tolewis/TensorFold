@@ -43,6 +43,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             wbn0: cuda.Function,
             wbn_moe: cuda.Function,
             wbn_slices: cuda.Function,
+            // WP4-D4: SM120 cluster-DSMEM 8x-parallel decode writeback+norm & SK=1 reduce_act
+            wbn_q4_0: cuda.Function,
+            wbn_q4_moe: cuda.Function,
+            wbn_q4_slices: cuda.Function,
+            reduce_act_sk1_q4: cuda.Function,
             normalize: cuda.Function,
             normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
             dense_mix8: cuda.Function, // fn_hc_dense_mix's bits, a warp a 32-column group, eight a block
@@ -112,7 +117,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
             mixed: u32 = 0,
             pdl: bool = false,
+            clusters: bool = false,
+            hc_pre_fuse: bool = false,
             hc: cuda.Module,
+            hc_pre: cuda.Module,
             attn: cuda.Module,
             emb: cuda.embed_rows.EmbedRows,
             norms: cuda.norms.Norms,
@@ -124,8 +132,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 var g: Glue = undefined;
                 g.mixed = mixedFromEnv();
                 g.pdl = try @import("cuda_pdl.zig").read(d);
+                g.clusters = (try d.currentCapability()) >= 90;
+                g.hc_pre_fuse = try @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_PRE_FUSE", false);
                 g.hc = try cuda.Module.load(d, if (flashnext_geom.isQwen4Moe(S)) cuda.kernels.flashnext_hc_qwen4 else cuda.kernels.flashnext_hc);
                 errdefer g.hc.unload();
+                g.hc_pre = try cuda.Module.load(d, cuda.kernels.flashnext_hc_pre_sm120);
+                errdefer g.hc_pre.unload();
                 g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
                 errdefer g.attn.unload();
                 g.emb = try cuda.embed_rows.EmbedRows.load(d);
@@ -142,6 +154,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
                     .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
                     .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices"),
+                    .wbn_q4_0 = try g.hc_pre.function("fn_hc_wbn_q4_0"),
+                    .wbn_q4_moe = try g.hc_pre.function("fn_hc_wbn_q4_moe"),
+                    .wbn_q4_slices = try g.hc_pre.function("fn_hc_wbn_q4_slices"),
+                    .reduce_act_sk1_q4 = try g.hc_pre.function("fn_hc_reduce_act_sk1_q4"),
                     .normalize = try g.hc.function("fn_hc_normalize"),
                     .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
                     .dense_mix8 = try g.hc.function("fn_hc_dense_mix8"),
@@ -199,6 +215,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 g.norms.unload();
                 g.emb.unload();
                 g.attn.unload();
+                g.hc_pre.unload();
                 g.hc.unload();
             }
 
@@ -410,6 +427,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pub fn hcReduceAct(g: *const Glue, s: cuda.Stream, part: u64, act: u64, xs: u64, inj: u64, sk: usize, rows: usize, streams: usize, low: usize, ndn: usize, has_inj: usize) !void {
                 const cols = low + has_inj * streams;
                 if (cols > 1024 or sk > 32) return error.RowShape;
+                if (g.hc_pre_fuse and sk == 1 and low == 256 and streams == 4) {
+                    var a: cuda.Args = .{};
+                    ptrs(&a, &.{ part, act, xs, inj });
+                    ints(&a, &.{ streams, low, has_inj, ndn });
+                    try g.go(g.f.reduce_act_sk1_q4, s, .{ rows, 1, 1 }, if (has_inj != 0) 288 else 256, 0, &a);
+                    return;
+                }
                 var a: cuda.Args = .{};
                 ptrs(&a, &.{ part, act, xs, inj });
                 ints(&a, &.{ sk, rows, streams, low, has_inj, ndn });
@@ -468,22 +492,28 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try g.go(g.f.down, s, .{ cdiv(rows, 16), cdiv(n, 64), sk }, 128, shared, &a);
             }
 
-            /// hcWriteback then hcNormalize with `scale` into `norm`, one block a row.
+            /// hcWriteback then hcNormalize with `scale` into `norm`, one block a row (or 8-CTA cluster on sm_90+ when TF_FLASHNEXT_HC_PRE_FUSE=1).
             pub fn hcWritebackNorm(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, eps: f32, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
                 if ((dims != 2560 and dims != 2048) or dims != wt.dims or streams != 4) return error.RowShape;
+                if (rows == 0) return;
+                const cluster_q4 = g.hc_pre_fuse and g.clusters and dims == 2048 and rows < 64;
                 var a: cuda.Args = .{};
                 const grid: [3]usize = .{ rows, 1, 1 };
                 switch (mode) {
                     0 => {
                         ptrs(&a, &.{ h, pss, scale, norm });
                         a.add(eps);
-                        try g.go(g.f.wbn0, s, grid, 256, 0, &a);
+                        if (cluster_q4) {
+                            try cuda.launch.launch(g.f.wbn_q4_0, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = 8, .z = 1 }, .block = .{ .x = 256 }, .cluster = .{ .x = 1, .y = 8, .z = 1 } }, s, &a);
+                        } else try g.go(g.f.wbn0, s, grid, 256, 0, &a);
                     },
                     2 => {
                         ptrs(&a, &.{ h, hout, pss, inj, y, wts, scale, norm });
                         a.add(eps);
                         ints(&a, &.{ topk, slots });
-                        try g.go(g.f.wbn_moe, s, grid, 256, 0, &a);
+                        if (cluster_q4) {
+                            try cuda.launch.launch(g.f.wbn_q4_moe, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = 8, .z = 1 }, .block = .{ .x = 256 }, .cluster = .{ .x = 1, .y = 8, .z = 1 } }, s, &a);
+                        } else try g.go(g.f.wbn_moe, s, grid, 256, 0, &a);
                     },
                     4 => {
                         ptrs(&a, &.{ h, hout, pss, branch, inj });
@@ -491,7 +521,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         ptrs(&a, &.{ scale, norm });
                         a.add(eps);
                         ints(&a, &.{world});
-                        try g.go(g.f.wbn_slices, s, grid, 256, 0, &a);
+                        if (cluster_q4) {
+                            try cuda.launch.launch(g.f.wbn_q4_slices, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = 8, .z = 1 }, .block = .{ .x = 256 }, .cluster = .{ .x = 1, .y = 8, .z = 1 } }, s, &a);
+                        } else try g.go(g.f.wbn_slices, s, grid, 256, 0, &a);
                     },
                     else => return error.RowShape,
                 }
@@ -547,6 +579,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// Each row's top-k experts and the shared one: picks and weights [rows, slots] (core route rows).
             pub fn topkMany(g: *const Glue, s: cuda.Stream, logits: u64, pick: u64, wts: u64, rows: usize, slots: usize) !void {
                 try g.route.topk(s, logits, wt.experts_n + 1, wt.experts_n, slots - 1, pick, wts, slots, rows, true);
+            }
+
+            /// WP4-D4: 129-CTA router logits + fused single-CTA Top-K & MoE plan for Qwen4 decode (M <= 16).
+            pub fn routeTopkPlanQ4(g: *const Glue, s: cuda.Stream, x: u64, x_ld: usize, w: u64, out: u64, picks: u64, wts: u64, rows: usize, slots: usize, e_plan: usize, tile: usize, plan: cuda.grouped.Plan) !void {
+                try g.route.routeTopkPlanQ4(s, x, x_ld, w, out, picks, wts, rows, wt.dims, wt.experts_n, wt.experts_n + 1, slots - 1, slots, true, e_plan, tile, plan.members, plan.items, plan.counts);
             }
         };
 

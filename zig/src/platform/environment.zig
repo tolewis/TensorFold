@@ -316,6 +316,8 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_LAZY_HEAD_TC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses INT8 Tensor-Core m16n8k32 certified lazy lm_head scan and unlocks up to 16 verify rows for c=2)" },
     .{ .name = "TF_FLASHNEXT_HC_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_HC_DECODE_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables fused writeback+norm on decode-width rows n < 64)" },
+    .{ .name = "TF_FLASHNEXT_HC_PRE_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables SM90+ 8-CTA cluster-DSMEM decode HC writeback+norm and SK=1 register reduce_act on dims=2048)" },
+    .{ .name = "TF_FLASHNEXT_ROUTE_PLAN_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables 129-CTA decode router GEMM and PDL-chained single-CTA fused Top-K + MoE plan on M <= 16, E = 256, SLOTS = 9)" },
     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_KEEP_LATE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (unset or blank leaves it unset)" },
     .{ .name = "TF_FLASHNEXT_DECODE_GRAPH", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },

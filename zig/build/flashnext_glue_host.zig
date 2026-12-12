@@ -75,4 +75,8 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     while (pdl_imports.next()) |e| dflash_pdl.addImport(e.key_ptr.*, e.value_ptr.*);
     const dflash_pdl_step = b.step("test-flashnext-dflash2-pdl-host", "WP4-D3 DFlash2 PDL launches carry the opt-in attribute; readback keeps exactly one event sync per round");
     dflash_pdl_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dflash_pdl, .filters = &.{"Flash Next DFlash2 PDL"} })).step);
+    const hc_route_fuse = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_hc_route_fuse_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "cuda", .module = cuda }} });
+    const hc_route_run = b.addRunArtifact(b.addTest(.{ .root_module = hc_route_fuse }));
+    b.step("test-flashnext-hc-route-fuse-host", "WP4-D4 SM120 cluster-DSMEM HC pre-mix and 129-CTA fused route+topk+plan parity, without a GPU").dependOn(&hc_route_run.step);
+    all.dependOn(&hc_route_run.step);
 }
