@@ -51,4 +51,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const msg_starts_run = b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} }));
     b.step("test-flashnext-message-starts-host", "Flash Next's proven message starts, cut plan, budget and cache-off parity").dependOn(&msg_starts_run.step);
     all.dependOn(&msg_starts_run.step);
+    const prompt_fp8 = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"qmmf prompt fp8:"} }));
+    b.step("test-qmmf-prompt-fp8-host", "Blackwell sm_120a W8A8 FP8 TC dense prefill GEMM quant, layout and dispatch without a GPU").dependOn(&prompt_fp8.step);
+    all.dependOn(&prompt_fp8.step);
 }
