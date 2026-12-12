@@ -5,6 +5,7 @@
 
 #include "common/cp_async.cuh"
 #include "common/reduce.cuh"
+#include "flashnext_pdl.cuh"
 
 namespace {
 constexpr int QH = 16;
@@ -128,6 +129,7 @@ __device__ void head_norm_rope(const uint16_t* src, const uint16_t* weight, uint
 
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_embed(
     const uint32_t* __restrict__ ids, const uint16_t* __restrict__ table, EmbedArgs a, float* __restrict__ out) {
+  flashnext_pdl::enter();
   const int row = blockIdx.x, t = threadIdx.x;
   if (row >= (int)a.rows) return;
   const uint16_t* src = table + (size_t)ids[row] * a.width;
@@ -137,6 +139,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_embed(
 
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_norm16(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ weight, NormArgs a, uint16_t* __restrict__ out) {
+  flashnext_pdl::enter();
   __shared__ float part[8];
   const int row = blockIdx.x, t = threadIdx.x;
   if (row >= (int)a.rows) return;
@@ -160,6 +163,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_norm16(
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_norm(
     float* __restrict__ residual, const uint16_t* __restrict__ x, const uint16_t* __restrict__ weight,
     NormArgs a, uint16_t* __restrict__ out) {
+  flashnext_pdl::enter();
   __shared__ float part[8];
   const int row = blockIdx.x, t = threadIdx.x;
   if (row >= (int)a.rows) return;
@@ -188,6 +192,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_norm(
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_conv(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ dyn, const uint16_t* __restrict__ base,
     ConvArgs a, uint16_t* __restrict__ out) {
+  flashnext_pdl::enter();
   const int r = blockIdx.y, ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= (int)a.rows || ch >= (int)a.width) return;
   const uint32_t group = ch / (a.width / a.groups);
@@ -202,6 +207,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_conv(
 extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_ctx_kv(
     const uint16_t* __restrict__ kr, const uint16_t* __restrict__ vr, const uint16_t* __restrict__ kw,
     CtxArgs a, uint16_t* __restrict__ k_ring, uint16_t* __restrict__ v_ring) {
+  flashnext_pdl::enter();
   __shared__ float nrm[128];
   const int head = blockIdx.x, row = blockIdx.y;
   if (head >= KVH || row >= (int)a.rows) return;
@@ -218,6 +224,7 @@ extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_block_qkv(
     const uint16_t* __restrict__ qr, const uint16_t* __restrict__ kr, const uint16_t* __restrict__ vr,
     const uint16_t* __restrict__ qw, const uint16_t* __restrict__ kw, const DraftMeta* __restrict__ meta,
     BlockQkvArgs a, uint16_t* __restrict__ q, uint16_t* __restrict__ kb, uint16_t* __restrict__ vb) {
+  flashnext_pdl::enter();
   __shared__ float nrm[128];
   const int unit = blockIdx.x, row = blockIdx.y;
   if (unit >= QH + KVH || row >= (int)a.rows) return;
@@ -244,6 +251,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) tf_fn_df2_attend(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kb, const uint16_t* __restrict__ vb,
     const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring, const DraftMeta* __restrict__ meta,
     AttendArgs a, float* __restrict__ part) {
+  flashnext_pdl::enter();
   __shared__ __align__(16) float qs[G][HD];
   __shared__ __align__(16) uint16_t ks[2][KT][KLD];
   __shared__ __align__(16) uint16_t vs[2][KT][HD];
@@ -357,6 +365,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) tf_fn_df2_attend(
 
 extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_attend_merge(
     const float* __restrict__ part, AttendArgs a, uint16_t* __restrict__ out) {
+  flashnext_pdl::enter();
   const int head = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
   if (head >= QH || row >= (int)a.rows) return;
   const int kh = head / G, g = head % G;
@@ -384,6 +393,7 @@ extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_attend_merge(
 
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_silu_mul(
     const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up, ActArgs a, uint16_t* __restrict__ out) {
+  flashnext_pdl::enter();
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= a.count) return;
   const float g = bf(gate[i]), e = expf(-fabsf(g)), y = 1.f / (1.f + e);
@@ -393,6 +403,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_silu_mul(
 
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16(
     const uint16_t* __restrict__ logits, TopkArgs a, float* __restrict__ vals, uint32_t* __restrict__ ids) {
+  flashnext_pdl::enter();
   __shared__ float hv[256];
   __shared__ int hi[256], ht[256], nonfinite;
   const int row = blockIdx.x, t = threadIdx.x;
@@ -463,6 +474,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16(
 // its lanes' lists and the first warp TOPK picks of the warps'. A nonfinite logit marks the slice: slot 0 id 0xffffffff.
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16_part(
     const uint16_t* __restrict__ logits, TopkArgs a, float* __restrict__ part_v, uint32_t* __restrict__ part_i) {
+  flashnext_pdl::enter();
   __shared__ float wv[8][TOPK];
   __shared__ int wi[8][TOPK];
   const int split = blockIdx.x, row = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -548,6 +560,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16_part(
 extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_topk16_merge(
     const float* __restrict__ part_v, const uint32_t* __restrict__ part_i, TopkArgs a, float* __restrict__ vals,
     uint32_t* __restrict__ ids) {
+  flashnext_pdl::enter();
   static_assert(TOPK_SPLITS == 32, "a split a lane");
   const int row = blockIdx.x, lane = threadIdx.x;
   if (row >= (int)a.rows) return;
@@ -582,6 +595,7 @@ extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_topk16_merge(
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_walk(
     const float* __restrict__ uv, const uint32_t* __restrict__ ui, const uint16_t* __restrict__ h,
     const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, WalkArgs a, uint32_t* __restrict__ seq) {
+  flashnext_pdl::enter();
   __shared__ float part[8][TOPK];
   __shared__ uint32_t prev;
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
