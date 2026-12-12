@@ -76,6 +76,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             chunks_one: cuda.Function,
             fused: cuda.Function,
             merge: cuda.Function,
+            merge_gate: cuda.Function,
             /// The cache entries through a page table (TF_FLASHNEXT_KV_PAGES).
             prep_paged: cuda.Function,
             prep_media_paged: cuda.Function,
@@ -187,6 +188,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .chunks_one = try g.attn.function("fn_attn_chunks_one"),
                     .fused = try g.attn.function("fn_attn_fused"),
                     .merge = try g.attn.function("fn_attn_merge"),
+                    .merge_gate = try g.attn.function("fn_attn_merge_gate"),
                     .prep_paged = try g.attn.function("fn_attn_prep_paged"),
                     .prep_media_paged = try g.attn.function("fn_attn_prep_media_paged"),
                     .pool_paged = try g.attn.function("fn_qsa_pool_paged"),
@@ -313,6 +315,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 ptrs(&a, &.{ po, pm, pl, pos, out, nk, sparse });
                 ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512, if (qsa) wt.nch else wt.dense_nch, @intFromBool(qsa) });
                 try g.go(g.f.merge, s, .{ rows, h.q, 1 }, tile_head_dim, 0, &a);
+            }
+
+            /// WP5-5: bit-exact fused fn_attn_merge + fn_attn_gate (TF_FLASHNEXT_ATTN_MERGE_GATE=1).
+            pub fn attnMergeGate(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, proj: u64, out: u64, xs: u64, nk: u64, sparse: u64, rows: usize, h: Heads, pair_width: usize, qsa: bool) !void {
+                var a: cuda.Args = .{};
+                ptrs(&a, &.{ po, pm, pl, pos, proj, out, xs, nk, sparse });
+                ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512, if (qsa) wt.nch else wt.dense_nch, @intFromBool(qsa), pair_width });
+                try g.go(g.f.merge_gate, s, .{ rows, h.q, 1 }, tile_head_dim, 0, &a);
             }
 
             pub fn qsaPool(g: *const Glue, s: cuda.Stream, ikc: u64, pooled: u64, pos: u64, k_scale: u64, inv: u64, eps: f32, rows: usize, pg: Pg) !void {

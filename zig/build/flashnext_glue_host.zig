@@ -97,4 +97,6 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     // WP5-6: TF_FLASHNEXT_HC_QUANT parse/route/encode + fast HC glue unit checks, offline.
     const hc_mxfp8 = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_hc_mxfp8_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core } } });
     b.step("test-flashnext-hc-mxfp8-host", "WP5-6 HC quant flags + fast HC mix fast-glue parity, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hc_mxfp8 })).step);
+    const attn_fp8_tc = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_attn_fp8_tc_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } } });
+    b.step("test-flashnext-attn-fp8-tc-host", "WP5-5 sm_120a FP8 TC QSA prefill reference + 0-ULP fn_attn_merge_gate parity, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = attn_fp8_tc })).step);
 }

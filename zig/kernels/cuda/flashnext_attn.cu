@@ -784,6 +784,38 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* PO,
     fn_attn_merge_body(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
 }
 
+// Wave 5 WP5-5: bit-exact (0 ULP) fused fn_attn_merge + fn_attn_gate (eliminates s.ao DRAM round-trip + 10 launches/rd).
+extern "C" __global__ void __launch_bounds__(256) fn_attn_merge_gate(const float* PO, const float* PM,
+                                                                     const float* PL, const int* POS0,
+                                                                     const __nv_bfloat16* P, __nv_bfloat16* OUT,
+                                                                     float* XS, const int* NKR, const int* SPR,
+                                                                     int H, int HK, int G, int CH, int NCH,
+                                                                     int QSA, int PW) {
+    flashnext_pdl::enter();
+    const int r = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    int n = POS0[0] + r + 1;
+    if (QSA && SPR[r] != 0) n = NKR[r];
+    const int chunks = (n + CH - 1) / CH;
+    float m = -INFINITY, l = 0.0f, o = 0.0f;
+    for (int c = 0; c < chunks; ++c) {
+        const long long base = (static_cast<long long>(r) * NCH + c) * H + head;
+        const float cm = PM[base], cl = PL[base], co = PO[base * HD + d];
+        const bool active = cl > 0.0f;
+        const float next = active ? fmaxf(m, cm) : m;
+        const float a = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
+        const float b = active ? tf_exp(__fsub_rn(cm, next)) : 0.0f;
+        o = __fmaf_rn(co, b, __fmul_rn(o, a));
+        l = __fmaf_rn(cl, b, __fmul_rn(l, a));
+        m = next;
+    }
+    const float merged = rbf(__fdiv_rn(o, l));
+    const float g = bf(P[static_cast<long long>(r) * PW + head * 2 * HD + HD + d]);
+    const float out = rbf(__fdiv_rn(merged, __fadd_rn(1.0f, tf_exp(-g))));
+    OUT[static_cast<long long>(r) * H * HD + head * HD + d] = __float2bfloat16_rn(out);
+    const float sum = warp_sum(out);
+    if ((d & 31) == 0) XS[static_cast<long long>(r) * (H * HD / 32) + head * (HD / 32) + d / 32] = sum;
+}
+
 #include "flashnext_qsa_tile.cuh"
 
 // The indexer scores 8 rows a block, every head, the sums in fn_qsa_scores' order (its bits).

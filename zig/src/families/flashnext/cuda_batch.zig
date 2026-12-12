@@ -344,6 +344,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     try self.copyCols(pa, pn, keep.pq, qw2, qw2, n);
                     try self.copyCols(pa + qw2 * 2, pn, keep.pk, kw, kw, n);
                     try self.copyCols(pa + (qw2 + kw) * 2, pn, keep.pv, kw, kw, n);
+                    const gated = if (keep.gated != 0) keep.gated else s.gated;
+                    const merge_gated = !self.lanes_attn and self.lanes.len == 0 and n <= att_rows and self.k.forms.attn_merge_gate and self.tri.attnMergeGateOwned();
                     if (self.lanes_attn) {
                         try batch_lanes.attn(self, lw, ai, pa);
                     } else if (self.lanes.len > 0) {
@@ -361,9 +363,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                             try self.attnRows(lw, ai, pa + row0 * pn * 2, l.rows, .{ .pos = s.pos + i * 16, .q = s.q + row0 * h.q * head_dim * 2, .iq = s.iq + row0 * index_heads * index_dim * 2, .ao = s.ao + row0 * h.q * head_dim * 2 });
                             row0 += l.rows;
                         }
+                    } else if (merge_gated) {
+                        try self.attnRowsGated(lw, ai, pa, n, pn, gated, s.gxs_attn, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao });
                     } else try self.attnRows(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao });
-                    const gated = if (keep.gated != 0) keep.gated else s.gated;
-                    try self.tri.attnGate(s.ao, pa, gated, s.gxs_attn, n, pn, h.q, head_dim);
+                    if (!merge_gated) try self.tri.attnGate(s.ao, pa, gated, s.gxs_attn, n, pn, h.q, head_dim);
                     self.out_slices = try split_lane.out(self, gated, s.gxs_attn, lw);
                     if (self.lora) |at| try loop_pass.outProj(self, at, gated, false);
                 }
@@ -375,6 +378,25 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 pub fn attnRowsCache(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt) !void {
                     return @import("cuda_batch_cache.zig").NS(S).rows(self, lw, ai, pa, n, at);
                 }
+                /// `n` rows of attention (n <= att_rows) with fused merge+gate writing directly to `gated` and `gxs`.
+                fn attnRowsGated(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, pn: usize, gated: u64, gxs: u64, at: RowsAt) !void {
+                    try self.attnRowsCache(lw, ai, pa, n, at);
+                    const s = self.s;
+                    const h = lw.heads;
+                    const kc = self.seq.kc[ai].ptr;
+                    const vc = self.seq.vc[ai].ptr;
+                    const pooled = self.seq.pooled[ai].ptr;
+                    const pg = self.seq.pg;
+                    const nb = scoreStride(self.seq.cap);
+                    const ends = self.pos0 + n;
+                    if (ends > self.seq.cap) return error.UnexpectedTensor;
+                    if (ends / ratio > top) try self.tri.qsaScores(at.iq, pooled, at.pos, self.seq.scores, nb, n, @min(nb, cdiv(ends, ratio)), pg);
+                    try @import("cuda_qsa_select.zig").NS(S).run(self, n, ends, at.pos, s.qids, s.qnk, s.qspr, nb);
+                    const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                    if (self.seq.kv8 and self.fp8 != null) try self.fp8.?.attnChunks(self.stream, at.q, kc, vc, at.pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, h, chunks, true, pg) else try self.tri.attnChunks(at.q, kc, vc, at.pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, h, chunks, true, pg);
+                    try self.tri.attnMergeGate(s.po, s.pm, s.pl, at.pos, pa, gated, gxs, s.qnk, s.qspr, n, h, pn, true);
+                }
+
                 /// `n` rows of attention and all of its proposal outputs; the default full path.
                 pub fn attnRows(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt) !void {
                     try self.attnRowsCache(lw, ai, pa, n, at);

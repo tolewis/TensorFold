@@ -231,6 +231,17 @@ pub const Tri = struct {
         }, &.{ ci("H", 24), ci("HK", 2), ci("D", 256), ci("G", 12), ci("CH", 512), ci("NCH", if (qsa) 5 else 3), aot.cf("SCALE", 0.0625), ci("IDW", 2052), ci("QSA", @intFromBool(qsa)), ci("BITS", 0) });
     }
 
+    /// WP5-5: fused merge+gate native glue check.
+    pub fn attnMergeGateOwned(t: Tri) bool {
+        return t.glue("_merge") != null and t.glue("_attn_gate") != null;
+    }
+
+    /// WP5-5: fused fn_attn_merge_gate (eliminates intermediate s.ao write+read and attnGate launch).
+    pub fn attnMergeGate(t: Tri, po: u64, pm: u64, pl: u64, pos: u64, proj: u64, out: u64, xs: u64, nk: u64, sparse: u64, rows: usize, h: Heads, pair_width: usize, qsa: bool) !void {
+        const g = t.own orelse return error.NativeGlueRequired;
+        return g.attnMergeGate(t.s, po, pm, pl, pos, proj, out, xs, nk, sparse, rows, h, pair_width, qsa);
+    }
+
     /// attention._merge: one program per row and per KV head, in attnChunks' form.
     pub fn attnMerge(t: Tri, po: u64, pm: u64, pl: u64, pos: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads, qsa: bool) !void {
         if (t.glue("_merge")) |g| return g.attnMerge(t.s, po, pm, pl, pos, out, nk, sparse, rows, h, qsa);
