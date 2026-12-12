@@ -199,6 +199,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         fn waved(d: *const cuda.Driver, p: wt.Q4) !wt.Q4 {
             var out = p;
             if (out.native) |*w| w.* = try cuda.qmmf.waveWeight(d, w.*);
+            // split parts carry their own weights too, so the wave split-K applies to each part
+            if (out.isSplitParts()) {
+                var arr = out.parts;
+                for (0..out.parts_len) |i| arr[i].weight = try cuda.qmmf.waveWeight(d, arr[i].weight);
+                out.parts = arr;
+            }
             return out;
         }
 
@@ -268,15 +274,22 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (first.dtype == .bf16) {
                 const bytes = try a.alloc(u8, try std.math.mul(usize, try std.math.mul(usize, n, k), 2));
                 defer a.free(bytes);
+                var part_rows: [8]usize = undefined;
                 var at: usize = 0;
-                for (names) |name| {
+                for (names, 0..) |name, i| {
                     const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
                     if (t.dtype != .bf16 or t.rank != 2 or t.dim(1) != k or t.bytes.len != t.dim(0) * k * 2 or t.bytes.len > bytes.len - at)
                         return error.UnexpectedTensor;
                     @memcpy(bytes[at..][0..t.bytes.len], t.bytes);
                     at += t.bytes.len;
+                    part_rows[i] = t.dim(0);
                 }
                 if (at != bytes.len) return error.UnexpectedTensor;
+                // WP6-6: nvfp4_gdn_ffn keeps the tiny decay gates (a/b) in their own mxfp8 planes instead of one shared NVFP4 scale
+                const dq = @import("cuda_dense_quant.zig");
+                if (try dq.modeEnv() == .nvfp4_gdn_ffn and dq.classify(prefix) == .gdn and names.len <= part_rows.len) {
+                    if (try dq.decodeSplit(a, d, part_rows[0..names.len], bytes, k, names)) |p| return p;
+                }
                 return projection.denseFor(prefix, a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes });
             }
             if (first.dtype != .u32) return error.UnsupportedQuantization;

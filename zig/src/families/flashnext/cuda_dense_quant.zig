@@ -1,7 +1,9 @@
-//! WP4-D1: load-time MXFP8/NVFP4 re-coding of the target's dense BF16 projections (`TF_FLASHNEXT_DENSE_QUANT=off|mxfp8|nvfp4|mxfp8_attn_nvfp4_ffn`).
+//! WP4-D1: load-time MXFP8/NVFP4 re-coding of the target's dense BF16 projections (`TF_FLASHNEXT_DENSE_QUANT=off|mxfp8|nvfp4|mxfp8_attn_nvfp4_ffn|nvfp4_gdn_ffn`).
 //! The 35B-A3B NVFP4 checkpoint stores its GDN, attention and shared-expert linears as BF16, so decode streams 2.4x the bytes of a Q4 build.
 //! `off` (the default) leaves every BF16 bit alone. Routers, norms, hyper-connections, the LM head and the MTP drafter stay as stored.
 //! Formats are the ones `cuda_projection.mxfp8` and `cuda_projection.nvfp4` already take, so the lane matmul needs no new kernel.
+//! WP6-6 `nvfp4_gdn_ffn`: shared-expert and GDN whole planes take NVFP4 (each part its own scale), QSA stays MXFP8 to protect the
+//! indexer and needle 125k, and the stitched GDN in_proj joins its four parts per the rules in `decodeSplit`.
 const std = @import("std");
 const core = @import("core");
 const cuda = @import("cuda");
@@ -11,13 +13,23 @@ const projection = @import("cuda_projection.zig");
 pub const env_flag: [:0]const u8 = "TF_FLASHNEXT_DENSE_QUANT";
 
 /// How the target's dense projections are held: the setting's accepted words, in order.
-pub const Mode = enum { off, mxfp8, nvfp4, mxfp8_attn_nvfp4_ffn };
+pub const Mode = enum { off, mxfp8, nvfp4, mxfp8_attn_nvfp4_ffn, nvfp4_gdn_ffn };
 
 /// One projection's resident format.
 pub const Format = enum { mxfp8, nvfp4 };
 
 /// The part of the layer a projection belongs to.
 pub const Class = enum { gdn, qsa, shared_expert };
+
+/// A joined part under `nvfp4_gdn_ffn` keeps its mxfp8 per-group scales instead of the shared NVFP4 scale:
+/// the tiny row kinds register their own names, and anything at or under 128 rows is always smaller than a shared scale respects.
+pub fn isControlPart(name: []const u8, part_n: usize) bool {
+    return part_n <= 128 or
+        std.mem.indexOf(u8, name, "indexer") != null or
+        std.mem.endsWith(u8, name, "_a") or
+        std.mem.endsWith(u8, name, "_b") or
+        std.mem.endsWith(u8, name, "_ba");
+}
 
 pub fn parseMode(raw: ?[]const u8) error{InvalidEnvironment}!Mode {
     const s = raw orelse return .off;
@@ -57,6 +69,8 @@ pub fn formatFor(mode: Mode, class: Class) ?Format {
         .mxfp8 => .mxfp8,
         .nvfp4 => .nvfp4,
         .mxfp8_attn_nvfp4_ffn => if (class == .shared_expert) .nvfp4 else .mxfp8,
+        // WP6-6: FFN to NVFP4, GDN whole planes to NVFP4 each part with its own scale, QSA stays MXFP8 (indexer, needle 125k).
+        .nvfp4_gdn_ffn => if (class == .qsa) .mxfp8 else .nvfp4,
     };
 }
 
@@ -182,6 +196,75 @@ pub fn encodeNvfp4(gpa: std.mem.Allocator, raw_bf16: []const u8, n: usize, k: us
     }
     run(nvfp4Job, jobs);
     return .{ .codes = codes, .scales = scales, .global_scale = gs };
+}
+
+/// WP6-6: pack the four `in_proj_qkv/z/b/a` parts under `nvfp4_gdn_ffn` with per-part scales, instead of
+/// concatenating them under one global scale: control parts (a/b, tiny rows) keep mxfp8 per-group scales,
+/// data parts (qkv, z) each carry their own NVFP4 global scale (that part's amax / (448 * 6)).
+/// `rows` holds each part's row count and `bytes` the flat concatenated BF16 rows, like `loadStitchedPacked` builds.
+pub fn decodeSplit(gpa: std.mem.Allocator, driver: ?*const cuda.Driver, rows: []const usize, bytes: []const u8, k: usize, names: []const []const u8) !?projection.Projection {
+    if (rows.len == 0 or rows.len != names.len or names.len > 6 or k == 0 or k % 64 != 0) return error.UnexpectedTensor;
+    var total: usize = 0;
+    for (rows) |n| total = try std.math.add(usize, total, n);
+    if (bytes.len != try std.math.mul(usize, total, k) * 2) return error.UnexpectedTensor;
+    for (rows) |n| if (!eligible(n, k)) return null; // parts too small for the lane stay as stored (the fallback path)
+    const zero: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 };
+    var p = projection.Projection{ .w = zero, .s = zero, .b = zero, .n = total, .k = k, .native = null, .parts = undefined, .parts_len = 0, .affine8 = null };
+    p.n = total;
+    p.k = k;
+    // the sentinel native.n == 0 keeps isSplitParts true, so laneParts routes each part's own weight
+    p.native = .{ .mode = .fp4, .codes = 0, .scales = 0, .scale = 1.0, .n = 0, .k = @intCast(k), .npad = 0, .act = 0, .sk = 0 };
+    var at: usize = 0;
+    for (rows, names) |n, name| {
+        const raw = bytes[at..][0 .. n * k * 2];
+        const npad = cuda.nvfp4.padded(n);
+        if (driver == null) {
+            // tests: build each part's weight without an uploading device
+            p.parts[p.parts_len] = .{
+                .w = cuda.DeviceBuffer{ .d = undefined, .ptr = 0, .len = 0 },
+                .s = cuda.DeviceBuffer{ .d = undefined, .ptr = 0, .len = 0 },
+                .weight = if (isControlPart(name, n)) cuda.mxfp8.weight(0, 0, n, k) else cuda.nvfp4.weight(0, 0, 1.0, n, k),
+            };
+            p.parts_len += 1;
+            at += n * k * 2;
+            continue;
+        }
+        if (isControlPart(name, n)) {
+            var enc = try dh.encodeMxfp8(gpa, raw, n, k);
+            defer enc.deinit(gpa);
+            const codes = try gpa.alloc(u8, npad * k);
+            errdefer gpa.free(codes);
+            const scales = try gpa.alloc(u8, npad * k / 32);
+            errdefer gpa.free(scales);
+            cuda.mxfp8.packCodes(codes, enc.codes, n, k);
+            cuda.mxfp8.packScales(scales, enc.scales, n, k);
+            const w = try cuda.DeviceBuffer.fromHost(driver.?, codes);
+            const s = try cuda.DeviceBuffer.fromHost(driver.?, scales);
+            p.parts[p.parts_len] = .{ .w = w, .s = s, .weight = cuda.mxfp8.weight(w.ptr, s.ptr, n, k) };
+            p.parts_len += 1;
+            _ = tensors_n.fetchAdd(1, .monotonic);
+            _ = from_n.fetchAdd(n * k * 2, .monotonic);
+            _ = to_n.fetchAdd(npad * k + npad * k / 32, .monotonic);
+        } else {
+            var enc = try dh.encodeNvfp4(gpa, raw, n, k); // per-part global scale from this part's amax
+            defer enc.deinit(gpa);
+            const words = try gpa.alloc(u32, npad / 64 * (k / 64) * 512);
+            errdefer gpa.free(words);
+            const scales = try gpa.alloc(u8, npad * (k / 16));
+            errdefer gpa.free(scales);
+            cuda.nvfp4.packWords(words, enc.codes, n, k);
+            cuda.nvfp4.packScales(scales, enc.scales, n, k);
+            const w = try cuda.DeviceBuffer.fromHost(driver.?, std.mem.sliceAsBytes(words));
+            const s = try cuda.DeviceBuffer.fromHost(driver.?, scales);
+            p.parts[p.parts_len] = .{ .w = w, .s = s, .weight = cuda.nvfp4.weight(w.ptr, s.ptr, enc.global_scale, n, k) };
+            p.parts_len += 1;
+            _ = tensors_n.fetchAdd(1, .monotonic);
+            _ = from_n.fetchAdd(n * k * 2, .monotonic);
+            _ = to_n.fetchAdd(npad * (k / 2) + npad * (k / 16), .monotonic);
+        }
+        at += n * k * 2;
+    }
+    return p;
 }
 
 /// What the load re-coded and what it left, for the one startup line.
