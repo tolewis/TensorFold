@@ -260,13 +260,13 @@ __global__ void __launch_bounds__(WARPS * 32)
 // existing exported symbol, so the default A/B stays bit-identical to 5913886b2f.
 template <int M, int EPI, int WARPS, bool EV = false>
 __global__ void __launch_bounds__(WARPS * 32)
-    nvfp4_expert_waves(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
-                       const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
-                       const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+    nvfp4_expert_waves(const __nv_bfloat16* X, int x_stride, int slots, const uint4* __restrict__ W,
+                       const float* __restrict__ scale, int KG, int NB, const int* items,
+                       const int* counts, const int* members, void* out, int N,
                        float limit, int skip) {
   flashnext_pdl::enter();  // releases the successor grid, then waits before any predecessor output read
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
-  const int units = __ldg(counts) * NB;
+  const int units = (*counts) * NB;
   if (units == 0) return;  // no items: no wave to divide by
   const int warps = gridDim.x * WARPS, waves = (units + warps - 1) / warps;
   const int run = (units + waves - 1) / waves, w = blockIdx.x * WARPS + (threadIdx.x >> 5);
@@ -355,23 +355,23 @@ __device__ __forceinline__ void epilogue_half(const float (&acc)[M][2][4], void*
 // EV selects the L2::evict_first Ring twin, as with nvfp4_expert_waves.
 template <int M, int EPI, int WARPS, bool EV = false>
 __global__ void __launch_bounds__(WARPS * 32)
-    nvfp4_expert_half(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
-                      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
-                      const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+    nvfp4_expert_half(const __nv_bfloat16* X, int x_stride, int slots, const uint4* __restrict__ W,
+                      const float* __restrict__ scale, int KG, int NB, const int* items,
+                      const int* counts, const int* members, void* out, int N,
                       float limit, int skip) {
   flashnext_pdl::enter();  // PDL-aware decode entry (griddepcontrol), same as the waves form
   TF_RING_STORAGE Ring<M, WARPS, uint2, EV> ring;
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3, wi = threadIdx.x >> 5;
-  const int units = __ldg(counts) * NB * 2;
+  const int units = (*counts) * NB * 2;
   for (int unit = blockIdx.x * WARPS + wi; unit < units; unit += gridDim.x * WARPS) {
     const int it = unit / (NB * 2), rest = unit - it * NB * 2, cb = rest >> 1, jh = rest & 1;
-    const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+    const int e = items[3 * it], first = items[3 * it + 1], cnt = items[3 * it + 2];
     if (e == skip) continue;
     const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (M * BLOCK4);
     for (int r0 = 0; r0 < cnt; r0 += 16) {
       const bool v0 = r0 + gq < cnt, v1 = r0 + gq + 8 < cnt;
-      const int pr0 = v0 ? __ldg(members + first + r0 + gq) : 0;
-      const int pr1 = v1 ? __ldg(members + first + r0 + gq + 8) : 0;
+      const int pr0 = v0 ? members[first + r0 + gq] : 0;
+      const int pr1 = v1 ? members[first + r0 + gq + 8] : 0;
       const int x0r = slots ? pr0 / slots : pr0, x1r = slots ? pr1 / slots : pr1;
       const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
       const __nv_bfloat16* x1 = X + (size_t)x1r * x_stride;

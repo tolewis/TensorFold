@@ -137,9 +137,10 @@ pub const RouteRows = struct {
         items: u64,
         counts: u64,
     ) !void {
-        const need = ne + @intFromBool(shared);
+        const need_logits = ne + @intFromBool(shared);
+        const need_slots = top_k + @intFromBool(shared);
         if (!g.has_plan_q4 or rows == 0 or rows > 16 or d % 64 != 0 or x_ld % 8 != 0 or x % 16 != 0 or w % 16 != 0) return error.RowShape;
-        if (ne == 0 or ne > warp_experts or top_k == 0 or top_k > warp_picks or top_k > ne or slots < need or nl < need) return error.RowShape;
+        if (ne == 0 or ne > warp_experts or top_k == 0 or top_k > warp_picks or top_k > ne or slots != need_slots or nl < need_logits) return error.RowShape;
         if (e_plan == 0 or e_plan > warp_experts or tile == 0 or rows * slots > warp_experts) return error.RowShape;
         var a1: launch_.Args = .{};
         a1.add(x);

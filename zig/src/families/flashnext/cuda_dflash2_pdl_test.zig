@@ -129,8 +129,7 @@ fn fixedKernels(d: *const cuda.Driver, pdl: bool) ops.Kernels {
         .topk_part_fn = function(d),
         .topk_merge_fn = function(d),
         .walk_fn = function(d),
-        .topk_fn
- = function(d),
+        .topk_fn = function(d),
         .pdl = pdl,
     };
 }
@@ -180,7 +179,7 @@ test "Flash Next DFlash2 PDL: readback uses exactly one event sync and zero stre
     const s = stream(&d);
     const evt: cuda.abi.Event = null;
     Mock.got = .{ .function = null, .grid = .{ 0, 0, 0 }, .block = .{ 0, 0, 0 } };
-    try dflash2.NS(S).Drafter.readbackSeq(&d, s, seq, stage[0..cfg.block_size * 4], evt);
+    try dflash2.NS(S).Drafter.readbackSeq(&d, s, seq, stage[0 .. cfg.block_size * 4], evt);
     try t.expectEqual(@as(usize, 0), Sync.stream_syncs); // no blocking stream.synchronize remains
     try t.expectEqual(@as(usize, 1), Sync.event_syncs); // exactly the one irreducible commit sync
     try t.expectEqual(@as(usize, 1), Sync.dtoa); // one async copy
