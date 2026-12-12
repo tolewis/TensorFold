@@ -51,4 +51,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const msg_starts_run = b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} }));
     b.step("test-flashnext-message-starts-host", "Flash Next's proven message starts, cut plan, budget and cache-off parity").dependOn(&msg_starts_run.step);
     all.dependOn(&msg_starts_run.step);
+    const skinny_run = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"qmmf skinny:"} }));
+    b.step("test-qmmf-skinny-host", "SM120 skinny BF16 LDG.E.NA.128 warp-GEMV and fused shared-expert SwiGLU without a GPU").dependOn(&skinny_run.step);
+    all.dependOn(&skinny_run.step);
 }
