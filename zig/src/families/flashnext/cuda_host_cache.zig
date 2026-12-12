@@ -49,7 +49,7 @@ pub const slab_bytes: usize = 16 * 1024 * 1024;
 /// pre-warm, and the slab count clamps to `max_slabs`. A huge value wraps want_bytes to
 /// maxInt instead of failing, still clamped by max_slabs.
 pub fn prewarmSlabs(raw: ?[]const u8, max_slabs: usize) usize {
-    const trimmed = std.mem.trim(u8, raw orelse "", " \t\r\n");
+    const trimmed = std.mem.trim(u8, std.mem.sliceTo(raw orelse "", 0), " \t\r\n");
     const mib = if (trimmed.len == 0)
         default_prewarm_mib
     else
@@ -66,6 +66,48 @@ pub fn prewarmSlabsEnv(max_slabs: usize) usize {
     const raw = std.c.getenv(prewarm_flag_name) orelse return prewarmSlabs(null, max_slabs);
     return prewarmSlabs(std.mem.sliceTo(raw, 0), max_slabs);
 }
+/// WP4-P5 async token-1 knob TF_FLASHNEXT_DEFER_SNAP: 0 (default, unset or blank) saves
+/// the prompt-end state as today; 1 ("true") overlaps the prompt-end D2H: the pool copies
+/// mutable regions first (signals mutable_done_event; compute waits only those ~5 ms), the
+/// read-only KV pages stream full-length on copy_stream, and a prompt shorter than
+/// TF_FLASHNEXT_DEFER_SNAP_MIN tokens skips the prompt-end save outright (0 slabs, 0 in-flight).
+pub const defer_flag_name: [:0]const u8 = "TF_FLASHNEXT_DEFER_SNAP";
+/// The skip threshold: prompt-end saves shorter than this under DEFER_SNAP=1 are refused
+/// (default 512; same lenient parse as the prewarm flag: blank defaults, garbage is refused).
+pub const defer_min_flag_name: [:0]const u8 = "TF_FLASHNEXT_DEFER_SNAP_MIN";
+pub const default_defer_min_tokens: u32 = 512;
+
+/// TF_FLASHNEXT_DEFER_SNAP parsing: "1"/"true" turns it on, "0"/"false" off, unset or blank
+/// off (Wave 3's blocking 1,219.6 MB / 394-call D2H stayed the default until explicitly set).
+pub fn deferEnabledFrom(raw: ?[*:0]const u8) bool {
+    const trimmed = std.mem.trim(u8, std.mem.sliceTo(raw orelse " ", 0), " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (std.mem.eql(u8, trimmed, "0") or std.mem.eql(u8, trimmed, "false")) return false;
+    return true;
+}
+
+/// The DEFER_SNAP short-prompt gate, pure: skip when deferred and the prompt is under the
+/// threshold. A prompt at exactly the threshold keeps its save (not "shorter than").
+pub fn skipShortPrompt(defer_on: bool, prompt_tokens: usize, min_tokens: u32) bool {
+    return defer_on and prompt_tokens < min_tokens;
+}
+
+/// Parses TF_FLASHNEXT_DEFER_SNAP_MIN: blank defaults to 512, a whole number replaces it,
+/// an unparsable value still defaults (the startup check refuses malformed values first).
+pub fn deferMinTokensFrom(raw: ?[*:0]const u8) u32 {
+    const trimmed = std.mem.trim(u8, std.mem.sliceTo(raw orelse "", 0), " \t\r\n");
+    if (trimmed.len == 0) return default_defer_min_tokens;
+    return std.fmt.parseInt(u32, trimmed, 10) catch default_defer_min_tokens;
+}
+
+/// Reads both flags from the environment at one save site's call.
+pub fn deferFlags() struct { on: bool, min_tokens: u32 } {
+    return .{
+        .on = deferEnabledFrom(std.c.getenv(defer_flag_name)),
+        .min_tokens = deferMinTokensFrom(std.c.getenv(defer_min_flag_name)),
+    };
+}
+
 /// Every async D2H/H2D copy stays at or below 8 MiB so the copy engine pipelines two transfers.
 pub const chunk_bytes: usize = 8 * 1024 * 1024;
 

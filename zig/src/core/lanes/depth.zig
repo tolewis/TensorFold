@@ -219,7 +219,7 @@ pub const Rule = struct {
         const p = try r.rates(who);
         if (r.family_costs.empty()) {
             const want: i64 = if (p[0] < 0.8) 1 else if (p[0] < 0.9) 2 else if (r.shared_cap != 0) r.most_drafts else 3;
-            return @max(1, @min(most, want));
+            return @max(1, @min(most, @max(want, if (r.k.depth_floor > 0) r.k.depth_floor else 0)));
         }
         const st = try r.state(who);
         var best = (try r.bestRows(who, p, most, st.last)).rows;
@@ -284,6 +284,9 @@ pub const Rule = struct {
         if (hold) |h| {
             if (best != 0 and h >= 1 and h <= most and h != best and held_rate >= 0.0 and best_rate < held_rate * r.k.depth_margin) best = h;
         }
+        // WP4-P5 opt-in floor (TF_FLASHNEXT_DFLASH_MIN_DEPTH): lifted to depth_floor when the
+        // learned chain probabilities leave bestRows below it (default depth_floor 0: unchanged).
+        if (r.k.depth_floor > 1) best = @max(best, @min(most, r.k.depth_floor));
         return .{ .rows = best, .drafted = drafted };
     }
 

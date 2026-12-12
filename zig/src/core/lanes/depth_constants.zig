@@ -18,4 +18,5 @@ pub const Constants = struct {
     floor_rates: bool = false, // under a confidence floor a greedy stream keeps its rates' depth too (else it drafts the most)
     hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // a drafter's own hold pass by blocks and depth: granted holds must pay for it
     absorb_ms: f64 = 0, // a lazy drafter's absorb pass: a round holding drafts pays it, a round of copies not
+    depth_floor: i64 = 0, // WP4-P5 opt-in: a floor on the depth rule's chosen drafts (0: off — bestRows keeps its own optimum)
 };

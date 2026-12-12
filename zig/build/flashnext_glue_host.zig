@@ -65,4 +65,6 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const prompt_fp8 = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"qmmf prompt fp8:"} }));
     b.step("test-qmmf-prompt-fp8-host", "WP4-P2 Blackwell sm_120a W8A8 FP8 TC dense prefill GEMM quant, layout and dispatch without a GPU").dependOn(&prompt_fp8.step);
     all.dependOn(&prompt_fp8.step);
+    const ttft_dflash = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_ttft_dflash_audit_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "lanes", .module = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true }) }, .{ .name = "cuda", .module = cuda }, .{ .name = "sys", .module = core.import_table.get("sys").? } } });
+    b.step("test-flashnext-ttft-dflash-host", "WP4-P5 deferred prompt-end snapshot gates and the DFlash2 draft-depth audit, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ttft_dflash })).step);
 }

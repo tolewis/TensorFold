@@ -214,6 +214,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var facts = own.facts();
             if (own.dflash != null) {
                 facts.draft_kv = .{ .bytes = dflash2.ringBytes(), .dtype = .bf16 };
+                // WP4-P5: TF_FLASHNEXT_DFLASH_MIN_DEPTH floors DFlash2 draft depth (0 = unchanged bestRows optimum, clamped to block-7)
+                const df_cfg = @import("cuda_dflash2_config.zig");
+                const raw_min: ?[]const u8 = if (std.c.getenv(df_cfg.min_depth_flag)) |p| std.mem.sliceTo(p, 0) else null;
+                facts.draft_floor = @intCast(df_cfg.parseMinDepth(raw_min, df_cfg.draft_rows));
             } else if (own.head != null) {
                 facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").NS(S).kvBytesMode(window, .full, o.kv8), .dtype = if (o.kv8) .fp8 else .bf16, .scope = .stream_limit };
             }

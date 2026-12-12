@@ -36,6 +36,20 @@ pub const ring_size: usize = std.mem.alignForward(usize, window_size + block_siz
 pub const vocab: usize = qwen4.vocab; // 248320
 pub const taps_n: usize = 5;
 
+/// WP4-P5 opt-in knob: TF_FLASHNEXT_DFLASH_MIN_DEPTH floors a drafted round's depth
+/// at the whole 1..block_size-1 (7) the depth rule's `most_drafts` holds; 0 (unset,
+/// blank or malformed) keeps the rule's own bestRows optimum unchanged.
+pub const min_depth_flag: [:0]const u8 = "TF_FLASHNEXT_DFLASH_MIN_DEPTH";
+
+/// Parses the depth-floor knob: blank, absent or unparsable falls to 0 (off); a huge
+/// value clamps to `cap` (the block pass depth) instead of failing.
+pub fn parseMinDepth(raw: ?[]const u8, cap: u32) u32 {
+    const trimmed = std.mem.trim(u8, raw orelse "", " \t\r\n");
+    if (trimmed.len == 0) return 0;
+    const parsed = std.fmt.parseInt(u32, trimmed, 10) catch return 0;
+    return @min(cap, parsed);
+}
+
 pub const Config = struct {
     layers: u32 = layers_n,
     heads: u32 = q_heads,

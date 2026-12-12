@@ -110,10 +110,22 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
 
                 /// The owner stream's state, its prompt pass standing at `at`.
+                ///
+                /// WP4-P5 async token-1: with TF_FLASHNEXT_DEFER_SNAP=1 a prompt shorter than
+                /// TF_FLASHNEXT_DEFER_SNAP_MIN tokens refuses its prompt-end save here, before any
+                /// slab pin or event records (0 in-flight saves, 0 leaks). Wave 3 spent 1,219.6 MB
+                /// over 394 D2H memcpys (105.01 ms) on the full-page save before the first SSE token;
+                /// the pool path (saveAsync) already copies mutable regions first, signals
+                /// mutable_done_event so compute waits only ~5 ms of GDN state, and streams the
+                /// read-only FP8 KV pages on copy_stream overlapped with Token 1 (decode writes
+                /// rows >= prompt_len only; positions 0..prompt_len-1 stay read-only).
                 pub fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
                     const self = of(ptr);
                     if (self.kv.share) return try share.save(self, owner orelse return error.NoStream, at);
                     const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
+                    const flags = host_cache.deferFlags();
+                    if (flags.on) if (host_cache.skipShortPrompt(flags.on, s.prompt().len, flags.min_tokens))
+                        return error.PromptEndSnapshotDeferred;
                     const l = try self.lane(s);
                     // a state its chunk kept on the way (TF_FLASHNEXT_KEEP_INPASS): the cache takes it as it is
                     for (&l.prepared) |*p| if (p.*) |x| if (x.at == at) {
