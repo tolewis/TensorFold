@@ -25,6 +25,14 @@ pub const LazyHead = struct {
     /// prep -> scan_q8 -> rescore so the SM prologues overlap while each kernel still
     /// reads each predecessor's outputs only after enter()'s griddepcontrol.wait.
     pdl: bool = false,
+    /// WP6-4: TF_FLASHNEXT_LAZY_PINNED_SYNC opt-in; when enabled, downloadArgmax copies
+    /// out_id+out_val with one async copy into this pinned staging buffer plus one
+    /// cuEventSynchronize, replacing the blocking stream.synchronize() + two
+    /// synchronous cuMemcpyDtoH calls. Empty (len 0): the blocking path runs.
+    pin: cuda.memory.HostBuffer = undefined,
+    evt: cuda.abi.Event = null,
+    /// Bytes of contiguous pinned readback staging (out_id + out_val): 0 keeps the old path.
+    pin_bytes: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, driver: *const cuda.Driver, raw_bf16: []const u8, vocab: usize) !LazyHead {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -56,6 +64,16 @@ pub const LazyHead = struct {
         errdefer wnorm_buf.free();
         var scratch = try cuda.DeviceBuffer.alloc(driver, lh.scratch_bytes);
         errdefer scratch.free();
+        const pinned_sync = lh.pinnedSyncEnabledEnv();
+        var pin: cuda.memory.HostBuffer = undefined;
+        var evt: cuda.abi.Event = null;
+        if (pinned_sync) {
+            pin = try cuda.memory.HostBuffer.alloc(driver, lh.pinnedSyncBytes);
+            errdefer pin.free();
+            try driver.check(driver.api.cuEventCreate(&evt, 2), "cuEventCreate"); // CU_EVENT_DISABLE_TIMING
+            errdefer _ = driver.api.cuEventDestroy_v2(evt);
+            std.log.info("flashnext: TF_FLASHNEXT_LAZY_PINNED_SYNC=1: argmax readback: one async copy of {d} pinned bytes + one event sync", .{lh.pinnedSyncBytes});
+        }
 
         const total_mib = @as(f64, @floatFromInt(wq.len + scale.len + err_buf.len + wnorm_buf.len + scratch.len)) / (1024.0 * 1024.0);
         std.log.info("flashnext: TF_FLASHNEXT_LAZY_HEAD=1: Q8-row {s} lm_head proxy loaded (V={d}, D={d}, {d:.1} MiB VRAM, max_dispatch_rows={d})", .{ if (use_tc) "m16n8k32-TC" else "__dp4a", v, lh.dim, total_mib, if (use_tc) lh.max_rows else lh.max_dispatch_rows });
@@ -76,11 +94,16 @@ pub const LazyHead = struct {
             .wnorm = wnorm_buf,
             .scratch = scratch,
             .vocab = v,
+            .pin = if (pinned_sync) pin else undefined,
+            .evt = evt,
+            .pin_bytes = if (pinned_sync) lh.pinnedSyncBytes else 0,
             .pdl = try @import("cuda_pdl.zig").read(driver),
         };
     }
 
     pub fn deinit(self: *LazyHead) void {
+        if (self.evt != null) _ = self.pin.d.api.cuEventDestroy_v2(self.evt.?);
+        if (self.pin_bytes != 0) self.pin.free();
         self.scratch.free();
         self.wnorm.free();
         self.err.free();
@@ -152,6 +175,22 @@ pub const LazyHead = struct {
 
     pub fn downloadArgmax(self: *const LazyHead, stream: cuda.Stream, rows: usize, out_ids: []u32) !void {
         if (rows == 0 or rows > lh.max_rows or out_ids.len < rows) return error.UnexpectedTensor;
+        if (self.pin_bytes != 0) {
+            // WP6-4: one async DtoH of the contiguous out_id..out_val region into pinned host
+            // memory, one event record + synchronize; no stream.synchronize, no extra driver syncs.
+            const id_off: u64 = @offsetOf(lh.LazyHeadScratch, "out_id");
+            const bytes: usize = lh.pinnedSyncBytes;
+            try self.scratch.downloadAsync(@as(usize, id_off), self.pin.bytes[0..bytes], stream.handle);
+            try self.pin.d.check(self.pin.d.api.cuEventRecord(self.evt.?, stream.handle), "cuEventRecord");
+            try self.pin.d.check(self.pin.d.api.cuEventSynchronize(self.evt.?), "cuEventSynchronize");
+            const ids = std.mem.bytesAsSlice(u32, self.pin.bytes[0..lh.pinnedSyncIdBytes()]);
+            const vals = std.mem.bytesAsSlice(f32, self.pin.bytes[lh.pinnedSyncIdBytes()..][0..lh.pinnedSyncIdBytes()]);
+            for (0..rows) |r| {
+                if (!std.math.isFinite(vals[r]) or ids[r] >= self.vocab) return error.ProposalNonfinite;
+                out_ids[r] = ids[r];
+            }
+            return;
+        }
         try stream.synchronize();
         var ids_buf: [lh.max_rows]u32 = undefined;
         var vals_buf: [lh.max_rows]f32 = undefined;

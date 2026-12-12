@@ -526,6 +526,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
             }
 
+            /// A pure-greedy single-rank decode round on a CUDA graph when TF_FLASHNEXT_PLAIN_GRAPH=1 and
+            /// seqs.len == 1, reads == .none and e.collective == null: .lanes empties so fn_attn_merge_gate
+            /// activates, and the round runs via the window graph with lazy_argmax = .all lazy hooks.
+            pub fn plainGraphEnabled(flag: ?[]const u8) bool {
+                const s = flag orelse return default_plain_graph_enabled;
+                return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+            }
+
+            pub const plain_graph_env_flag: [:0]const u8 = "TF_FLASHNEXT_PLAIN_GRAPH";
+            pub const default_plain_graph_enabled: bool = false;
+
+            test "WP6-4: TF_FLASHNEXT_PLAIN_GRAPH defaults OFF and reads 1/true as on" {
+                try std.testing.expectEqual(default_plain_graph_enabled, false);
+                try std.testing.expectEqual(false, plainGraphEnabled(null));
+                try std.testing.expectEqual(true, plainGraphEnabled("1"));
+                try std.testing.expectEqual(true, plainGraphEnabled("true"));
+                try std.testing.expectEqual(false, plainGraphEnabled("0"));
+                try std.testing.expectEqual(false, plainGraphEnabled("maybe"));
+            }
+
             /// Pure-greedy single-rank decode round using WP-2B1 certified lazy lm_head (no full logits or PCIe row copy).
             pub fn roundGreedy(e: *Engine, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: []const u32, out_ids: []u32) !void {
                 const lh = if (e.lazy_head) |*x| x else return error.UnexpectedTensor;
@@ -548,6 +568,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const reads = pocket.reads(untaught, scales);
                 defer e.taught_rows = 0;
                 if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
+                const window_graph = @import("cuda_window_graph.zig").NS(S);
+                const plainGraphFlag = @import("sys").environment.read(bool, plain_graph_env_flag, default_plain_graph_enabled) catch default_plain_graph_enabled;
+                const plain_graph = window_graph.enabled() and plainGraphFlag and seqs.len == 1 and reads == .none and e.collective == null and rows[0].seq.media == null;
                 var p: batch.Pass(Tri) = .{
                     .gpa = e.gpa,
                     .io = e.io,
@@ -559,11 +582,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .s = s,
                     .m = if (reads == .none) e.shipped() else e.model(),
                     .seq = rows[0].seq,
-                    .lanes = rows,
+                    .lanes = if (plain_graph) &.{} else rows,
                     .hooks = .{ .logits = .all, .lazy_argmax = true },
                     .prof = if (e.prof) |*p| p else null,
                 };
-                try p.chunk(ids, 0, null);
+                if (plain_graph) {
+                    const pp: *batch.Pass(Tri) = &p;
+                    try window_graph.stageWindow(pp, ids, seqs[0].fed);
+                    const key = window_graph.Key.init(seqs[0], seqs[0].fed, ids.len, s, scores, @intFromPtr(p.m.layers.ptr), p.hooks);
+                    try e.graphs.window.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = pp, .ids = ids, .pos0 = seqs[0].fed });
+                } else try p.chunk(ids, 0, null);
                 try lh.downloadArgmax(e.stream.*, seqs.len, out_ids[0..seqs.len]);
                 for (seqs) |q| q.fed += 1;
             }
