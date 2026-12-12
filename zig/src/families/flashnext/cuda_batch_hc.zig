@@ -35,14 +35,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
         }
 
-        /// WP5-6: the fast glue takes only the mxfp8 shape: flag 1, both weights re-coded, a 128-div dims cover the fill
+        /// WP5-6: fast 128-col-block HC dense mix glue (TF_FLASHNEXT_HC_MIX_FAST=1) works on any native HC (BF16 or MXFP8).
         pub fn useFast(hc_w: wt.HcW, dims_: usize, streams_: usize) bool {
             _ = streams_;
             if (dims_ % 128 != 0) return false;
             if (!@import("cuda_hc_mxfp8.zig").mixFastOn()) return false;
-            const dq = hc_w.down.native orelse return false;
-            const uq = hc_w.up.native orelse return false;
-            return dq.mode == .mxfp8 and uq.mode == .mxfp8;
+            return hc_w.down.native != null and hc_w.up.native != null;
         }
 
         test "WP5-6 useFast routes MXFP8 HC lines only: BF16 HC keeps the stock fuse path, MXFP8 HC takes the read-out lane" {

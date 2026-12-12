@@ -130,6 +130,9 @@ fn fixedKernels(d: *const cuda.Driver, pdl: bool) ops.Kernels {
         .topk_merge_fn = function(d),
         .walk_fn = function(d),
         .topk_fn = function(d),
+        .ctx_kv_meta_fn = function(d),
+        .fused_fn = function(d),
+        .conv_vec_fn = function(d),
         .pdl = pdl,
     };
 }
