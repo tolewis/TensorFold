@@ -63,4 +63,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     b.step("test-flashnext-dense-quant-host", "WP4-D1 load-time MXFP8/NVFP4 dense projection encoders and sm_12x wave-balanced split-K, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dense_quant })).step);
     const lazy_head = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_lazy_head_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
     b.step("test-flashnext-lazy-head-host", "WP-3B lazy lm_head Q8-row certification and BF16-rounded rescore contract, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lazy_head })).step);
+    const skinny_run = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"qmmf skinny:"} }));
+    b.step("test-qmmf-skinny-host", "WP4-D2 SM120 skinny BF16 LDG.E.NA.128 warp-GEMV and fused shared-expert SwiGLU without a GPU").dependOn(&skinny_run.step);
+    all.dependOn(&skinny_run.step);
 }

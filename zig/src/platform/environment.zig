@@ -137,6 +137,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_DENSE_ROWS_COLS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 opts in to column-batched dense_rows variants when available; default 0)" },
     .{ .name = "TF_QMMF_WAVE_SPLITK", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; on sm_12x, pins a weight's K slices so a decode call fills whole waves of the SMs; changes the slice order of the sums it moves)" },
     .{ .name = "TF_QMMF_EXACT_TILE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; experimental fixed-split NVFP4 MLP 16x128 tile on sm_120/121)" },
+    .{ .name = "TF_QMMF_SKINNY_NA128", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables SM120 LDG.E.NA.128 warp-GEMV for skinny BF16 projections M<=16, N<=1024)" },
     .{ .name = "NCCL_GRAPH_FILE", .scope = .cuda, .kind = .path, .forms = "a path without control characters to an NCCL topology graph XML file" },
     // Qwen 3.5 CUDA and HIP settings, read through this table:
     .{ .name = "TENSORFOLD_MEMORY_RESERVE_GIB", .scope = .cuda, .kind = .real, .forms = "a finite GiB amount (the HIP admission's floor and the memory's size still bound it)" },
@@ -306,6 +307,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_BATCH_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_SAMPLED_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_SHARED_SIDE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_SHARED_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 fuses Flash Next shared-expert gate+up+SwiGLU into one BF16 launch)" },
     .{ .name = "TF_FLASHNEXT_ROUTED_PLAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 excludes the shared-only item from one-rank CUDA routed plans)" },
     .{ .name = "TF_FLASHNEXT_HOST_CACHE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1 on the qwen4_moe single-rank shape with a prompt cache, 0 otherwise; explicit 0/1 always wins)" },
     .{ .name = "TF_FLASHNEXT_HOST_CACHE_PREWARM_MIB", .scope = .flashnext, .kind = .size, .forms = "whole MiB of pinned host-RAM slabs to pre-warm at startup (default 8192; 0 disables pre-warm)" },

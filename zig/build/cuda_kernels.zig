@@ -243,6 +243,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "flashnext_gdn_wy", .flags = &.{"-O3"}, .min_sm = 80 }, // WP-2A4: chunked-WY TF32 Tensor-Core GDN prefill (Qwen4-35B-A3B)
     .{ .name = "flashnext_gdn_vsplit", .flags = glue, .min_sm = 80 }, // WP-3D: parallel-V bit-exact GDN prefill chain (fn_gdn_chain_v8)
     .{ .name = "flashnext_lazy_head", .flags = &.{"-O3"}, .min_sm = 80 }, // WP-3B: Q8-row certified lazy lm_head + BF16 rescore + parallel fallback + DFlash2 draft logits
+    .{ .name = "qmmf_skinny_sm120", .flags = glue, .min_sm = 80, .arch_specific = true }, // WP4-D2: SM120 skinny BF16 LDG.E.NA.128 warp-GEMV & fused shared SwiGLU
     .{ .name = "ricursive_dflash2_attn", .flags = glue, .min_sm = 80 }, // ours: Ripple's DFlash2 draft attention (split over keys, merged) and top-32
     .{ .name = "ricursive", .flags = glue }, // ours: Ripple's glue (embed, add-norms, output gate, FFN activation), glue.metal step for step
     .{ .name = "ricursive_prep", .flags = glue }, // ours: Ripple's attention prep (q/k head norms, RoPE, K and V into rings or pages)
