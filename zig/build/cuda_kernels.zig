@@ -250,6 +250,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "flashnext_lazy_head", .flags = &.{"-O3"}, .min_sm = 80 }, // WP-3B: Q8-row certified lazy lm_head + BF16 rescore + parallel fallback + DFlash2 draft logits
     .{ .name = "qmmf_skinny_sm120", .flags = glue, .min_sm = 80, .arch_specific = true }, // WP4-D2: SM120 skinny BF16 LDG.E.NA.128 warp-GEMV & fused shared SwiGLU
     .{ .name = "flashnext_hc_pre_sm120", .flags = glue, .min_sm = 80, .arch_specific = true }, // WP4-D4: SM120 cluster-DSMEM decode HC writeback+norm & SK=1 reduce_act
+    .{ .name = "flashnext_hc_w6_sm120", .flags = glue, .min_sm = 120, .arch_specific = true }, // WP6-7: SM120 fused HC down BN=16 SK=16 + reduce_act + fused up+dense_mix8
     .{ .name = "route_plan_fused_sm120", .flags = glue, .min_sm = 80, .arch_specific = true }, // WP4-D4: SM120 129-CTA decode router GEMM & fused Top-K + MoE plan
     .{ .name = "ricursive_dflash2_attn", .flags = glue, .min_sm = 80 }, // ours: Ripple's DFlash2 draft attention (split over keys, merged) and top-32
     .{ .name = "ricursive", .flags = glue }, // ours: Ripple's glue (embed, add-norms, output gate, FFN activation), glue.metal step for step

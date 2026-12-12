@@ -24,6 +24,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const split_lane = @import("cuda_split_lane.zig").NS(S);
         const gdn_launch = @import("cuda_batch_gdn_launch.zig").NS(S);
         const loop_pass = @import("cuda_loop_pass.zig").NS(S);
+        const shared = @import("cuda_batch_side.zig").NS(S);
+        const exchange = @import("cuda_moe_exchange.zig").NS(S);
 
         const layers_n = wt.layers_n;
         const linear_n = wt.linear_n;
@@ -70,6 +72,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         fn cdiv(a: usize, b: usize) usize {
             return (a + b - 1) / b;
+        }
+        /// WP6-2: when route_plan_gdn=true, GDN rollback pointers (proj/hist/log/state_out) do not block fused
+        /// route+topk+plan; only MoE/HC/attention training keeps veto it. When false, preserves Wave 5 exact equality.
+        pub fn keepAllowsRouteFuse(keep: LayerKeep, route_plan_gdn: bool) bool {
+            if (!route_plan_gdn) return std.meta.eql(keep, LayerKeep{});
+            return keep.moe_x == 0 and keep.moe_ids == 0 and keep.moe_wts == 0 and keep.mix_branch == 0 and keep.moe_branch == 0 and
+                std.meta.eql(keep.attn_hc, HcKeep{}) and std.meta.eql(keep.mlp_hc, HcKeep{}) and
+                keep.pq == 0 and keep.pk == 0 and keep.pv == 0 and keep.gated == 0;
         }
         pub const Logits = parts.Logits;
         pub const HcKeep = parts.HcKeep;
@@ -448,16 +458,24 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const n = self.rows;
                     const pairs = n * s.slots;
                     const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
-                    // WP4-D4: 129-CTA router GEMM + PDL-chained single-CTA fused Top-K & MoE plan for Qwen4 decode.
-                    if (self.k.forms.route_plan_fuse and n > 0 and n <= 16 and self.lora == null and std.meta.eql(keep, LayerKeep{}) and dims == 2048 and experts_n == 256 and s.slots == 9 and self.tri.own != null) {
+                    // WP4-D4 + WP6-2: 129-CTA router GEMM + PDL-chained single-CTA fused Top-K & MoE plan for Qwen4 decode.
+                    if (self.k.forms.route_plan_fuse and n > 0 and n <= 16 and self.lora == null and keepAllowsRouteFuse(keep, self.k.forms.route_plan_gdn) and dims == 2048 and experts_n == 256 and s.slots == 9 and self.tri.own != null) {
                         if (lw.native_experts) |*native| {
                             if (native.exl3 == null and native.tfq5 == null and native.tfq3 == null and native.world == 1 and native.experts.format == .nvfp4) {
                                 const pt = @import("cuda_nvfp4_tile.zig").size(self.k, n);
                                 if (pt == 16) {
+                                    var early: moe_native.Early = .{};
+                                    // WP6-2 side_early: clear s.y and fork shared expert BEFORE routeTopkPlanQ4 so
+                                    // the shared expert fills the 169 idle SMs while the 1-CTA topk+plan runs.
+                                    if (self.k.forms.side_early) {
+                                        const early_y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
+                                        try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, early_y_bytes, self.stream.handle), "cuMemsetD8Async");
+                                        early = .{ .y_cleared = true, .side = try shared.fork(self, native, n) };
+                                    }
                                     const routed_only = self.k.forms.routed_plan;
                                     const e_plan = native.experts.count + @as(usize, @intFromBool(!routed_only));
                                     try self.tri.routeTopkPlanQ4(s.mixed, dims, lw.router.ptr, s.router_l, s.picks, s.wts, n, s.slots, e_plan, pt, plan);
-                                    return moe_native.runEx(self, native, n, pairs, plan, true);
+                                    return moe_native.runEx(self, native, n, pairs, plan, true, early);
                                 }
                             }
                         }

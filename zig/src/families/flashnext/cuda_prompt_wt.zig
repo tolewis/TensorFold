@@ -363,8 +363,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             up: Q4,
             n_down: usize,
             has_inj: usize,
+            /// WP6-7 (TF_FLASHNEXT_HC_FUSE_W6=1): stream-interleaved MXFP8 up codes & scales for fn_hc_up_mix_fused_sm120.
+            up_w6_codes: ?cuda.DeviceBuffer = null,
+            up_w6_scales: ?cuda.DeviceBuffer = null,
 
             pub fn free(self: *HcW) void {
+                if (self.up_w6_codes) |*b| b.free();
+                if (self.up_w6_scales) |*b| b.free();
                 self.scale.free();
                 self.down.free();
                 self.up.free();
@@ -566,11 +571,29 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (!up.is(.bf16, &.{ wide, low })) return error.UnexpectedTensor;
             var uq = if (quant == .mxfp8) try @import("cuda_mtp_mxfp8.zig").project(gpa, driver, up.bytes, wide, low) else try projection.denseFor(prefix, gpa, driver, up);
             errdefer uq.free();
+            var up_w6_codes: ?cuda.DeviceBuffer = null;
+            var up_w6_scales: ?cuda.DeviceBuffer = null;
+            errdefer {
+                if (up_w6_codes) |*b| b.free();
+                if (up_w6_scales) |*b| b.free();
+            }
+            if (quant == .mxfp8 and @import("cuda_hc_w6.zig").fuseOn() and dims == 2048 and streams == 4 and low == 256) {
+                const hc_w6 = @import("cuda_hc_w6.zig");
+                var enc = try @import("cuda_dense_quant.zig").encodeMxfp8(gpa, up.bytes, wide, low, 4);
+                defer enc.deinit(gpa);
+                const pc = try gpa.alloc(u8, hc_w6.up_codes_len);
+                defer gpa.free(pc);
+                const ps = try gpa.alloc(u8, hc_w6.up_scales_len);
+                defer gpa.free(ps);
+                hc_w6.packUp(pc, ps, enc.codes, enc.scales);
+                up_w6_codes = try cuda.DeviceBuffer.fromHost(driver, pc);
+                up_w6_scales = try cuda.DeviceBuffer.fromHost(driver, ps);
+            }
             const gamma = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.hc_norm.weight", .{prefix})));
             defer gpa.free(gamma);
             if (gamma.len != wide) return error.UnexpectedTensor;
             const scale = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(gamma));
-            return .{ .scale = scale, .down = dq, .up = uq, .n_down = n, .has_inj = @intFromBool(inject) };
+            return .{ .scale = scale, .down = dq, .up = uq, .n_down = n, .has_inj = @intFromBool(inject), .up_w6_codes = up_w6_codes, .up_w6_scales = up_w6_scales };
         }
 
         pub const stitch = @import("cuda_stitch.zig").NS(S).stitch;

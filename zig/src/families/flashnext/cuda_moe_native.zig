@@ -16,11 +16,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0.
         pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
-            return runEx(self, native, n, pairs, plan, false);
+            return runEx(self, native, n, pairs, plan, false, .{});
         }
 
+        /// WP6-2 side_early: when shared.fork and s.y memset ran ahead of routeTopkPlanQ4, runEx skips repeating them.
+        pub const Early = struct {
+            side: ?shared.Side = null,
+            y_cleared: bool = false,
+        };
+
         /// run() with optional pre-built MoE plan (WP4-D4 fused tf_topk_plan_fused_q4 already populated plan).
-        pub fn runEx(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, preplanned: bool) !void {
+        pub fn runEx(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, preplanned: bool, early: Early) !void {
             const s = self.s;
             if (native.exl3) |*el| {
                 const ek = if (self.k.exl3) |*t| t else return error.UnsupportedQuantization;
@@ -107,8 +113,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const skip: i32 = @intCast(owned.count);
             const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
             const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
-            if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
-            const side = try shared.fork(self, native, n);
+            if (!early.y_cleared and clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+            const side: ?shared.Side = early.side orelse try shared.fork(self, native, n);
             switch (owned.format) {
                 .nvfp4 => {
                     const pt = nvfp4_tile.size(self.k, n);

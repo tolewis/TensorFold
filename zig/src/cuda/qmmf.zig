@@ -76,11 +76,13 @@ pub const Wave = struct {
     sms: usize,
     half_below: usize,
     quarter_below: usize,
+    half_fp4: bool = false,
 
     /// The shipped thresholds for a device (Lane.load: half tiles below two blocks an SM, BF16 quarter tiles below 128).
     pub fn forDevice(sms: usize) !Wave {
         const half = try halfBelow(sms);
-        return .{ .sms = sms, .half_below = half, .quarter_below = if (sms >= 96 and half != 0) quarter_below_default else 0 };
+        const half_fp4 = try @import("sys").environment.read(bool, "TF_QMMF_HALF_BN", false);
+        return .{ .sms = sms, .half_below = half, .quarter_below = if (sms >= 96 and half != 0) quarter_below_default else 0, .half_fp4 = half_fp4 };
     }
 
     /// Blocks a 16-row call of `n` outputs launches with `sk` K slices.
@@ -88,7 +90,7 @@ pub const Wave = struct {
         const b64 = (n + 63) / 64;
         const b32 = (n + 31) / 32;
         if (mode == .bf16 and w.quarter_below != 0 and b32 * sk < w.quarter_below) return (n + 15) / 16 * sk;
-        if ((mode == .bf16 or mode == .mxfp8) and w.half_below != 0 and b64 * sk < w.half_below) return b32 * sk;
+        if ((mode == .bf16 or mode == .mxfp8 or (mode == .fp4 and w.half_fp4)) and w.half_below != 0 and b64 * sk < w.half_below) return b32 * sk;
         return b64 * sk;
     }
 
@@ -127,6 +129,11 @@ pub fn waveSplitK(mode: Mode, n: usize, k: usize, w: Wave, base: u32) u32 {
 /// TF_QMMF_WAVE_SPLITK (default 0): sm_12x decode projections pin their slices to fill whole waves.
 pub fn waveSplitEnabled() !bool {
     return @import("sys").environment.read(bool, "TF_QMMF_WAVE_SPLITK", false);
+}
+
+/// WP6-1 TF_QMMF_EVICT_FIRST (default off): BM=16 decode weight streams carry L2::evict_first hint.
+pub fn evictFirstEnabled() !bool {
+    return @import("sys").environment.read(bool, "TF_QMMF_EVICT_FIRST", false);
 }
 
 /// `w` with its slices wave-balanced on this device when TF_QMMF_WAVE_SPLITK=1 and the device is sm_12x; else `w` untouched.
@@ -391,6 +398,11 @@ pub const Lane = struct {
         if (capability_major >= 8 and @import("qmmf_skinny.zig").on()) {
             l.skinny = try @import("qmmf_skinny.zig").Set.load(d, capability_major, l.pdl);
         }
+        if (try evictFirstEnabled() and mod.holds("tf_qmmf_evict_first")) {
+            const g = try mod.global("tf_qmmf_evict_first");
+            var one: i32 = 1;
+            try d.check(d.api.cuMemcpyHtoD_v2(g.ptr, @ptrCast(&one), @sizeOf(i32)), "cuMemcpyHtoD");
+        }
         return l;
     }
 
@@ -601,6 +613,19 @@ pub fn packBf16(out: []u16, w: []const u16, n: usize, k: usize) void {
         const col = (tg % (k / group)) * group + kt * 16 + 2 * (lane % 4) + (e & 1) + 8 * (e >> 1);
         o.* = if (row < n) w[row * k + col] else 0;
     }
+}
+
+test "Wave.blocks gives FP4 half tiles when half_fp4 (TF_QMMF_HALF_BN=1) is enabled" {
+    const w_off = Wave{ .sms = 106, .half_below = 212, .quarter_below = 0 };
+    const w_on = Wave{ .sms = 106, .half_below = 212, .quarter_below = 0, .half_fp4 = true };
+    try std.testing.expectEqual(@as(usize, 10), w_off.blocks(.fp4, 640, 1));
+    try std.testing.expectEqual(@as(usize, 20), w_on.blocks(.fp4, 640, 1));
+    try std.testing.expectEqual(w_on.blocks(.mxfp8, 640, 1), w_on.blocks(.fp4, 640, 1));
+    try std.testing.expectEqual(@as(usize, 10), w_on.blocks(.fp4, 640, 32));
+}
+
+test "TF_QMMF_EVICT_FIRST defaults to false" {
+    try std.testing.expect(!try evictFirstEnabled());
 }
 
 test {

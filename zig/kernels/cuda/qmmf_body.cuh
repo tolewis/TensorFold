@@ -45,8 +45,18 @@
 #endif
 #endif
     auto stage = [&](int s) { return buf + s * T::STAGE; };
-    auto cp16_w = [](void* dst, const void* src) {
 #if __CUDA_ARCH__ >= 900
+    [[maybe_unused]] const bool use_evict_first = (BM == 16) && (tf_qmmf_evict_first != 0);
+    [[maybe_unused]] const uint64_t evict_pol = use_evict_first ? tf_common::l2_evict_first_policy() : 0ull;
+#endif
+    auto cp16_w = [&](void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 900
+        if constexpr (BM == 16) {
+            if (use_evict_first) {
+                tf_common::cp16_cg_hint(dst, src, evict_pol);
+                return;
+            }
+        }
         asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(smem(dst)), "l"(src));
 #else
         cp16(dst, src);

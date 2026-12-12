@@ -137,6 +137,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             hc_pre_fuse: bool = false,
             hc: cuda.Module,
             hc_pre: cuda.Module,
+            hc_w6: ?cuda.Module = null,
+            hc_w6_down: cuda.Function = undefined,
+            hc_w6_reduce: cuda.Function = undefined,
+            hc_w6_up_mix: cuda.Function = undefined,
             attn: cuda.Module,
             emb: cuda.embed_rows.EmbedRows,
             norms: cuda.norms.Norms,
@@ -154,6 +158,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer g.hc.unload();
                 g.hc_pre = try cuda.Module.load(d, cuda.kernels.flashnext_hc_pre_sm120);
                 errdefer g.hc_pre.unload();
+                g.hc_w6 = null;
+                if (@import("cuda_hc_w6.zig").fuseOn() and (try d.currentCapability()) >= 120 and cuda.kernels.flashnext_hc_w6_sm120.len != 0) {
+                    var mod_w6 = try cuda.Module.load(d, cuda.kernels.flashnext_hc_w6_sm120);
+                    errdefer mod_w6.unload();
+                    g.hc_w6_down = try mod_w6.function("fn_hc_down_bn16_sk16_mxfp8");
+                    g.hc_w6_reduce = try mod_w6.function("fn_hc_reduce_act_sk16_q4");
+                    g.hc_w6_up_mix = try mod_w6.function("fn_hc_up_mix_fused_sm120");
+                    g.hc_w6 = mod_w6;
+                }
+                errdefer if (g.hc_w6) |*m| m.unload();
                 g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
                 errdefer g.attn.unload();
                 g.emb = try cuda.embed_rows.EmbedRows.load(d);
@@ -233,8 +247,35 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 g.norms.unload();
                 g.emb.unload();
                 g.attn.unload();
+                if (g.hc_w6) |*m| m.unload();
                 g.hc_pre.unload();
                 g.hc.unload();
+            }
+
+            /// WP6-7: SM120 fused HC readout (BN=16 SK=16 MXFP8 down -> SK=16 reduce_act -> fused up+dense_mix8).
+            pub fn hcW6Readout(g: *const Glue, s: cuda.Stream, norm: u64, down_codes: u64, down_scales: u64, part: u64, act: u64, xs_act: u64, inj: u64, up_codes: u64, up_scales: u64, mixed: u64, xsm: u64, rows: usize, n_down: usize, has_inj: usize) !void {
+                const hc_w6 = @import("cuda_hc_w6.zig");
+                var ad: cuda.Args = .{};
+                for ([_]u64{ norm, down_codes, down_scales, part }) |v| ad.add(v);
+                ad.add(int(rows));
+                ad.add(int(n_down));
+                ad.add(int(hc_w6.down_k));
+                const gx_down: u32 = @intCast((n_down + 15) / 16);
+                try cuda.launch.launch(g.hc_w6_down, .{ .pdl = g.pdl, .grid = .{ .x = gx_down, .y = hc_w6.down_sk, .z = 1 }, .block = .{ .x = hc_w6.down_threads }, .shared = 0 }, s, &ad);
+                var ar: cuda.Args = .{};
+                for ([_]u64{ part, act, xs_act, inj }) |v| ar.add(v);
+                ar.add(int(rows));
+                ar.add(int(hc_w6.streams));
+                ar.add(int(hc_w6.low));
+                ar.add(int(has_inj));
+                ar.add(int(n_down));
+                try cuda.launch.launch(g.hc_w6_reduce, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = hc_w6.reduce_threads }, .shared = 0 }, s, &ar);
+                var au: cuda.Args = .{};
+                for ([_]u64{ act, up_codes, up_scales, norm, mixed, xsm }) |v| au.add(v);
+                au.add(int(rows));
+                au.add(int(hc_w6.dims));
+                au.add(int(hc_w6.streams));
+                try cuda.launch.launch(g.hc_w6_up_mix, .{ .pdl = g.pdl, .grid = .{ .x = hc_w6.up_grid[0], .y = 1, .z = 1 }, .block = .{ .x = hc_w6.up_threads }, .shared = 0 }, s, &au);
             }
 
             fn go(g: *const Glue, f: cuda.Function, s: cuda.Stream, grid: [3]usize, block: u32, shared: u32, a: *cuda.Args) !void {

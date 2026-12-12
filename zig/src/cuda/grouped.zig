@@ -12,8 +12,9 @@ pub const small = 1024; // pairs the one-block plan takes; wider plans rank in b
 pub const max_experts = 1024; // experts.cu's EMAX: the plan counts each expert's pairs in a shared array that long
 
 /// experts.max_items: an item per used expert plus one per `tile` pairs past its first.
+/// With each used expert holding at least one pair, sum ceil(c_i / tile) <= min(pairs, experts) + (pairs -| experts) / tile.
 pub fn maxItems(pairs: usize, experts: usize, tile: usize) usize {
-    return @min(pairs, experts) + pairs / tile;
+    return @min(pairs, experts) + (pairs -| experts) / tile;
 }
 
 /// Scratch the plan writes: members, items (expert, first, count), counts, and the wide path's rank and hist.
@@ -110,6 +111,8 @@ pub const Router = struct {
 
 test "plan capacity as experts.max_items" {
     try std.testing.expectEqual(@as(usize, 7), maxItems(7, 385, 16));
-    try std.testing.expectEqual(@as(usize, 385 + 2100 / 64), maxItems(2100, 385, 64));
-    try std.testing.expectEqual(@as(usize, 21 + 1), maxItems(21, 385, 16));
+    try std.testing.expectEqual(@as(usize, 385 + (2100 - 385) / 64), maxItems(2100, 385, 64));
+    try std.testing.expectEqual(@as(usize, 21), maxItems(21, 385, 16));
+    try std.testing.expectEqual(@as(usize, 64), maxItems(64, 256, 16));
+    try std.testing.expectEqual(@as(usize, 256 + 16), maxItems(512, 256, 16));
 }

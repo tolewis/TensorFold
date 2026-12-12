@@ -66,12 +66,16 @@ pub const LazyHead = struct {
         errdefer scratch.free();
         const pinned_sync = lh.pinnedSyncEnabledEnv();
         var pin: cuda.memory.HostBuffer = undefined;
+        var pin_ready = false;
+        errdefer if (pin_ready) pin.free();
         var evt: cuda.abi.Event = null;
+        errdefer if (evt != null) {
+            _ = driver.api.cuEventDestroy_v2(evt.?);
+        };
         if (pinned_sync) {
             pin = try cuda.memory.HostBuffer.alloc(driver, lh.pinnedSyncBytes);
-            errdefer pin.free();
+            pin_ready = true;
             try driver.check(driver.api.cuEventCreate(&evt, 2), "cuEventCreate"); // CU_EVENT_DISABLE_TIMING
-            errdefer _ = driver.api.cuEventDestroy_v2(evt);
             std.log.info("flashnext: TF_FLASHNEXT_LAZY_PINNED_SYNC=1: argmax readback: one async copy of {d} pinned bytes + one event sync", .{lh.pinnedSyncBytes});
         }
 

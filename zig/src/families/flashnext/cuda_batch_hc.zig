@@ -109,6 +109,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const act = s.act + r0 * low * 2;
             const xs_act = s.xs_act + r0 * (low / 32) * 4;
             if (!hc_w.down.isNative() or !hc_w.up.isNative()) return error.UnexpectedTensor;
+            // WP6-7 (TF_FLASHNEXT_HC_FUSE_W6=1): SM120 BN=16 SK=16 down + SK=16 reduce_act + fused up+dense_mix8.
+            if (n > 0 and n <= 16 and dims == 2048 and streams == 4 and low == 256 and hc_w.up_w6_codes != null and hc_w.up_w6_scales != null and !hc_w.down.isSplitParts()) {
+                if (hc_w.down.native) |dn| if (dn.mode == .mxfp8 and 16 * n * hc_w.n_down * 4 <= s.hc_part_bytes) {
+                    if (pass.tri.own) |g| if (g.hc_w6 != null) {
+                        const inj_ptr = if (hc_w.has_inj == 1) inj else act;
+                        return g.hcW6Readout(pass.stream, norm, dn.codes, dn.scales, s.hc_part, act, xs_act, inj_ptr, hc_w.up_w6_codes.?.ptr, hc_w.up_w6_scales.?.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, hc_w.n_down, hc_w.has_inj);
+                    };
+                };
+            }
             if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
             if (hc_w.down.isSplitParts()) {
                 if (hc_w.down.parts_len == 0 or hc_w.down.parts_len > hc_w.down.parts.len) return error.UnexpectedTensor;

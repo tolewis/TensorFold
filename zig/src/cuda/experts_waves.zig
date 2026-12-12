@@ -25,8 +25,36 @@ pub const evict_first_symbols = [3][:0]const u8{
 };
 const first = 4;
 
+/// TF_NVFP4_M8_WAVES: opt-in M=8 dispatch override when pickBase falls back to legacy non-PDL/non-EV kernel.
+/// Absent or "off" preserves exact Wave-5 pick().
+pub const M8Mode = enum { off, half, waves, one };
+
+pub fn m8Mode(s: ?[]const u8) M8Mode {
+    const o = s orelse return .off;
+    if (std.mem.eql(u8, o, "half")) return .half;
+    if (std.mem.eql(u8, o, "waves")) return .waves;
+    if (std.mem.eql(u8, o, "1")) return .one;
+    return .off;
+}
+
 /// The entry: half while its units fit `half` warps, waves past one wave of the classic kernel's `classic`, else null.
 pub fn pick(gate: bool, items: usize, nb: usize, half: usize, classic: usize) ?usize {
+    if (std.c.getenv("TF_NVFP4_M8_WAVES")) |v| return pickMode(gate, items, nb, half, classic, m8Mode(std.mem.span(v)));
+    return pickBase(gate, items, nb, half, classic);
+}
+
+pub fn pickMode(gate: bool, items: usize, nb: usize, half: usize, classic: usize, m: M8Mode) ?usize {
+    if (m == .one and gate) return first + 2;
+    const base = pickBase(gate, items, nb, half, classic);
+    if (base != null) return base;
+    return switch (m) {
+        .off => null,
+        .half => if (gate) first + 2 else null,
+        .one, .waves => if (gate) first else first + 1,
+    };
+}
+
+fn pickBase(gate: bool, items: usize, nb: usize, half: usize, classic: usize) ?usize {
     if (gate and 2 * items * nb <= half) return first + 2;
     if (items * nb <= classic) return null;
     return first + @as(usize, if (gate) 0 else 1);
@@ -93,4 +121,19 @@ test "NVFP4 decode CTA geometry is explicit, bounded and defaults to four warps"
     try std.testing.expectEqual(@as(usize, 1), try Nvfp4Experts.decodeWarps("1"));
     try std.testing.expectEqual(@as(usize, 4), try Nvfp4Experts.decodeWarps("4"));
     for ([_][]const u8{ "0", "2", "8", "", "garbage" }) |v| try std.testing.expectError(error.BadExpertWarps, Nvfp4Experts.decodeWarps(v));
+}
+
+test "WP6-1 TF_NVFP4_M8_WAVES modes preserve off and route M=8 null to PDL+EV half/waves" {
+    try std.testing.expectEqual(M8Mode.off, m8Mode(null));
+    try std.testing.expectEqual(M8Mode.off, m8Mode("off"));
+    try std.testing.expectEqual(M8Mode.half, m8Mode("half"));
+    try std.testing.expectEqual(M8Mode.waves, m8Mode("waves"));
+    try std.testing.expectEqual(M8Mode.one, m8Mode("1"));
+    try std.testing.expectEqual(@as(?usize, null), pickMode(true, 64, 16, 2040, 2040, .off));
+    try std.testing.expectEqual(@as(?usize, 6), pickMode(true, 64, 16, 2040, 2040, .half));
+    try std.testing.expectEqual(@as(?usize, null), pickMode(false, 64, 16, 2040, 2040, .half));
+    try std.testing.expectEqual(@as(?usize, 4), pickMode(true, 64, 16, 2040, 2040, .waves));
+    try std.testing.expectEqual(@as(?usize, 5), pickMode(false, 64, 16, 2040, 2040, .waves));
+    try std.testing.expectEqual(@as(?usize, 6), pickMode(true, 64, 16, 2040, 2040, .one));
+    try std.testing.expectEqual(@as(?usize, 5), pickMode(false, 64, 16, 2040, 2040, .one));
 }

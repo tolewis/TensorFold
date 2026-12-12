@@ -103,6 +103,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             hc_fuse: bool = true, // TF_FLASHNEXT_HC_FUSE
             hc_pre_fuse: bool = false, // TF_FLASHNEXT_HC_PRE_FUSE
             route_plan_fuse: bool = false, // TF_FLASHNEXT_ROUTE_PLAN_FUSE
+            route_plan_gdn: bool = false, // TF_FLASHNEXT_ROUTE_PLAN_GDN
+            side_early: bool = false, // TF_FLASHNEXT_SIDE_EARLY
             in_pass: bool = true, // TF_FLASHNEXT_KEEP_INPASS
             readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
             fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
@@ -126,6 +128,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .hc_fuse = @import("cuda_batch_hc.zig").NS(S).on(),
                     .hc_pre_fuse = @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_PRE_FUSE", false) catch false,
                     .route_plan_fuse = @import("sys").environment.read(bool, "TF_FLASHNEXT_ROUTE_PLAN_FUSE", false) catch false,
+                    .route_plan_gdn = @import("sys").environment.read(bool, "TF_FLASHNEXT_ROUTE_PLAN_GDN", false) catch false,
+                    .side_early = @import("sys").environment.read(bool, "TF_FLASHNEXT_SIDE_EARLY", false) catch false,
                     .in_pass = @import("cuda_lanes_snap.zig").NS(S).keepInPass(),
                     .readout_rows = @import("cuda_chunk.zig").NS(S).readoutTileRows(),
                     .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),

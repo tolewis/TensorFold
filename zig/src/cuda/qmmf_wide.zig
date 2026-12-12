@@ -48,6 +48,7 @@ pub fn wideHeadEnabled() bool {
 
 fn wideHeadShape(m: usize, w: q.Weight) bool {
     return wideHeadEnabled() and m > 0 and m <= 16 and w.mode == .fp4 and
+        w.npad >= w.n and w.npad % 128 == 0 and
         w.sk == 1 and w.n >= 65536 and w.k == 2048;
 }
 
@@ -62,8 +63,7 @@ pub fn pick(l: q.Lane, m: usize, w: q.Weight, out: q.Out) ?Function {
     const set = l.fp4_wide orelse return null;
     if (!supported(set.sm) or (l.half_n != null and !wide)) return null;
     const p = q.planFor(m, w, l.clusters);
-    if (eligible(m, w) and (p.fused or p.bm != 16)) return null;
-    if (wide and p.fused) return null;
+    if (p.fused or p.bm != 16) return null;
     return set.functions[@backingInt(out)][@intFromBool(p.cluster)];
 }
 
@@ -118,9 +118,9 @@ test "qmmf wide head: the draft_head flag defaults off and only the wide shapes 
     const env = @import("sys").environment;
     try std.testing.expectEqual(@as(?u64, null), try env.parse("TF_FLASHNEXT_DFLASH_WIDE_HEAD", null));
     try std.testing.expect(!wideHeadEnabled());
-    const w: q.Weight = .{ .mode = .fp4, .n = 65536, .k = 2048, .sk = 1, .codes = 1, .scales = 2 };
+    const w: q.Weight = .{ .mode = .fp4, .n = 65536, .k = 2048, .npad = 65536, .sk = 1, .codes = 1, .scales = 2 };
     var lane: q.Lane = undefined;
     lane.fp4_wide = null;
     try std.testing.expectEqual(@as(?Function, null), pick(lane, 7, w, .bf16));
-    try std.testing.expect(!wideHeadShape(7, .{ .mode = .mxfp8, .n = 65536, .k = 2048, .sk = 1 }));
+    try std.testing.expect(!wideHeadShape(7, .{ .mode = .mxfp8, .n = 65536, .k = 2048, .npad = 65536, .sk = 1, .codes = 1, .scales = 2 }));
 }

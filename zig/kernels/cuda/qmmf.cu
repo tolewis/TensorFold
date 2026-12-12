@@ -11,6 +11,9 @@
 
 namespace tf_qmmf {
 
+// WP6-1: device switch Lane.load sets to 1 when TF_QMMF_EVICT_FIRST=1 (BM=16 decode weight loads only).
+extern "C" __device__ int tf_qmmf_evict_first = 0;
+
 using namespace qmm_frag;
 
 enum Mode : int { FP4 = 0, FP8 = 1, MXFP8 = 2, FP8G = 3, BF16 = 4 };

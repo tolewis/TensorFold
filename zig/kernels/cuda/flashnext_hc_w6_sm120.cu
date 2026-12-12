@@ -103,14 +103,14 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_up_mix_fused_sm120(
     for (int c = tid; c < 512; c += 128) {
         const int row = c >> 5, chunk = c & 31;
         cp16z(u.p1.act + row * 132 + chunk * 4,
-              ACT + (row < M ? row : M - 1) * LOW * 2 + chunk * 16, row < M);
+              ACT + static_cast<long long>(row < M ? row : M - 1) * LOW + chunk * 8, row < M);
     }
 #pragma unroll
     for (int i = tid; i < 2048; i += 128)
-        cp16_cg_hint(u.p1.codes[0][0][0] + i * 16, CODES + cta * 32768 + i * 16, policy);
+        cp16_cg_hint(u.p1.codes[0][0][0] + i * 16, CODES + static_cast<long long>(cta) * 32768 + i * 16, policy);
 #pragma unroll
     for (int i = tid; i < 64; i += 128)
-        cp16_cg_hint(u.p1.scales[0][0][0] + i * 16, SCALES + cta * 1024 + i * 16, policy);
+        cp16_cg_hint(u.p1.scales[0][0][0] + i * 16, SCALES + static_cast<long long>(cta) * 1024 + i * 16, policy);
     cp_commit();
     cp_wait<0>();
     __syncthreads();
@@ -157,7 +157,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_up_mix_fused_sm120(
             const int row = row0 + 8 * (e >> 1);
             const int col = jj * 8 + 2 * t + (e & 1);
             const float u_val = rbf(acc[jj][e]);
-            const float nv = bf(NORM[(row * SS + warp) * D_ + cta * 32 + col]);
+            const float nv = row < M ? bf(NORM[(static_cast<long long>(row) * SS + warp) * D_ + cta * 32 + col]) : 0.0f;
             u.p2.part[warp][row][col] = rbf(__fmul_rn(bsig(u_val), nv));
         }
     }
@@ -190,7 +190,7 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
     flashnext_pdl::enter();
     if (K != DOWN_K || M < 1 || M > 16 || N < 1 || N > 384) { __trap(); return; }
     const int n0 = blockIdx.x * 16, slice = blockIdx.y;
-    const int t64 = n0 / 64, kg64 = K / 64, kg32 = K / 32;
+    const int t64 = n0 / 64, a0 = (n0 & 63) >> 3, kg64 = K / 64;
     __shared__ struct __align__(128) Smem {
         uint32_t act[16 * 260];              // [16][520] bf16, 16640 B, 4-bank row skew
         uint8_t codes[2][8][512];            // [n8 tile][g64][lane*16 + byte], 8192 B
@@ -205,17 +205,17 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
     for (int c = tid; c < 1024; c += 64) {
         const int row = c >> 6, chunk = c & 63;
         cp16z(u.act + row * 260 + chunk * 4,
-              X + (row < M ? row : M - 1) * K * 2 + slice * SLICE * 2 + chunk * 16, row < M);
+              X + static_cast<long long>(row < M ? row : M - 1) * K + slice * SLICE + chunk * 8, row < M);
     }
 #pragma unroll
     for (int c = tid; c < 512; c += 64) {
         const int blk = c >> 5, off = c & 31, jj2 = blk >> 3, g64 = blk & 7;
         cp16_cg_hint(u.codes[jj2][g64] + off * 16,
-                     CODES + ((t64 * kg64 + slice * 8 + g64) * 8 + jj2) * 512, policy);
+                     CODES + ((static_cast<long long>(t64) * kg64 + slice * 8 + g64) * 8 + a0 + jj2) * 512 + off * 16, policy);
     }
     for (int idx = tid; idx < 256; idx += 64) {
         const int col = idx >> 4, g = idx & 15, g_glob = slice * 16 + g;
-        u.scales[col][g] = __ldg(SCALES + ((t64 * kg32 + g_glob / 2) * 64 + (n0 + col) % 64) * 2 + g_glob % 2);
+        u.scales[col][g] = __ldg(SCALES + ((static_cast<long long>(t64) * kg64 + (g_glob >> 1)) * 64 + ((n0 + col) & 63)) * 2 + (g_glob & 1));
     }
     cp_commit();
     cp_wait<0>();
@@ -229,7 +229,7 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
     for (int g = 0; g < 16; ++g) {
         uint32_t a[2][4];
         a_frags(reinterpret_cast<const __nv_bfloat16*>(u.act) + g * 32, 520, a);
-        const uint8_t* w = u.codes[warp][g >> 1] + lane * 16 + (g & 1) * 4;
+        const uint8_t* w = u.codes[warp][g >> 1] + lane * 16 + (g & 1) * 8;
         const uint32_t w0 = *reinterpret_cast<const uint32_t*>(w);
         const uint32_t w1 = *reinterpret_cast<const uint32_t*>(w + 4);
         float d[4];
@@ -247,40 +247,40 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const int row = row0 + 8 * (e >> 1), col = n0 + warp * 8 + 2 * t + (e & 1);
-        if (row < M && col < N) PART[(slice * M + row) * NDN + col] = acc[e];
+        if (row < M && col < N) PART[(static_cast<long long>(slice) * M + row) * N + col] = acc[e];
     }
 }
 
 // Kernel 3: the SK=16 reduce_act, the fn_hc_reduce_act_sk1_q4 body with the
-// qmmf f32 slice sum. PART [16, M, NDN] f32; ACT [M, LOW] bf16, INJ [M, SS]
+// qmmf f32 slice sum. PART [16, M, NDN_] f32; ACT [M, LOW] bf16, INJ [M, SS]
 // bf16 (HAS_INJ), XS [M, LOW/32] f32. Grid (M, 1, 1), block 288, no SMEM.
 extern "C" __global__ void __launch_bounds__(288) fn_hc_reduce_act_sk16_q4(
         const float* PART, __nv_bfloat16* ACT, float* XS, __nv_bfloat16* INJ,
         int M, int S_, int LOW_, int HAS_INJ, int NDN_) {
     flashnext_pdl::enter();
-    if (S_ != SS || LOW_ != LOW || NDN_ != NDN || M < 1 || M > 16) { __trap(); return; }
+    if (S_ != SS || LOW_ != LOW || (NDN_ != LOW && NDN_ != NDN) || M < 1 || M > 16) { __trap(); return; }
     const int r = blockIdx.x, i = threadIdx.x;
     if (i >= LOW + (HAS_INJ ? S_ : 0)) return;
     // The 16 slices in ascending order, serial __fadd_rn from PART[slice=0],
     // then the fn_hc_reduce_act_sk1_q4 body: rbf(fdiv(rbf(v), S)), bsilu or
     // 2*bsig, and the serial warp group sum for XS (0 SMEM, 0 syncthreads).
     if (i < LOW) {
-        float v = PART[r * NDN + i];
+        float v = PART[static_cast<long long>(r) * NDN_ + i];
 #pragma unroll
-        for (int s = 1; s < SK; ++s) v = __fadd_rn(v, PART[(s * M + r) * NDN + i]);
+        for (int s = 1; s < SK; ++s) v = __fadd_rn(v, PART[(static_cast<long long>(s) * M + r) * NDN_ + i]);
         v = rbf(__fdiv_rn(rbf(v), (float)S_));
         const float a = bsilu(v);
-        ACT[r * LOW + i] = __float2bfloat16_rn(a);
+        ACT[static_cast<long long>(r) * LOW + i] = __float2bfloat16_rn(a);
         float sum = 0.0f;
 #pragma unroll
         for (int k = 0; k < 32; ++k) sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, a, k));
-        if ((i & 31) == 0) XS[r * (LOW / 32) + (i >> 5)] = sum;
+        if ((i & 31) == 0) XS[static_cast<long long>(r) * (LOW / 32) + (i >> 5)] = sum;
     } else if (HAS_INJ && i < LOW + S_) {
-        float v = PART[r * NDN + i];
+        float v = PART[static_cast<long long>(r) * NDN_ + i];
 #pragma unroll
-        for (int s = 1; s < SK; ++s) v = __fadd_rn(v, PART[(s * M + r) * NDN + i]);
+        for (int s = 1; s < SK; ++s) v = __fadd_rn(v, PART[(static_cast<long long>(s) * M + r) * NDN_ + i]);
         v = rbf(__fdiv_rn(rbf(v), (float)S_));
-        INJ[r * S_ + (i - LOW)] = __float2bfloat16_rn(__fmul_rn(2.0f, bsig(v)));
+        INJ[static_cast<long long>(r) * S_ + (i - LOW)] = __float2bfloat16_rn(__fmul_rn(2.0f, bsig(v)));
     }
 }
 }  // namespace tf_hc_w6

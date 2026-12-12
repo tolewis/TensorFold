@@ -118,7 +118,7 @@ pub fn downCodeAddr(col: usize, k: usize, kg64: usize) usize {
 }
 
 /// The byte of (col, 32-group g) in the WP5-6 mxfp8 packScales buffer:
-/// [npad/64][k/32][64][2], byte (g % 2) of column col.
-pub fn downScaleAddr(col: usize, g: usize, kg32: usize) usize {
-    return ((col / 64) * kg32 + g / 2) * 128 + (col % 64) * 2 + (g % 2);
+/// [npad/64][k/64][64][2], byte (g % 2) of column col.
+pub fn downScaleAddr(col: usize, g: usize, kg64: usize) usize {
+    return ((col / 64) * kg64 + g / 2) * 128 + (col % 64) * 2 + (g % 2);
 }
