@@ -51,4 +51,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const msg_starts_run = b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} }));
     b.step("test-flashnext-message-starts-host", "Flash Next's proven message starts, cut plan, budget and cache-off parity").dependOn(&msg_starts_run.step);
     all.dependOn(&msg_starts_run.step);
+    const dense_quant_run = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "dense quant:", "wave split-K:", "cuda_dflash_head:" } }));
+    b.step("test-flashnext-dense-quant-host", "Load-time MXFP8/NVFP4 dense projection encoders and sm_12x wave-balanced split-K, without a GPU").dependOn(&dense_quant_run.step);
+    all.dependOn(&dense_quant_run.step);
 }
