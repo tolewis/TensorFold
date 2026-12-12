@@ -97,9 +97,9 @@ test "grid, scratch, and helper constants" {
     try std.testing.expectEqual(d.gridPrep(32), [_]c_int{ 32, 32, 1 });
     try std.testing.expectEqual(d.gridRecur(), [_]c_int{ 32, 8, 1 });
     try std.testing.expectEqual(d.scratch_per_header, 9_249 * 4);
-    try std.testing.expectEqual(d.recur_smem_bytes, (16 * (d.dk + 4) + d.chunk * (d.dv_tile + 4)) * 4); // 13568
-    try std.testing.expectEqual(d.blockDimPrep(), @as(c_int, 256));
-    try std.testing.expectEqual(d.blockDimRecur(), @as(c_int, 64));
+    try std.testing.expectEqual(d.recur_smem_bytes, 37_888);
+    try std.testing.expectEqual(d.blockDimPrep(), @as(c_int, 128));
+    try std.testing.expectEqual(d.blockDimRecur(), @as(c_int, 128));
     try std.testing.expectEqual(d.nChunks(2048), 64);
     try std.testing.expectEqual(d.nChunks(1), 1);
     try std.testing.expectEqual(d.nChunks(65), 3);
@@ -350,4 +350,51 @@ test "wyChain with unit decay g=1 and beta 0..2 stays exact and finite" {
         try std.testing.expect(@abs(a - b) <= 1e-6);
     }
     for (stA64, stB64) |a, b| try std.testing.expect(@abs(a - b) <= 1e-6);
+}
+
+test "wyChainBf16x2 2-split BF16 matches serial fp32 tightly and beats TF32" {
+    // Pin WP5-3 accuracy: 3-term BF16-2split (hi*hi + hi*lo + lo*hi) achieves ~16-bit mantissa (~1.5e-5/step)
+    // vs TF32's 10-bit mantissa (~1e-3/step), preventing long-context 40k state drift.
+    const rows = 33; // 1 full chunk + 1 tail row (fast in debug mode across all 32 heads)
+    var rng = Rng{ .s = 90210 };
+    const inp = buildInputs(&rng, rows, false);
+    defer std.heap.page_allocator.free(inp.qn);
+    defer std.heap.page_allocator.free(inp.kn);
+    defer std.heap.page_allocator.free(inp.v);
+    defer std.heap.page_allocator.free(inp.gb);
+    defer std.heap.page_allocator.free(inp.st);
+    const ys_ser = std.heap.page_allocator.alloc(f32, rows * d.nv * d.dv) catch @panic("oom");
+    const st_ser = std.heap.page_allocator.alloc(f32, d.nv * d.dv * d.dk) catch @panic("oom");
+    const ys_bf2 = std.heap.page_allocator.alloc(f32, rows * d.nv * d.dv) catch @panic("oom");
+    const st_bf2 = std.heap.page_allocator.alloc(f32, d.nv * d.dv * d.dk) catch @panic("oom");
+    const ys_tf32 = std.heap.page_allocator.alloc(f32, rows * d.nv * d.dv) catch @panic("oom");
+    const st_tf32 = std.heap.page_allocator.alloc(f32, d.nv * d.dv * d.dk) catch @panic("oom");
+    defer std.heap.page_allocator.free(ys_ser);
+    defer std.heap.page_allocator.free(st_ser);
+    defer std.heap.page_allocator.free(ys_bf2);
+    defer std.heap.page_allocator.free(st_bf2);
+    defer std.heap.page_allocator.free(ys_tf32);
+    defer std.heap.page_allocator.free(st_tf32);
+    d.serialChain(f32, inp.qn, inp.kn, inp.v, inp.gb, inp.st, rows, st_ser, ys_ser);
+    d.wyChainBf16x2(inp.qn, inp.kn, inp.v, inp.gb, inp.st, rows, st_bf2, ys_bf2);
+    d.wyChain(f32, true, inp.qn, inp.kn, inp.v, inp.gb, inp.st, rows, st_tf32, ys_tf32);
+
+    var num_bf2: f64 = 0;
+    var num_tf32: f64 = 0;
+    var den: f64 = 0;
+    for (st_ser, st_bf2, st_tf32) |s, b, t| {
+        const db: f64 = @as(f64, b) - @as(f64, s);
+        const dt: f64 = @as(f64, t) - @as(f64, s);
+        const ds: f64 = @as(f64, s);
+        num_bf2 += db * db;
+        num_tf32 += dt * dt;
+        den += ds * ds;
+    }
+    const rel_bf2 = @sqrt(num_bf2 / (den + 1e-30));
+    const rel_tf32 = @sqrt(num_tf32 / (den + 1e-30));
+    try std.testing.expect(rel_bf2 < 5e-5);
+    try std.testing.expect(rel_bf2 * 10.0 < rel_tf32);
+
+    const md = maxDiff(ys_ser, ys_bf2);
+    try std.testing.expect(md.cos >= 0.999999);
 }

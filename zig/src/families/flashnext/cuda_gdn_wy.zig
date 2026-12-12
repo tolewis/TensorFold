@@ -47,15 +47,17 @@ pub fn gridRecur() [3]c_int {
 }
 
 pub fn blockDimPrep() c_int {
-    return 256;
+    return 128;
 }
 
 pub fn blockDimRecur() c_int {
-    return 64;
+    return 128;
 }
 
-/// Kernel 2 SMEM per block: sSt dv_tile x (dk + 4) (8448 B) + sUc chunk x (dv_tile + 4) (2560 B).
-pub const recur_smem_bytes: usize = (dv_tile * (dk + 4) + chunk * (dv_tile + 4)) * 4; // 8448 + 2560 = 11008
+/// Kernel 2 static SMEM per block (Wave 5 BF16-2split TC):
+/// sSt[16][132] f32 (8448) + sStHi/Lo[16][136] bf16 (8704) + sMatHi/Lo[32][136] bf16 (17408)
+/// + sUcHi/Lo[32][24] bf16 (3072) + sEg/sFac[32] f32 (256) = 37888 B (< 40 KiB, 2 CTAs/SM).
+pub const recur_smem_bytes: usize = 37888;
 
 /// fp32 scratch per (chunk, hv) header: 2 x [chunk][dk] + [chunk][chunk] + [chunk] + G_end entry.
 pub const scratch_per_header: usize = (2 * chunk * dk + chunk * chunk + chunk + 1) * 4;
@@ -276,6 +278,121 @@ pub fn wyChain(comptime T: type, comptime tf32round: bool, qn: []const T, kn: []
                         const fac = expc(T, Gend - G[s]); // <= 1: direct difference, no division
                         const kk = kn[(r0 + s) * nk * dk + hk * dk + cc ..][0];
                         sum = sum + mulT(T, tf32round, Uc[s][rr], fac * kk);
+                    }
+                    St[rr][cc] = sum;
+                }
+            }
+        }
+        for (0..dv * dk) |i| state_out[hv * dv * dk + i] = St[i / dk][i % dk];
+    }
+}
+
+/// Wave 5 BF16-2split (Ozaki) product: hi = bf16(x), lo = bf16(x - hi), 3-term hi*hi + hi*lo + lo*hi (~16-bit mantissa).
+pub fn bf16x2Mul(x: f32, y: f32) f32 {
+    const xh = bfT(x);
+    const xl = bfT(x - xh);
+    const yh = bfT(y);
+    const yl = bfT(y - yh);
+    return xh * yh + xh * yl + xl * yh;
+}
+
+/// Wave 5 BF16-2split chunked-WY CPU reference mirroring every 3-term m16n8k16 GEMM in flashnext_gdn_wy.cu.
+pub fn wyChainBf16x2(qn: []const f32, kn: []const f32, v: []const f32, gb: []const f32, state_in: []const f32, rows: usize, state_out: []f32, ys: []f32) void {
+    const C = chunk;
+    for (0..nv) |hv| {
+        const hk = hv / (nv / nk);
+        var St: [dv][dk]f32 = undefined;
+        for (0..dv * dk) |i| St[i / dk][i % dk] = state_in[hv * dv * dk + i];
+        for (0..nChunks(rows)) |ci| {
+            const r0 = ci * C;
+            const L = if (rows - r0 < C) rows - r0 else C;
+            var Glog: [C]f32 = undefined;
+            var beta: [C]f32 = undefined;
+            var G: [C]f32 = undefined;
+            for (0..C) |t| {
+                Glog[t] = if (t < L) loggT(gb[(r0 + t) * nv * 2 + hv * 2]) else 0;
+                beta[t] = if (t < L) gb[(r0 + t) * nv * 2 + hv * 2 + 1] else 0;
+            }
+            {
+                var acc: f32 = 0;
+                for (0..C) |t| {
+                    acc = acc + Glog[t];
+                    G[t] = acc;
+                }
+            }
+            var A: [C][C]f32 = undefined;
+            for (0..C) |s| {
+                for (0..C) |j| {
+                    if (s == j) {
+                        A[s][j] = 1;
+                    } else if (j < s and s < L) {
+                        var dot: f32 = 0;
+                        for (0..dk) |cc| {
+                            dot += bf16x2Mul(kn[(r0 + s) * nk * dk + hk * dk + cc], kn[(r0 + j) * nk * dk + hk * dk + cc]);
+                        }
+                        A[s][j] = beta[s] * expT(G[s] - G[j]) * dot;
+                    } else A[s][j] = 0;
+                }
+            }
+            var Tm: [C][C]f32 = undefined;
+            for (0..C) |s| {
+                for (0..C) |j| {
+                    if (j == s) Tm[s][j] = 1 else if (j < s) {
+                        var sum: f32 = 0;
+                        for (j..s) |m| sum = sum + A[s][m] * Tm[m][j];
+                        Tm[s][j] = -sum;
+                    } else Tm[s][j] = 0;
+                }
+            }
+            var U: [C][dk]f32 = @splat(@splat(0));
+            var Wm: [C][dk]f32 = @splat(@splat(0));
+            for (0..L) |s| {
+                for (0..dk) |ccd| {
+                    var usum: f32 = 0;
+                    var wsum: f32 = 0;
+                    for (0..s + 1) |j| {
+                        usum += bf16x2Mul(Tm[s][j], beta[j] * v[(r0 + j) * nv * dv + hv * dv + ccd]);
+                        wsum += bf16x2Mul(Tm[s][j], beta[j] * expT(G[j]) * kn[(r0 + j) * nk * dk + hk * dk + ccd]);
+                    }
+                    U[s][ccd] = usum;
+                    Wm[s][ccd] = wsum;
+                }
+            }
+            var M: [C][C]f32 = @splat(@splat(0));
+            for (0..L) |t| {
+                for (0..t + 1) |s| {
+                    var dot: f32 = 0;
+                    for (0..dk) |cc| {
+                        dot += bf16x2Mul(qn[(r0 + t) * nk * dk + hk * dk + cc], kn[(r0 + s) * nk * dk + hk * dk + cc]);
+                    }
+                    M[t][s] = expT(G[t] - G[s]) * dot;
+                }
+            }
+            var Uc: [C][dv]f32 = undefined;
+            for (0..C) |s| {
+                for (0..dv) |rr| {
+                    var dot: f32 = 0;
+                    for (0..dk) |cc| dot += bf16x2Mul(Wm[s][cc], St[rr][cc]);
+                    Uc[s][rr] = U[s][rr] - dot;
+                }
+            }
+            for (0..L) |t| {
+                const row = r0 + t;
+                const eg = expT(G[t]);
+                for (0..dv) |rr| {
+                    var o: f32 = 0;
+                    for (0..dk) |cc| o += bf16x2Mul(eg * qn[(r0 + t) * nk * dk + hk * dk + cc], St[rr][cc]);
+                    for (0..t + 1) |s| o += bf16x2Mul(M[t][s], Uc[s][rr]);
+                    ys[row * nv * dv + hv * dv + rr] = bfT(o);
+                }
+            }
+            const Gend: f32 = if (L == 0) 0 else G[L - 1];
+            for (0..dv) |rr| {
+                for (0..dk) |cc| {
+                    var sum: f32 = expT(Gend) * St[rr][cc];
+                    for (0..L) |s| {
+                        const fac = expT(Gend - G[s]);
+                        sum += bf16x2Mul(Uc[s][rr], fac * kn[(r0 + s) * nk * dk + hk * dk + cc]);
                     }
                     St[rr][cc] = sum;
                 }
