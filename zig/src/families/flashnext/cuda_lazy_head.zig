@@ -6,6 +6,8 @@ const std = @import("std");
 
 pub const dim: u32 = 2048;
 pub const max_rows: u32 = 16;
+/// On sm_120, Q8xQ8 __dp4a lazy head beats BF16 Tensor Core qmmf up to 8 rows (1..8); above 8 rows qmmf wins.
+pub const max_dispatch_rows: u32 = 8;
 pub const max_cand: u32 = 4096;
 pub const scan_grid: u32 = 680; // 4 x 170 SMs on sm_120
 pub const scan_block: u32 = 256; // 8 warps per block

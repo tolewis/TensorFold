@@ -383,7 +383,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     var best_ms: f64 = std.math.inf(f64);
                     for (0..4) |run| {
                         const t0 = nowMs(e.io);
-                        if (e.lazy_head) |*lh| if (w <= @import("cuda_lazy_head.zig").max_rows) {
+                        if (e.lazy_head) |*lh| if (w <= @import("cuda_lazy_head.zig").max_dispatch_rows) {
                             try self.verifyMode(Tri, tri, e, stream, &seq, &d, &lane, probe_ids[0..w], true);
                             try lh.downloadArgmax(stream, w, sampled[0..w]);
                         } else {
