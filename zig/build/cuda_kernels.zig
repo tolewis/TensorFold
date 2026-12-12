@@ -162,6 +162,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "ck_lane", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 80 }, // lane4.cu A8, FP8 x FP8; sm_12xa fp8 mma
     .{ .name = "ck_experts", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 80 }, // ours: NVFP4 x NVFP4 experts (sm_121a)
     .{ .name = "nvfp4_experts_w4a4_sm120", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 80 }, // ours: NVFP4 experts' prompt tiles, rows quantized, on the sm_12xa FP4 mma
+    .{ .name = "nvfp4_experts_w4a8_sm120", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 }, // WP5-4: NVFP4 down_proj prompt tiles on sm_120a MXFP8 E4M3 MMA
     .{ .name = "norms", .flags = &.{"-O3"} }, // ours: RMS norm rows for every family (cuda/norms.zig)
     .{ .name = "nvfp4_round", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: bf16 rows rounded to NVFP4 in place (cuda/nvfp4_round.zig)
     .{ .name = "embed_rows", .flags = &.{"-O3"} }, // ours: MLX affine and bf16 token rows (cuda/embed_rows.zig)

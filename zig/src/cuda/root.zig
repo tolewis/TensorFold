@@ -52,6 +52,7 @@ pub const exlr8 = @import("exlr8.zig");
 pub const experts_tile = @import("experts_tile.zig");
 pub const nvfp4 = @import("nvfp4.zig");
 pub const nvfp4_w4a4 = @import("nvfp4_w4a4.zig");
+pub const nvfp4_w4a8 = @import("nvfp4_w4a8.zig");
 pub const segments = @import("segments.zig");
 pub const grouped = @import("grouped.zig");
 pub const qlinear = @import("qlinear.zig");
@@ -187,6 +188,7 @@ test {
     _ = @import("nvfp4.zig");
     _ = @import("experts_tile.zig");
     _ = @import("nvfp4_w4a4.zig");
+    _ = @import("nvfp4_w4a8.zig");
     _ = exl3;
     _ = exl3_experts;
     _ = exl3_upload;

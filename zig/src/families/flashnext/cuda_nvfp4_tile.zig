@@ -34,9 +34,18 @@ pub fn w4a4(k: anytype, pt: usize, epi: cuda.experts.Epi, l: cuda.experts.Layer,
     return if (w.takes(cuda.nvfp4_w4a4.min_capability, epi, l, rows)) w else null;
 }
 
-/// `run`, with the W4A4 tiles in its place when `w4a4` takes the call.
+/// The W4A8 down_f32 tiles when opted in (TF_FLASHNEXT_W4A8_DOWN=1), prompt form, rows enough.
+pub fn w4a8(k: anytype, pt: usize, epi: cuda.experts.Epi, l: cuda.experts.Layer, rows: usize) ?*const cuda.nvfp4_w4a8.W4a8 {
+    if (comptime !@hasField(@typeInfo(@TypeOf(k)).pointer.child, "w4a8")) return null;
+    if (pt == 16) return null;
+    const w = if (k.w4a8) |*w| w else return null;
+    return if (w.takes(cuda.nvfp4_w4a8.min_capability, epi, l, rows)) w else null;
+}
+
+/// `run`, with the W4A4 / W4A8 tiles in its place when opted in and eligible.
 pub fn runRows(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32, rows: usize) !void {
     if (w4a4(k, pt, epi, l, rows)) |w| return w.run(s, epi, in, l, p, out, items, skip, rows);
+    if (w4a8(k, pt, epi, l, rows)) |w| return w.run(s, epi, in, l, p, out, items, skip, rows);
     return run(k, pt, s, epi, in, l, p, out, items, skip);
 }
 
