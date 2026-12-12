@@ -229,6 +229,76 @@ test "dense quant: one NVFP4 tensor scale across stitched parts of very differen
     try testing.expect(worst_stitched < worst_alone * 1.25 + 0.01);
 }
 
+test "dense quant: nvfp4_gdn_ffn keeps FFN and GDN NVFP4, folds QSA back to MXFP8" {
+    try testing.expectEqual(dq.Mode.nvfp4_gdn_ffn, try dq.parseMode("nvfp4_gdn_ffn"));
+    try testing.expectEqual(dq.Mode.nvfp4_gdn_ffn, try dq.parseMode(" nvfp4_gdn_ffn"));
+    try testing.expectEqual(@as(?dq.Format, .nvfp4), dq.formatFor(.nvfp4_gdn_ffn, .gdn));
+    try testing.expectEqual(@as(?dq.Format, .nvfp4), dq.formatFor(.nvfp4_gdn_ffn, .shared_expert));
+    try testing.expectEqual(@as(?dq.Format, .mxfp8), dq.formatFor(.nvfp4_gdn_ffn, .qsa));
+    const gdn = "language_model.model.layers.2.linear_attn";
+    const qsa = "language_model.model.layers.3.self_attn";
+    const shared = "language_model.model.layers.4.mlp.shared_expert.down_proj";
+    try testing.expectEqual(@as(?dq.Format, .nvfp4), dq.decide(.nvfp4_gdn_ffn, gdn, 8192, 2048));
+    try testing.expectEqual(@as(?dq.Format, .nvfp4), dq.decide(.nvfp4_gdn_ffn, shared, 512, 2048));
+    try testing.expectEqual(@as(?dq.Format, .mxfp8), dq.decide(.nvfp4_gdn_ffn, qsa, 4096, 2048));
+    // the tiny decay gates and indexer rows keep their mxfp8 per-group scales, not one shared NVFP4 scale
+    try testing.expect(dq.isControlPart(".in_proj_b", 64));
+    try testing.expect(dq.isControlPart(".in_proj_a", 64));
+    try testing.expect(dq.isControlPart(".indexer.index_qk_proj", 64));
+    try testing.expect(!dq.isControlPart(".in_proj_qkv", 10240));
+    try testing.expect(!dq.isControlPart(".in_proj_z", 6144));
+    try testing.expect(dq.isControlPart(".in_proj_z", 128)); // anything at or under 128 rows stays out of the shared scale
+}
+
+test "dense quant: split-decode keeps stitched GDN part accuracy where one shared scale dilutes it" {
+    const gpa = testing.allocator;
+    const k: usize = 512;
+    const rows = [_]usize{ 192, 64 }; // qkv-part and the tiny decay part
+    const spreads = [_]f32{ 0.04, 0.0005 }; // per-part dynamic ranges, ~80x apart
+    var n: usize = 0;
+    for (rows) |r| n += r;
+    const all = try gpa.alloc(f32, n * k);
+    defer gpa.free(all);
+    var at: usize = 0;
+    for (rows, spreads, 0..) |r, s, i| {
+        const part = try weights(gpa, 0x4D1_6000 + i, r * k, s);
+        defer gpa.free(part);
+        @memcpy(all[at * k ..][0 .. r * k], part);
+        at += r;
+    }
+    const raw = try bf16Bytes(gpa, all);
+    defer gpa.free(raw);
+    // one shared NVFP4 scale: joint error on the tiny part vs a scale per part
+    var joint = try dq.encodeNvfp4(gpa, raw, n, k, 2);
+    defer joint.deinit(gpa);
+    const back_j = try projection.dequantNvfp4Bf16(gpa, joint.codes, joint.scales, joint.global_scale, n, k, null);
+    defer gpa.free(back_j);
+    var err_joint: f64 = 0;
+    var err_own: f64 = 0;
+    var row_at: usize = 0;
+    var byte_at: usize = 0;
+    for (rows) |r| {
+        err_joint += relRms(all, back_j, row_at, row_at + r, k);
+        row_at += r;
+        var own = try dq.encodeNvfp4(gpa, raw[byte_at..][0 .. r * k * 2], r, k, 1);
+        defer own.deinit(gpa);
+        const own_back = try projection.dequantNvfp4Bf16(gpa, own.codes, own.scales, own.global_scale, r, k, null);
+        defer gpa.free(own_back);
+        err_own += relRms(all, own_back, 0, r, k);
+        byte_at += r * k * 2;
+    }
+    // split: each part carries its own scale, so each part keeps its own accuracy
+    const names = [_][]const u8{ ".in_proj_qkv", ".in_proj_b" };
+    var split = try dq.decodeSplit(gpa, null, &rows, raw, k, &names);
+    defer if (split) |*p| p.free();
+    try testing.expect(split != null);
+    try testing.expect(split.?.isSplitParts());
+    try testing.expectEqual(split.?.parts_len, 2);
+    try testing.expectEqual(split.?.parts[0].weight.mode, qmmf.Mode.fp4);
+    try testing.expectEqual(split.?.parts[1].weight.mode, qmmf.Mode.mxfp8);
+    try testing.expect(err_joint <= err_own * 1.25 + 0.01);
+}
+
 test "dense quant: resident bytes drop 1.94x for MXFP8 and 3.55x for NVFP4, and match the packed planes" {
     const gpa = testing.allocator;
     const n: usize = 256;
