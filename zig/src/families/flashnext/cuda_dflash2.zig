@@ -45,9 +45,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds())) / 1e6;
         }
 
-        /// Allocate verify-only target state and DFlash2 KV ring for one stream lane.
-        pub fn openLane(gpa: std.mem.Allocator, e: *prompt.Engine, stream: cuda.Stream, cap: usize, draft_slot: *?mtp.Draft, dflash_slot: *?Lane) !void {
-            draft_slot.* = try mtp.Draft.initVerifyOnly(gpa, e.driver, stream, cap, e.heads);
+        /// Allocate DFlash2 KV ring, plus verify/rollback target state when `with_verify` (`max_new > 0`).
+        /// A `max_new == 0` warm-turn pass never verifies or drafts, but must still track DFlash2 KV rings
+        /// so snapshots it saves into the prompt cache remain restorable by drafted foreground requests.
+        pub fn openLane(gpa: std.mem.Allocator, e: *prompt.Engine, stream: cuda.Stream, cap: usize, with_verify: bool, draft_slot: *?mtp.Draft, dflash_slot: *?Lane) !void {
+            if (with_verify) draft_slot.* = try mtp.Draft.initVerifyOnly(gpa, e.driver, stream, cap, e.heads);
+            errdefer if (draft_slot.*) |*d| {
+                d.deinit();
+                draft_slot.* = null;
+            };
             dflash_slot.* = try Lane.init(e.driver, e.chunk);
         }
 

@@ -99,4 +99,8 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     b.step("test-flashnext-hc-mxfp8-host", "WP5-6 HC quant flags + fast HC mix fast-glue parity, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hc_mxfp8 })).step);
     const attn_fp8_tc = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_attn_fp8_tc_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } } });
     b.step("test-flashnext-attn-fp8-tc-host", "WP5-5 sm_120a FP8 TC QSA prefill reference + 0-ULP fn_attn_merge_gate parity, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = attn_fp8_tc })).step);
+    const dflash_warm = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_lanes_dflash_warm_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
+    var warm_imports = family.import_table.iterator();
+    while (warm_imports.next()) |e| dflash_warm.addImport(e.key_ptr.*, e.value_ptr.*);
+    b.step("test-flashnext-dflash2-warm-host", "DFlash2 warm-turn (max_new == 0) KV-ring snapshot save and foreground restore without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dflash_warm, .filters = &.{ "a reply's warm pass", "four concurrent streams", "eight concurrent streams", "Flash Next DFlash2" } })).step);
 }

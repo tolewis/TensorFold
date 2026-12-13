@@ -301,7 +301,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
             fn open(self: *Cuda, s: *lanes.Stream) !*Lane {
                 const ids = s.prompt();
                 if (ids.len == 0 or ids.len + s.max_new > self.context) return error.PromptTooLong;
-                const drafting = (self.head != null or (self.dflash != null and s.max_new > 0)) and s.drafts;
+                const drafting = (self.head != null or self.dflash != null) and s.drafts;
                 var begun = try shares.begin(self, s, drafting); // TF_KV_SHARE: pages to adopt, their state, marks
                 defer begun.deinit(self.gpa, if (self.kv.pool) |p| &p.pool else null);
                 const gop = try self.lanes.getOrPut(self.gpa, s);
@@ -312,7 +312,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                     s.proposer = null;
                 }
                 // a window's rows past the reply's last token (its drafts) still need cache slots
-                const cap = @min(ids.len + s.max_new + (if (drafting) mtp.bufferRows() else 0), prompt.max_tokens);
+                const cap = @min(ids.len + s.max_new + (if (drafting and (self.head != null or s.max_new > 0)) mtp.bufferRows() else 0), prompt.max_tokens);
                 const from = self.kv.choose();
                 // a contiguous lane's fixed-size buffers from the parts kept from an earlier stream
                 var part_seq: ?cuda.DeviceBuffer = null;
@@ -331,7 +331,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                     dropLane(self, l);
                     self.lanes.removeByPtr(gop.key_ptr);
                 }
-                if (drafting and self.dflash != null) try dflash2.openLane(self.gpa, self.engine, self.stream, cap, &l.draft, &l.dflash) else if (drafting and from != .pool and l.part_seq != null) {
+                if (drafting and self.dflash != null) try dflash2.openLane(self.gpa, self.engine, self.stream, cap, s.max_new > 0, &l.draft, &l.dflash) else if (drafting and from != .pool and l.part_seq != null) {
                     l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
                     l.draft = try mtp.Draft.initPartsMode(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?, self.engine.kv8);
                 } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.initMode(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, self.engine.kv8);
@@ -617,7 +617,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
         test {
             _ = @import("cuda_images_test.zig").NS(S).Cases(Cuda, Cuda.open, dropLane);
             _ = @import("cuda_lanes_restore_test.zig").NS(S).Cases(Cuda, Cuda.open, snaps.restore, dropLane);
-            _ = @import("cuda_lanes_admission_test.zig").NS(S).Cases(Cuda, Cuda.open, dropLane);
+            _ = @import("cuda_lanes_admission_test.zig").NS(S).Cases(Cuda, Cuda.open, snaps, dropLane);
             _ = @import("cuda_score.zig").NS(S).CapabilityCases(Cuda);
             _ = @import("cuda_lanes_vision_test.zig").NS(S).Cases(@This());
             _ = @import("cuda_lanes_load.zig").NS(S).EnvRefusalCases(@This());
