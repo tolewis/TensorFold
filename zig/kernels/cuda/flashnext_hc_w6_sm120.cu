@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 #include "common/cp_async.cuh"
+#include "common/cp_async_cta.cuh"
 #include "common/fp_pairs.cuh"
 #include "common/glue_math.cuh"
 #include "common/qmm_frag.cuh"
@@ -89,8 +90,8 @@ __device__ __forceinline__ void a_frags(const __nv_bfloat16* x, int ld, uint32_t
 // Kernel 1: fused HC up + dense_mix8. ACT [M, 256] bf16; CODES/SCALES the
 // stream-interleaved up weight (cuda_hc_w6.zig packUp); NORM [M, 4, 2048]
 // bf16; MIXED [M, 2048] bf16 and XSM [M, 64] f32 out. Grid (64, 1, 1), block
-// 128, 42240 B SMEM.
-extern "C" __global__ void __launch_bounds__(128) fn_hc_up_mix_fused_sm120(
+// 256 (8 warps = 2 warps/stream, 2 n8 tiles/warp), 42240 B SMEM.
+extern "C" __global__ void __launch_bounds__(256) fn_hc_up_mix_fused_sm120(
         const __nv_bfloat16* ACT, const uint8_t* CODES, const uint8_t* SCALES,
         const __nv_bfloat16* NORM, __nv_bfloat16* MIXED, float* XSM, int M, int D_, int SS_) {
     flashnext_pdl::enter();
@@ -108,30 +109,34 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_up_mix_fused_sm120(
     __shared__ union { Phase1 p1; Phase2 p2; } u;
     static_assert(sizeof(u) == 42240, "fused up SMEM must stay at 42240 B");
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t = lane & 3, row0 = lane >> 2;
+    const int stream = warp >> 1, jj_base = (warp & 1) * 2;
     const uint64_t policy = l2_evict_first_policy();
+    const uint32_t sd_codes = smem_cta_nu(smem(u.p1.codes[0][0][0] + tid * 16));
 
-    // Stage act (zero-filling the rows past M) and stream the weight in.
+    // Stage act (zero-filling the rows past M) and stream the weight in (8 iters/thread).
 #pragma unroll
-    for (int c = tid; c < 512; c += 128) {
+    for (int c = tid; c < 512; c += 256) {
         const int row = c >> 5, chunk = c & 31;
         cp16z(u.p1.act + row * 132 + chunk * 4,
               ACT + static_cast<long long>(row < M ? row : M - 1) * LOW + chunk * 8, row < M);
     }
 #pragma unroll
-    for (int i = tid; i < 2048; i += 128)
-        cp16_cg_hint(u.p1.codes[0][0][0] + i * 16, CODES + static_cast<long long>(cta) * 32768 + i * 16, policy);
-#pragma unroll
-    for (int i = tid; i < 64; i += 128)
-        cp16_cg_hint(u.p1.scales[0][0][0] + i * 16, SCALES + static_cast<long long>(cta) * 1024 + i * 16, policy);
+    for (int iter = 0; iter < 8; ++iter) {
+        cp16_cg_hint_sd(sd_codes + iter * 256 * 16,
+                        CODES + static_cast<long long>(cta) * 32768 + (tid + iter * 256) * 16, policy);
+    }
+    if (tid < 64) {
+        cp16_cg_hint_sd(smem_cta_nu(smem(u.p1.scales[0][0][0] + tid * 16)),
+                        SCALES + static_cast<long long>(cta) * 1024 + tid * 16, policy);
+    }
     cp_commit();
     cp_wait<0>();
     __syncthreads();
 
-    // One warp per stream: the qmmf m16n8k16 chain over the 256 k, the group-32
-    // scale fma after each k16 pair, into the lane's 4x4 acc.
-    float acc[4][4];
+    // Two warps per stream (each warp owns 2 n8 tiles): m16n8k16 over 256 k, acc[2][4].
+    float acc[2][4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < 2; ++j)
 #pragma unroll
         for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
 #pragma unroll
@@ -139,8 +144,9 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_up_mix_fused_sm120(
         uint32_t a[2][4];
         a_frags(reinterpret_cast<const __nv_bfloat16*>(u.p1.act) + g * 32, 264, a);
 #pragma unroll
-        for (int jj = 0; jj < 4; ++jj) {
-            const uint8_t* w = u.p1.codes[warp][jj][g] + lane * 8;
+        for (int jj = 0; jj < 2; ++jj) {
+            const int jg = jj_base + jj;
+            const uint8_t* w = u.p1.codes[stream][jg][g] + lane * 8;
             const uint32_t w0 = *reinterpret_cast<const uint32_t*>(w);
             const uint32_t w1 = *reinterpret_cast<const uint32_t*>(w + 4);
             float d[4];
@@ -151,7 +157,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_up_mix_fused_sm120(
             b0 = e4m3_bf16x2(w1 & 0xFFFFu);
             b1 = e4m3_bf16x2(w1 >> 16);
             qmm_frag::mma(d, a[1], b0, b1);
-            const uint8_t* sc = u.p1.scales[warp][jj][g];
+            const uint8_t* sc = u.p1.scales[stream][jg][g];
             const float s0 = e8m0f(sc[2 * t]), s1 = e8m0f(sc[2 * t + 1]);
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[jj][e] = __fmaf_rn(d[e], (e & 1) ? s1 : s0, acc[jj][e]);
@@ -163,19 +169,19 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_up_mix_fused_sm120(
     // bf16(NORM) products, the fp32 stream sum, /SS and the bf16 round; the
     // 32-wide group sums into XSM with fn_hc_dense_mix8's serial order.
 #pragma unroll
-    for (int jj = 0; jj < 4; ++jj) {
+    for (int jj = 0; jj < 2; ++jj) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int row = row0 + 8 * (e >> 1);
-            const int col = jj * 8 + 2 * t + (e & 1);
+            const int col = (jj_base + jj) * 8 + 2 * t + (e & 1);
             const float u_val = rbf(acc[jj][e]);
-            const float nv = row < M ? bf(NORM[(static_cast<long long>(row) * SS + warp) * D_ + cta * 32 + col]) : 0.0f;
-            u.p2.part[warp][row][col] = rbf(__fmul_rn(bsig(u_val), nv));
+            const float nv = row < M ? bf(NORM[(static_cast<long long>(row) * SS + stream) * D_ + cta * 32 + col]) : 0.0f;
+            u.p2.part[stream][row][col] = rbf(__fmul_rn(bsig(u_val), nv));
         }
     }
     __syncthreads();
 #pragma unroll
-    for (int idx = tid; idx < 512; idx += 128) {
+    for (int idx = tid; idx < 512; idx += 256) {
         const int row = idx >> 5, col = idx & 31;
         float total = 0.0f;
 #pragma unroll
@@ -211,6 +217,7 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
     static_assert(sizeof(u) == 25088, "down SMEM must stay at 25088 B");
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t = lane & 3, row0 = lane >> 2;
     const uint64_t policy = l2_evict_first_policy();
+    const uint32_t sd_codes = smem_cta_nu(smem(u.codes[0][0] + tid * 16));
 
     // act slice + weight blocks (16 of 512 B) + the slice's 256 scale bytes.
 #pragma unroll
@@ -220,10 +227,11 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
               X + static_cast<long long>(row < M ? row : M - 1) * K + slice * SLICE + chunk * 8, row < M);
     }
 #pragma unroll
-    for (int c = tid; c < 512; c += 64) {
+    for (int iter = 0; iter < 8; ++iter) {
+        const int c = tid + iter * 64;
         const int blk = c >> 5, off = c & 31, jj2 = blk >> 3, g64 = blk & 7;
-        cp16_cg_hint(u.codes[jj2][g64] + off * 16,
-                     CODES + ((static_cast<long long>(t64) * kg64 + slice * 8 + g64) * 8 + a0 + jj2) * 512 + off * 16, policy);
+        cp16_cg_hint_sd(sd_codes + iter * 64 * 16,
+                        CODES + ((static_cast<long long>(t64) * kg64 + slice * 8 + g64) * 8 + a0 + jj2) * 512 + off * 16, policy);
     }
     for (int idx = tid; idx < 256; idx += 64) {
         const int col = idx >> 4, g = idx & 15, g_glob = slice * 16 + g;

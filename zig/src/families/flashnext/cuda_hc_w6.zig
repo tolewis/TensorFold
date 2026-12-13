@@ -40,7 +40,7 @@ pub fn fuseOn() bool {
 
 // The fused up kernel's launch shape (flashnext_hc_w6_sm120.cu).
 pub const up_grid = [_]u32{ dims / 32, 1, 1 }; // (64, 1, 1)
-pub const up_threads: u32 = 128;
+pub const up_threads: u32 = 256;
 pub const up_smem: u32 = 42240;
 pub const down_grid = [_]u32{ (down_n + 15) / 16, down_sk, 1 }; // (17, 16, 1)
 pub const down_threads: u32 = 64;

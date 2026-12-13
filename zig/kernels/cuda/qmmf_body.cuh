@@ -48,12 +48,14 @@
 #if __CUDA_ARCH__ >= 900
     [[maybe_unused]] const bool use_evict_first = (BM == 16) && (tf_qmmf_evict_first != 0);
     [[maybe_unused]] const uint64_t evict_pol = use_evict_first ? tf_common::l2_evict_first_policy() : 0ull;
+    [[maybe_unused]] const uint32_t tid_sd = (BM == 16) ? tf_common::smem_cta_nu(smem(buf + tid * 16)) : 0u;
 #endif
     auto cp16_w = [&](void* dst, const void* src) {
 #if __CUDA_ARCH__ >= 900
         if constexpr (BM == 16) {
             if (use_evict_first) {
-                tf_common::cp16_cg_hint(dst, src, evict_pol);
+                const uint32_t sd = tid_sd + static_cast<uint32_t>(static_cast<const unsigned char*>(dst) - (buf + tid * 16));
+                tf_common::cp16_cg_hint_sd(sd, src, evict_pol);
                 return;
             }
         }

@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include "common/qmm_frag.cuh"
+#include "common/cp_async_cta.cuh"
 #include "qmmf_fp4_wide_layout.h"
 
 namespace tf_qmmf {
