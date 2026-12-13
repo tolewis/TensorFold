@@ -29,21 +29,20 @@ fn warpSum32(lanes: [32]f32) f32 {
     return x[0];
 }
 
-/// `gdn_tpr::tree<2>` reduction (in-thread 16->1 halving per thread t=0,1 then XOR mask 1).
-fn tree2(x0_in: [16]f32, x1_in: [16]f32) f32 {
-    var x0 = x0_in;
-    var x1 = x1_in;
-    var h: usize = 8;
-    while (h >= 1) : (h >>= 1) {
-        for (0..h) |i| {
-            x0[i] = x0[i] + x0[i + h];
-            x1[i] = x1[i] + x1[i + h];
-        }
+/// `gdn_vsplit::tree<16>` reduction (in-thread 2->1 per thread t=0..15, then XOR masks 8, 4, 2, 1).
+fn tree16(x_in: [16][2]f32) f32 {
+    var r: [16]f32 = undefined;
+    for (0..16) |t| r[t] = x_in[t][0] + x_in[t][1];
+    var m: usize = 8;
+    while (m >= 1) : (m >>= 1) {
+        var next: [16]f32 = undefined;
+        for (0..16) |t| next[t] = r[t] + r[t ^ m];
+        r = next;
     }
-    return x0[0] + x1[0];
+    return r[0];
 }
 
-/// CPU mirror of `fn_gdn_chain_v8` (16-row staged, TPR=2, `tree<2>`, `cut0`/`cut1`, aliasing safe).
+/// CPU mirror of `fn_gdn_chain_v8` (GQA-2x 16x10 grid, 13/12 rows/head, TPR=16, `tree<16>`, `cut0`/`cut1`, aliasing safe).
 fn runChainV8(
     qn: []const f32,
     kn: []const f32,
@@ -59,77 +58,79 @@ fn runChainV8(
     cut1_state: ?[]f32,
 ) void {
     const batches = (rows + vs.steps - 1) / vs.steps;
-    for (0..nv) |hv| {
-        const hk = hv / (nv / nk);
-        for (0..vs.v_splits) |vs_idx| {
-            const dv0 = vs_idx * vs.rows_per_blk;
-            for (0..vs.rows_per_blk) |local_row| {
-                const row = dv0 + local_row;
-                const sbase = (hv * dv + row) * dk;
-                var s: [2][16][4]f32 = undefined;
-                for (0..2) |t| {
-                    for (0..16) |l| {
-                        for (0..4) |i| {
-                            s[t][l][i] = state_in[sbase + (l * 2 + t) * 4 + i];
-                        }
-                    }
-                }
-                for (0..batches) |bi| {
-                    const r0 = bi * vs.steps;
-                    const n = @min(vs.steps, rows - r0);
-                    for (0..n) |rr| {
-                        const r = r0 + rr;
-                        const kbase = (r * nk + hk) * dk;
-                        const vv = v[(r * nv + hv) * dv + row];
-                        const g = gb[(r * nv + hv) * 2];
-                        const beta = gb[(r * nv + hv) * 2 + 1];
-                        var x0: [16]f32 = undefined;
-                        var x1: [16]f32 = undefined;
-                        for (0..2) |t| {
-                            for (0..16) |l| {
-                                var kv: f32 = 0.0;
-                                for (0..4) |i| {
-                                    const c = (l * 2 + t) * 4 + i;
-                                    s[t][l][i] = s[t][l][i] * g;
-                                    kv = kv + s[t][l][i] * kn[kbase + c];
-                                }
-                                if (t == 0) x0[l] = kv else x1[l] = kv;
-                            }
-                        }
-                        const kv = tree2(x0, x1);
-                        const delta = (vv - kv) * beta;
-                        for (0..2) |t| {
-                            for (0..16) |l| {
-                                var o: f32 = 0.0;
-                                for (0..4) |i| {
-                                    const c = (l * 2 + t) * 4 + i;
-                                    s[t][l][i] = s[t][l][i] + kn[kbase + c] * delta;
-                                    o = o + s[t][l][i] * qn[kbase + c];
-                                }
-                                if (t == 0) x0[l] = o else x1[l] = o;
-                            }
-                        }
-                        ys_out[(r * nv + hv) * dv + row] = bf(tree2(x0, x1));
-                        const done = r + 1;
-                        if (done == cut0) {
-                            if (cut0_state) |cs| {
-                                for (0..2) |t| for (0..16) |l| for (0..4) |i| {
-                                    cs[sbase + (l * 2 + t) * 4 + i] = s[t][l][i];
-                                };
-                            }
-                        }
-                        if (done == cut1) {
-                            if (cut1_state) |cs| {
-                                for (0..2) |t| for (0..16) |l| for (0..4) |i| {
-                                    cs[sbase + (l * 2 + t) * 4 + i] = s[t][l][i];
-                                };
+    for (0..nk) |hk| {
+        for (0..vs.v_splits) |split| {
+            const nrows: usize = if (split < 8) 13 else 12;
+            const dv0: usize = if (split < 8) split * 13 else 104 + (split - 8) * 12;
+            for (0..vs.heads_per_blk) |hs| {
+                const hv = hk * vs.heads_per_blk + hs;
+                for (0..nrows) |local_row| {
+                    const row = dv0 + local_row;
+                    const sbase = (hv * dv + row) * dk;
+                    var s: [16][2][4]f32 = undefined;
+                    for (0..16) |t| {
+                        for (0..2) |l| {
+                            for (0..4) |i| {
+                                s[t][l][i] = state_in[sbase + (l * 16 + t) * 4 + i];
                             }
                         }
                     }
+                    for (0..batches) |bi| {
+                        const r0 = bi * vs.steps;
+                        const n = @min(vs.steps, rows - r0);
+                        for (0..n) |rr| {
+                            const r = r0 + rr;
+                            const kbase = (r * nk + hk) * dk;
+                            const vv = v[(r * nv + hv) * dv + row];
+                            const g = gb[(r * nv + hv) * 2];
+                            const beta = gb[(r * nv + hv) * 2 + 1];
+                            var x: [16][2]f32 = undefined;
+                            for (0..16) |t| {
+                                for (0..2) |l| {
+                                    var kv: f32 = 0.0;
+                                    for (0..4) |i| {
+                                        const c = (l * 16 + t) * 4 + i;
+                                        s[t][l][i] = s[t][l][i] * g;
+                                        kv = kv + s[t][l][i] * kn[kbase + c];
+                                    }
+                                    x[t][l] = kv;
+                                }
+                            }
+                            const kv = tree16(x);
+                            const delta = (vv - kv) * beta;
+                            for (0..16) |t| {
+                                for (0..2) |l| {
+                                    var o: f32 = 0.0;
+                                    for (0..4) |i| {
+                                        const c = (l * 16 + t) * 4 + i;
+                                        s[t][l][i] = s[t][l][i] + kn[kbase + c] * delta;
+                                        o = o + s[t][l][i] * qn[kbase + c];
+                                    }
+                                    x[t][l] = o;
+                                }
+                            }
+                            ys_out[(r * nv + hv) * dv + row] = bf(tree16(x));
+                            const done = r + 1;
+                            if (done == cut0) {
+                                if (cut0_state) |cs| {
+                                    for (0..16) |t| for (0..2) |l| for (0..4) |i| {
+                                        cs[sbase + (l * 16 + t) * 4 + i] = s[t][l][i];
+                                    };
+                                }
+                            }
+                            if (done == cut1) {
+                                if (cut1_state) |cs| {
+                                    for (0..16) |t| for (0..2) |l| for (0..4) |i| {
+                                        cs[sbase + (l * 16 + t) * 4 + i] = s[t][l][i];
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    for (0..16) |t| for (0..2) |l| for (0..4) |i| {
+                        state_out[sbase + (l * 16 + t) * 4 + i] = s[t][l][i];
+                    };
                 }
-                for (0..2) |t| for (0..16) |l| for (0..4) |i| {
-                    state_out[sbase + (l * 2 + t) * 4 + i] = s[t][l][i];
-                };
             }
         }
     }
@@ -196,9 +197,9 @@ fn expectBitExact(a: []const f32, b: []const f32) !void {
 }
 
 test "cuda_gdn_vsplit: geometry constants and env parsing" {
-    try testing.expectEqual([3]u32{ 32, 8, 1 }, vs.grid());
-    try testing.expectEqual(@as(u32, 32), vs.threads);
-    try testing.expectEqual(@as(u32, 35328), vs.smem_bytes);
+    try testing.expectEqual([3]u32{ 16, 10, 1 }, vs.grid());
+    try testing.expectEqual(@as(u32, 416), vs.threads);
+    try testing.expectEqual(@as(u32, 36864), vs.smem_bytes);
     try testing.expectEqual(@as(usize, 0), vs.row_bytes % 16);
     try testing.expect(!vs.enabled(null));
     try testing.expect(!vs.enabled(""));

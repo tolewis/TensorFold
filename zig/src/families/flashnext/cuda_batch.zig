@@ -465,16 +465,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                                 const pt = @import("cuda_nvfp4_tile.zig").size(self.k, n);
                                 if (pt == 16) {
                                     var early: moe_native.Early = .{};
-                                    // WP6-2 side_early: clear s.y and fork shared expert BEFORE routeTopkPlanQ4 at
-                                    // small M (n <= 2) so the shared expert fills idle SMs without contending with M=8 routing.
-                                    if (self.k.forms.side_early and n <= 2) {
-                                        const early_y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
-                                        try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, early_y_bytes, self.stream.handle), "cuMemsetD8Async");
-                                        early = .{ .y_cleared = true, .side = try shared.fork(self, native, n) };
-                                    }
                                     const routed_only = self.k.forms.routed_plan;
                                     const e_plan = native.experts.count + @as(usize, @intFromBool(!routed_only));
-                                    try self.tri.routeTopkPlanQ4(s.mixed, dims, lw.router.ptr, s.router_l, s.picks, s.wts, n, s.slots, e_plan, pt, plan);
+                                    // WP6-2 + Wave 6d side_early: clear s.y ahead of 129-CTA router GEMM, then fork
+                                    // shared expert right after routeLogitsQ4 so it runs on the 169 idle SMs during
+                                    // 1-CTA tf_topk_plan_fused_q4 (which defers grid_launch to exit) for all M <= 16.
+                                    if (self.k.forms.side_early) {
+                                        const early_y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
+                                        try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, early_y_bytes, self.stream.handle), "cuMemsetD8Async");
+                                        try self.tri.routeLogitsQ4(s.mixed, dims, lw.router.ptr, s.router_l, n);
+                                        early = .{ .y_cleared = true, .side = try shared.fork(self, native, n) };
+                                        try self.tri.topkPlanQ4(s.router_l, s.picks, s.wts, n, s.slots, e_plan, pt, plan);
+                                    } else {
+                                        try self.tri.routeTopkPlanQ4(s.mixed, dims, lw.router.ptr, s.router_l, s.picks, s.wts, n, s.slots, e_plan, pt, plan);
+                                    }
                                     return moe_native.runEx(self, native, n, pairs, plan, true, early);
                                 }
                             }

@@ -677,6 +677,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             /// WP4-D4: 129-CTA router logits + fused single-CTA Top-K & MoE plan for Qwen4 decode (M <= 16).
+            pub fn routeLogitsQ4(g: *const Glue, s: cuda.Stream, x: u64, x_ld: usize, w: u64, out: u64, rows: usize) !void {
+                try g.route.routeLogitsQ4(s, x, x_ld, w, out, rows, wt.dims, wt.experts_n + 1);
+            }
+
+            pub fn topkPlanQ4(g: *const Glue, s: cuda.Stream, out: u64, picks: u64, wts: u64, rows: usize, slots: usize, e_plan: usize, tile: usize, plan: cuda.grouped.Plan) !void {
+                try g.route.topkPlanQ4(s, out, picks, wts, rows, wt.experts_n, wt.experts_n + 1, slots - 1, slots, true, e_plan, tile, plan.members, plan.items, plan.counts);
+            }
+
             pub fn routeTopkPlanQ4(g: *const Glue, s: cuda.Stream, x: u64, x_ld: usize, w: u64, out: u64, picks: u64, wts: u64, rows: usize, slots: usize, e_plan: usize, tile: usize, plan: cuda.grouped.Plan) !void {
                 try g.route.routeTopkPlanQ4(s, x, x_ld, w, out, picks, wts, rows, wt.dims, wt.experts_n, wt.experts_n + 1, slots - 1, slots, true, e_plan, tile, plan.members, plan.items, plan.counts);
             }

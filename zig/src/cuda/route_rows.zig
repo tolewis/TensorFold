@@ -113,6 +113,72 @@ pub const RouteRows = struct {
         g.mod.unload();
     }
 
+    /// WP4-D4 / WP6-2: 129-CTA 2-expert/CTA decode router GEMM (`tf_route_logits_wide`).
+    pub fn routeLogitsQ4(
+        g: *const RouteRows,
+        s: Stream,
+        x: u64,
+        x_ld: usize,
+        w: u64,
+        out: u64,
+        rows: usize,
+        d: usize,
+        nl: usize,
+    ) !void {
+        if (!g.has_plan_q4 or rows == 0 or rows > 16 or d % 64 != 0 or x_ld % 8 != 0 or x % 16 != 0 or w % 16 != 0 or nl == 0) return error.RowShape;
+        var a1: launch_.Args = .{};
+        a1.add(x);
+        a1.add(@as(i32, @intCast(x_ld)));
+        a1.add(w);
+        a1.add(out);
+        for ([_]usize{ rows, d, nl }) |v| a1.add(@as(i32, @intCast(v)));
+        try launch_.launch(g.logits_q4_fn, .{
+            .pdl = g.pdl,
+            .grid = .{ .x = 1, .y = @intCast((nl + 1) / 2), .z = 1 },
+            .block = .{ .x = 32, .y = 1, .z = 1 },
+        }, s, &a1);
+    }
+
+    /// WP4-D4 / WP6-2: PDL-chained single-CTA fused Top-K & MoE plan (`tf_topk_plan_fused_q4`).
+    pub fn topkPlanQ4(
+        g: *const RouteRows,
+        s: Stream,
+        out: u64,
+        picks: u64,
+        wts: u64,
+        rows: usize,
+        ne: usize,
+        nl: usize,
+        top_k: usize,
+        slots: usize,
+        shared: bool,
+        e_plan: usize,
+        tile: usize,
+        members: u64,
+        items: u64,
+        counts: u64,
+    ) !void {
+        const need_logits = ne + @intFromBool(shared);
+        const need_slots = top_k + @intFromBool(shared);
+        if (!g.has_plan_q4 or rows == 0 or rows > 16) return error.RowShape;
+        if (ne == 0 or ne > warp_experts or top_k == 0 or top_k > warp_picks or top_k > ne or slots != need_slots or nl < need_logits) return error.RowShape;
+        if (e_plan == 0 or e_plan > warp_experts or tile == 0 or rows * slots > warp_experts) return error.RowShape;
+        var a2: launch_.Args = .{};
+        a2.add(out);
+        for ([_]usize{ nl, ne, top_k }) |v| a2.add(@as(i32, @intCast(v)));
+        a2.add(picks);
+        a2.add(wts);
+        for ([_]usize{ slots, @intFromBool(shared), rows, e_plan, tile }) |v| a2.add(@as(i32, @intCast(v)));
+        a2.add(members);
+        a2.add(items);
+        a2.add(counts);
+        try launch_.launch(g.topk_plan_q4_fn, .{
+            .pdl = g.pdl,
+            .grid = .{ .x = 1, .y = 1, .z = 1 },
+            .block = .{ .x = 512, .y = 1, .z = 1 },
+        }, s, &a2);
+    }
+
     /// WP4-D4: 129-CTA 2-expert/CTA decode router GEMM + PDL-chained single-CTA fused Top-K & MoE plan.
     /// 0-ULP bit/integer-exact to tf_route_logits_slice + tf_route_topk_warp + tf_plan_kernel_wm.
     pub fn routeTopkPlanQ4(
@@ -137,37 +203,8 @@ pub const RouteRows = struct {
         items: u64,
         counts: u64,
     ) !void {
-        const need_logits = ne + @intFromBool(shared);
-        const need_slots = top_k + @intFromBool(shared);
-        if (!g.has_plan_q4 or rows == 0 or rows > 16 or d % 64 != 0 or x_ld % 8 != 0 or x % 16 != 0 or w % 16 != 0) return error.RowShape;
-        if (ne == 0 or ne > warp_experts or top_k == 0 or top_k > warp_picks or top_k > ne or slots != need_slots or nl < need_logits) return error.RowShape;
-        if (e_plan == 0 or e_plan > warp_experts or tile == 0 or rows * slots > warp_experts) return error.RowShape;
-        var a1: launch_.Args = .{};
-        a1.add(x);
-        a1.add(@as(i32, @intCast(x_ld)));
-        a1.add(w);
-        a1.add(out);
-        for ([_]usize{ rows, d, nl }) |v| a1.add(@as(i32, @intCast(v)));
-        try launch_.launch(g.logits_q4_fn, .{
-            .pdl = g.pdl,
-            .grid = .{ .x = 1, .y = @intCast((nl + 1) / 2), .z = 1 },
-            .block = .{ .x = 32, .y = 1, .z = 1 },
-        }, s, &a1);
-
-        var a2: launch_.Args = .{};
-        a2.add(out);
-        for ([_]usize{ nl, ne, top_k }) |v| a2.add(@as(i32, @intCast(v)));
-        a2.add(picks);
-        a2.add(wts);
-        for ([_]usize{ slots, @intFromBool(shared), rows, e_plan, tile }) |v| a2.add(@as(i32, @intCast(v)));
-        a2.add(members);
-        a2.add(items);
-        a2.add(counts);
-        try launch_.launch(g.topk_plan_q4_fn, .{
-            .pdl = g.pdl,
-            .grid = .{ .x = 1, .y = 1, .z = 1 },
-            .block = .{ .x = 512, .y = 1, .z = 1 },
-        }, s, &a2);
+        try g.routeLogitsQ4(s, x, x_ld, w, out, rows, d, nl);
+        try g.topkPlanQ4(s, out, picks, wts, rows, ne, nl, top_k, slots, shared, e_plan, tile, members, items, counts);
     }
 
     /// Router logits using mid-batch 32x16 / 64x16 tiles for 17..128 rows (exact K-ascending MMA order).

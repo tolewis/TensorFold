@@ -203,7 +203,10 @@ extern "C" __global__ void __launch_bounds__(512)
                           int* __restrict__ PICK, float* __restrict__ WTS,
                           int SLOTS, int shared, int M, int E_plan, int T_tile,
                           int* __restrict__ members, int* __restrict__ items, int* __restrict__ counts) {
-    flashnext_pdl::enter();
+    // Wait for tf_route_logits_wide via PDL, but do NOT launch_dependents at entry:
+    // this 1-CTA kernel runs ~20 us while the shared-expert side stream fills idle SMs;
+    // releasing 510-CTA nvfp4_expert_half early squats all 170 SMs in grid_wait and serializes the side stream.
+    qmm_frag::grid_wait();
     using namespace tf_route_q4;
     constexpr int WV = 16;
 
@@ -305,4 +308,5 @@ extern "C" __global__ void __launch_bounds__(512)
         }
         asm volatile("bar.sync 1, %0;" ::"r"(32 * nw) : "memory");
     }
+    qmm_frag::grid_launch();
 }
