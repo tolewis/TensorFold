@@ -60,6 +60,18 @@ __device__ __forceinline__ float e8m0f(uint8_t b) {
     return __uint_as_float(b == 0 ? 0x00400000u : b == 255 ? 0x7FC00000u : uint32_t(b) << 23);
 }
 
+// Native sm_120a one-instruction E4M3x2 -> BF16x2 decode (bit-identical to fp8pair on finite codes).
+__device__ __forceinline__ uint32_t e4m3_bf16x2(uint32_t h) {
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200 && \
+    (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1302)
+    uint32_t r;
+    asm("{ .reg .b16 a; cvt.u16.u32 a, %1; cvt.rn.bf16x2.e4m3x2 %0, a; }" : "=r"(r) : "r"(h));
+    return r;
+#else
+    return fp8pair(h);
+#endif
+}
+
 // flashnext_hc.cu's A-fragment lane map: the m16k16 a operand at row stride
 // ld, read straight from SMEM. Two k16 steps per group-32.
 __device__ __forceinline__ void a_frags(const __nv_bfloat16* x, int ld, uint32_t (&a)[2][4]) {
@@ -134,10 +146,10 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_up_mix_fused_sm120(
             float d[4];
 #pragma unroll
             for (int e = 0; e < 4; ++e) d[e] = 0.0f;
-            uint32_t b0 = fp8pair(w0 & 0xFFFFu), b1 = fp8pair(w0 >> 16);
+            uint32_t b0 = e4m3_bf16x2(w0 & 0xFFFFu), b1 = e4m3_bf16x2(w0 >> 16);
             qmm_frag::mma0(d, a[0], b0, b1);
-            b0 = fp8pair(w1 & 0xFFFFu);
-            b1 = fp8pair(w1 >> 16);
+            b0 = e4m3_bf16x2(w1 & 0xFFFFu);
+            b1 = e4m3_bf16x2(w1 >> 16);
             qmm_frag::mma(d, a[1], b0, b1);
             const uint8_t* sc = u.p1.scales[warp][jj][g];
             const float s0 = e8m0f(sc[2 * t]), s1 = e8m0f(sc[2 * t + 1]);
@@ -235,10 +247,10 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
         float d[4];
 #pragma unroll
         for (int e = 0; e < 4; ++e) d[e] = 0.0f;
-        uint32_t b0 = fp8pair(w0 & 0xFFFFu), b1 = fp8pair(w0 >> 16);
+        uint32_t b0 = e4m3_bf16x2(w0 & 0xFFFFu), b1 = e4m3_bf16x2(w0 >> 16);
         qmm_frag::mma0(d, a[0], b0, b1);
-        b0 = fp8pair(w1 & 0xFFFFu);
-        b1 = fp8pair(w1 >> 16);
+        b0 = e4m3_bf16x2(w1 & 0xFFFFu);
+        b1 = e4m3_bf16x2(w1 >> 16);
         qmm_frag::mma(d, a[1], b0, b1);
         const float s0 = e8m0f(u.scales[warp * 8 + 2 * t][g]), s1 = e8m0f(u.scales[warp * 8 + 2 * t + 1][g]);
 #pragma unroll

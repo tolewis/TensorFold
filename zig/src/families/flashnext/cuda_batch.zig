@@ -465,9 +465,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                                 const pt = @import("cuda_nvfp4_tile.zig").size(self.k, n);
                                 if (pt == 16) {
                                     var early: moe_native.Early = .{};
-                                    // WP6-2 side_early: clear s.y and fork shared expert BEFORE routeTopkPlanQ4 so
-                                    // the shared expert fills the 169 idle SMs while the 1-CTA topk+plan runs.
-                                    if (self.k.forms.side_early) {
+                                    // WP6-2 side_early: clear s.y and fork shared expert BEFORE routeTopkPlanQ4 at
+                                    // small M (n <= 2) so the shared expert fills idle SMs without contending with M=8 routing.
+                                    if (self.k.forms.side_early and n <= 2) {
                                         const early_y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
                                         try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, early_y_bytes, self.stream.handle), "cuMemsetD8Async");
                                         early = .{ .y_cleared = true, .side = try shared.fork(self, native, n) };

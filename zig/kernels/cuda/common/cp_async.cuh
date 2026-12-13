@@ -29,10 +29,15 @@ __device__ __forceinline__ uint64_t l2_evict_first_policy() {
 }
 
 // Same 16-byte copy with the cache descriptor carrying the policy through the existing L2::256B prefetch form.
+// On SM90+/SM120 (CUDA 13.3 ptxas), inline `cvta.to.shared.u64` keeps the CTA shared offset in a normal R register
+// instead of folding `[R+UR0+imm]` with `desc[UR...]` (which mis-encodes an odd `desc[UR1]` and traps with 715).
 __device__ __forceinline__ void cp16_cg_hint(void* dst, const void* src, uint64_t policy) {
 #if __CUDA_ARCH__ >= 900
+    uint64_t sd64;
+    asm volatile("cvta.to.shared.u64 %0, %1;\n" : "=l"(sd64) : "l"(dst));
+    const uint32_t sd = static_cast<uint32_t>(sd64);
     asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
-                 ::"r"(smem(dst)), "l"(src), "l"(policy));
+                 ::"r"(sd), "l"(src), "l"(policy));
 #else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
                  ::"r"(smem(dst)), "l"(src), "l"(policy));
@@ -42,8 +47,11 @@ __device__ __forceinline__ void cp16_cg_hint(void* dst, const void* src, uint64_
 // The 8-byte ca form on the same policy (Ring issues .ca copies for the shared rows' inputs).
 __device__ __forceinline__ void cp8_ca_hint(void* dst, const void* src, uint64_t policy) {
 #if __CUDA_ARCH__ >= 900
+    uint64_t sd64;
+    asm volatile("cvta.to.shared.u64 %0, %1;\n" : "=l"(sd64) : "l"(dst));
+    const uint32_t sd = static_cast<uint32_t>(sd64);
     asm volatile("cp.async.ca.shared.global.L2::cache_hint.L2::256B [%0], [%1], 8, %2;\n"
-                 ::"r"(smem(dst)), "l"(src), "l"(policy));
+                 ::"r"(sd), "l"(src), "l"(policy));
 #else
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2;\n"
                  ::"r"(smem(dst)), "l"(src), "l"(policy));
