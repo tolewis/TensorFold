@@ -2,8 +2,8 @@
 //! `readoutNative` from the qmmf down GEMM + `fn_hc_reduce_act` + the qmmf up
 //! GEMM + `fn_hc_dense_mix8` chain onto the three sm_120a kernels of
 //! `flashnext_hc_w6_sm120.cu`: `fn_hc_up_mix_fused_sm120` (HC up fused with
-//! dense_mix8), `fn_hc_down_bn16_sk16_mxfp8` (BN=16 x SK=16, 272 CTAs) and
-//! `fn_hc_reduce_act_sk16_q4`. Default false.
+//! dense_mix8), `fn_hc_down_bn16_sk8_mxfp8` (BN=16 x SK=8 pipelined, 136 CTAs)
+//! and `fn_hc_reduce_act_sk8_q4` (0-ULP bit-identical to SK=8 qmmf). Default false.
 //!
 //! The fused up kernel reads the up weight in a stream-interleaved pack
 //! (`packUp` below): [D/32 CTAs][SS streams][4 n8 tiles][8 groups of 32]
@@ -22,8 +22,8 @@ pub const wide: usize = 8192;
 pub const low: usize = 256;
 pub const down_n: usize = 260; // n_down; packCodes pads the rows to 384
 pub const down_k: usize = wide;
-pub const down_sk: usize = 16;
-pub const down_slice: usize = down_k / down_sk; // 512
+pub const down_sk: usize = 8;
+pub const down_slice: usize = down_k / down_sk; // 1024
 
 /// True when the raw TF_FLASHNEXT_HC_FUSE_W6 value is "1" or "true"
 /// (surrounding whitespace trimmed); null and any other word are off.
@@ -42,13 +42,13 @@ pub fn fuseOn() bool {
 pub const up_grid = [_]u32{ dims / 32, 1, 1 }; // (64, 1, 1)
 pub const up_threads: u32 = 256;
 pub const up_smem: u32 = 42240;
-pub const down_grid = [_]u32{ (down_n + 15) / 16, down_sk, 1 }; // (17, 16, 1)
+pub const down_grid = [_]u32{ (down_n + 15) / 16, down_sk, 1 }; // (17, 8, 1)
 pub const down_threads: u32 = 64;
-pub const down_smem: u32 = 25088;
+pub const down_smem: u32 = 25344;
 pub const reduce_grid = [_]u32{ 1, 1, 1 }; // (M, 1, 1), filled by the caller
 pub const reduce_threads: u32 = 288;
 pub const reduce_smem: u32 = 0;
-/// FP32 partials [down_sk, M, down_n]: 16640 bytes per row.
+/// FP32 partials [down_sk, M, down_n]: 8320 bytes per row.
 pub const part_row_bytes: usize = down_sk * down_n * 4;
 
 pub const up_codes_len: usize = wide * low; // 2 MiB of E4M3 codes

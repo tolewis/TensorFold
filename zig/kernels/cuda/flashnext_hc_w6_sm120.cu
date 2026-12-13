@@ -12,15 +12,16 @@
 // widened and folded with the dense_mix8 math in registers. 42240 B SMEM,
 // 128 threads, grid (D/32, 1, 1) = (64, 1, 1).
 //
-// Kernel 2, fn_hc_down_bn16_sk16_mxfp8, re-tiles the HC down MXFP8 GEMM
-// (N=260, K=8192) as BN=16 (17 N tiles) x SK=16 (512 k each) = 272 CTAs,
-// versus 72 at BN=32, SK=8; the FP32 partials [16, M, 260] stay L2-resident
-// (~133 KiB at M=16). It is deliberately non-cluster to dodge the SM120
-// cluster co-scheduling limits at 272 CTAs, and it reads the WP5-6 qmmf
-// packCodes/packScales buffers unchanged. fn_hc_reduce_act_sk16_q4 then folds
-// the 16 slices into ACT, INJ and XS with the fn_hc_reduce_act_sk1_q4 body
-// and the qmmf f32 semantics (serial fadd over slices, rbf(fdiv(rbf(v), S)),
-// bsilu / 2*bsig).
+// Kernel 2, fn_hc_down_bn16_sk8_mxfp8, re-tiles the HC down MXFP8 GEMM
+// (N=260, K=8192) as BN=16 (17 N tiles) x SK=8 (1024 k each, 2-stage
+// double-buffered 4 x 256-k pipeline) = 136 CTAs (one wave on 170 SMs),
+// versus 72 at BN=32, SK=8; the FP32 partials [8, M, 260] stay L2-resident
+// (~67 KiB at M=16). It is deliberately non-cluster to dodge the SM120
+// cluster co-scheduling limits, and it reads the WP5-6 qmmf
+// packCodes/packScales buffers unchanged. fn_hc_reduce_act_sk8_q4 then folds
+// the 8 slices into ACT, INJ and XS with the fn_hc_reduce_act_sk1_q4 body
+// and the exact SK=8 qmmf f32 semantics (serial fadd over 8 slices,
+// rbf(fdiv(rbf(v), S)), bsilu / 2*bsig) -> 0-ULP bit-identical to baseline.
 //
 // Math parity: the A fragments are the a_frags() lane map of flashnext_hc.cu,
 // the B bytes are the fp8pair() widening of qmmf_body.cuh's MXFP8 branch (the
@@ -49,8 +50,9 @@ constexpr int D = 2048;
 constexpr int SS = 4;
 constexpr int LOW = 256;        // up's K, the down slice's row count
 constexpr int DOWN_K = 8192;    // = SS * D, the down weight's K
-constexpr int SK = 16;          // down's k slices
-constexpr int SLICE = DOWN_K / SK; // 512
+constexpr int SK = 8;           // down's k slices (matches qmmf SK=8 for 0-ULP parity & 1-wave 136 CTAs)
+constexpr int SLICE = DOWN_K / SK; // 1024
+constexpr int TILE_K = 256;     // 4 tiles per slice, 2-stage double-buffered pipeline
 constexpr int NDN = LOW + SS;     // partials are [SK, M, NDN]; 260 = 256 act + 4 inj
 
 __device__ __forceinline__ float bsig(float x) { return rbf(tf_sigmoid(x)); }
@@ -199,10 +201,10 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_up_mix_fused_sm120(
     }
 }
 
-// Kernel 2: the HC down GEMM at BN=16, SK=16. X [M, 8192] bf16; CODES/SCALES
-// the WP5-6 qmmf packCodes/packScales buffers; PART [16, M, 260] f32 out.
-// Grid (ceil(N/16), 16, 1), block 64, 25088 B SMEM.
-extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
+// Kernel 2: the HC down GEMM at BN=16, SK=8 (2-stage double-buffered 4 x 256 k).
+// X [M, 8192] bf16; CODES/SCALES the WP5-6 qmmf packCodes/packScales buffers;
+// PART [8, M, 260] f32 out. Grid (ceil(N/16), 8, 1), block 64, 25344 B SMEM.
+extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk8_mxfp8(
         const __nv_bfloat16* X, const uint8_t* CODES, const uint8_t* SCALES, float* PART,
         int M, int N, int K) {
     flashnext_pdl::enter();
@@ -210,59 +212,76 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
     const int n0 = blockIdx.x * 16, slice = blockIdx.y;
     const int t64 = n0 / 64, a0 = (n0 & 63) >> 3, kg64 = K / 64;
     __shared__ struct __align__(128) Smem {
-        uint32_t act[16 * 260];              // [16][520] bf16, 16640 B, 4-bank row skew
-        uint8_t codes[2][8][512];            // [n8 tile][g64][lane*16 + byte], 8192 B
-        uint8_t scales[16][16];              // [col][group in slice], 256 B
+        uint32_t act[2][16 * 132];          // [2][16][264] bf16, 16896 B, 4-bank row skew
+        uint8_t codes[2][2][4][512];        // [2][n8 tile][g64][lane*16 + byte], 8192 B
+        uint8_t scales[2][16][8];           // [2][col][group in 256-k tile], 256 B
     } u;
-    static_assert(sizeof(u) == 25088, "down SMEM must stay at 25088 B");
+    static_assert(sizeof(u) == 25344, "down SMEM must stay at 25344 B");
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t = lane & 3, row0 = lane >> 2;
     const uint64_t policy = l2_evict_first_policy();
-    const uint32_t sd_codes = smem_cta_nu(smem(u.codes[0][0] + tid * 16));
+    const uint32_t sd_codes0 = smem_cta_nu(smem(u.codes[0][0][0] + tid * 16));
+    const uint32_t sd_codes1 = smem_cta_nu(smem(u.codes[1][0][0] + tid * 16));
 
-    // act slice + weight blocks (16 of 512 B) + the slice's 256 scale bytes.
+    auto load_tile = [&](int st, int ktile) {
+        const int k_base = slice * SLICE + ktile * TILE_K;
+        const int g64_base = slice * (SLICE / 64) + ktile * (TILE_K / 64);
 #pragma unroll
-    for (int c = tid; c < 1024; c += 64) {
-        const int row = c >> 6, chunk = c & 63;
-        cp16z(u.act + row * 260 + chunk * 4,
-              X + static_cast<long long>(row < M ? row : M - 1) * K + slice * SLICE + chunk * 8, row < M);
-    }
+        for (int c = tid; c < 512; c += 64) {
+            const int row = c >> 5, chunk = c & 31;
+            cp16z(u.act[st] + row * 132 + chunk * 4,
+                  X + static_cast<long long>(row < M ? row : M - 1) * K + k_base + chunk * 8, row < M);
+        }
+        const uint32_t sd_base = (st == 0) ? sd_codes0 : sd_codes1;
 #pragma unroll
-    for (int iter = 0; iter < 8; ++iter) {
-        const int c = tid + iter * 64;
-        const int blk = c >> 5, off = c & 31, jj2 = blk >> 3, g64 = blk & 7;
-        cp16_cg_hint_sd(sd_codes + iter * 64 * 16,
-                        CODES + ((static_cast<long long>(t64) * kg64 + slice * 8 + g64) * 8 + a0 + jj2) * 512 + off * 16, policy);
-    }
-    for (int idx = tid; idx < 256; idx += 64) {
-        const int col = idx >> 4, g = idx & 15, g_glob = slice * 16 + g;
-        u.scales[col][g] = __ldg(SCALES + ((static_cast<long long>(t64) * kg64 + (g_glob >> 1)) * 64 + ((n0 + col) & 63)) * 2 + (g_glob & 1));
-    }
-    cp_commit();
-    cp_wait<0>();
-    __syncthreads();
+        for (int iter = 0; iter < 4; ++iter) {
+            const int c = tid + iter * 64;
+            const int blk = c >> 5, off = c & 31, jj2 = blk >> 2, g64 = blk & 3;
+            cp16_cg_hint_sd(sd_base + iter * 64 * 16,
+                            CODES + ((static_cast<long long>(t64) * kg64 + g64_base + g64) * 8 + a0 + jj2) * 512 + off * 16,
+                            policy);
+        }
+        const int col = tid >> 2, g64_in = tid & 3;
+        const uint8_t* sp = SCALES + ((static_cast<long long>(t64) * kg64 + g64_base + g64_in) * 64 + ((n0 + col) & 63)) * 2;
+        u.scales[st][col][2 * g64_in] = __ldg(sp);
+        u.scales[st][col][2 * g64_in + 1] = __ldg(sp + 1);
+    };
 
-    // One warp per n8 tile; the qmmf m16n8k16 chain over the slice's 16 groups.
     float acc[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) acc[e] = 0.0f;
+
+    load_tile(0, 0);
+    cp_commit();
 #pragma unroll
-    for (int g = 0; g < 16; ++g) {
-        uint32_t a[2][4];
-        a_frags(reinterpret_cast<const __nv_bfloat16*>(u.act) + g * 32, 520, a);
-        const uint8_t* w = u.codes[warp][g >> 1] + lane * 16 + (g & 1) * 8;
-        const uint32_t w0 = *reinterpret_cast<const uint32_t*>(w);
-        const uint32_t w1 = *reinterpret_cast<const uint32_t*>(w + 4);
-        float d[4];
+    for (int ktile = 0; ktile < 4; ++ktile) {
+        const int st = ktile & 1;
+        if (ktile + 1 < 4) {
+            load_tile((ktile + 1) & 1, ktile + 1);
+            cp_commit();
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
 #pragma unroll
-        for (int e = 0; e < 4; ++e) d[e] = 0.0f;
-        uint32_t b0 = e4m3_bf16x2(w0 & 0xFFFFu), b1 = e4m3_bf16x2(w0 >> 16);
-        qmm_frag::mma0(d, a[0], b0, b1);
-        b0 = e4m3_bf16x2(w1 & 0xFFFFu);
-        b1 = e4m3_bf16x2(w1 >> 16);
-        qmm_frag::mma(d, a[1], b0, b1);
-        const float s0 = e8m0f(u.scales[warp * 8 + 2 * t][g]), s1 = e8m0f(u.scales[warp * 8 + 2 * t + 1][g]);
+        for (int g = 0; g < 8; ++g) {
+            uint32_t a[2][4];
+            a_frags(reinterpret_cast<const __nv_bfloat16*>(u.act[st]) + g * 32, 264, a);
+            const uint8_t* w = u.codes[st][warp][g >> 1] + lane * 16 + (g & 1) * 8;
+            const uint32_t w0 = *reinterpret_cast<const uint32_t*>(w);
+            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(w + 4);
+            float d[4];
+            uint32_t b0 = e4m3_bf16x2(w0 & 0xFFFFu), b1 = e4m3_bf16x2(w0 >> 16);
+            qmm_frag::mma0(d, a[0], b0, b1);
+            b0 = e4m3_bf16x2(w1 & 0xFFFFu);
+            b1 = e4m3_bf16x2(w1 >> 16);
+            qmm_frag::mma(d, a[1], b0, b1);
+            const float s0 = e8m0f(u.scales[st][warp * 8 + 2 * t][g]);
+            const float s1 = e8m0f(u.scales[st][warp * 8 + 2 * t + 1][g]);
 #pragma unroll
-        for (int e = 0; e < 4; ++e) acc[e] = __fmaf_rn(d[e], (e & 1) ? s1 : s0, acc[e]);
+            for (int e = 0; e < 4; ++e) acc[e] = __fmaf_rn(d[e], (e & 1) ? s1 : s0, acc[e]);
+        }
+        if (ktile + 1 < 4) __syncthreads();
     }
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -271,17 +290,17 @@ extern "C" __global__ void __launch_bounds__(64) fn_hc_down_bn16_sk16_mxfp8(
     }
 }
 
-// Kernel 3: the SK=16 reduce_act, the fn_hc_reduce_act_sk1_q4 body with the
-// qmmf f32 slice sum. PART [16, M, NDN_] f32; ACT [M, LOW] bf16, INJ [M, SS]
-// bf16 (HAS_INJ), XS [M, LOW/32] f32. Grid (M, 1, 1), block 288, no SMEM.
-extern "C" __global__ void __launch_bounds__(288) fn_hc_reduce_act_sk16_q4(
+// Kernel 3: the SK=8 reduce_act, the fn_hc_reduce_act_sk1_q4 body with the
+// exact SK=8 qmmf f32 slice sum. PART [8, M, NDN_] f32; ACT [M, LOW] bf16,
+// INJ [M, SS] bf16 (HAS_INJ), XS [M, LOW/32] f32. Grid (M, 1, 1), block 288.
+extern "C" __global__ void __launch_bounds__(288) fn_hc_reduce_act_sk8_q4(
         const float* PART, __nv_bfloat16* ACT, float* XS, __nv_bfloat16* INJ,
         int M, int S_, int LOW_, int HAS_INJ, int NDN_) {
     flashnext_pdl::enter();
     if (S_ != SS || LOW_ != LOW || (NDN_ != LOW && NDN_ != NDN) || M < 1 || M > 16) { __trap(); return; }
     const int r = blockIdx.x, i = threadIdx.x;
     if (i >= LOW + (HAS_INJ ? S_ : 0)) return;
-    // The 16 slices in ascending order, serial __fadd_rn from PART[slice=0],
+    // The 8 slices in ascending order, serial __fadd_rn from PART[slice=0],
     // then the fn_hc_reduce_act_sk1_q4 body: rbf(fdiv(rbf(v), S)), bsilu or
     // 2*bsig, and the serial warp group sum for XS (0 SMEM, 0 syncthreads).
     if (i < LOW) {

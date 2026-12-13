@@ -162,8 +162,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (@import("cuda_hc_w6.zig").fuseOn() and (try d.currentCapability()) >= 120 and cuda.kernels.flashnext_hc_w6_sm120.len != 0) {
                     var mod_w6 = try cuda.Module.load(d, cuda.kernels.flashnext_hc_w6_sm120);
                     errdefer mod_w6.unload();
-                    g.hc_w6_down = try mod_w6.function("fn_hc_down_bn16_sk16_mxfp8");
-                    g.hc_w6_reduce = try mod_w6.function("fn_hc_reduce_act_sk16_q4");
+                    g.hc_w6_down = try mod_w6.function("fn_hc_down_bn16_sk8_mxfp8");
+                    g.hc_w6_reduce = try mod_w6.function("fn_hc_reduce_act_sk8_q4");
                     g.hc_w6_up_mix = try mod_w6.function("fn_hc_up_mix_fused_sm120");
                     g.hc_w6 = mod_w6;
                 }
@@ -252,7 +252,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 g.hc.unload();
             }
 
-            /// WP6-7: SM120 fused HC readout (BN=16 SK=16 MXFP8 down -> SK=16 reduce_act -> fused up+dense_mix8).
+            /// WP6-7: SM120 fused HC readout (BN=16 SK=8 pipelined MXFP8 down -> SK=8 reduce_act -> fused up+dense_mix8).
             pub fn hcW6Readout(g: *const Glue, s: cuda.Stream, norm: u64, down_codes: u64, down_scales: u64, part: u64, act: u64, xs_act: u64, inj: u64, up_codes: u64, up_scales: u64, mixed: u64, xsm: u64, rows: usize, n_down: usize, has_inj: usize) !void {
                 const hc_w6 = @import("cuda_hc_w6.zig");
                 var ad: cuda.Args = .{};

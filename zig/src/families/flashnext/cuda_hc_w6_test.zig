@@ -302,7 +302,7 @@ test "the fused up+mix is 0-ULP against a materialized hc_up buffer and dense_mi
     try testing.expectEqualSlices(f32, xs1, xs2);
 }
 
-test "the SK=16 down partials stay within 1e-4 of the SK=8 reduce, and reduce_act_sk16 is bit-exact" {
+test "the SK=8 down partials are bit-exact against SK=8 qmmf, and reduce_act_sk8 is bit-exact" {
     const gpa = std.testing.allocator;
     const M = 1;
     var prng = std.Random.DefaultPrng.init(0xDEADBEEF);
@@ -340,11 +340,11 @@ test "the SK=16 down partials stay within 1e-4 of the SK=8 reduce, and reduce_ac
         }
         v8 = v8 + part;
     }
-    var v16: f32 = 0;
-    for (0..16) |j| {
+    var v_w6: f32 = 0;
+    for (0..w6.down_sk) |j| {
         var part: f32 = 0;
-        for (0..16) |g| {
-            const G = j * 16 + g;
+        for (0..slice_groups8) |g| {
+            const G = j * slice_groups8 + g;
             var d: f32 = 0;
             for (0..2) |kt| for (0..16) |kk| {
                 const k = G * 32 + kt * 16 + kk;
@@ -352,12 +352,11 @@ test "the SK=16 down partials stay within 1e-4 of the SK=8 reduce, and reduce_ac
             };
             part = @mulAdd(f32, d, e8m0f(scales[col * (w6.down_k / 32) + G]), part);
         }
-        v16 = v16 + part;
+        v_w6 = v_w6 + part;
     }
-    const rel = @abs(v16 - v8) / (@abs(v8) + 1.0);
-    try testing.expect(rel < 1e-4);
+    try testing.expectEqual(v8, v_w6);
 
-    // reduce_act_sk16's chain on the same PART values as the generic kernel.
+    // reduce_act_sk8's chain on the same PART values as the generic kernel.
     const part = try gpa.alloc(f32, w6.down_sk * M * w6.down_n);
     defer gpa.free(part);
     for (part) |*v| v.* = r.float(f32) * 4.0 - 2.0;

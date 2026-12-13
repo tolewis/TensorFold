@@ -46,24 +46,11 @@
 #endif
     auto stage = [&](int s) { return buf + s * T::STAGE; };
 #if __CUDA_ARCH__ >= 900
-    [[maybe_unused]] const bool use_evict_first = (BM == 16) && (tf_qmmf_evict_first != 0);
-    [[maybe_unused]] const uint64_t evict_pol = use_evict_first ? tf_common::l2_evict_first_policy() : 0ull;
-    [[maybe_unused]] const uint32_t tid_sd = (BM == 16) ? tf_common::smem_cta_nu(smem(buf + tid * 16)) : 0u;
+    [[maybe_unused]] const uint64_t evict_pol =
+        (BM == 16) ? tf_common::l2_evict_policy(tf_qmmf_evict_first != 0) : 0ull;
+    [[maybe_unused]] const uint32_t tid_sd =
+        (BM == 16) ? tf_common::smem_cta_nu(smem(buf + tid * 16)) : 0u;
 #endif
-    auto cp16_w = [&](void* dst, const void* src) {
-#if __CUDA_ARCH__ >= 900
-        if constexpr (BM == 16) {
-            if (use_evict_first) {
-                const uint32_t sd = tid_sd + static_cast<uint32_t>(static_cast<const unsigned char*>(dst) - (buf + tid * 16));
-                tf_common::cp16_cg_hint_sd(sd, src, evict_pol);
-                return;
-            }
-        }
-        asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(smem(dst)), "l"(src));
-#else
-        cp16(dst, src);
-#endif
-    };
     auto load = [&](int s, int g, int what = 3) {  // what: 1 the input rows, 2 the weights and scales
         unsigned char* p = stage(s);
         if (what & 1)
@@ -80,6 +67,22 @@
         }
         if (!(what & 2)) return;
         unsigned char* pw = p + T::X;
+#if __CUDA_ARCH__ >= 900
+        [[maybe_unused]] const uint32_t stage_tid_sd =
+            (BM == 16) ? tf_common::smem_cta_add(tid_sd, static_cast<uint32_t>(s * T::STAGE)) : 0u;
+#endif
+        auto cp16_w = [&](void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 900
+            if constexpr (BM == 16) {
+                const uint32_t sd = stage_tid_sd + static_cast<uint32_t>(static_cast<const unsigned char*>(dst) - (p + tid * 16));
+                tf_common::cp16_cg_hint_sd(sd, src, evict_pol);
+                return;
+            }
+            asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(smem(dst)), "l"(src));
+#else
+            cp16(dst, src);
+#endif
+        };
         constexpr int TILE_BYTES = MODE == FP4 ? 64 * GS / 2 : MODE == BF16 ? 64 * GS * 2 : 64 * GS;
 #if __CUDA_ARCH__ >= 1200 && !defined(TF_QMMF_STRIDED)
         if constexpr (T::BARRIERS > 0) {
@@ -113,18 +116,22 @@
         if constexpr (BN == 32) {
             // half a packed 64-column tile: its n8 tiles 0-3 or 4-7, contiguous in every format's word order
             const int half = (n0 % 64) / 32;
+#pragma unroll
             for (int c = tid; c < T::W / 16; c += T::THREADS)
                 cp16_w(pw + c * 16, w + (static_cast<size_t>(n0 / 64) * KG + g) * TILE_BYTES + half * (TILE_BYTES / 2) + c * 16);
             if constexpr (T::S > 0) {
                 unsigned char* ps = pw + T::W;
+#pragma unroll
                 for (int c = tid; c < T::S / 16; c += T::THREADS)
                     cp16_w(ps + c * 16, bs + (static_cast<size_t>(n0 / 64) * KG + g) * (2 * T::S) + half * T::S + c * 16);
             }
         } else if constexpr (BN == 16) {
             const int quarter = (n0 % 64) / 16;
+#pragma unroll
             for (int c = tid; c < T::W / 16; c += T::THREADS)
                 cp16_w(pw + c * 16, w + (static_cast<size_t>(n0 / 64) * KG + g) * TILE_BYTES + quarter * (TILE_BYTES / 4) + c * 16);
         } else {
+#pragma unroll
         for (int c = tid; c < T::W / 16; c += T::THREADS) {
             const int t = c / (TILE_BYTES / 16), off = c % (TILE_BYTES / 16);
             cp16_w(pw + c * 16, w + (static_cast<size_t>(n0 / 64 + t) * KG + g) * TILE_BYTES + off * 16);
@@ -132,6 +139,7 @@
         if constexpr (T::S > 0) {
             unsigned char* ps = pw + T::W;
             constexpr int SCALE_TILE = (MODE == FP4 || MODE == FP8G) ? 64 * 4 : 64 * 2;
+#pragma unroll
             for (int c = tid; c < T::S / 16; c += T::THREADS) {
                 if constexpr (MODE == FP4 && BN == 128)
                     cp16_w(ps + c * 16, bs + tf_qmmf_wide_layout::offset(n0 / 64, KG, g, c, SCALE_TILE));
