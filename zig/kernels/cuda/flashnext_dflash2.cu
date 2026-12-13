@@ -95,7 +95,7 @@ struct ConvArgs { uint32_t rows, width, block, groups, side; };
 struct DraftMeta { uint32_t anchor, from, lo, retained, keys; };
 struct CtxArgs { uint32_t rows, pos0, ring; float eps, theta; };
 struct BlockQkvArgs { uint32_t rows, block; float eps, theta; };
-struct AttendArgs { uint32_t rows, window, ring, chunks, block; float scale; };
+struct AttendArgs { uint32_t rows, window, ring, chunks, block; float scale; uint32_t causal; };
 struct ActArgs { uint32_t count; };
 struct TopkArgs { uint32_t rows, vocab, k, stride; };
 struct WalkArgs { uint32_t slots, rank, top, vocab; float softcap; };
@@ -357,7 +357,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) tf_fn_df2_attend(
     __syncthreads();  // the step's rows (and, at step 0, the queries) are in
     const uint32_t key = base + lane;
     const bool in_range = key < last, is_ctx = key < retained;
-    const bool live = in_range && (!is_ctx || lo + key >= row_lo);
+    const bool live = in_range && (is_ctx ? (lo + key >= row_lo) : (!a.causal || (key - retained) <= in_block));
     float dot[WG] = {};
     if (in_range) {
       const uint16_t* kp = ks[buf][lane];
@@ -502,7 +502,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) tf_fn_df2_attend_fused(
     __syncthreads();
     const uint32_t key = base + lane;
     const bool in_range = key < keys, is_ctx = key < retained;
-    const bool live = in_range && (!is_ctx || lo + key >= row_lo);
+    const bool live = in_range && (is_ctx ? (lo + key >= row_lo) : (!a.causal || (key - retained) <= in_block));
     float dot[WG] = {};
     if (in_range) {
       const uint16_t* kp = ks[buf][lane];

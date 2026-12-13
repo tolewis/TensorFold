@@ -118,7 +118,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .multi_pin = multi_pin,
                     .driver = @constCast(driver),
                 };
-                std.log.info("flashnext CUDA DFlash2: loaded {s} (block={d}, top_k={d}, taps={any}, weights={s} {d:.1} MiB)", .{ dir, config.block, config.top_k, config.taps, if (weights_mode) "mxfp8" else "bf16", @as(f64, @floatFromInt(weights_mod.Weights.deviceBytesMode(weights_mode))) / (1024.0 * 1024.0) });
+                std.log.info("flashnext CUDA DFlash2: loaded {s} (block={d}, top_k={d}, causal={}, taps={any}, weights={s} {d:.1} MiB)", .{ dir, config.block, config.top_k, config.causal, config.taps, if (weights_mode) "mxfp8" else "bf16", @as(f64, @floatFromInt(weights_mod.Weights.deviceBytesMode(weights_mode))) / (1024.0 * 1024.0) });
                 return self;
             }
 
@@ -401,6 +401,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .chunks = chunk_count,
                     .block = cfg.block_size,
                     .scale = 1.0 / @sqrt(128.0),
+                    .causal = @intFromBool(self.config.causal),
                 };
                 const fast = ops.fastFlag();
                 const many = ops.manyFlag();

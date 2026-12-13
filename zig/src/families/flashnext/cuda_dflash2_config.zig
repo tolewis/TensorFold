@@ -66,6 +66,7 @@ pub const Config = struct {
     theta: f32 = 10_000_000.0,
     eps: f32 = 1e-6,
     softcap: f32 = 0.0,
+    causal: bool = true,
 
     pub fn parse(gpa: std.mem.Allocator, text: []const u8) !Config {
         var doc = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
@@ -112,6 +113,11 @@ pub const Config = struct {
             if (rp != .object) return error.BadDFlash2Config;
             break :blk try read.float(rp.object, "rope_theta");
         } else try read.float(root, "rope_theta");
+        const causal: bool = if (root.get("is_causal")) |v| switch (v) {
+            .bool => |b| b,
+            .null => true,
+            else => return error.BadDFlash2Config,
+        } else true;
         var c: Config = .{
             .layers = try read.int(root, "num_hidden_layers"),
             .heads = try read.int(root, "num_attention_heads"),
@@ -127,6 +133,7 @@ pub const Config = struct {
             .theta = theta,
             .eps = try read.float(root, "rms_norm_eps"),
             .softcap = try read.optFloat(dc, "final_logit_softcapping"),
+            .causal = causal,
         };
         const taps_v = dc.get("target_layer_ids") orelse return error.BadDFlash2Config;
         if (taps_v != .array or taps_v.array.items.len != taps_n) return error.UnsupportedDFlash2Config;
@@ -193,7 +200,20 @@ test "Cyber-Frost-35B-DFlash2 config parses and maps target_layer_ids + 1" {
     const c = try Config.parse(std.testing.allocator, sample);
     try std.testing.expectEqual(@as(u32, 248077), c.mask);
     try std.testing.expectEqual(@as(f32, 0.0), c.softcap);
+    try std.testing.expect(c.causal);
     const spec = c.tapSpec(0x1000);
     try std.testing.expectEqual(@as(u8, 5), spec.count);
     try std.testing.expectEqualSlices(u16, &.{ 20, 24, 28, 32, 36 }, spec.layers[0..5]);
+
+    const causal_true = try std.mem.replaceOwned(u8, std.testing.allocator, sample, "\"use_gemma_norm\": false,", "\"use_gemma_norm\": false,\n  \"is_causal\": true,");
+    defer std.testing.allocator.free(causal_true);
+    try std.testing.expect((try Config.parse(std.testing.allocator, causal_true)).causal);
+
+    const causal_false = try std.mem.replaceOwned(u8, std.testing.allocator, sample, "\"use_gemma_norm\": false,", "\"use_gemma_norm\": false,\n  \"is_causal\": false,");
+    defer std.testing.allocator.free(causal_false);
+    try std.testing.expect(!(try Config.parse(std.testing.allocator, causal_false)).causal);
+
+    const causal_null = try std.mem.replaceOwned(u8, std.testing.allocator, sample, "\"use_gemma_norm\": false,", "\"use_gemma_norm\": false,\n  \"is_causal\": null,");
+    defer std.testing.allocator.free(causal_null);
+    try std.testing.expect((try Config.parse(std.testing.allocator, causal_null)).causal);
 }

@@ -112,9 +112,10 @@ pub fn computeReference(kind: Kind, shape: c.Shape, meta: ops.DraftMeta, attend_
                         var has_nan = false;
                         var scores: [128]f32 = undefined;
                         var live_mask: [128]bool = undefined;
+                        const in_block = r % a.block;
                         for (first..last) |key| {
                             const is_ctx = key < meta.retained;
-                            const live = !is_ctx or (meta.lo + @as(u32, @intCast(key))) >= row_lo;
+                            const live = if (is_ctx) (meta.lo + @as(u32, @intCast(key))) >= row_lo else (a.causal == 0 or (key - meta.retained) <= in_block);
                             live_mask[key - first] = live;
                             if (!live) {
                                 scores[key - first] = -std.math.inf(f32);

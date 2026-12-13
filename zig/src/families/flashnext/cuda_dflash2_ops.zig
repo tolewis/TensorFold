@@ -16,6 +16,7 @@ pub const AttendArgs = extern struct {
     chunks: u32,
     block: u32 = cfg.block_size,
     scale: f32,
+    causal: u32 = 0,
 };
 pub const ActArgs = extern struct { count: u32 };
 pub const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
@@ -281,4 +282,33 @@ pub fn walk(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pr
     a.add(WalkArgs{ .slots = cfg.draft_rows, .rank = cfg.rank, .top = cfg.top_k, .vocab = cfg.vocab, .softcap = c.softcap });
     a.add(seq);
     try go(k.pdl, k.walk_fn, s, .{ .x = 1 }, 256, &a);
+}
+
+/// Host mirror of tf_fn_df2_attend / tf_fn_df2_attend_fused key visibility mask.
+pub fn attendKeyLive(key: u32, in_block: u32, lo: u32, row_lo: u32, retained: u32, causal: bool) bool {
+    const is_ctx = key < retained;
+    return if (is_ctx) (lo + key) >= row_lo else (!causal or (key - retained) <= in_block);
+}
+
+test "Flash Next DFlash2 AttendArgs ABI layout and causal block attention mask" {
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(AttendArgs));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(AttendArgs, "causal"));
+    const retained: u32 = 2047;
+    const lo: u32 = 100;
+    const anchor: u32 = lo + retained;
+    const window: u32 = cfg.window_size;
+    for (0..cfg.block_size) |r_us| {
+        const in_block: u32 = @intCast(r_us);
+        const reach = anchor + in_block + 1;
+        const row_lo = if (reach > window) reach - window else 0;
+        // Context keys: live iff pos_q - pos_k < window
+        try std.testing.expectEqual(in_block == 0, attendKeyLive(0, in_block, lo, row_lo, retained, true));
+        try std.testing.expect(attendKeyLive(retained - 1, in_block, lo, row_lo, retained, true));
+        // Block keys: causal sees only j <= in_block; non-causal sees all block keys
+        for (0..cfg.block_size) |j_us| {
+            const j: u32 = @intCast(j_us);
+            try std.testing.expectEqual(j <= in_block, attendKeyLive(retained + j, in_block, lo, row_lo, retained, true));
+            try std.testing.expect(attendKeyLive(retained + j, in_block, lo, row_lo, retained, false));
+        }
+    }
 }
