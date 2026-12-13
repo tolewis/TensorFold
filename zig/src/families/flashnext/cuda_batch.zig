@@ -467,10 +467,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                                     var early: moe_native.Early = .{};
                                     const routed_only = self.k.forms.routed_plan;
                                     const e_plan = native.experts.count + @as(usize, @intFromBool(!routed_only));
-                                    // WP6-2 + Wave 6d side_early: clear s.y ahead of 129-CTA router GEMM, then fork
-                                    // shared expert right after routeLogitsQ4 so it runs on the 169 idle SMs during
-                                    // 1-CTA tf_topk_plan_fused_q4 (which defers grid_launch to exit) for all M <= 16.
-                                    if (self.k.forms.side_early) {
+                                    // WP6-2 + Wave 6e side_early: at small M (n <= 2), clear s.y ahead of 129-CTA router
+                                    // GEMM and fork shared expert right after routeLogitsQ4 so it runs on the 169 idle
+                                    // SMs during 1-CTA tf_topk_plan_fused_q4 (which defers grid_launch to exit). At M=8
+                                    // keeping routeTopkPlanQ4 PDL-chained avoids +0.08 ms vd8 contention.
+                                    if (self.k.forms.side_early and n <= 2) {
                                         const early_y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
                                         try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, early_y_bytes, self.stream.handle), "cuMemsetD8Async");
                                         try self.tri.routeLogitsQ4(s.mixed, dims, lw.router.ptr, s.router_l, n);

@@ -1,11 +1,11 @@
-// WP-3D + Wave 6d: fn_gdn_chain_v8 — GQA-2x high-occupancy bit-exact GDN prefill chain (Qwen4-35B-A3B: NK=16, NV=32, DK=128, DV=128).
+// WP-3D + Wave 6e: fn_gdn_chain_v8 — 1-wave 32x4 bit-exact GDN prefill chain (Qwen4-35B-A3B: NK=16, NV=32, DK=128, DV=128).
 //
-// Grid = (NK=16, V_SPLITS=10, 1) = 160 blocks (1 CTA/SM on 170-SM RTX 5090, zero 2-CTA imbalance).
-// Each CTA shares K/Q in SMEM across both value heads (hv = 2*hk, 2*hk+1), owning 13 (splits 0..7) or 12 (splits 8..9)
-// V-rows per head (<= 26 rows/CTA) at TPR = 16 threads/row (L = 2 float4s/thread = 8 state regs + 8 K regs in registers,
-// zero second LDS.128 of K) -> 416 threads = 13 warps/SM saturating all 4 warp schedulers.
-// Double-buffered cp.async SMEM (36,864 B, STEPS = 16 rows). Exact tree<16> reduction order (XOR 16,8,4,2,1),
-// bf() RTNE rounding, and cut0/cut1 state cuts match fn_gdn_rows bit-for-bit (0 ULP).
+// Grid = (NV=32, V_SPLITS=4, 1) = 128 blocks (1 CTA/SM on 170-SM RTX 5090, zero 2-CTA wave imbalance).
+// Each CTA owns 32 exact aligned V-rows (dv0 = blockIdx.y * 32 .. +31) at TPR = 4 threads/row (L = 8 float4s = 32 state regs +
+// 32 K regs in registers, zero second LDS.128 of K) -> 128 threads = 4 warps/SM (1 warp/scheduler), 0 spills.
+// Double-buffered 32-row cp.async.cg SMEM (78,848 B: K/Q/V all 16-byte cp16 + o_smem coalesced float4 __stcs flush),
+// pipelined tree<4>(prev_ox) overlapping output reduction with next-token s*g/s*k, and deferred PDL grid_launch at exit.
+// Exact tree<4> order (XOR 16,8,4,2,1), bf() RTNE rounding, and cut0/cut1 state cuts match fn_gdn_rows bit-for-bit (0 ULP).
 #include <cuda_bf16.h>
 #include <stdint.h>
 
@@ -13,19 +13,19 @@
 
 namespace gdn_vsplit {
 constexpr int NK = 16, NV = 32, DK = 128, DV = 128;
-constexpr int V_SPLITS = 10, MAX_ROWS = 13, HEADS_PER_BLK = NV / NK;  // 8*13 + 2*12 = 128
-constexpr int TPR = 16, THREADS = HEADS_PER_BLK * MAX_ROWS * TPR, STEPS = 16;
-constexpr int L = 32 / TPR;  // 2 float4 lanes per thread (8 FP32 state elements per thread)
-constexpr int K_OFF = 0, Q_OFF = 512, V_OFF = 1024, GB_OFF = 1136;
-constexpr int ROW_BYTES = 1152;                 // 128-byte aligned: 512 + 512 + 104 (+8 pad) + 16
-constexpr int STAGE_BYTES = STEPS * ROW_BYTES;  // 18,432 B
-constexpr int SMEM_BYTES = 2 * STAGE_BYTES;     // 36,864 B
+constexpr int V_SPLITS = 4, ROWS_PER_BLK = DV / V_SPLITS, TPR = 4, THREADS = ROWS_PER_BLK * TPR, STEPS = 32;
+constexpr int L = 32 / TPR;  // 8 float4 lanes per thread (32 FP32 state elements + 32 K elements in regs)
+constexpr int K_OFF = 0, Q_OFF = 512, V_OFF = 1024, GB_OFF = 1152;
+constexpr int ROW_BYTES = 1168;                    // 16-byte aligned: 512 + 512 + 128 + 16
+constexpr int STAGE_BYTES = STEPS * ROW_BYTES;     // 37,376 B
+constexpr int O_BYTES = STEPS * ROWS_PER_BLK * 4;  // 4,096 B
+constexpr int SMEM_BYTES = 2 * STAGE_BYTES + O_BYTES;  // 78,848 B
 
-static_assert(V_SPLITS == 10 && HEADS_PER_BLK == 2 && THREADS == 416 && L == 2 && (ROW_BYTES % 16) == 0 && SMEM_BYTES == 36864, "gdn_vsplit geometry");
+static_assert(V_SPLITS == 4 && ROWS_PER_BLK == 32 && THREADS == 128 && L == 8 && (ROW_BYTES % 16) == 0 && SMEM_BYTES == 78848, "gdn_vsplit geometry");
 
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
-// Exact warp_sum / gdn_tpr::tree<16> order: in-thread 2 -> 1 (XOR 16), then warp XOR shuffles 8, 4, 2, 1.
+// Exact warp_sum / gdn_tpr::tree<4> order: in-thread 8 -> 1 (XOR 16, 8, 4), then warp XOR shuffles 2, 1.
 template <int T>
 __device__ __forceinline__ float tree(float (&x)[32 / T]) {
 #pragma unroll
@@ -44,13 +44,10 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))), "l"(src));
 }
-__device__ __forceinline__ void cp4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))), "l"(src));
-}
 
 __device__ __forceinline__ void load_stage(unsigned char* buf, const float* __restrict__ kn, const float* __restrict__ qn,
                                            const float* __restrict__ v, const float* __restrict__ gb,
-                                           int hk, int dv0, int nrows, int r0, int n, int tid) {
+                                           int hv, int hk, int dv0, int r0, int n, int tid) {
     const int kq_total = n * 32;
     for (int idx = tid; idx < kq_total; idx += THREADS) {
         const int rr = idx >> 5, ch = idx & 31;
@@ -59,21 +56,14 @@ __device__ __forceinline__ void load_stage(unsigned char* buf, const float* __re
         cp16(d + K_OFF + ch * 16, kn + kbase);
         cp16(d + Q_OFF + ch * 16, qn + kbase);
     }
-    for (int idx = tid; idx < kq_total; idx += THREADS) {
-        const int rr = idx >> 5, rem = idx & 31;
-        if (rem < HEADS_PER_BLK * MAX_ROWS) {
-            const int hs = rem < MAX_ROWS ? 0 : 1;
-            const int lr = hs ? (rem - MAX_ROWS) : rem;
-            if (lr < nrows) {
-                cp4(buf + rr * ROW_BYTES + V_OFF + rem * 4,
-                    v + ((size_t)(r0 + rr) * NV + (hk * HEADS_PER_BLK + hs)) * DV + dv0 + lr);
-            }
-        }
+    const int v4_total = n * (ROWS_PER_BLK / 4);
+    for (int idx = tid; idx < v4_total; idx += THREADS) {
+        const int rr = idx >> 3, v4i = idx & 7;
+        cp16(buf + rr * ROW_BYTES + V_OFF + v4i * 16,
+             v + ((size_t)(r0 + rr) * NV + hv) * DV + dv0 + v4i * 4);
     }
-    if (tid < n * HEADS_PER_BLK) {
-        const int rr = tid >> 1, hs = tid & 1;
-        cp8(buf + rr * ROW_BYTES + GB_OFF + hs * 8,
-            gb + ((size_t)(r0 + rr) * NV + (hk * HEADS_PER_BLK + hs)) * 2);
+    if (tid < n) {
+        cp8(buf + tid * ROW_BYTES + GB_OFF, gb + ((size_t)(r0 + tid) * NV + hv) * 2);
     }
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
@@ -86,36 +76,25 @@ __device__ __forceinline__ void body(const float* __restrict__ qn, const float* 
                                      int cut0, float* __restrict__ cut0_state,
                                      int cut1, float* __restrict__ cut1_state) {
     extern __shared__ __align__(16) unsigned char smem[];
-    const int hk = blockIdx.x, split = blockIdx.y;
-    const int nrows = split < 8 ? 13 : 12;
-    const int dv0 = split < 8 ? (split * 13) : (104 + (split - 8) * 12);
+    float* o_smem = reinterpret_cast<float*>(smem + 2 * STAGE_BYTES);
+    const int hv = blockIdx.x, hk = hv / (NV / NK);
+    const int dv0 = blockIdx.y * ROWS_PER_BLK;
     const int tid = threadIdx.x;
-    const int row_idx = tid >> 4, t = tid & 15;
-    const int head_sub = row_idx < MAX_ROWS ? 0 : 1;
-    const int local_row = head_sub ? (row_idx - MAX_ROWS) : row_idx;
-    const bool active = local_row < nrows;
-    const int hv = hk * HEADS_PER_BLK + head_sub;
+    const int local_row = tid >> 2, t = tid & 3;
     const int row = dv0 + local_row;
     const size_t sbase = (size_t)hv * DV * DK + (size_t)row * DK;
 
     float s[L][4];
-    if (active) {
 #pragma unroll
-        for (int l = 0; l < L; ++l) {
-            const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (l * TPR + t) * 4);
-            s[l][0] = sv.x; s[l][1] = sv.y; s[l][2] = sv.z; s[l][3] = sv.w;
-        }
-    } else {
-#pragma unroll
-        for (int l = 0; l < L; ++l)
-#pragma unroll
-            for (int i = 0; i < 4; ++i) s[l][i] = 0.0f;
+    for (int l = 0; l < L; ++l) {
+        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (l * TPR + t) * 4);
+        s[l][0] = sv.x; s[l][1] = sv.y; s[l][2] = sv.z; s[l][3] = sv.w;
     }
 
     const int batches = (rows + STEPS - 1) / STEPS;
     if (batches > 0) {
         const int n0 = rows < STEPS ? rows : STEPS;
-        load_stage(smem, kn, qn, v, gb, hk, dv0, nrows, 0, n0, tid);
+        load_stage(smem, kn, qn, v, gb, hv, hk, dv0, 0, n0, tid);
     }
     for (int bi = 0; bi < batches; ++bi) {
         const int r0 = bi * STEPS;
@@ -123,17 +102,19 @@ __device__ __forceinline__ void body(const float* __restrict__ qn, const float* 
         if (bi + 1 < batches) {
             const int nr0 = (bi + 1) * STEPS;
             const int nr = (rows - nr0) < STEPS ? (rows - nr0) : STEPS;
-            load_stage(smem + ((bi + 1) & 1) * STAGE_BYTES, kn, qn, v, gb, hk, dv0, nrows, nr0, nr, tid);
+            load_stage(smem + ((bi + 1) & 1) * STAGE_BYTES, kn, qn, v, gb, hv, hk, dv0, nr0, nr, tid);
             asm volatile("cp.async.wait_group 1;\n" ::: "memory");
         } else {
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         }
         const unsigned char* base = smem + (bi & 1) * STAGE_BYTES;
         __syncthreads();
+
+        float prev_ox[L];
         for (int rr = 0; rr < n; ++rr) {
             const unsigned char* d = base + rr * ROW_BYTES;
-            const float vv = active ? reinterpret_cast<const float*>(d + V_OFF)[row_idx] : 0.0f;
-            const float2 gbv = reinterpret_cast<const float2*>(d + GB_OFF)[head_sub];
+            const float vv = reinterpret_cast<const float*>(d + V_OFF)[local_row];
+            const float2 gbv = *reinterpret_cast<const float2*>(d + GB_OFF);
             const float g = gbv.x, beta = gbv.y;
             float4 k4[L];
             float x[L];
@@ -149,6 +130,10 @@ __device__ __forceinline__ void body(const float* __restrict__ qn, const float* 
                 }
                 x[l] = kv;
             }
+            if (rr > 0) {
+                const float po = bf(tree<TPR>(prev_ox));
+                if (t == 0) o_smem[(rr - 1) * ROWS_PER_BLK + local_row] = po;
+            }
             const float kv = tree<TPR>(x);
             const float delta = (vv - kv) * beta;
 #pragma unroll
@@ -162,32 +147,37 @@ __device__ __forceinline__ void body(const float* __restrict__ qn, const float* 
                     s[l][i] = s[l][i] + kk[i] * delta;
                     o = o + s[l][i] * qq[i];
                 }
-                x[l] = o;
+                prev_ox[l] = o;
             }
-            const float o = bf(tree<TPR>(x));
             if constexpr (CUTS) {
-                if (active) {
-                    const int done = r0 + rr + 1;
-                    if (done == cut0 || done == cut1) {
-                        float* cs_out = (done == cut0) ? cut0_state : cut1_state;
+                const int done = r0 + rr + 1;
+                if (done == cut0 || done == cut1) {
+                    float* cs_out = (done == cut0) ? cut0_state : cut1_state;
 #pragma unroll
-                        for (int l = 0; l < L; ++l) {
-                            *reinterpret_cast<float4*>(cs_out + sbase + (l * TPR + t) * 4) =
-                                make_float4(s[l][0], s[l][1], s[l][2], s[l][3]);
-                        }
+                    for (int l = 0; l < L; ++l) {
+                        *reinterpret_cast<float4*>(cs_out + sbase + (l * TPR + t) * 4) =
+                            make_float4(s[l][0], s[l][1], s[l][2], s[l][3]);
                     }
                 }
             }
-            if (active && t == 0) ys_out[((size_t)(r0 + rr) * NV + hv) * DV + row] = o;
+        }
+        if (n > 0) {
+            const float po = bf(tree<TPR>(prev_ox));
+            if (t == 0) o_smem[(n - 1) * ROWS_PER_BLK + local_row] = po;
+        }
+        __syncthreads();
+        const int v4_total = n * (ROWS_PER_BLK / 4);
+        for (int idx = tid; idx < v4_total; idx += THREADS) {
+            const int rr = idx >> 3, v4i = idx & 7;
+            const float4 ov = *reinterpret_cast<const float4*>(o_smem + rr * ROWS_PER_BLK + v4i * 4);
+            __stcs(reinterpret_cast<float4*>(ys_out + ((size_t)(r0 + rr) * NV + hv) * DV + dv0 + v4i * 4), ov);
         }
         if (bi + 1 < batches) __syncthreads();
     }
-    if (active) {
 #pragma unroll
-        for (int l = 0; l < L; ++l) {
-            *reinterpret_cast<float4*>(state_out + sbase + (l * TPR + t) * 4) =
-                make_float4(s[l][0], s[l][1], s[l][2], s[l][3]);
-        }
+    for (int l = 0; l < L; ++l) {
+        *reinterpret_cast<float4*>(state_out + sbase + (l * TPR + t) * 4) =
+            make_float4(s[l][0], s[l][1], s[l][2], s[l][3]);
     }
 }
 }  // namespace gdn_vsplit
