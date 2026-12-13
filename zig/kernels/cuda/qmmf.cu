@@ -11,8 +11,9 @@
 
 namespace tf_qmmf {
 
-// WP6-1: device switch Lane.load sets to 1 when TF_QMMF_EVICT_FIRST=1 (BM=16 decode weight loads only).
-extern "C" __device__ int tf_qmmf_evict_first = 0;
+// WP6-1: constant-cache switch Lane.load sets to 1 when TF_QMMF_EVICT_FIRST=1 (BM=16 decode weight loads only).
+// __constant__ compiles to LDC (0 LDG.E before PDL grid_wait, zero L1/L2 traffic).
+extern "C" __constant__ int tf_qmmf_evict_first = 0;
 
 using namespace qmm_frag;
 

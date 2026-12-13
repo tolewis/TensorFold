@@ -585,6 +585,20 @@ pub const valid = [_]Case{
     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "0", .n = 0 },
     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4", .n = 4 },
     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4294967295", .n = std.math.maxInt(u32) },
+    .{ .name = "TF_FLASHNEXT_DFLASH_MANY", .raw = "0", .n = 0 },
+    .{ .name = "TF_FLASHNEXT_DFLASH_MANY", .raw = "1", .n = 1 },
+    .{ .name = "TF_FLASHNEXT_DFLASH_CONV_VEC", .raw = "0", .n = 0 },
+    .{ .name = "TF_FLASHNEXT_DFLASH_CONV_VEC", .raw = "1", .n = 1 },
+    .{ .name = "TF_FLASHNEXT_DFLASH_WIDE_HEAD", .raw = "0", .n = 0 },
+    .{ .name = "TF_FLASHNEXT_DFLASH_WIDE_HEAD", .raw = "1", .n = 1 },
+    .{ .name = "TF_NVFP4_M8_WAVES", .raw = "off", .n = 0 },
+    .{ .name = "TF_NVFP4_M8_WAVES", .raw = "half", .n = 1 },
+    .{ .name = "TF_NVFP4_M8_WAVES", .raw = "waves", .n = 2 },
+    .{ .name = "TF_NVFP4_M8_WAVES", .raw = "1", .n = 3 },
+    .{ .name = "TF_QMMF_EVICT_FIRST", .raw = "0", .n = 0 },
+    .{ .name = "TF_QMMF_EVICT_FIRST", .raw = "1", .n = 1 },
+    .{ .name = "TF_QMMF_PROMPT_FP8_TC", .raw = "0", .n = 0 },
+    .{ .name = "TF_QMMF_PROMPT_FP8_TC", .raw = "1", .n = 1 },
 } ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case) ++ @import("environment_xpu_ctrl_valid.zig").cases(Case) ++ @import("environment_vulkan_valid.zig").cases(Case) ++ @import("environment_cuda_volta_valid.zig").cases(Case) ++ @import("environment_qwen3_one_row_valid.zig").cases(Case) ++ @import("environment_qwen4_fast_valid.zig").cases(Case) ++ @import("environment_dense_rows_valid.zig").cases(Case) ++ @import("environment_stage_valid.zig").cases(Case) ++ @import("environment_qwen27_bytes_valid.zig").cases(Case) ++ @import("environment_cpu_valid.zig").cases(Case) ++ @import("environment_xpu_q4fast_valid.zig").cases(Case) ++ @import("environment_xpu_prefill_valid.zig").cases(Case) ++ @import("environment_recall_valid.zig").cases(Case) ++ @import("environment_remote.zig").validCases(Case) ++ @import("environment_bf16_matvec_valid.zig").cases(Case) ++ @import("environment_inkling2_serial_valid.zig").cases(Case) ++ @import("environment_dsv41_csa2_valid.zig").cases(Case) ++ @import("environment_exl3_fast_valid.zig").cases(Case) ++ @import("environment_qwen4_lazy.zig").cases(Case) ++ @import("environment_qmmf_exact_valid.zig").cases(Case) ++ @import("environment_step5_valid.zig").cases(Case) ++ @import("environment_glm_mtp_chain_valid.zig").cases(Case) ++ @import("environment_qwen27_twins_valid.zig").cases(Case) ++ @import("environment_glm_boundary_valid.zig").cases(Case) ++ @import("environment_round_valid.zig").cases(Case) ++ @import("environment_loop_valid.zig").cases(Case) ++ @import("environment_xpu_df2_valid.zig").cases(Case) ++ @import("environment_qmmf_sk1_valid.zig").cases(Case) ++ @import("environment_xpu_tp_spin_valid.zig").cases(Case) ++ @import("environment_ernie5_5_valid.zig").cases(Case);
 
 /// Flash Next defaults by backend and applegpu_gN generation; registered 0/1 values override every case.

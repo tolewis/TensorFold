@@ -144,6 +144,8 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_QMMF_PROMPT_FP8_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables Blackwell sm_120a W8A8 FP8 Tensor-Core dense prefill GEMM for M >= 256)" },
     .{ .name = "TF_QMMF_SKINNY_NA128", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables SM120 LDG.E.NA.128 warp-GEMV for skinny BF16 projections M<=16, N<=1024)" },
     .{ .name = "TF_NVFP4_EVICT_FIRST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 selects L2::evict_first cp.async decode twins for cold routed NVFP4 expert bytes)" },
+    .{ .name = "TF_NVFP4_M8_WAVES", .scope = .cuda, .kind = .word, .words = &.{ "off", "half", "waves", "1" }, .forms = "off, half, waves or 1 (default off; routes M=8 NVFP4 MoE fallback through PDL+L2::evict_first half/waves kernels)" },
+    .{ .name = "TF_QMMF_EVICT_FIRST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 applies L2::evict_first to BM=16 qmmf decode weight loads)" },
     .{ .name = "NCCL_GRAPH_FILE", .scope = .cuda, .kind = .path, .forms = "a path without control characters to an NCCL topology graph XML file" },
     // Qwen 3.5 CUDA and HIP settings, read through this table:
     .{ .name = "TENSORFOLD_MEMORY_RESERVE_GIB", .scope = .cuda, .kind = .real, .forms = "a finite GiB amount (the HIP admission's floor and the memory's size still bound it)" },

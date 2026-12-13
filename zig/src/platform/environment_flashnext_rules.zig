@@ -22,8 +22,6 @@ pub const rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_DFLASH_GRAPH_ABSORB", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 graph-captures block-sized absorbKept absorbs per lane, with each start in the lane's meta buffer)" },
     .{ .name = "TF_FLASHNEXT_DFLASH_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses tf_fn_df2_attend_fused and tf_fn_df2_conv_vec for the block-8 DFlash2 draft)" },
     // Wave 6 opt-in decode performance flags (all default off).
-    .{ .name = "TF_NVFP4_M8_WAVES", .scope = .cuda, .kind = .word, .words = &.{ "off", "half", "waves", "1" }, .forms = "off, half, waves or 1 (default off; routes M=8 NVFP4 MoE fallback through PDL+L2::evict_first half/waves kernels)" },
-    .{ .name = "TF_QMMF_EVICT_FIRST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 applies L2::evict_first to BM=16 qmmf decode weight loads)" },
     .{ .name = "TF_FLASHNEXT_ROUTE_PLAN_GDN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 allows fused route+topk+plan on GDN layers when only rollback pointers are populated)" },
     .{ .name = "TF_FLASHNEXT_SIDE_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 clears s.y and forks the shared expert before routeTopkPlanQ4)" },
     .{ .name = "TF_FLASHNEXT_QSA_SELECT_CL_MAX_ROWS", .scope = .flashnext, .kind = .positive, .min = 1, .max = 64, .forms = "a whole row count 1..64 (default 3; max decode rows for clustered fn_qsa_select_cl)" },
