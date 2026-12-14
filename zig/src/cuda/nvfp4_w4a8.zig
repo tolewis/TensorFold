@@ -27,7 +27,15 @@ const Plan = grouped.Plan;
 pub const symbols = struct {
     pub const quant: [:0]const u8 = "tf_nvfp4_w4a8_quant_x_sm120";
     pub const down_f32: [:0]const u8 = "tf_nvfp4_w4a8_down_f32_sm120";
+    pub const down_f32_v2: [:0]const u8 = "tf_nvfp4_w4a8_down_f32_v2_sm120";
 };
+
+pub const col_blocks_v2 = 4;
+
+/// Launch group count per 384 rows for the v2 tile (WN=4 column blocks): ceil(nb / 4).
+pub fn v2_groups(nb: usize) usize {
+    return (nb + col_blocks_v2 - 1) / col_blocks_v2;
+}
 
 pub const min_capability = 120;
 pub const min_rows = 32;
@@ -40,6 +48,8 @@ pub const W4a8 = struct {
     mod: Module,
     quant: Function,
     down_f32: Function,
+    down_f32_v2: Function,
+    use_v2: bool = false, // TF_FLASHNEXT_W4A8_V2
     codes: ?memory.DeviceBuffer = null, // [rows, K] E4M3 codes
     scales: ?memory.DeviceBuffer = null, // [rows, K/32] UE8M0 scales
 
@@ -47,10 +57,13 @@ pub const W4a8 = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.nvfp4_experts_w4a8_sm120);
         errdefer mod.unload();
+        const use_v2 = @import("sys").environment.read(bool, "TF_FLASHNEXT_W4A8_V2", false) catch false;
         return .{
             .mod = mod,
             .quant = try mod.function(symbols.quant),
             .down_f32 = try mod.function(symbols.down_f32),
+            .down_f32_v2 = try mod.function(symbols.down_f32_v2),
+            .use_v2 = use_v2,
         };
     }
 
@@ -105,7 +118,8 @@ pub const W4a8 = struct {
             .block = .{ .x = quant_rows_per_block * 32, .y = 1, .z = 1 },
         }, s, &q);
         const nb = n / 32;
-        const groups = (nb + col_blocks - 1) / col_blocks;
+        const cta_wn: usize = if (w.use_v2) col_blocks_v2 else col_blocks;
+        const groups = (nb + cta_wn - 1) / cta_wn;
         var a: launch_.Args = .{};
         a.add(sc.codes);
         a.add(sc.scales);
@@ -117,7 +131,7 @@ pub const W4a8 = struct {
         for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
         a.add(@as(i32, @intCast(n)));
         a.add(skip);
-        try launch_.launch(w.down_f32, .{
+        try launch_.launch(if (w.use_v2) w.down_f32_v2 else w.down_f32, .{
             .grid = .{ .x = @intCast(items * groups), .y = 1, .z = 1 },
             .block = .{ .x = threads, .y = 1, .z = 1 },
         }, s, &a);
@@ -205,4 +219,11 @@ test "w4a8: spiked SwiGLU activations match exact FP32 NVFP4 dot product within 
     }
     const rel_norm = @abs(got - exact) / (@sqrt(x2 * w2) + 1e-6);
     try std.testing.expect(rel_norm < 0.005);
+}
+
+test "v2_groups: ceil on col_blocks_v2" {
+    try std.testing.expectEqual(@as(usize, 1), v2_groups(1));
+    try std.testing.expectEqual(@as(usize, 1), v2_groups(4));
+    try std.testing.expectEqual(@as(usize, 2), v2_groups(5));
+    try std.testing.expectEqual(@as(usize, 4), v2_groups(14));
 }

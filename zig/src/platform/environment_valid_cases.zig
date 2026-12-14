@@ -556,6 +556,8 @@ pub const valid = [_]Case{
     .{ .name = "TF_FLASHNEXT_SPLIT_DENSE", .raw = "1", .n = 1 },
     .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .raw = "0", .n = 0 },
     .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .raw = "1", .n = 1 },
+    .{ .name = "TF_FLASHNEXT_W4A8_V2", .raw = "0", .n = 0 },
+    .{ .name = "TF_FLASHNEXT_W4A8_V2", .raw = "1", .n = 1 },
     .{ .name = "TF_FLASHNEXT_DRAFTS", .raw = "0", .n = 0 },
     .{ .name = "TF_FLASHNEXT_DRAFTS", .raw = "6", .n = 6 },
     .{ .name = "TF_FLASHNEXT_DRAFTS", .raw = "16", .n = 16 },
