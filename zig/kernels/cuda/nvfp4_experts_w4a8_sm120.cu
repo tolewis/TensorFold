@@ -294,22 +294,35 @@ struct Stage {
 };
 
 // sb byte for the s0 > s1 = max pair byte (unsigned-compare max, both 0x7F-cleared):
-// eb_sb_lut[m] = ue8m0_exp(6.0f * e4m3(m)) + 127, entries 0..127 (values 1, 114..130).
-__constant__ uint8_t eb_sb_lut[128] = { 1, 114, 113, 114, 114, 115, 115, 115, 115, 115, 116, 116, 116, 116, 116, 116, 116, 116, 117, 117, 117, 117, 117, 117, 117, 117, 118, 118, 118, 118, 118, 118, 118, 118, 119, 119, 119, 119, 119, 119, 119, 119, 120, 120, 120, 120, 120, 120, 120, 120, 121, 121, 121, 121, 121, 121, 121, 121, 122, 122, 122, 122, 122, 122, 122, 122, 123, 123, 123, 123, 123, 123, 123, 123, 124, 124, 124, 124, 124, 124, 124, 124, 125, 125, 125, 125, 125, 125, 125, 125, 126, 126, 126, 126, 126, 126, 126, 126, 127, 127, 127, 127, 127, 127, 127, 127, 128, 128, 128, 128, 128, 128, 128, 128, 129, 129, 129, 129, 129, 129, 129, 129, 130, 130, 130, 130, 130, 130 };
+// eb_sb_lut[m] = ue8m0_exp(6.0f * e4m3(m)) + 127, exact match to v1 for all m in 0..127.
+__constant__ uint8_t eb_sb_lut[128] = {
+     19, 112, 113, 114, 114, 115, 115, 115, 115, 115, 116, 116, 116, 116, 116, 116,
+    116, 116, 117, 117, 117, 117, 117, 117, 117, 117, 118, 118, 118, 118, 118, 118,
+    118, 118, 119, 119, 119, 119, 119, 119, 119, 119, 120, 120, 120, 120, 120, 120,
+    120, 120, 121, 121, 121, 121, 121, 121, 121, 121, 122, 122, 122, 122, 122, 122,
+    122, 122, 123, 123, 123, 123, 123, 123, 123, 123, 124, 124, 124, 124, 124, 124,
+    124, 124, 125, 125, 125, 125, 125, 125, 125, 125, 126, 126, 126, 126, 126, 126,
+    126, 126, 127, 127, 127, 127, 127, 127, 127, 127, 128, 128, 128, 128, 128, 128,
+    128, 128, 129, 129, 129, 129, 129, 129, 129, 129, 130, 130, 130, 130, 130, 130,
+};
 
-// inv_eb_lut[m] = inv_eb_h[m] = ceil(log2(m)) = ceil(log2(6 * e4m3(m) / 448)); entry 0 (both-zero scales,
-// where 6*max would overflow) reads +0x0000 so sh * 0 = +0, same as V1's e4m3 round-trip.
+// inv_eb_lut[m] = IEEE half bits of 2^(-eb(m)) for m in 1..127 (0x0000 for m=0 so 0 * 0 = 0).
 __constant__ unsigned short inv_eb_lut[128] = {
-    0x0000, 0x7000, 0x6C00, 0x6C00, 0x6C00, 0x6C00, 0x6C00, 0x6C00, 0x6C00, 0x6C00, 0x6800, 0x6800,
-    0x6800, 0x6800, 0x6800, 0x6800, 0x6800, 0x6800, 0x6400, 0x6400, 0x6400, 0x6400, 0x6400, 0x6400,
-    0x6400, 0x6400, 0x6000, 0x6000, 0x6000, 0x6000, 0x6000, 0x6000, 0x6000, 0x6000, 0x5C00, 0x5C00,
-    0x5C00, 0x5C00, 0x5C00, 0x5C00, 0x5C00, 0x5C00, 0x5800, 0x5800, 0x5800, 0x5800, 0x5800, 0x5800,
-    0x5800, 0x5800, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400, 0x5000, 0x5000,
-    0x5000, 0x5000, 0x5000, 0x5000, 0x5000, 0x5000, 0x4C00, 0x4C00, 0x4C00, 0x4C00, 0x4C00, 0x4C00,
-    0x4C00, 0x4C00, 0x4800, 0x4800, 0x4800, 0x4800, 0x4800, 0x4800, 0x4800, 0x4800, 0x4400, 0x4400,
-    0x4400, 0x4400, 0x4400, 0x4400, 0x4400, 0x4400, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000,
-    0x4000, 0x4000, 0x3C00, 0x3C00, 0x3C00, 0x3C00, 0x3C00, 0x3C00, 0x3C00, 0x3C00, 0x3800, 0x3800,
-    0x3800, 0x3800, 0x3800, 0x3800, 0x3800, 0x3800, 0x3400, 0x3400, 0x3400, 0x3400, 0x3400, 0x3400,
+    0x0000, 0x7800, 0x7400, 0x7000, 0x7000, 0x6C00, 0x6C00, 0x6C00,
+    0x6C00, 0x6C00, 0x6800, 0x6800, 0x6800, 0x6800, 0x6800, 0x6800,
+    0x6800, 0x6800, 0x6400, 0x6400, 0x6400, 0x6400, 0x6400, 0x6400,
+    0x6400, 0x6400, 0x6000, 0x6000, 0x6000, 0x6000, 0x6000, 0x6000,
+    0x6000, 0x6000, 0x5C00, 0x5C00, 0x5C00, 0x5C00, 0x5C00, 0x5C00,
+    0x5C00, 0x5C00, 0x5800, 0x5800, 0x5800, 0x5800, 0x5800, 0x5800,
+    0x5800, 0x5800, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400,
+    0x5400, 0x5400, 0x5000, 0x5000, 0x5000, 0x5000, 0x5000, 0x5000,
+    0x5000, 0x5000, 0x4C00, 0x4C00, 0x4C00, 0x4C00, 0x4C00, 0x4C00,
+    0x4C00, 0x4C00, 0x4800, 0x4800, 0x4800, 0x4800, 0x4800, 0x4800,
+    0x4800, 0x4800, 0x4400, 0x4400, 0x4400, 0x4400, 0x4400, 0x4400,
+    0x4400, 0x4400, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000,
+    0x4000, 0x4000, 0x3C00, 0x3C00, 0x3C00, 0x3C00, 0x3C00, 0x3C00,
+    0x3C00, 0x3C00, 0x3800, 0x3800, 0x3800, 0x3800, 0x3800, 0x3800,
+    0x3800, 0x3800, 0x3400, 0x3400, 0x3400, 0x3400, 0x3400, 0x3400,
     0x3400, 0x3400, 0x3000, 0x3000, 0x3000, 0x3000, 0x3000, 0x3000,
 };
 
@@ -340,10 +353,11 @@ extern "C" __global__ void __launch_bounds__(tf_w4a8_v2::THREADS, 2)
     const bool col_ok = cb < NB;
     const size_t row_code_bytes = static_cast<size_t>(KG) * 32;
     const size_t row_scale_bytes = static_cast<size_t>(KG);
-    const uint4* wsrc[tf_w4a8_v2::WN];
-#pragma unroll
-    for (int w = 0; w < tf_w4a8_v2::WN; ++w)
-        wsrc[w] = W + (static_cast<size_t>(e) * NB + min(cg * tf_w4a8_v2::WN + w, NB - 1)) * static_cast<size_t>(KG) * tf_w4a8_v2::BLK4;
+    const int load_w = tid / tf_w4a8_v2::BLK4;
+    const int load_lane_w = tid - load_w * tf_w4a8_v2::BLK4;
+    const uint4* my_wsrc = (tid < tf_w4a8_v2::WN * tf_w4a8_v2::BLK4)
+        ? (W + (static_cast<size_t>(e) * NB + min(cg * tf_w4a8_v2::WN + load_w, NB - 1)) * static_cast<size_t>(KG) * tf_w4a8_v2::BLK4 + load_lane_w)
+        : nullptr;
     const int arow = tid >> 1, half = tid & 1;
 
     for (int r0 = 0; r0 < cnt; r0 += tf_w4a8_v2::BM) {
@@ -362,11 +376,7 @@ extern "C" __global__ void __launch_bounds__(tf_w4a8_v2::THREADS, 2)
             tf_w4a8_v2::Stage& s = st[stage];
             if (a_src) tf_common::cp16(&s.a[arow * 2 + (half ^ ((arow >> 2) & 1))], a_src + kg_idx * 32);
             if (tid < tf_w4a8_v2::BM) s.sa[tid] = s_src ? __ldg(s_src + kg_idx) : 0x7Fu;
-            uint4* wd = &s.w[0][0];
-            if (tid < tf_w4a8_v2::WN * tf_w4a8_v2::BLK4) {  // 144 < THREADS: one cp16 each
-                const int w = tid / tf_w4a8_v2::BLK4, lane_w = tid - w * tf_w4a8_v2::BLK4;
-                tf_common::cp16(wd + tid, wsrc[w] + static_cast<size_t>(kg_idx) * tf_w4a8_v2::BLK4 + lane_w);
-            }
+            if (my_wsrc) tf_common::cp16(&s.w[0][0] + tid, my_wsrc + static_cast<size_t>(kg_idx) * tf_w4a8_v2::BLK4);
         };
 
         float acc[1][tf_w4a8_v2::RT][NTW][4];
@@ -424,9 +434,11 @@ extern "C" __global__ void __launch_bounds__(tf_w4a8_v2::THREADS, 2)
                 const __half2_raw sh_raw = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
                 const __half2 sh = *reinterpret_cast<const __half2*>(&sh_raw);
                 const __half2 scaled = __hmul2(sh, tf_w4a8_v2::invEbh2(m_b));
+                const __half2 f0_h2 = __low2half2(scaled);
+                const __half2 f1_h2 = __high2half2(scaled);
                 const uint32_t b[2] = {
-                    tf_w4a8::fp4_quad_to_e4m3(w, w >> 16, scaled),
-                    tf_w4a8::fp4_quad_to_e4m3(w >> 8, w >> 24, scaled),
+                    tf_w4a8::fp4_quad_to_e4m3(w, w >> 16, f0_h2),
+                    tf_w4a8::fp4_quad_to_e4m3(w >> 8, w >> 24, f1_h2),
                 };
                 const uint32_t sb = tf_w4a8_v2::eb_sb_lut[m_b];
 #pragma unroll
