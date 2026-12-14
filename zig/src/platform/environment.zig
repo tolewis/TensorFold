@@ -310,6 +310,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_GDN_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_GDN_WY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; chunked-WY TF32 Tensor-Core GDN prefill on Qwen4-35B-A3B)" },
     .{ .name = "TF_FLASHNEXT_GDN_VSPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; parallel-V bit-exact GDN prefill fn_gdn_chain_v8 on Qwen4-35B-A3B)" },
+    .{ .name = "TF_FLASHNEXT_GDN_DECODE_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; fused decode GDN fn_gdn_front_shift_v7 + fn_gdn_rows_norm_v7 on Qwen4-35B-A3B, sm_90+)" },
     .{ .name = "TF_FLASHNEXT_GDN_CHAIN_TPR", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_FLASHNEXT_GDN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_BATCH_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },

@@ -283,6 +283,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const vsplit = !wy and self.lanes.len == 0 and n >= 64 and keep.log == 0 and h.eql(.full) and self.k.gdn_vsplit != null;
                     const fused = !wy and !vsplit and self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
                     const cuts = try marks.cuts(self, li, fused or vsplit);
+                    // WP7-4: the fused decode GDN replaces the serial front+chain+norm+shift path
+                    const decode_fuse = !wy and !vsplit and !fused and self.lanes.len == 0 and h.eql(.full) and self.k.gdn_decode_v7 != null and !marks.inPass(self);
                     if (fused and keep.log != 0) return error.UnexpectedTensor;
                     if (fused) {
                         // the three in one kernel a value head: the same per-row op sequences
@@ -295,6 +297,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     } else if (vsplit) {
                         try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                         try gdn_launch.vsplit(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys, cuts);
+                    } else if (decode_fuse and keep.log == 0) {
+                        // fused decode GDN: front+shift and rows+norm, one launch each (WP7-4)
+                        try gdn_launch.frontShift(self, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        try gdn_launch.rowsNorm(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.proj, lw.norm.ptr, s.gout, s.gxs);
+                    } else if (decode_fuse) {
+                        // fused decode GDN with the late keep: the pending rows and the window's rows together
+                        try gdn_launch.frontLogShift(self, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
+                        try gdn_launch.rowsLateNorm(self, s.gq, keep, self.seq.state[li].ptr, keep.state_out, n, s.proj, lw.norm.ptr, s.gout, s.gxs);
                     } else if (self.lanes.len == 0 and keep.log != 0) {
                         // pending rows (one GPU, whole heads: --tp refuses them): the window into the log
                         try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
@@ -325,8 +335,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                             row0 += l.rows;
                         }
                     }
-                    if (!fused) try gdn_fused.norm(g.norm, self.k.pdl, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
-                    if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
+                    if (!fused and !decode_fuse) try gdn_fused.norm(g.norm, self.k.pdl, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
+                    if (self.lanes.len == 0 and !decode_fuse) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
                     self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
                     if (self.lora) |at| try loop_pass.outProj(self, at, s.gout, true);
                 }

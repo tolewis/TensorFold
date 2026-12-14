@@ -88,6 +88,32 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
         };
 
+        /// Opt-in fused decode GDN (WP7-4, fn_gdn_front_shift_v7 + fn_gdn_rows_norm_v7, Qwen4-35B-A3B).
+        pub const GdnDecodeV7 = struct {
+            mod: cuda.Module,
+            front_shift: cuda.Function,
+            front_log_shift: cuda.Function,
+            rows_norm: cuda.Function,
+            rows_late_norm: cuda.Function,
+
+            pub fn load(d: *const cuda.Driver) !GdnDecodeV7 {
+                const v7 = @import("cuda_gdn_decode_v7.zig");
+                var mod = try cuda.Module.load(d, cuda.kernels.flashnext_gdn_vsplit);
+                errdefer mod.unload();
+                return .{
+                    .mod = mod,
+                    .front_shift = try mod.function(v7.front_shift_symbol),
+                    .front_log_shift = try mod.function(v7.front_log_shift_symbol),
+                    .rows_norm = try mod.function(v7.rows_norm_symbol),
+                    .rows_late_norm = try mod.function(v7.rows_late_norm_symbol),
+                };
+            }
+
+            pub fn deinit(v: *GdnDecodeV7) void {
+                v.mod.unload();
+            }
+        };
+
         /// Resolved once with the other kernel forms; malformed values were refused during startup.
         fn routedPlan() bool {
             return @import("sys").environment.read(bool, "TF_FLASHNEXT_ROUTED_PLAN", false) catch false;
@@ -98,6 +124,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             gdn_fused: bool = true, // TF_FLASHNEXT_GDN_FUSED
             gdn_wy: bool = false, // TF_FLASHNEXT_GDN_WY
             gdn_vsplit: bool = false, // TF_FLASHNEXT_GDN_VSPLIT
+            gdn_decode_fuse: bool = false, // TF_FLASHNEXT_GDN_DECODE_FUSE
             routed_plan: bool = false, // TF_FLASHNEXT_ROUTED_PLAN
             gdn_chain_tpr: bool = false, // TF_FLASHNEXT_GDN_CHAIN_TPR
             hc_fuse: bool = true, // TF_FLASHNEXT_HC_FUSE
@@ -123,6 +150,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .gdn_fused = @import("cuda_gdn_fused.zig").NS(S).on(),
                     .gdn_wy = @import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_WY", false) catch false,
                     .gdn_vsplit = @import("cuda_gdn_vsplit.zig").enabledEnv(),
+                    .gdn_decode_fuse = @import("cuda_gdn_decode_v7.zig").enabledEnv(),
                     .routed_plan = routedPlan(),
                     .gdn_chain_tpr = @import("cuda_gdn.zig").NS(S).chainTpr(),
                     .hc_fuse = @import("cuda_batch_hc.zig").NS(S).on(),
@@ -203,6 +231,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             gdn_wy: ?GdnWy = null,
             /// Opt-in parallel-V bit-exact GDN prefill chain (TF_FLASHNEXT_GDN_VSPLIT=1, Qwen4-35B-A3B).
             gdn_vsplit: ?GdnVsplit = null,
+            /// Opt-in fused decode GDN (TF_FLASHNEXT_GDN_DECODE_FUSE=1, Qwen4-35B-A3B, sm_90+).
+            gdn_decode_v7: ?GdnDecodeV7 = null,
             /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
             gdn: Gdn,
             gdn_h8: Gdn,
@@ -294,6 +324,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer if (k.gdn_wy) |*w| w.deinit();
                 if (k.forms.gdn_vsplit and flashnext_geom.isQwen4Moe(S)) k.gdn_vsplit = try GdnVsplit.load(d);
                 errdefer if (k.gdn_vsplit) |*v| v.deinit();
+                if (k.forms.gdn_decode_fuse and flashnext_geom.isQwen4Moe(S) and S.nk == 16 and S.nv == 32 and cap >= 90) k.gdn_decode_v7 = try GdnDecodeV7.load(d);
+                errdefer if (k.gdn_decode_v7) |*v| v.deinit();
                 k.sum = try k.batch.function("fn_sum_slices");
                 k.moe_sum = try k.batch.function("fn_moe_sum");
                 k.copy_cols = try k.batch.function("fn_copy_cols");
@@ -378,6 +410,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (k.tfq5) |*t| t.unload();
                 if (k.tfq3) |*t| t.unload();
                 if (k.gdn_vsplit) |*v| v.deinit();
+            if (k.gdn_decode_v7) |*v| v.deinit();
                 if (k.gdn_wy) |*w| w.deinit();
                 if (k.expert_tile) |*tile| tile.unload();
                 if (k.w4a8) |*w| w.unload();
