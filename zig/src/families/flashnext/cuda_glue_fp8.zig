@@ -47,6 +47,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return std.mem.eql(u8, std.mem.span(raw), "1");
         }
 
+        /// WP7-1: Opt-in transposed exact-G=8 TK=64 FP8 Tensor-Core fused QSA prefill (default OFF).
+        pub fn attnFp8TcV2On() bool {
+            const raw = std.c.getenv("TF_FLASHNEXT_ATTN_FP8_TC_V2") orelse return false;
+            return std.mem.eql(u8, std.mem.span(raw), "1");
+        }
+
         /// The native kernels, by their extern "C" names (FP8 variants).
         const FnsFp8 = struct {
             prep: cuda.Function,
@@ -76,6 +82,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             attn_tc_mod: ?cuda.Module = null,
             fused_tc: cuda.Function = undefined,
             fused_tc_paged: cuda.Function = undefined,
+            attn_tc_v2: bool = false,
+            fused_tc_v2: cuda.Function = undefined,
+            fused_tc_v2_paged: cuda.Function = undefined,
 
             pub fn load(d: *const cuda.Driver) !Fp8 {
                 if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -83,6 +92,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 g.pdl = try @import("cuda_pdl.zig").read(d);
                 g.attn_v8 = attnV8On();
                 g.attn_tc_mod = null;
+                g.attn_tc_v2 = false;
                 g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
                 errdefer g.attn.unload();
                 g.f = .{
@@ -112,12 +122,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try g.f.fused_paged.allowDynamicShared(oneSmem());
                 try g.f.fused_v8.allowDynamicShared(v8Smem());
                 try g.f.fused_v8_paged.allowDynamicShared(v8Smem());
-                if (attnFp8TcOn() and (try d.currentCapability()) >= 120) {
+                if ((attnFp8TcOn() or attnFp8TcV2On()) and (try d.currentCapability()) >= 120) {
                     var tc_mod = try cuda.Module.load(d, cuda.kernels.flashnext_attn_fp8_tc_sm120);
                     errdefer tc_mod.unload();
                     g.fused_tc = try tc_mod.function("fn_attn_fused_fp8_tc_sm120");
                     g.fused_tc_paged = try tc_mod.function("fn_attn_fused_fp8_tc_paged_sm120");
                     g.attn_tc_mod = tc_mod;
+                    if (attnFp8TcV2On()) {
+                        g.fused_tc_v2 = try tc_mod.function("fn_attn_fused_fp8_tc_v2_sm120");
+                        g.fused_tc_v2_paged = try tc_mod.function("fn_attn_fused_fp8_tc_v2_paged_sm120");
+                        g.attn_tc_v2 = true;
+                    }
                 }
                 return g;
             }
@@ -186,6 +201,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, 1 });
                 if (pg.pt != 0) a.add(pg);
+                if (g.attn_tc_v2 and group == 8) {
+                    return g.go(if (pg.pt != 0) g.fused_tc_v2_paged else g.fused_tc_v2, s, .{ rows, kv, 1 }, 128, 0, &a);
+                }
                 if (g.attn_tc_mod != null) {
                     return g.go(if (pg.pt != 0) g.fused_tc_paged else g.fused_tc, s, .{ rows, kv, 1 }, 128, 0, &a);
                 }
