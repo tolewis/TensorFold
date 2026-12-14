@@ -328,6 +328,16 @@ constexpr int Q_STRIDE = HD + 16;   // 272 bytes (16B aligned, bank-conflict fre
 constexpr int V_STRIDE = HD + 16;   // 272 bytes (16B aligned, bank-conflict free)
 constexpr int P2_STRIDE = TK2 + 8;  // 72 bytes
 
+// 4x4 byte transpose across 4 adjacent g-lanes (sub = g & 3) via 1 bank-conflict-free LDS.32 + 2 SHFL + 2 PRMT.
+// Returns [v_codes[k_base+0][col_base+sub], ..., v_codes[k_base+3][col_base+sub]] packed in uint32_t.
+__device__ __forceinline__ uint32_t load_vt_col4(const uint8_t (*v_codes)[V_STRIDE], int k_base, int col_base, int sub) {
+    const uint32_t r = *reinterpret_cast<const uint32_t*>(&v_codes[k_base + sub][col_base]);
+    const uint32_t p = __shfl_xor_sync(0xffffffffu, r, 4);
+    const uint32_t m = (sub & 1) == 0 ? __byte_perm(r, p, 0x6240u) : __byte_perm(p, r, 0x7351u);
+    const uint32_t q = __shfl_xor_sync(0xffffffffu, m, 8);
+    return (sub & 2) == 0 ? __byte_perm(m, q, 0x5410u) : __byte_perm(q, m, 0x7632u);
+}
+
 template <bool PAGED>
 __device__ __forceinline__ void attn_fused_fp8_tc_v2_body(
         const __nv_bfloat16* __restrict__ Q, const uint8_t* __restrict__ KC,
@@ -517,41 +527,43 @@ __device__ __forceinline__ void attn_fused_fp8_tc_v2_body(
             // ---- (3) O^T = V^T @ P^T via full-rate 628 TFLOPS mma4::mma_fp8 (2 k32 steps over TK=64) ----
             const float psc0 = ps_sc[2 * t];
             const float psc1 = ps_sc[2 * t + 1];
+            const uint32_t bp0_0 = *reinterpret_cast<const uint32_t*>(&p_e4m3[g][4 * t]);
+            const uint32_t bp1_0 = *reinterpret_cast<const uint32_t*>(&p_e4m3[g][16 + 4 * t]);
+            const uint32_t bp0_1 = *reinterpret_cast<const uint32_t*>(&p_e4m3[g][32 + 4 * t]);
+            const uint32_t bp1_1 = *reinterpret_cast<const uint32_t*>(&p_e4m3[g][48 + 4 * t]);
+            const int g_hi = g & 4;
+            const int sub = g & 3;
 #pragma unroll
-            for (int kt = 0; kt < 2; ++kt) {
-                const int kb = kt * 32;
-                const uint32_t bp0 = *reinterpret_cast<const uint32_t*>(&p_e4m3[g][kb + 4 * t]);
-                const uint32_t bp1 = *reinterpret_cast<const uint32_t*>(&p_e4m3[g][kb + 16 + 4 * t]);
-                const int k0 = kb + 4 * t;
-                const int k1 = kb + 16 + 4 * t;
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const int col0 = warp * 64 + q * 16 + g;
-                    const int col1 = col0 + 8;
-                    uint32_t a[4];
-                    a[0] = static_cast<uint32_t>(v_codes[k0 + 0][col0]) |
-                          (static_cast<uint32_t>(v_codes[k0 + 1][col0]) << 8) |
-                          (static_cast<uint32_t>(v_codes[k0 + 2][col0]) << 16) |
-                          (static_cast<uint32_t>(v_codes[k0 + 3][col0]) << 24);
-                    a[1] = static_cast<uint32_t>(v_codes[k0 + 0][col1]) |
-                          (static_cast<uint32_t>(v_codes[k0 + 1][col1]) << 8) |
-                          (static_cast<uint32_t>(v_codes[k0 + 2][col1]) << 16) |
-                          (static_cast<uint32_t>(v_codes[k0 + 3][col1]) << 24);
-                    a[2] = static_cast<uint32_t>(v_codes[k1 + 0][col0]) |
-                          (static_cast<uint32_t>(v_codes[k1 + 1][col0]) << 8) |
-                          (static_cast<uint32_t>(v_codes[k1 + 2][col0]) << 16) |
-                          (static_cast<uint32_t>(v_codes[k1 + 3][col0]) << 24);
-                    a[3] = static_cast<uint32_t>(v_codes[k1 + 0][col1]) |
-                          (static_cast<uint32_t>(v_codes[k1 + 1][col1]) << 8) |
-                          (static_cast<uint32_t>(v_codes[k1 + 2][col1]) << 16) |
-                          (static_cast<uint32_t>(v_codes[k1 + 3][col1]) << 24);
-                    float ot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    mma4::mma_fp8(ot, a, bp0, bp1);
-                    o[q][0] = __fmaf_rn(ot[0], psc0, o[q][0]);
-                    o[q][1] = __fmaf_rn(ot[1], psc1, o[q][1]);
-                    o[q][2] = __fmaf_rn(ot[2], psc0, o[q][2]);
-                    o[q][3] = __fmaf_rn(ot[3], psc1, o[q][3]);
+            for (int q = 0; q < 4; ++q) {
+                const int col_base0 = warp * 64 + q * 16 + g_hi;
+                const int col_base1 = col_base0 + 8;
+                float ot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                {
+                    const int k0 = 4 * t;
+                    const int k1 = 16 + 4 * t;
+                    uint32_t a[4] = {
+                        load_vt_col4(v_codes, k0, col_base0, sub),
+                        load_vt_col4(v_codes, k0, col_base1, sub),
+                        load_vt_col4(v_codes, k1, col_base0, sub),
+                        load_vt_col4(v_codes, k1, col_base1, sub),
+                    };
+                    mma4::mma_fp8(ot, a, bp0_0, bp1_0);
                 }
+                {
+                    const int k0 = 32 + 4 * t;
+                    const int k1 = 48 + 4 * t;
+                    uint32_t a[4] = {
+                        load_vt_col4(v_codes, k0, col_base0, sub),
+                        load_vt_col4(v_codes, k0, col_base1, sub),
+                        load_vt_col4(v_codes, k1, col_base0, sub),
+                        load_vt_col4(v_codes, k1, col_base1, sub),
+                    };
+                    mma4::mma_fp8(ot, a, bp0_1, bp1_1);
+                }
+                o[q][0] = __fmaf_rn(ot[0], psc0, o[q][0]);
+                o[q][1] = __fmaf_rn(ot[1], psc1, o[q][1]);
+                o[q][2] = __fmaf_rn(ot[2], psc0, o[q][2]);
+                o[q][3] = __fmaf_rn(ot[3], psc1, o[q][3]);
             }
             __syncthreads();
         }

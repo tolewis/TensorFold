@@ -88,13 +88,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
         };
 
-        /// Opt-in fused decode GDN (WP7-4, fn_gdn_front_shift_v7 + fn_gdn_rows_norm_v7, Qwen4-35B-A3B).
+        /// Opt-in fused decode GDN (WP7-4b, fn_gdn_rows(_late)_v7 + fn_gdn_norm_shift_v7, Qwen4-35B-A3B).
         pub const GdnDecodeV7 = struct {
             mod: cuda.Module,
-            front_shift: cuda.Function,
-            front_log_shift: cuda.Function,
-            rows_norm: cuda.Function,
-            rows_late_norm: cuda.Function,
+            rows_v7: cuda.Function,
+            rows_late_v7: cuda.Function,
+            norm_shift_v7: cuda.Function,
 
             pub fn load(d: *const cuda.Driver) !GdnDecodeV7 {
                 const v7 = @import("cuda_gdn_decode_v7.zig");
@@ -102,10 +101,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer mod.unload();
                 return .{
                     .mod = mod,
-                    .front_shift = try mod.function(v7.front_shift_symbol),
-                    .front_log_shift = try mod.function(v7.front_log_shift_symbol),
-                    .rows_norm = try mod.function(v7.rows_norm_symbol),
-                    .rows_late_norm = try mod.function(v7.rows_late_norm_symbol),
+                    .rows_v7 = try mod.function(v7.rows_v7_symbol),
+                    .rows_late_v7 = try mod.function(v7.rows_late_v7_symbol),
+                    .norm_shift_v7 = try mod.function(v7.norm_shift_v7_symbol),
                 };
             }
 
@@ -324,7 +322,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer if (k.gdn_wy) |*w| w.deinit();
                 if (k.forms.gdn_vsplit and flashnext_geom.isQwen4Moe(S)) k.gdn_vsplit = try GdnVsplit.load(d);
                 errdefer if (k.gdn_vsplit) |*v| v.deinit();
-                if (k.forms.gdn_decode_fuse and flashnext_geom.isQwen4Moe(S) and S.nk == 16 and S.nv == 32 and cap >= 90) k.gdn_decode_v7 = try GdnDecodeV7.load(d);
+                if (k.forms.gdn_decode_fuse and flashnext_geom.isQwen4Moe(S) and S.nk == 16 and S.nv == 32 and cap >= 80) k.gdn_decode_v7 = try GdnDecodeV7.load(d);
                 errdefer if (k.gdn_decode_v7) |*v| v.deinit();
                 k.sum = try k.batch.function("fn_sum_slices");
                 k.moe_sum = try k.batch.function("fn_moe_sum");

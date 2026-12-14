@@ -10,14 +10,12 @@ pub const nv: usize = 32;
 pub const dk: usize = 128;
 pub const dv: usize = 128;
 pub const taps: usize = 4;
-pub const threads: u32 = 256;
+pub const threads: u32 = 128;
 pub const conv_dim: usize = 8192;
 pub const proj_width: usize = 12352;
-pub const cluster: [3]u32 = .{ 1, 4, 1 };
-pub const front_shift_symbol: [:0]const u8 = "fn_gdn_front_shift_v7";
-pub const front_log_shift_symbol: [:0]const u8 = "fn_gdn_front_log_shift_v7";
-pub const rows_norm_symbol: [:0]const u8 = "fn_gdn_rows_norm_v7";
-pub const rows_late_norm_symbol: [:0]const u8 = "fn_gdn_rows_late_norm_v7";
+pub const rows_v7_symbol: [:0]const u8 = "fn_gdn_rows_v7";
+pub const rows_late_v7_symbol: [:0]const u8 = "fn_gdn_rows_late_v7";
+pub const norm_shift_v7_symbol: [:0]const u8 = "fn_gdn_norm_shift_v7";
 pub const env_flag: [:0]const u8 = "TF_FLASHNEXT_GDN_DECODE_FUSE";
 
 /// True when `raw` turns the fused decode GDN on: exactly "1". Default off for a clean A/B.

@@ -131,43 +131,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try cuda.launch.launch(vs.chain_v8, .{ .pdl = self.k.pdl, .grid = .{ .x = gr[0], .y = gr[1], .z = gr[2] }, .block = .{ .x = vs_mod.threads }, .shared = vs_mod.smem_bytes }, self.stream, &a);
         }
 
-        /// Fused decode GDN (WP7-4, TF_FLASHNEXT_GDN_DECODE_FUSE=1): fn_gdn_front + fn_shift_window in
-        /// one launch, grid 1x(NK+NV), block 256; one CTA per front unit holds its window in registers.
-        pub fn frontShift(self: anytype, lw: anytype, proj: u64, conv: u64, rows: usize, gq: u64, gk: u64, gv: u64, ggb: u64) !void {
-            const v7 = &self.k.gdn_decode_v7.?;
-            var f: cuda.Args = .{};
-            f.add(proj);
-            f.add(conv);
-            f.add(lw.cw.ptr);
-            f.add(lw.a_log.ptr);
-            f.add(lw.dt.ptr);
-            f.add(gq);
-            f.add(gk);
-            f.add(gv);
-            f.add(ggb);
-            f.add(cint(rows));
-            try cuda.launch.launch(v7.front_shift, .{ .pdl = self.k.pdl, .grid = .{ .x = 1, .y = @intCast(lw.heads.nk + lw.heads.nv), .z = 1 }, .block = .{ .x = 256 } }, self.stream, &f);
-        }
-
-        /// fn_gdn_front_shift_v7 with the late keep: k, v and gates into the log after the pending rows.
-        pub fn frontLogShift(self: anytype, lw: anytype, proj: u64, conv: u64, rows: usize, gq: u64, keep: parts.LayerKeep) !void {
-            const v7 = &self.k.gdn_decode_v7.?;
-            var f: cuda.Args = .{};
-            f.add(proj);
-            f.add(conv);
-            f.add(lw.cw.ptr);
-            f.add(lw.a_log.ptr);
-            f.add(lw.dt.ptr);
-            f.add(gq);
-            f.add(keep.log);
-            f.add(keep.log_ctl);
-            f.add(cint(parts.late_rows));
-            f.add(cint(rows));
-            try cuda.launch.launch(v7.front_log_shift, .{ .pdl = self.k.pdl, .grid = .{ .x = 1, .y = @intCast(lw.heads.nk + lw.heads.nv), .z = 1 }, .block = .{ .x = 256 } }, self.stream, &f);
-        }
-
-        /// fn_gdn_rows_norm_v7: fn_gdn_rows + fn_gdn_norm in one cluster launch (grid 32x4, cluster 1x4).
-        pub fn rowsNorm(self: anytype, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, rows: usize, proj: u64, norm: u64, gout: u64, gxs: u64) !void {
+        /// WP7-4b (TF_FLASHNEXT_GDN_DECODE_FUSE=1): 256-CTA fn_gdn_rows_v7 with float4 state loads/stores.
+        pub fn rowsV7(self: anytype, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, rows: usize, ys: u64) !void {
             const v7 = &self.k.gdn_decode_v7.?;
             const dst_state: u64 = if (state_out != 0) state_out else state;
             var a: cuda.Args = .{};
@@ -178,16 +143,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             a.add(state);
             a.add(dst_state);
             a.add(cint(rows));
-            a.add(proj);
-            a.add(norm);
-            a.add(eps);
-            a.add(gout);
-            a.add(gxs);
-            try cuda.launch.launch(v7.rows_norm, .{ .pdl = self.k.pdl, .grid = .{ .x = 32, .y = 4, .z = 1 }, .block = .{ .x = 256 }, .cluster = .{ .x = 1, .y = 4, .z = 1 } }, self.stream, &a);
+            a.add(ys);
+            try cuda.launch.launch(v7.rows_v7, .{ .pdl = self.k.pdl, .grid = .{ .x = 32, .y = 8, .z = 1 }, .block = .{ .x = 128 } }, self.stream, &a);
         }
 
-        /// fn_gdn_rows_late_norm_v7: the pending rows and the window's rows in one cluster launch.
-        pub fn rowsLateNorm(self: anytype, gq: u64, keep: parts.LayerKeep, state: u64, state_out: u64, rows: usize, proj: u64, norm: u64, gout: u64, gxs: u64) !void {
+        /// WP7-4b: 256-CTA fn_gdn_rows_late_v7 with float4 state loads/stores.
+        pub fn rowsLateV7(self: anytype, gq: u64, keep: parts.LayerKeep, state: u64, state_out: u64, rows: usize, ys: u64) !void {
             if (keep.state_out == 0) return error.UnexpectedTensor;
             const v7 = &self.k.gdn_decode_v7.?;
             const dst_state: u64 = if (state_out != 0) state_out else keep.state_out;
@@ -200,12 +161,23 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             a.add(state);
             a.add(dst_state);
             a.add(cint(rows));
+            a.add(ys);
+            try cuda.launch.launch(v7.rows_late_v7, .{ .pdl = self.k.pdl, .grid = .{ .x = 32, .y = 8, .z = 1 }, .block = .{ .x = 128 } }, self.stream, &a);
+        }
+
+        /// WP7-4b: fn_gdn_norm_shift_v7 fuses fn_gdn_norm + uint4 fn_shift_window (grid rows x 32, block 128).
+        pub fn normShiftV7(self: anytype, ys: u64, proj: u64, norm_w: u64, out: u64, xs: u64, conv: u64, rows: usize) !void {
+            const v7 = &self.k.gdn_decode_v7.?;
+            var a: cuda.Args = .{};
+            a.add(ys);
             a.add(proj);
-            a.add(norm);
+            a.add(norm_w);
             a.add(eps);
-            a.add(gout);
-            a.add(gxs);
-            try cuda.launch.launch(v7.rows_late_norm, .{ .pdl = self.k.pdl, .grid = .{ .x = 32, .y = 4, .z = 1 }, .block = .{ .x = 256 }, .cluster = .{ .x = 1, .y = 4, .z = 1 } }, self.stream, &a);
+            a.add(out);
+            a.add(xs);
+            a.add(conv);
+            a.add(cint(rows));
+            try cuda.launch.launch(v7.norm_shift_v7, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast(rows), .y = 32, .z = 1 }, .block = .{ .x = 128 } }, self.stream, &a);
         }
     };
 }
