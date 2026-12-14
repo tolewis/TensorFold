@@ -196,6 +196,152 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(co
     hc_writeback_norm<4, FLASHNEXT_HC_NC, FLASHNEXT_STREAMS>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
 }
 
+// WP7-3: vectorized writeback+norm for the 8-slice Qwen4 shape. One warp a 256-column slice, a lane eight
+// consecutive columns in uint4/float4 groups: the same per-column ops and the same fixed-order sums as
+// hc_writeback_norm, so the same bits. Stock's xor-16/xor-8 butterfly pairs stock lanes (l, l^2)/(l, l^1)
+// within a 4-lane group; here those are the lane-xor 2 and 1 steps, then the lane-local xor 4/2/1, then the
+// eight warps' totals summed in warp order through shfl_sync reads: every lane holds the same total.
+#if FLASHNEXT_HC_NC == 8
+template <int MODE>
+__device__ __forceinline__ void hc_writeback_norm_v7(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+                                                     const float* BR, const __nv_bfloat16* INJ,
+                                                     const float* Y, const float* WTS,
+                                                     const float* SCALE, __nv_bfloat16* NORM,
+                                                     long long RS, float eps, int TOPK, int SLOTS, int WORLD) {
+    constexpr int NC = 8, S = 4, D = NC * 256;
+    __shared__ float s_pss[NC][S];
+    __shared__ float s_wts[16];
+    __shared__ __nv_bfloat16 s_inj[S];
+    __shared__ float rinv[S];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int r = blockIdx.x;
+    const int c = warp;  // this warp's slice: eight warps, eight slices
+    const long long d0 = static_cast<long long>(c) * 256 + static_cast<long long>(lane) * 8;
+    if (MODE == 2) {
+        if (tid <= TOPK) s_wts[tid] = __ldg(WTS + static_cast<long long>(r) * SLOTS + tid);
+    }
+    if constexpr (MODE != 0) {
+        if (tid < S) s_inj[tid] = __ldg(INJ + static_cast<long long>(r) * S + tid);
+    }
+    __syncthreads();
+    float branch[8];
+    if constexpr (MODE == 4) {
+        const float4 b0 = *reinterpret_cast<const float4*>(BR + static_cast<long long>(r) * D + d0);
+        const float4 b1 = *reinterpret_cast<const float4*>(BR + static_cast<long long>(r) * D + d0 + 4);
+        float acc[8] = { b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w };
+        if (WORLD == 0) {  // one reduced slice: the old zero slice's add, in registers
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = __fadd_rn(acc[e], 0.0f);
+        }
+        for (int k = 1; k < WORLD; ++k) {
+            const float4 q0 = *reinterpret_cast<const float4*>(BR + k * RS + static_cast<long long>(r) * D + d0);
+            const float4 q1 = *reinterpret_cast<const float4*>(BR + k * RS + static_cast<long long>(r) * D + d0 + 4);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                acc[e] = __fadd_rn(acc[e], (&q0.x)[e]);
+                acc[e + 4] = __fadd_rn(acc[e + 4], (&q1.x)[e]);
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) branch[e] = rbf(acc[e]);
+    } else if constexpr (MODE == 2) {
+        float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int k = 0; k <= TOPK; ++k) {
+            const long long yk = (static_cast<long long>(r) * SLOTS + k) * D + d0;
+            const float4 q0 = *reinterpret_cast<const float4*>(Y + yk);
+            const float4 q1 = *reinterpret_cast<const float4*>(Y + yk + 4);
+            const float w = s_wts[k];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                acc[e] = __fmaf_rn((&q0.x)[e], w, acc[e]);
+                acc[e + 4] = __fmaf_rn((&q1.x)[e], w, acc[e + 4]);
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) branch[e] = rbf(acc[e]);
+    }
+    float hv[S][8];
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+        const long long at = (static_cast<long long>(r) * S + s) * D + d0;
+        const uint4 raw = *reinterpret_cast<const uint4*>(H + at);
+        const __nv_bfloat16* hb = reinterpret_cast<const __nv_bfloat16*>(&raw);
+        uint4 out;
+        __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&out);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float v = bf(hb[e]);
+            if constexpr (MODE != 0) v = rbf(__fmaf_rn(branch[e], bf(s_inj[s]), v));
+            ob[e] = __float2bfloat16_rn(v);
+            hv[s][e] = v;
+        }
+        if constexpr (MODE != 0) *reinterpret_cast<uint4*>(HOUT + at) = out;
+        float p[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) p[e] = __fmul_rn(hv[s][e], hv[s][e]);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) p[e] = __fadd_rn(p[e], __shfl_xor_sync(0xffffffffu, p[e], 2));
+#pragma unroll
+        for (int e = 0; e < 8; ++e) p[e] = __fadd_rn(p[e], __shfl_xor_sync(0xffffffffu, p[e], 1));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) p[e] = __fadd_rn(p[e], p[e + 4]);
+        p[0] = __fadd_rn(p[0], p[2]);
+        p[1] = __fadd_rn(p[1], p[3]);
+        p[0] = __fadd_rn(p[0], p[1]);
+        float total = 0.0f;  // the eight warps' totals in warp order: one serial sum, every lane the same
+#pragma unroll
+        for (int w = 0; w < 8; ++w) total = __fadd_rn(total, __shfl_sync(0xffffffffu, p[0], w * 4));
+        if (lane == 0) s_pss[c][s] = total;
+    }
+    __syncthreads();
+    if (tid < S) {
+        float all = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < NC; ++cc) {
+            const float total = s_pss[cc][tid];
+            PSS[(static_cast<long long>(r) * NC + cc) * S + tid] = total;
+            all = __fadd_rn(all, total);
+        }
+        rinv[tid] = tf_common::rms_scale(all, D, eps);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+        const long long col = static_cast<long long>(s) * D + d0;
+        const float4 sc0 = *reinterpret_cast<const float4*>(SCALE + col);
+        const float4 sc1 = *reinterpret_cast<const float4*>(SCALE + col + 4);
+        const float sc[8] = { sc0.x, sc0.y, sc0.z, sc0.w, sc1.x, sc1.y, sc1.z, sc1.w };
+        uint4 out;
+        __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&out);
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            ob[e] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(hv[s][e], rinv[s]), sc[e]));
+        *reinterpret_cast<uint4*>(NORM + static_cast<long long>(r) * S * D + col) = out;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_hc_wbn_v7_0(const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM, float eps) { flashnext_pdl::enter();
+    hc_writeback_norm_v7<0>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_hc_wbn_v7_moe(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
+    const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS) { flashnext_pdl::enter();
+    hc_writeback_norm_v7<2>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_hc_wbn_v7_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
+    const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD) { flashnext_pdl::enter();
+    hc_writeback_norm_v7<4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
+}
+#else
+// The 2560-column image keeps the same symbol set with empty bodies: the v7 gate never launches them.
+extern "C" __global__ void fn_hc_wbn_v7_0(const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM, float eps) { flashnext_pdl::enter(); (void)H; (void)PSS; (void)SCALE; (void)NORM; (void)eps; }
+extern "C" __global__ void fn_hc_wbn_v7_moe(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
+    const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS) { flashnext_pdl::enter(); (void)H; (void)HOUT; (void)PSS; (void)INJ; (void)Y; (void)WTS; (void)SCALE; (void)NORM; (void)eps; (void)TOPK; (void)SLOTS; }
+extern "C" __global__ void fn_hc_wbn_v7_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
+    const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD) { flashnext_pdl::enter(); (void)H; (void)HOUT; (void)PSS; (void)BR; (void)INJ; (void)RS; (void)SCALE; (void)NORM; (void)eps; (void)WORLD; }
+#endif
+
 // qmm._qmm_hcdown, block (16 rows, 64 columns, K slice): the slice's normed rows times the down rows, fp32 to PART.
 extern "C" __global__ void __launch_bounds__(128) fn_hc_down(const __nv_bfloat16* H, const float* PSS,
                                                              const float* SCALE, __nv_bfloat16* NORMED,

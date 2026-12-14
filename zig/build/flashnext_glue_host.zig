@@ -97,6 +97,10 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     // WP5-6: TF_FLASHNEXT_HC_QUANT parse/route/encode + fast HC glue unit checks, offline.
     const hc_mxfp8 = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_hc_mxfp8_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core } } });
     b.step("test-flashnext-hc-mxfp8-host", "WP5-6 HC quant flags + fast HC mix fast-glue parity, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hc_mxfp8 })).step);
+    // WP7-3: vectorized prefill writeback+norm and dense mix 0-ULP parity + the TF_FLASHNEXT_HC_PREFILL_V7 flag, offline.
+    const hc_prefill_v7_sys = b.createModule(.{ .root_source_file = b.path("zig/src/platform/sys.zig"), .target = b.graph.host, .link_libc = true });
+    const hc_prefill_v7 = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_hc_prefill_v7_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "sys", .module = hc_prefill_v7_sys }} });
+    b.step("test-flashnext-hc-prefill-v7-host", "WP7-3 vectorized HC prefill writeback+norm and dense mix 0-ULP parity, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hc_prefill_v7 })).step);
     const attn_fp8_tc = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_attn_fp8_tc_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } } });
     b.step("test-flashnext-attn-fp8-tc-host", "WP5-5 sm_120a FP8 TC QSA prefill reference + 0-ULP fn_attn_merge_gate parity, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = attn_fp8_tc })).step);
     const dflash_warm = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_lanes_dflash_warm_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });

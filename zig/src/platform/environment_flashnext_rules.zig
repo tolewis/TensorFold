@@ -17,6 +17,8 @@ pub const rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_W4A8_DOWN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 runs NVFP4 routed expert down_f32 prompt tiles via sm_120a MXFP8 E4M3 activations x NVFP4 weights QMMA.SF.16832)" },
     .{ .name = "TF_FLASHNEXT_HC_QUANT", .scope = .flashnext, .kind = .word, .words = &.{ "off", "mxfp8" }, .forms = "off or mxfp8 (unset or blank keeps off, every HC down and up as stored; mxfp8 re-codes each HC layer's down and up into MXFP8 on CUDA at load and routes their read-out through the native lane matmuls)" },
     .{ .name = "TF_FLASHNEXT_HC_MIX_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0: stock fn_hc_dense_mix8; 1 uses the vectorized fn_hc_dense_mix_fast HC read-out glue)" },
+    // WP7-3: the opt-in vectorized 0-ULP prefill writeback+norm and dense mix (Qwen4-35B-A3B's 2048-column shape).
+    .{ .name = "TF_FLASHNEXT_HC_PREFILL_V7", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0: stock fn_hc_writeback_norm and fn_hc_dense_mix8; 1 runs the vectorized fn_hc_wbn_v7 and fn_hc_dense_mix8_v7 on prompt rows of 64 or more)" },
     // WP5-1: the three opt-in DFlash2 multi-stream flags (all default off).
     .{ .name = "TF_FLASHNEXT_DFLASH_STREAMS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 pipelines a 2+ lane round's block drafts: every lane queues, one cuEventSynchronize commits, one host unpack per lane)" },
     .{ .name = "TF_FLASHNEXT_DFLASH_GRAPH_ABSORB", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 graph-captures block-sized absorbKept absorbs per lane, with each start in the lane's meta buffer)" },
