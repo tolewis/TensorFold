@@ -227,3 +227,45 @@ test "v2_groups: ceil on col_blocks_v2" {
     try std.testing.expectEqual(@as(usize, 2), v2_groups(5));
     try std.testing.expectEqual(@as(usize, 4), v2_groups(14));
 }
+
+test "w4a8 v2: constant-cache scale LUT matches v1 bit-for-bit across all 127x127 (s0, s1) pairs" {
+    var eb_sb_lut: [128]u8 = undefined;
+    var inv_eb_lut: [128]f16 = undefined;
+    for (0..128) |m| {
+        const mc: u8 = if (m == 0x7F) 0x7E else @intCast(m);
+        const sf = w4a4_ref.e4m3(mc);
+        const eb = reference.ue8m0Exp(6.0 * sf);
+        eb_sb_lut[m] = @intCast(eb + 127);
+        inv_eb_lut[m] = if (mc == 0) 0.0 else @floatCast(std.math.ldexp(@as(f32, 1.0), -eb));
+    }
+    try std.testing.expectEqual(@as(u8, 19), eb_sb_lut[0]);
+    try std.testing.expectEqual(@as(u8, 112), eb_sb_lut[1]);
+    try std.testing.expectEqual(@as(u8, 113), eb_sb_lut[2]);
+    try std.testing.expectEqual(@as(u8, 114), eb_sb_lut[3]);
+    try std.testing.expectEqual(@as(u8, 130), eb_sb_lut[126]);
+    try std.testing.expectEqual(@as(u16, 0x0000), @as(u16, @bitCast(inv_eb_lut[0])));
+    try std.testing.expectEqual(@as(u16, 0x7800), @as(u16, @bitCast(inv_eb_lut[1])));
+    try std.testing.expectEqual(@as(u16, 0x7400), @as(u16, @bitCast(inv_eb_lut[2])));
+    try std.testing.expectEqual(@as(u16, 0x7000), @as(u16, @bitCast(inv_eb_lut[3])));
+    try std.testing.expectEqual(@as(u16, 0x3000), @as(u16, @bitCast(inv_eb_lut[126])));
+    for (0..127) |s0| {
+        const sf0 = w4a4_ref.e4m3(@intCast(s0));
+        const h0: f16 = @floatCast(sf0);
+        for (0..127) |s1| {
+            const sf1 = w4a4_ref.e4m3(@intCast(s1));
+            const h1: f16 = @floatCast(sf1);
+            const eb_v1 = reference.ue8m0Exp(6.0 * @max(sf0, sf1));
+            const sb_v1: u8 = @intCast(eb_v1 + 127);
+            const inv_v1 = std.math.ldexp(@as(f32, 1.0), -eb_v1);
+            const f0_v1: f16 = @floatCast(sf0 * inv_v1);
+            const f1_v1: f16 = @floatCast(sf1 * inv_v1);
+            const m = @max(s0, s1);
+            try std.testing.expectEqual(sb_v1, eb_sb_lut[m]);
+            const inv_h = inv_eb_lut[m];
+            const f0_v2: f16 = h0 * inv_h;
+            const f1_v2: f16 = h1 * inv_h;
+            try std.testing.expectEqual(@as(u16, @bitCast(f0_v1)), @as(u16, @bitCast(f0_v2)));
+            try std.testing.expectEqual(@as(u16, @bitCast(f1_v1)), @as(u16, @bitCast(f1_v2)));
+        }
+    }
+}
