@@ -103,3 +103,37 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_dense_mix_fast(const __n
         XSM[static_cast<long long>(r) * (D / 32) + group] = sum;
     }
 }
+
+// WP7-3: fn_hc_dense_mix8 vectorized for prefill: a block 2048 columns (256 threads, a lane eight consecutive
+// columns in uint4 groups), the same per-column ops and the same 32-column group sums in column order: the same bits.
+extern "C" __global__ void __launch_bounds__(256) fn_hc_dense_mix8_v7(const __nv_bfloat16* UP, const __nv_bfloat16* NORMED,
+                                                                      __nv_bfloat16* MIXED, float* XSM, int D, int SS) { flashnext_pdl::enter();
+    __shared__ float sm[64][33];
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const int d0 = blockIdx.y * 2048 + tid * 8;
+    float total[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int stream = 0; stream < SS; ++stream) {
+        const long long at = (static_cast<long long>(r) * SS + stream) * D + d0;
+        const uint4 u_raw = *reinterpret_cast<const uint4*>(UP + at);
+        const uint4 n_raw = *reinterpret_cast<const uint4*>(NORMED + at);
+        const __nv_bfloat16* ub = reinterpret_cast<const __nv_bfloat16*>(&u_raw);
+        const __nv_bfloat16* nb = reinterpret_cast<const __nv_bfloat16*>(&n_raw);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) total[e] = __fadd_rn(total[e], rbf(__fmul_rn(bsig(bf(ub[e])), bf(nb[e]))));
+    }
+    uint4 out;
+    __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&out);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float mixed = rbf(__fdiv_rn(total[e], static_cast<float>(SS)));
+        ob[e] = __float2bfloat16_rn(mixed);
+        sm[tid >> 2][(tid & 3) * 8 + e] = mixed;
+    }
+    *reinterpret_cast<uint4*>(MIXED + static_cast<long long>(r) * D + d0) = out;
+    __syncwarp();
+    if ((tid & 3) == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < 32; ++i) sum = __fadd_rn(sum, sm[tid >> 2][i]);
+        XSM[static_cast<long long>(r) * (D / 32) + blockIdx.y * 64 + (tid >> 2)] = sum;
+    }
+}

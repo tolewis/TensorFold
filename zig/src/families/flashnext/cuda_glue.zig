@@ -67,6 +67,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             dense_mix8: cuda.Function, // fn_hc_dense_mix's bits, a warp a 32-column group, eight a block
             dense_mix_fast: cuda.Function, // WP5-6: fn_hc_dense_mix's bits, 128-column blocks, four times the blocks
             dense_mix: cuda.Function,
+            // WP7-3: vectorized 0-ULP prefill writeback+norm and dense mix (TF_FLASHNEXT_HC_PREFILL_V7, dims 2048)
+            wbn_v7_0: cuda.Function,
+            wbn_v7_moe: cuda.Function,
+            wbn_v7_slices: cuda.Function,
+            dense_mix8_v7: cuda.Function,
             shared_swiglu: cuda.Function,
             shared_scatter: cuda.Function,
             down: cuda.Function,
@@ -135,6 +140,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pdl: bool = false,
             clusters: bool = false,
             hc_pre_fuse: bool = false,
+            hc_prefill_v7: bool = false,
             hc: cuda.Module,
             hc_pre: cuda.Module,
             hc_w6: ?cuda.Module = null,
@@ -154,6 +160,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 g.pdl = try @import("cuda_pdl.zig").read(d);
                 g.clusters = (try d.currentCapability()) >= 90;
                 g.hc_pre_fuse = try @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_PRE_FUSE", false);
+                g.hc_prefill_v7 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_PREFILL_V7", false);
                 g.hc = try cuda.Module.load(d, if (flashnext_geom.isQwen4Moe(S)) cuda.kernels.flashnext_hc_qwen4 else cuda.kernels.flashnext_hc);
                 errdefer g.hc.unload();
                 g.hc_pre = try cuda.Module.load(d, cuda.kernels.flashnext_hc_pre_sm120);
@@ -193,6 +200,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .dense_mix8 = try g.hc.function("fn_hc_dense_mix8"),
                     .dense_mix_fast = try g.hc.function("fn_hc_dense_mix_fast"),
                     .dense_mix = try g.hc.function("fn_hc_dense_mix"),
+                    .wbn_v7_0 = try g.hc.function("fn_hc_wbn_v7_0"),
+                    .wbn_v7_moe = try g.hc.function("fn_hc_wbn_v7_moe"),
+                    .wbn_v7_slices = try g.hc.function("fn_hc_wbn_v7_slices"),
+                    .dense_mix8_v7 = try g.hc.function("fn_hc_dense_mix8_v7"),
                     .shared_swiglu = try g.hc.function("fn_shared_swiglu"),
                     .shared_scatter = try g.hc.function("fn_shared_scatter"),
                     .down = try g.hc.function("fn_hc_down"),
@@ -491,6 +502,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 for ([_]u64{ up, norm, mixed, sums }) |v| args.add(v);
                 args.add(int(dims));
                 args.add(int(streams));
+                // WP7-3: 2048-column vectorized blocks on big prompt rows, the same bits as fn_hc_dense_mix8
+                if (g.hc_prefill_v7 and dims % 2048 == 0 and streams == 4 and rows >= 64) {
+                    try cuda.launch.launch(g.f.dense_mix8_v7, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = @intCast(dims / 2048), .z = 1 }, .block = .{ .x = 256 } }, s, &args);
+                    return;
+                }
                 // eight 32-column groups a block, a warp each: fn_hc_dense_mix's bits with an eighth of its blocks
                 try cuda.launch.launch(g.f.dense_mix8, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = @intCast((dims / 32 + 7) / 8) }, .block = .{ .x = 256 } }, s, &args);
             }
@@ -592,13 +608,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if ((dims != 2560 and dims != 2048) or dims != wt.dims or streams != 4) return error.RowShape;
                 if (rows == 0) return;
                 const cluster_q4 = g.hc_pre_fuse and g.clusters and dims == 2048 and rows < 64;
+                // WP7-3: the vectorized kernels take the 2048-column shape's big prompt rows; MoE needs topk <= 15 (s_wts).
+                const v7 = g.hc_prefill_v7 and dims == 2048 and rows >= 64;
                 var a: cuda.Args = .{};
                 const grid: [3]usize = .{ rows, 1, 1 };
                 switch (mode) {
                     0 => {
                         ptrs(&a, &.{ h, pss, scale, norm });
                         a.add(eps);
-                        if (cluster_q4) {
+                        if (v7) {
+                            try g.go(g.f.wbn_v7_0, s, grid, 256, 0, &a);
+                        } else if (cluster_q4) {
                             try cuda.launch.launch(g.f.wbn_q4_0, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = 8, .z = 1 }, .block = .{ .x = 256 }, .cluster = .{ .x = 1, .y = 8, .z = 1 } }, s, &a);
                         } else try g.go(g.f.wbn0, s, grid, 256, 0, &a);
                     },
@@ -606,7 +626,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         ptrs(&a, &.{ h, hout, pss, inj, y, wts, scale, norm });
                         a.add(eps);
                         ints(&a, &.{ topk, slots });
-                        if (cluster_q4) {
+                        if (v7 and topk <= 15) {
+                            try g.go(g.f.wbn_v7_moe, s, grid, 256, 0, &a);
+                        } else if (cluster_q4) {
                             try cuda.launch.launch(g.f.wbn_q4_moe, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = 8, .z = 1 }, .block = .{ .x = 256 }, .cluster = .{ .x = 1, .y = 8, .z = 1 } }, s, &a);
                         } else try g.go(g.f.wbn_moe, s, grid, 256, 0, &a);
                     },
@@ -616,7 +638,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         ptrs(&a, &.{ scale, norm });
                         a.add(eps);
                         ints(&a, &.{world});
-                        if (cluster_q4) {
+                        if (v7) {
+                            try g.go(g.f.wbn_v7_slices, s, grid, 256, 0, &a);
+                        } else if (cluster_q4) {
                             try cuda.launch.launch(g.f.wbn_q4_slices, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = 8, .z = 1 }, .block = .{ .x = 256 }, .cluster = .{ .x = 1, .y = 8, .z = 1 } }, s, &a);
                         } else try g.go(g.f.wbn_slices, s, grid, 256, 0, &a);
                     },
