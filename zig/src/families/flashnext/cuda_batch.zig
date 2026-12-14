@@ -269,48 +269,52 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const g = try self.k.gdnSet(h); // before any launch: the full kernels, or the _h8 twins for a rank's half
                     const pw = h.projWidth();
                     const cd = h.convDim();
-                    _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
-                    if (self.lora) |at| try loop_pass.gdnProj(self, at, pw);
-                    // a lone pass keeps its projection and conv window; a shared pass keeps each lane's own
-                    if (self.lanes.len == 0) {
-                        try self.copy(keep.proj, s.proj, n * pw * 2);
-                        try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
-                    }
                     // every row's conv, norms and gates, the recurrence, then the gated norm
                     // Precedence (WP4-P3): with TF_FLASHNEXT_GDN_WY=1 the WY path wins over both the
                     // parallel-V chain and the serial one, and never double-loads with TF_FLASHNEXT_GDN_VSPLIT.
                     const wy = self.lanes.len == 0 and n >= 64 and !marks.inPass(self) and keep.log == 0 and h.eql(.full) and self.k.gdn_wy != null;
                     const vsplit = !wy and self.lanes.len == 0 and n >= 64 and keep.log == 0 and h.eql(.full) and self.k.gdn_vsplit != null;
                     const fused = !wy and !vsplit and self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
-                    const cuts = try marks.cuts(self, li, fused or vsplit);
-                    // WP7-4: the fused decode GDN replaces the serial front+chain+norm+shift path
+                    // WP7-4b: fused decode GDN + zero-copy keep.proj direct-write + keep.hist save in norm_shift_v7
                     const decode_fuse = !wy and !vsplit and !fused and self.lanes.len == 0 and h.eql(.full) and self.k.gdn_decode_v7 != null and !marks.inPass(self);
+                    const norm_shift = !fused and self.lanes.len == 0 and h.eql(.full) and self.k.gdn_decode_v7 != null and (decode_fuse or vsplit);
+                    const direct_proj = decode_fuse and keep.proj != 0 and (keep.proj & 15) == 0 and self.lora == null;
+                    const direct_hist = norm_shift and (keep.hist & 15) == 0;
+                    const proj_buf = if (direct_proj) keep.proj else s.proj;
+                    _ = try self.lane(s.mixed, s.xsm, lw.proj, proj_buf, s.dummy, n, 1);
+                    if (self.lora) |at| try loop_pass.gdnProj(self, at, pw);
+                    // a lone pass keeps its projection and conv window; a shared pass keeps each lane's own
+                    if (self.lanes.len == 0) {
+                        if (!direct_proj) try self.copy(keep.proj, proj_buf, n * pw * 2);
+                        if (!direct_hist) try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
+                    }
+                    const cuts = try marks.cuts(self, li, fused or vsplit);
                     if (fused and keep.log != 0) return error.UnexpectedTensor;
                     if (fused) {
                         // the three in one kernel a value head: the same per-row op sequences
                         const st = self.seq.state[li].ptr;
-                        const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
+                        const in: gdn_fused.In = .{ .proj = proj_buf, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
                         try gdn_fused.launch(g.fused, self.k.pdl, self.stream, in, n, s.gout, s.gxs);
                     } else if (wy) {
-                        try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        try gdn_launch.front(self, g, lw, proj_buf, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                         try gdn_launch.wy(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
                     } else if (vsplit) {
-                        try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        try gdn_launch.front(self, g, lw, proj_buf, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                         try gdn_launch.vsplit(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys, cuts);
                     } else if (decode_fuse and keep.log == 0) {
                         // WP7-4b: full-parallelism front + float4 rows_v7 + fused norm_shift_v7
-                        try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        try gdn_launch.front(self, g, lw, proj_buf, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                         try gdn_launch.rowsV7(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
                     } else if (decode_fuse) {
                         // WP7-4b: full-parallelism late front + float4 rows_late_v7 + fused norm_shift_v7
-                        try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
+                        try late.front(self.k, self.stream, lw, proj_buf, self.seq.conv[li].ptr, n, s.gq, keep);
                         try gdn_launch.rowsLateV7(self, s.gq, keep, self.seq.state[li].ptr, keep.state_out, n, s.ys);
                     } else if (self.lanes.len == 0 and keep.log != 0) {
                         // pending rows (one GPU, whole heads: --tp refuses them): the window into the log
-                        try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
+                        try late.front(self.k, self.stream, lw, proj_buf, self.seq.conv[li].ptr, n, s.gq, keep);
                         try late.chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
                     } else if (self.lanes.len == 0) {
-                        try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        try gdn_launch.front(self, g, lw, proj_buf, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                         try gdn_launch.chain(self, g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
                     } else if (!try gdn_lanes.once(self, lw, layer, li)) {
                         // shared rounds: each lane's rows kept, fronted and chained on its own conv window and state
@@ -335,12 +339,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                             row0 += l.rows;
                         }
                     }
-                    const norm_shift = !fused and self.lanes.len == 0 and h.eql(.full) and self.k.gdn_decode_v7 != null and (decode_fuse or vsplit);
                     if (norm_shift) {
-                        try gdn_launch.normShiftV7(self, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, self.seq.conv[li].ptr, n);
+                        try gdn_launch.normShiftV7(self, s.ys, proj_buf, lw.norm.ptr, s.gout, s.gxs, self.seq.conv[li].ptr, if (direct_hist) keep.hist else 0, n);
                     } else {
-                        if (!fused) try gdn_fused.norm(g.norm, self.k.pdl, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
-                        if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
+                        if (!fused) try gdn_fused.norm(g.norm, self.k.pdl, self.stream, s.ys, proj_buf, lw.norm.ptr, s.gout, s.gxs, n, h);
+                        if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, proj_buf, pw, n, gdn.taps - 1, cd);
                     }
                     self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
                     if (self.lora) |at| try loop_pass.outProj(self, at, s.gout, true);

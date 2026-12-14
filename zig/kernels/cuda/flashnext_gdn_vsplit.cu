@@ -294,7 +294,8 @@ __device__ __forceinline__ void rows_vec4(const float* __restrict__ qn, const fl
 __device__ __forceinline__ void norm_shift(const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P,
                                            const __nv_bfloat16* __restrict__ norm_w, float eps,
                                            __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
-                                           __nv_bfloat16* __restrict__ cs, int rows) {
+                                           __nv_bfloat16* __restrict__ cs, __nv_bfloat16* __restrict__ keep_hist,
+                                           int rows) {
     const int r = blockIdx.x, hv = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
     __shared__ float ys[DV];
     __shared__ float rinv;
@@ -318,17 +319,33 @@ __device__ __forceinline__ void norm_shift(const float* __restrict__ ys_in, cons
     const float gs = warp_sum(o);
     if (lane == 0) xs[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + warp] = gs;
 
-    // Piggyback fn_shift_window on r == 0, hv < 8: 8 * 128 = 1024 threads x 8 bf16 (uint4) = 8192 = C channels.
+    // Piggyback keep_hist save + fn_shift_window on r == 0, hv < 8:
+    // 8 * 128 = 1024 threads x 8 bf16 (uint4) = 8192 = C channels.
     // Safe: fn_gdn_front finished before fn_gdn_rows; gdn_norm only reads P[:, C:] and never reads cs.
     if (r == 0 && hv < 8) {
         const int ch = (hv * 128 + t) * 8;
+        uint4 old[3];
+        if (keep_hist != nullptr || rows < 3) {
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                if (keep_hist != nullptr || j >= rows) {
+                    old[j] = *reinterpret_cast<const uint4*>(cs + (size_t)j * C + ch);
+                }
+            }
+        }
         uint4 next[3];
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
             const int src = j + rows;
             next[j] = src < 3
-                ? *reinterpret_cast<const uint4*>(cs + (size_t)src * C + ch)
+                ? old[src]
                 : *reinterpret_cast<const uint4*>(P + (size_t)(src - 3) * PW + ch);
+        }
+        if (keep_hist != nullptr) {
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                *reinterpret_cast<uint4*>(keep_hist + (size_t)j * C + ch) = old[j];
+            }
         }
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
@@ -357,7 +374,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late_v7(
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_shift_v7(
         const float* ys_in, const __nv_bfloat16* P, const __nv_bfloat16* norm_w,
-        float eps, __nv_bfloat16* out, float* xs, __nv_bfloat16* cs, int rows) {
+        float eps, __nv_bfloat16* out, float* xs, __nv_bfloat16* cs, __nv_bfloat16* keep_hist, int rows) {
     flashnext_pdl::enter();
-    gdn_decode_v7::norm_shift(ys_in, P, norm_w, eps, out, xs, cs, rows);
+    gdn_decode_v7::norm_shift(ys_in, P, norm_w, eps, out, xs, cs, keep_hist, rows);
 }
