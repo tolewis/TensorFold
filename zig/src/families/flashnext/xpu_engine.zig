@@ -110,10 +110,11 @@ pub const Options = struct {
     lazy_head: bool = false,
     /// XPU_MOE_CUTOFF=0..512: prefix-safe routed-MoE unique-expert cap per layer on verify passes (0 = off).
     moe_cutoff: u32 = 0,
-    /// XPU_DDTREE=1: 7-node best-first DDTree speculative verification (requires XPU_KV_INT8=1 and DFlash2).
+    /// XPU_DDTREE=1: 16-node (`c = 1 + 1`) best-first DDTree speculative verification (requires XPU_KV_INT8=1 and DFlash2).
     ddtree: bool = false,
+    ddtree_nodes: u32 = 15,
     ddtree_temp: f64 = 1.0,
-    ddtree_cut: f64 = 0.0,
+    ddtree_cut: f64 = 0.05,
 };
 
 pub const Engine = struct {
@@ -232,7 +233,7 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
-        if (o.ddtree) runner.loadDdTree(@floatCast(o.ddtree_temp), @floatCast(o.ddtree_cut)) catch |err| {
+        if (o.ddtree) runner.loadDdTree(o.ddtree_nodes, @floatCast(o.ddtree_temp), @floatCast(o.ddtree_cut)) catch |err| {
             runner.deinit();
             return err;
         };
@@ -379,7 +380,10 @@ pub const Engine = struct {
     }
 
     pub fn maxDrafts(e: *const Engine) u32 {
-        if (e.r.df) |df| return @intCast(df.cfg.block - 1);
+        if (e.r.df) |df| {
+            if (e.ddtreeOn()) return e.r.ddtree_nodes;
+            return @intCast(df.cfg.block - 1);
+        }
         return e.mtp_drafts;
     }
 

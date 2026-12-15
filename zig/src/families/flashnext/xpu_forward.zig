@@ -144,8 +144,9 @@ pub const Runner = struct {
     ms_graph_off: bool = false, // a recording failed: shared passes stay on the immediate lists
     // XPU_DDTREE=1: 7-node best-first tree speculative verification
     ddtree_on: bool = false,
+    ddtree_nodes: u32 = ddtree.max_draft,
     ddtree_temp: f32 = 1.0,
-    ddtree_cut: f32 = 0.0,
+    ddtree_cut: f32 = 0.05,
     host_tree: []ddtree.TreeMeta = &.{}, // [1] pinned TreeMeta, copied to acts[rk].ddtree.d_tree
     last_tree_meta: ddtree.TreeMeta = .{},
     // XPU_PLE_VRAM=1: sharded VRAM PLE table (zero host PLE gather/copy)
@@ -612,7 +613,7 @@ pub const Runner = struct {
 
     /// XPU_DDTREE=1: loads the DDTree images (`fn_ddtree.cl` + `fn_ddtree_gdn.cl`) and allocates per-rank
     /// tree scratch (`d_tree`, `tree_gdn_state`, `tree_scores`, `host_tree`). Requires int8 KV and DFlash-2.
-    pub fn loadDdTree(r: *Runner, temp: f32, cut: f32) !void {
+    pub fn loadDdTree(r: *Runner, nodes: u32, temp: f32, cut: f32) !void {
         if (!r.kv_int8 or r.df == null) return;
         const shape_35 = r.shp.ms.variant() == .qwen4_35b;
         for (0..r.tp) |rk| {
@@ -626,6 +627,7 @@ pub const Runner = struct {
         }
         r.host_tree = try st.allocHostSlice(ddtree.TreeMeta, &r.devs[0], r.gpus[0..r.tp], 1);
         r.gpus[0] = r.devs[0].g;
+        r.ddtree_nodes = @intCast(@min(@max(nodes, 1), ddtree.max_draft));
         r.ddtree_temp = temp;
         r.ddtree_cut = cut;
         r.ddtree_on = true;
@@ -779,11 +781,12 @@ pub const Runner = struct {
         if (!r.ddtree_on) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
         try ops.checkIds(&.{anchor});
         r.cur.df.widen.observe(anchor);
-        const max_w = @min(want, @min(ddtree.max_draft, @min(out_tokens.len, @min(out_parents.len, out_probs.len))));
+        const max_w = @min(want, @min(@as(usize, r.ddtree_nodes), @min(ddtree.max_draft, @min(out_tokens.len, @min(out_parents.len, out_probs.len)))));
         if (max_w == 0) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
 
         const d0 = &r.devs[0];
-        const nd = try df.proposeHidden(d0, &r.cur.df, r.weights[0].embed, anchor, committed, max_w);
+        const lattice_want = @min(max_w, @min(ddtree.max_lattice_depth, df.cfg.block - 1));
+        const nd = try df.proposeHidden(d0, &r.cur.df, r.weights[0].embed, anchor, committed, lattice_want);
         if (nd == 0) return .{ .meta = ddtree.setChainMeta(1), .n_out = 0 };
 
         var have_topk = false;
@@ -837,7 +840,7 @@ pub const Runner = struct {
         for (0..res.n_out) |i| {
             out_tokens[i] = res.draft[i];
             out_parents[i] = res.meta.parent[i + 1];
-            out_probs[i] = res.probs[i];
+            out_probs[i] = res.cum_probs[i];
         }
         return res;
     }
@@ -1908,13 +1911,12 @@ pub const Runner = struct {
         const k_i: i32 = @intCast(k);
         const pos0 = s.win_pos0;
         const pos0_i: i32 = @intCast(pos0);
-        var path_packed: u64 = 0;
         var is_first_chain = (s.win_rows == s.win_tree_meta.n_nodes and k == @as(usize, s.win_tree_meta.first_leaf) + 1);
         for (path, 0..) |p, i| {
             if (p >= s.win_rows) return error.CannotRewind;
-            path_packed |= (@as(u64, p) & 0xFF) << @intCast(i * 8);
             if (p != i) is_first_chain = false;
         }
+        const path_packed = ddtree.packPath(path);
 
         const nk_i: i32 = @intCast(r.shp.nk);
         const nv_i: i32 = @intCast(r.shp.nv);

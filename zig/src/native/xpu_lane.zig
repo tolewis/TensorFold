@@ -66,6 +66,8 @@ pub fn Xpu(comptime S: type) type {
             parents: [max_rows]i32 = @splat(-1),
             probs: [max_rows]f64 = @splat(0),
             held_n: usize = 0,
+            held_tree: bool = false,
+            pending_tree: bool = false,
             pending: ?u32 = null,
             start: u32 = 0,
             filled: ?usize = null,
@@ -481,6 +483,7 @@ pub fn Xpu(comptime S: type) type {
                     }
                 }
                 l.pending = @intCast(rows);
+                l.pending_tree = is_tree;
             }
         }
 
@@ -667,6 +670,7 @@ pub fn Xpu(comptime S: type) type {
                             };
                             l.held_n = try self.e.draftFirstTree(t, depth, &l.held, &l.parents, &l.probs);
                         }
+                        l.held_tree = true;
                         continue;
                     }
                 }
@@ -790,11 +794,15 @@ pub fn Xpu(comptime S: type) type {
             if (comptime !(has_head and has_probs)) unreachable;
             const self = of(ptr);
             const l = self.lane_of.getPtr(s) orelse return error.UnknownStream;
-            if (self.ddtreeOn()) {
+            if (self.ddtreeOn() and l.held_tree) {
+                const tokens = try gpa.dupe(u32, l.held[0..l.held_n]);
+                errdefer gpa.free(tokens);
+                const parents = try gpa.alloc(i32, l.held_n);
+                for (parents, l.parents[0..l.held_n]) |*dst, rp| dst.* = rp - 1;
                 return .{
                     .count = @intCast(l.held_n),
-                    .tokens = try gpa.dupe(u32, l.held[0..l.held_n]),
-                    .parents = try gpa.dupe(i32, l.parents[0..l.held_n]),
+                    .tokens = tokens,
+                    .parents = parents,
                 };
             }
             return .{ .count = @intCast(l.held_n), .tokens = try gpa.dupe(u32, l.held[0..l.held_n]) };
@@ -805,6 +813,10 @@ pub fn Xpu(comptime S: type) type {
             const self = of(ptr);
             const l = self.lane_of.getPtr(s) orelse return error.UnknownStream;
             if (out.len > l.held_n) return false;
+            if (l.held_tree) {
+                @memcpy(out, l.probs[0..out.len]);
+                return true;
+            }
             var chance: f64 = 1.0;
             for (out, l.probs[0..out.len]) |*o, p| {
                 chance *= p;

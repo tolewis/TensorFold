@@ -60,8 +60,9 @@ pub fn main(init: std.process.Init) !void {
     const lazy_head: bool = try env.read(bool, "XPU_LAZY_HEAD", false);
     const moe_cutoff: u32 = try env.read(u32, "XPU_MOE_CUTOFF", 0);
     const ddtree_on: bool = try env.read(bool, "XPU_DDTREE", false);
+    const ddtree_nodes: u32 = try env.read(u32, "XPU_DDTREE_NODES", 15);
     const ddtree_temp: f64 = try env.read(f64, "XPU_DDTREE_TEMP", 1.0);
-    const ddtree_cut: f64 = try env.read(f64, "XPU_DDTREE_CUT", 0.0);
+    const ddtree_cut: f64 = try env.read(f64, "XPU_DDTREE_CUT", 0.05);
     const root_copies: bool = try env.read(bool, "XPU_ROOT_COPIES", false);
     const copy_match: i64 = try env.read(i64, "XPU_COPY_MATCH", if (root_copies) 4 else 8);
     var bench_lens: std.ArrayList(usize) = .empty;
@@ -121,6 +122,7 @@ pub fn main(init: std.process.Init) !void {
         .lazy_head = lazy_head,
         .moe_cutoff = moe_cutoff,
         .ddtree = ddtree_on,
+        .ddtree_nodes = ddtree_nodes,
         .ddtree_temp = ddtree_temp,
         .ddtree_cut = ddtree_cut,
     });
@@ -315,8 +317,8 @@ fn runOnePrompt(e: *Engine, prompt_ids: []const u32, steps: usize, verify_test: 
         try runVerifyTest(e, prompt_ids, serial.items);
     }
 
-    // 3. Real MTP speculative decode benchmark & bit-exactness check vs serial
-    if (e.head != null) {
+    // 3. Real MTP / DFlash2 speculative decode benchmark & bit-exactness check vs serial
+    if (e.head != null or e.r.df != null) {
         try runMtpBench(e, prompt_ids, serial.items, root_copies, copy_match);
     }
 }
@@ -357,32 +359,33 @@ fn runVerifyTest(e: *Engine, prompt: []const u32, serial: []const u32) !void {
         if (!same) return error.VerifyMismatch;
     }
     if (e.ddtreeOn()) {
-        // Branching tree verify test: 0 -> 1 -> 2 -> 3 (wrong), 2 -> 4 -> 5 (wrong), 0 -> 6 -> 7 (serial)
+        // 16-node c=1+1 branching tree verify test: 0->1..7 (wrong spine), branches off 2,1,0, and 0->13->14->15 (serial)
         try e.reset();
         try prefillPlain(e, prompt);
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(gpa);
         try got.append(gpa, try e.argmax());
         var rounds: usize = 0;
-        const parents = [_]i32{ -1, 0, 1, 2, 2, 4, 0, 6 };
+        const parents = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 2, 8, 1, 10, 0, 0, 13, 14 };
         while (got.items.len < serial.len) {
-            var block: [8]u32 = @splat(0);
+            var block: [16]u32 = @splat(0);
             block[0] = got.items[got.items.len - 1];
             const at1 = got.items.len;
-            if (at1 < serial.len) block[6] = serial[at1];
-            if (at1 + 1 < serial.len) block[7] = serial[at1 + 1];
+            if (at1 < serial.len) block[13] = serial[at1];
+            if (at1 + 1 < serial.len) block[14] = serial[at1 + 1];
+            if (at1 + 2 < serial.len) block[15] = serial[at1 + 2];
             try e.verifyTree(&block, &parents);
-            var g: [8]i32 = undefined;
+            var g: [16]i32 = undefined;
             try e.rowTokens(&g);
-            var picks: [8]u32 = undefined;
-            for (0..8) |i| picks[i] = @intCast(g[i]);
+            var picks: [16]u32 = undefined;
+            for (0..16) |i| picks[i] = @intCast(g[i]);
             const acc = ddtree.treeAccept(&e.r.cur.win_tree_meta, &block, &picks, serial.len - got.items.len, &.{});
             try e.keepPath(acc.path[0..acc.keep]);
             for (0..acc.keep) |k| try got.append(gpa, acc.emit[k]);
             rounds += 1;
         }
         const same = std.mem.eql(u32, got.items[0..serial.len], serial);
-        std.debug.print("verify test (ddtree branch): {d} rounds, equal to serial: {}\n", .{ rounds, same });
+        std.debug.print("verify test (ddtree 16-node branch): {d} rounds, equal to serial: {}\n", .{ rounds, same });
         if (!same) return error.VerifyMismatch;
     }
 }

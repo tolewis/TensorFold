@@ -12,34 +12,83 @@
 #define FN_SHAPE 125
 #endif
 #if FN_SHAPE == 35
+#define FN_D 2048
 #define FN_GDN_RATIO 2
 #elif FN_SHAPE == 125
+#define FN_D 2560
 #define FN_GDN_RATIO 3
 #else
 #error "Unsupported FN_SHAPE"
 #endif
 
+#define FN_WIDE (4 * FN_D)
 #define FN_GDN_WG (256 * FN_GDN_RATIO)
 #define FN_GDN_CH (256 + 128 * FN_GDN_RATIO)
 
 typedef struct __attribute__((packed)) {
-  char parent[8];      // 0..8
-  uchar depth[8];      // 8..16
-  uchar anc_mask[8];   // 16..24
-  char gdn_save[8];    // 24..32
-  char gdn_restore[8]; // 32..40
-  char ple_anc[8][3];  // 40..64
-  uchar n_nodes;       // 64
-  uchar first_leaf;    // 65
-  uchar is_tree;       // 66
-  uchar _pad[61];      // 67..128
+  ushort anc_mask[16];  // 0..32
+  char parent[16];      // 32..48
+  uchar depth[16];      // 48..64
+  char gdn_save[16];    // 64..80
+  char gdn_restore[16]; // 80..96
+  char ple_anc[16][3];  // 96..144
+  uchar n_nodes;        // 144
+  uchar first_leaf;     // 145
+  uchar is_tree;        // 146
+  uchar _pad[109];      // 147..256
 } fn_tree_meta;
 
 static inline float bf(ushort h) { return as_float((uint)h << 16); }
 static inline ushort to_bf(float f) { return intel_convert_bfloat16_as_ushort(f); }
 static inline float rbf(float f) { return bf(to_bf(f)); }
 static inline float tf_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
+static inline float tf_silu(float x) { return x / (1.0f + exp(-x)); }
+static inline float bsilu(float x) { return rbf(tf_silu(x)); }
 static inline float softplus_f(float x) { return x > 20.0f ? x : log(1.0f + exp(x)); }
+
+// Layer 1 PLE dilated conv along tree ancestors (FP_CONTRACT OFF, matching fn_ple_conv in fn_mixers.cl bit-for-bit).
+// Grid: (R, FN_WIDE / 512), WG = 512.
+KERNEL(512) void fn_ple_conv_tree(global const ushort *GATED, global const float *PSS, global const float *NC,
+                                  global const ushort *TAIL, global const ushort *CW, global const fn_tree_meta *TREE,
+                                  global ushort *H, global ushort *NROW, float eps) {
+  const int r = get_group_id(0), e = get_group_id(1) * 512 + get_local_id(0);
+  const int D = FN_D, S = 4, w = FN_WIDE, TAPS = 4, DIL = 3;
+  if (e >= w) return;
+  const int s = e / D;
+  const float fd = (float)D;
+  const int dep = (int)TREE->depth[r];
+
+  int anc_at[4];
+  anc_at[3] = r;
+  int cur = r;
+  for (int step = 1; step <= 9; step++) {
+    cur = (cur >= 0) ? (int)TREE->parent[cur] : -1;
+    if (step == 3) anc_at[2] = cur;
+    if (step == 6) anc_at[1] = cur;
+    if (step == 9) anc_at[0] = cur;
+  }
+
+  float acc = 0.0f;
+  for (int t = 0; t < TAPS; t++) {
+    const int rr = anc_at[t];
+    float xv;
+    if (rr < 0) {
+      const int tail_idx = dep + t * DIL;
+      xv = bf(TAIL[(long)tail_idx * w + e]);
+    } else {
+      const float rinv = 1.0f / sqrt(PSS[rr * S + s] / fd + eps);
+      xv = rbf((bf(GATED[(long)rr * w + e]) * rinv) * NC[e]);
+    }
+    acc = fma(bf(CW[(long)e * TAPS + t]), xv, acc);
+  }
+  const float act = bsilu(rbf(acc));
+  const float g = bf(GATED[(long)r * w + e]);
+  const float ple = rbf(g + act);
+  const long at = (long)r * w + e;
+  H[at] = to_bf(bf(H[at]) + ple);
+  const float rinv = 1.0f / sqrt(PSS[r * S + s] / fd + eps);
+  NROW[at] = to_bf((g * rinv) * NC[e]);
+}
 
 // Tree GDN step: processes rows r = 0..TREE->n_nodes-1 in DFS pre-order.
 // - Conv taps -3, -2, -1 come from TREE->ple_anc[r][2..0] (reading P[anc * PW + c] if anc >= 0,
@@ -200,6 +249,7 @@ KERNEL(FN_GDN_WG) void fn_gdn_replay_path(global const ushort *P, global ushort 
                                           global float *STATE, int keep, ulong path_packed, int NK, int NV) {
   local float xs[FN_GDN_CH];
   local float gbs[2 * FN_GDN_RATIO];
+  local ushort ws[3 * FN_GDN_CH];
 
   const int kh = get_group_id(0), t = get_local_id(0);
   const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
@@ -217,41 +267,43 @@ KERNEL(FN_GDN_WG) void fn_gdn_replay_path(global const ushort *P, global ushort 
   const bool conv_lane = t < FN_GDN_CH;
   const int c = t < 128 ? kh * 128 + t
                         : (t < 256 ? NK * 128 + kh * 128 + (t - 128) : 2 * NK * 128 + kh * FN_GDN_RATIO * 128 + (t - 256));
-  ushort w0 = 0, w1 = 0, w2 = 0;
-  ushort cw[4] = {0, 0, 0, 0};
   if (conv_lane) {
-    w0 = CONV[c];
-    w1 = CONV[C + c];
-    w2 = CONV[2 * C + c];
-    for (int tap = 0; tap < 4; tap++) cw[tap] = CW[(long)c * 4 + tap];
+    ws[t] = CONV[c];
+    ws[FN_GDN_CH + t] = CONV[C + c];
+    ws[2 * FN_GDN_CH + t] = CONV[2 * C + c];
   }
 
+  __attribute__((opencl_unroll_hint(1)))
   for (int k = 0; k < keep; k++) {
-    const int r = (int)((path_packed >> (k * 8)) & 0xFFul);
+    const int r = (int)((path_packed >> (k * 4)) & 0xFul);
     if (conv_lane) {
+      const ushort w0 = ws[t];
+      const ushort w1 = ws[FN_GDN_CH + t];
+      const ushort w2 = ws[2 * FN_GDN_CH + t];
       const ushort w3 = P[(long)r * PW + c];
+      const long cwb = (long)c * 4;
       float acc = 0.0f;
-      acc += bf(cw[0]) * bf(w0);
-      acc += bf(cw[1]) * bf(w1);
-      acc += bf(cw[2]) * bf(w2);
-      acc += bf(cw[3]) * bf(w3);
+      acc += bf(CW[cwb + 0]) * bf(w0);
+      acc += bf(CW[cwb + 1]) * bf(w1);
+      acc += bf(CW[cwb + 2]) * bf(w2);
+      acc += bf(CW[cwb + 3]) * bf(w3);
       xs[t] = rbf(acc * tf_sigmoid(acc));
-      w0 = w1;
-      w1 = w2;
-      w2 = w3;
+      ws[t] = w1;
+      ws[FN_GDN_CH + t] = w2;
+      ws[2 * FN_GDN_CH + t] = w3;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (sg < 2) {
-      float v8[8], ss = 0.0f;
+      float ss = 0.0f;
       for (int i = 0; i < 8; i++) {
-        v8[i] = xs[sg * 128 + lane * 8 + i];
-        ss += v8[i] * v8[i];
+        const float v = xs[sg * 128 + lane * 8 + i];
+        ss += v * v;
       }
       ss = sub_group_reduce_add(ss);
       float inv = rsqrt(ss + 1e-6f);
       if (sg == 0) inv *= rsqrt(128.0f);
-      for (int i = 0; i < 8; i++) xs[sg * 128 + lane * 8 + i] = v8[i] * inv;
+      for (int i = 0; i < 8; i++) xs[sg * 128 + lane * 8 + i] *= inv;
     } else if (sg == 2 && lane < FN_GDN_RATIO) {
       const int h = kh * FN_GDN_RATIO + lane;
       const float b = bf(P[(long)r * PW + C + NV * 128 + h]);
@@ -284,8 +336,8 @@ KERNEL(FN_GDN_WG) void fn_gdn_replay_path(global const ushort *P, global ushort 
     for (int i = 0; i < 8; i++)
       STATE[sbase + (long)(v0 + jj) * 128 + i * 16 + lane] = s[jj][i];
   if (conv_lane) {
-    CONV[c] = w0;
-    CONV[C + c] = w1;
-    CONV[2 * C + c] = w2;
+    CONV[c] = ws[t];
+    CONV[C + c] = ws[FN_GDN_CH + t];
+    CONV[2 * C + c] = ws[2 * FN_GDN_CH + t];
   }
 }

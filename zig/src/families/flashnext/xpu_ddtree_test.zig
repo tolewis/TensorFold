@@ -5,15 +5,15 @@ const ddtree = @import("xpu_ddtree.zig");
 const ple = @import("xpu_ple.zig");
 
 test "ddtree: TreeMeta size and chain meta" {
-    try std.testing.expectEqual(@as(usize, 128), @sizeOf(ddtree.TreeMeta));
-    const m = ddtree.setChainMeta(8);
-    try std.testing.expectEqual(@as(u8, 8), m.n_nodes);
-    try std.testing.expectEqual(@as(u8, 7), m.first_leaf);
+    try std.testing.expectEqual(@as(usize, 256), @sizeOf(ddtree.TreeMeta));
+    const m = ddtree.setChainMeta(16);
+    try std.testing.expectEqual(@as(u8, 16), m.n_nodes);
+    try std.testing.expectEqual(@as(u8, 15), m.first_leaf);
     try std.testing.expectEqual(@as(u8, 0), m.is_tree);
-    for (0..8) |i| {
+    for (0..16) |i| {
         try std.testing.expectEqual(@as(i8, if (i == 0) -1 else @intCast(i - 1)), m.parent[i]);
         try std.testing.expectEqual(@as(u8, @intCast(i)), m.depth[i]);
-        const expected_mask: u8 = @intCast((@as(u16, 1) << @intCast(i + 1)) - 1);
+        const expected_mask: u16 = @intCast((@as(u32, 1) << @intCast(i + 1)) - 1);
         try std.testing.expectEqual(expected_mask, m.anc_mask[i]);
         try std.testing.expectEqual(@as(i8, -1), m.gdn_save[i]);
         try std.testing.expectEqual(@as(i8, -1), m.gdn_restore[i]);
@@ -21,12 +21,12 @@ test "ddtree: TreeMeta size and chain meta" {
     try std.testing.expectEqual([3]i8{ -1, -1, -1 }, m.ple_anc[0]);
     try std.testing.expectEqual([3]i8{ 0, -1, -1 }, m.ple_anc[1]);
     try std.testing.expectEqual([3]i8{ 1, 0, -1 }, m.ple_anc[2]);
-    try std.testing.expectEqual([3]i8{ 2, 1, 0 }, m.ple_anc[3]);
+    try std.testing.expectEqual([3]i8{ 14, 13, 12 }, m.ple_anc[15]);
 }
 
 test "ddtree: buildDdTree DFS pre-order, gdn_slots, anc_mask, first-child best path, dedup, temp & cut" {
-    var cand_ids: [ddtree.max_draft * ddtree.topk]i32 = @splat(-1);
-    var scores: [ddtree.max_draft * ddtree.topk * ddtree.topk]f32 = @splat(-100.0);
+    var cand_ids: [ddtree.max_lattice_depth * ddtree.topk]i32 = @splat(-1);
+    var scores: [ddtree.max_lattice_depth * ddtree.topk * ddtree.topk]f32 = @splat(-100.0);
 
     // Depth 0 (from anchor pk=0): two strong candidates (100, 101) + duplicate of 100 with lower score
     cand_ids[0 * 16 + 0] = 100;
@@ -78,9 +78,12 @@ test "ddtree: buildDdTree DFS pre-order, gdn_slots, anc_mask, first-child best p
     try std.testing.expectEqual(@as(u32, 100), res.draft[0]);
     try std.testing.expectEqual(@as(u32, 200), res.draft[1]);
 
-    // Verify tree_cut stops expansion when exp(cum_logp) < tree_cut
-    const cut_res = try ddtree.buildDdTree(&cand_ids, &scores, .{ .n_draft = 4, .tree_nodes = 7, .tree_temp = 1.0, .tree_cut = 0.99 });
+    // Verify tree_cut stops best-first expansion when exp(cum_logp) < tree_cut, while c=1+1 preserves the full spine
+    const cut_res = try ddtree.buildDdTree(&cand_ids, &scores, .{ .n_draft = 4, .tree_nodes = 4, .tree_temp = 1.0, .tree_cut = 0.99 });
     try std.testing.expectEqual(@as(usize, 0), cut_res.n_out);
+    const spine_only = try ddtree.buildDdTree(&cand_ids, &scores, .{ .n_draft = 4, .tree_nodes = 7, .tree_temp = 1.0, .tree_cut = 0.99 });
+    try std.testing.expectEqual(@as(usize, 4), spine_only.n_out);
+    try std.testing.expectEqual(@as(u8, 0), spine_only.meta.is_tree);
 
     // Verify sharper tree_temp concentrates probability on the top path
     const sharp_res = try ddtree.buildDdTree(&cand_ids, &scores, .{ .n_draft = 4, .tree_nodes = 7, .tree_temp = 0.2, .tree_cut = 0.0 });
@@ -212,7 +215,7 @@ test "ddtree: host mirror of fn_gdn_step_tree + fn_gdn_replay_path is bit-exact 
 
     // 1. Run tree step (exact mirror of fn_gdn_step_tree)
     var s_tree: [D]f32 = .{ 0.2, -0.1, 0.3, 0.05 };
-    var slots: [4][D]f32 = undefined;
+    var slots: [ddtree.gdn_slots][D]f32 = undefined;
     var tmp_state: [D]f32 = undefined;
     var tree_out: [8]f32 = undefined;
     for (0..meta.n_nodes) |r| {
@@ -285,57 +288,95 @@ test "ddtree: host mirror of fn_tree_compact_kv_int8 + ancestor mask matches ser
     try std.testing.expectEqualSlices(i8, &.{ 50, 51, 52, 54, 55 }, kv[pos0 .. pos0 + path.len]);
 }
 
-test "ddtree: QSA sparse tree key_at_tree + mask_scores + fix_nkr at pos0=2048 and pos0=8192" {
+test "ddtree: QSA sparse tree key_at_tree + mask_scores + fix_nkr at pos0=2044, 2048, 2053, 8195" {
     const parents = [_]i8{ -1, 0, 1, 2, 2, 4, 0, 6 };
     const meta = try ddtree.finalizeMeta(&parents);
     const rows: usize = 8;
 
-    for ([_]usize{ 2048, 8192 }) |pos0| {
-        const b0 = pos0 / 4; // 512 or 2048
-        const b1 = (pos0 + rows) / 4; // 514 or 2050
+    const nthAnc = struct {
+        fn run(mask_in: u16, d: usize) usize {
+            var mask: u32 = mask_in;
+            for (0..d) |_| mask &= mask - 1;
+            return @ctz(mask);
+        }
+    }.run;
+
+    for ([_]usize{ 2044, 2048, 2053, 8195 }) |pos0| {
+        const b0 = pos0 / 4;
+        const b1 = (pos0 + rows) / 4;
         const nb_max = b1 + 4;
         const tail_start = pos0 & ~@as(usize, 3);
 
-        // Mirror fn_tree_qsa_mask_scores: blocks [b0..b1] get -inf, committed blocks [0..b0-1] get finite scores
         var sc = try std.testing.allocator.alloc(f32, rows * nb_max);
         defer std.testing.allocator.free(sc);
         for (0..rows) |r| {
-            for (0..nb_max) |b| sc[r * nb_max + b] = if (b < b0) @floatFromInt(b) else 1e9; // poisoned unpooled blocks
+            for (0..nb_max) |b| sc[r * nb_max + b] = if (b < b0) @floatFromInt(b) else 1e9;
             for (b0..@min(b1 + 1, nb_max)) |b| sc[r * nb_max + b] = -std.math.inf(f32);
         }
 
-        // For each row r, top-512 blocks from [0..(pos0+r+1)/4) must all be < b0
         for (0..rows) |r| {
-            const complete = (pos0 + r + 1) / 4;
-            const sparse = complete > 512;
-            const nkr: usize = if (sparse) 2048 + (pos0 + r + 1 - tail_start) else pos0 + r + 1;
+            const dep: usize = meta.depth[r];
+            const sparse = (pos0 >> 2) > 512;
+            const nkr: usize = if (sparse) 2048 + (pos0 & 3) + dep + 1 else pos0 + dep + 1;
+            try std.testing.expect(nkr <= 65 * 32);
             if (sparse) {
-                try std.testing.expectEqual(@as(usize, 2048 + r + 1), nkr);
-                // Top-512 selected keys are [0..2048), all strictly < tail_start (no unpooled block b >= b0)
-                // Tail keys [2048..nkr) map to tail_start + (j - 2048) = pos0 .. pos0 + r
-                var seen_anc: u8 = 0;
+                try std.testing.expect(b0 >= 513); // guaranteed >= 512 finite blocks before b0
+                var seen_anc: u16 = 0;
                 for (2048..nkr) |j| {
-                    const kpos = tail_start + (j - 2048);
-                    try std.testing.expect(kpos >= pos0 and kpos <= pos0 + r);
-                    const k: u3 = @intCast(kpos - pos0);
-                    const vis = ((meta.anc_mask[r] >> k) & 1) != 0;
-                    if (vis) {
-                        // Zero duplicate ancestors
-                        try std.testing.expectEqual(@as(u8, 0), (seen_anc >> k) & 1);
-                        seen_anc |= @as(u8, 1) << k;
-                    }
+                    const tail_pos = tail_start + (j - 2048);
+                    if (tail_pos < pos0) continue;
+                    const anc = nthAnc(meta.anc_mask[r], tail_pos - pos0);
+                    const k: u4 = @intCast(anc);
+                    try std.testing.expectEqual(@as(u16, 0), (seen_anc >> k) & 1);
+                    seen_anc |= @as(u16, 1) << k;
                 }
-                // Every ancestor in [pos0, pos0 + r] was attended
                 try std.testing.expectEqual(meta.anc_mask[r], seen_anc);
             } else {
-                // Dense row (e.g. pos0 = 2048, r < 3 -> complete == 512 <= 512)
-                var seen_anc: u8 = 0;
-                for (pos0..nkr) |kpos| {
-                    const k: u3 = @intCast(kpos - pos0);
-                    if (((meta.anc_mask[r] >> k) & 1) != 0) seen_anc |= @as(u8, 1) << k;
+                var seen_anc: u16 = 0;
+                for (pos0..nkr) |j| {
+                    const anc = nthAnc(meta.anc_mask[r], j - pos0);
+                    const k: u4 = @intCast(anc);
+                    try std.testing.expectEqual(@as(u16, 0), (seen_anc >> k) & 1);
+                    seen_anc |= @as(u16, 1) << k;
                 }
                 try std.testing.expectEqual(meta.anc_mask[r], seen_anc);
             }
         }
+    }
+}
+
+test "ddtree: 16-node c=1+1 expansion keeps full 7-step spine plus helper branches and packs 16-node paths" {
+    var cand_ids: [ddtree.max_lattice_depth * ddtree.topk]i32 = @splat(-1);
+    var scores: [ddtree.max_lattice_depth * ddtree.topk * ddtree.topk]f32 = @splat(-100.0);
+    for (0..ddtree.max_lattice_depth) |d| {
+        cand_ids[d * 16 + 0] = @intCast(100 + d);
+        cand_ids[d * 16 + 1] = @intCast(200 + d);
+        cand_ids[d * 16 + 2] = @intCast(300 + d);
+        scores[(d * 16 + 0) * 16 + 0] = 4.0;
+        scores[(d * 16 + 0) * 16 + 1] = 2.6;
+        scores[(d * 16 + 0) * 16 + 2] = 1.9;
+        scores[(d * 16 + 1) * 16 + 1] = 3.8;
+        scores[(d * 16 + 2) * 16 + 2] = 3.5;
+    }
+    const res = try ddtree.buildDdTree(&cand_ids, &scores, .{
+        .n_draft = 7,
+        .tree_nodes = 15,
+        .tree_temp = 1.0,
+        .tree_cut = 0.05,
+    });
+    try std.testing.expectEqual(@as(usize, 15), res.n_out);
+    try std.testing.expectEqual(@as(u8, 16), res.meta.n_nodes);
+    try std.testing.expectEqual(@as(u8, 7), res.meta.first_leaf);
+    try std.testing.expectEqual(@as(u8, 1), res.meta.is_tree);
+    for (0..7) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(100 + i)), res.draft[i]);
+        try std.testing.expectEqual(@as(i8, @intCast(i)), res.meta.parent[i + 1]);
+        try std.testing.expect(res.cum_probs[i] > 0.05 and res.cum_probs[i] <= 1.0);
+    }
+    const full_chain_path = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const packed_bits = ddtree.packPath(&full_chain_path);
+    for (0..16) |i| {
+        const nib: u32 = @intCast((packed_bits >> @intCast(i * 4)) & 0xF);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), nib);
     }
 }

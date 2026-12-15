@@ -174,8 +174,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const copy_match: i64 = try settings.read(i64, "XPU_COPY_MATCH", if (root_copies) 4 else 8);
     const sam_min_match: i64 = try settings.read(i64, "XPU_COPY_MATCH", 4);
     const ddtree_on: bool = try settings.read(bool, "XPU_DDTREE", false);
+    const ddtree_nodes: u32 = try settings.read(u32, "XPU_DDTREE_NODES", 15);
     const ddtree_temp: f64 = try settings.read(f64, "XPU_DDTREE_TEMP", 1.0);
-    const ddtree_cut: f64 = try settings.read(f64, "XPU_DDTREE_CUT", 0.0);
+    const ddtree_cut: f64 = try settings.read(f64, "XPU_DDTREE_CUT", 0.05);
 
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
         .context = @intCast(window),
@@ -222,6 +223,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .lazy_head = lazy_head,
         .moe_cutoff = moe_cutoff,
         .ddtree = ddtree_on,
+        .ddtree_nodes = ddtree_nodes,
         .ddtree_temp = ddtree_temp,
         .ddtree_cut = ddtree_cut,
     }) catch |err| {

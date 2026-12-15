@@ -774,8 +774,8 @@ pub const Drafter = struct {
         try d.launch(kd.df2_lattice, .{ .x = ndu, .y = ddtree.topk }, .{
             df.tv, df.ti, df.hid, df.pcb, df.scb, @as(i32, @intCast(anchor)), @as(i32, @intCast(nd)), @as(i32, @intCast(df.vocab)), tree_scores,
         });
-        var cand_ids: [ddtree.max_draft * ddtree.topk]i32 = @splat(-1);
-        var scores: [ddtree.max_draft * ddtree.topk * ddtree.topk]f32 = @splat(-std.math.inf(f32));
+        var cand_ids: [ddtree.max_lattice_depth * ddtree.topk]i32 = @splat(-1);
+        var scores: [ddtree.max_lattice_depth * ddtree.topk * ddtree.topk]f32 = @splat(-std.math.inf(f32));
         try d.copy(&cand_ids, df.ti, nd * ddtree.topk * @sizeOf(i32));
         try d.copy(&scores, tree_scores, nd * ddtree.topk * ddtree.topk * @sizeOf(f32));
         try d.sync();

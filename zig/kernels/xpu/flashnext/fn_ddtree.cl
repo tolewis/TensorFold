@@ -1,50 +1,36 @@
-// Qwen3.8 Flash Next / Qwen4-35B 7-node best-first DDTree speculative verification kernels (XPU_DDTREE=1).
+// Qwen3.8 Flash Next / Qwen4-35B 16-node (c = 1 + 1) best-first DDTree speculative verification kernels (XPU_DDTREE=1).
 // Built at 128 GRF with -cl-mad-enable (matches fn_dflash2.cl, fn_mixers_fast.cl, fn_graph_kv.cl).
-// GDN tree kernels live in fn_ddtree_gdn.cl (FP_CONTRACT OFF, no -cl-mad-enable).
+// Exact FP_CONTRACT OFF kernels (fn_ple_conv_tree, fn_gdn_step_tree, fn_gdn_replay_path) live in fn_ddtree_gdn.cl.
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
 #define UNROLL __attribute__((opencl_unroll_hint))
 
-#ifndef FN_SHAPE
-#define FN_SHAPE 125
-#endif
-#if FN_SHAPE == 35
-#define FN_D 2048
-#elif FN_SHAPE == 125
-#define FN_D 2560
-#else
-#error "Unsupported FN_SHAPE"
-#endif
-#define FN_WIDE (4 * FN_D)
-
 #define DF_TOPK 16
-#define DF_RANK 512
+#define DF_RANK 256
 #define IKC_MASK 16383
 #define SPLIT 32
 #define CHUNK 8
 #define LOG2E 1.4426950408889634f
 
-// 128-byte packed tree metadata, matching Zig `xpu_ddtree.TreeMeta` byte-for-byte.
+// 256-byte packed tree metadata, matching Zig `xpu_ddtree.TreeMeta` byte-for-byte.
 typedef struct __attribute__((packed)) {
-  char parent[8];      // 0..8
-  uchar depth[8];      // 8..16
-  uchar anc_mask[8];   // 16..24
-  char gdn_save[8];    // 24..32
-  char gdn_restore[8]; // 32..40
-  char ple_anc[8][3];  // 40..64
-  uchar n_nodes;       // 64
-  uchar first_leaf;    // 65
-  uchar is_tree;       // 66
-  uchar _pad[61];      // 67..128
+  ushort anc_mask[16];  // 0..32
+  char parent[16];      // 32..48
+  uchar depth[16];      // 48..64
+  char gdn_save[16];    // 64..80
+  char gdn_restore[16]; // 80..96
+  char ple_anc[16][3];  // 96..144
+  uchar n_nodes;        // 144
+  uchar first_leaf;     // 145
+  uchar is_tree;        // 146
+  uchar _pad[109];      // 147..256
 } fn_tree_meta;
 
 static inline float bf(ushort h) { return as_float((uint)h << 16); }
 static inline ushort to_bf(float f) { return intel_convert_bfloat16_as_ushort(f); }
 static inline float rbf(float f) { return bf(to_bf(f)); }
-static inline float tf_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-static inline float bsilu(float x) { return rbf(x * tf_sigmoid(x)); }
 
 static inline float wg_sum(float v, local float *red, int nsg) {
   const float sg = sub_group_reduce_add(v);
@@ -52,22 +38,23 @@ static inline float wg_sum(float v, local float *red, int nsg) {
   barrier(CLK_LOCAL_MEM_FENCE);
   float tot = 0.0f;
   for (int i = 0; i < nsg; i++) tot += red[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
   return tot;
 }
 
-static inline float q8_inv(float amax) { return amax > 0.0f ? 127.0f / amax : 0.0f; }
+static inline char q8(float x, float inv) { return (char)convert_int_sat(clamp(rint(x * inv), -127.0f, 127.0f)); }
 static inline float q8_scale(float amax) { return amax > 0.0f ? amax / 127.0f : 0.0f; }
-static inline char q8(float v, float inv) { return convert_char_sat_rte(v * inv); }
+static inline float q8_inv(float amax) { return amax > 0.0f ? 127.0f / amax : 0.0f; }
 
 static inline int partner_dim(int d, int half_d) {
   return d < half_d ? d + half_d : (d < 2 * half_d ? d - half_d : d);
 }
 
-static inline float apply_rope(float xn, float xpn, int d, int half_d, int pos, global const float *INV) {
+static inline float apply_rope(float xn, float xpn, int d, int half_d, int pos, global const float *inv) {
   if (d >= 2 * half_d) return xn;
-  const int f = d < half_d ? d : d - half_d;
-  float s, c;
-  s = sincos((float)pos * INV[f], &c);
+  const int i = d < half_d ? d : d - half_d;
+  const float ang = (float)pos * inv[i];
+  const float c = cos(ang), s = sin(ang);
   return d < half_d ? (xn * c - xpn * s) : (xpn * s + xn * c);
 }
 
@@ -104,54 +91,7 @@ KERNEL(256) void fn_df2_lattice(global const float *TV, global const int *TI, gl
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// 2. Layer 1 PLE dilated conv along tree ancestors: TAPS = 4, DIL = 3, nt = 9.
-// Grid: (R, FN_WIDE / 512), WG = 512.
-KERNEL(512) void fn_ple_conv_tree(global const ushort *GATED, global const float *PSS, global const float *NC,
-                                  global const ushort *TAIL, global const ushort *CW, global const fn_tree_meta *TREE,
-                                  global ushort *H, global ushort *NROW, float eps) {
-  const int r = get_group_id(0), e = get_group_id(1) * 512 + get_local_id(0);
-  const int D = FN_D, S = 4, w = FN_WIDE, TAPS = 4, DIL = 3, nt = 9;
-  if (e >= w) return;
-  const int s = e / D;
-  const float fd = (float)D;
-  const int dep = (int)TREE->depth[r];
-
-  // Walk ancestor chain for offsets 0, 3, 6, 9 (t = 3, 2, 1, 0 respectively).
-  int anc_at[4];
-  anc_at[3] = r;
-  int cur = r;
-  for (int step = 1; step <= 9; step++) {
-    cur = (cur >= 0) ? (int)TREE->parent[cur] : -1;
-    if (step == 3) anc_at[2] = cur;
-    if (step == 6) anc_at[1] = cur;
-    if (step == 9) anc_at[0] = cur;
-  }
-
-  float acc = 0.0f;
-  for (int t = 0; t < TAPS; t++) {
-    const int rr = anc_at[t];
-    float xv;
-    if (rr < 0) {
-      // Crossing root 0: offset from r is (3 - t) * DIL; depth before root is (3 - t) * DIL - dep.
-      const int tail_idx = dep + t * DIL;
-      xv = bf(TAIL[(long)tail_idx * w + e]);
-    } else {
-      const float rinv = 1.0f / sqrt(PSS[rr * S + s] / fd + eps);
-      xv = rbf((bf(GATED[(long)rr * w + e]) * rinv) * NC[e]);
-    }
-    acc = fma(bf(CW[(long)e * TAPS + t]), xv, acc);
-  }
-  const float act = bsilu(rbf(acc));
-  const float g = bf(GATED[(long)r * w + e]);
-  const float ple = rbf(g + act);
-  const long at = (long)r * w + e;
-  H[at] = to_bf(bf(H[at]) + ple);
-  const float rinv = 1.0f / sqrt(PSS[r * S + s] / fd + eps);
-  NROW[at] = to_bf((g * rinv) * NC[e]);
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// 3. Attention prep (int8 KV): RoPE at pos0 + TREE->depth[r], writes K/V/IKC to slot pos0 + r.
+// 2. Attention prep (int8 KV): RoPE at pos0 + TREE->depth[r], writes K/V/IKC to slot pos0 + r.
 // Grid: (R, NQ + NKV + 5), WG = 256.
 KERNEL(256) void fn_attn_prep_int8_tree_dpos(global const ushort *P, global const int *DPOS,
                                              global const fn_tree_meta *TREE, global const float *QW,
@@ -216,10 +156,19 @@ KERNEL(256) void fn_attn_prep_int8_tree_dpos(global const ushort *P, global cons
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// 4. Ancestor-masked int8 sparse attention (GQA <= 8 and GQA > 8) + QSA unpooled-block mask & NKR fixup.
-static inline long key_at_tree(global const int *IDS, int sparse, int r, int j, int pos0) {
-  if (!sparse) return (long)j;
-  return j < 2048 ? (long)IDS[(long)r * 2052 + j] : (long)(pos0 & ~3) + (long)(j - 2048);
+// 3. Ancestor-compacted int8 sparse attention (GQA <= 8 and GQA > 8) + QSA unpooled-block mask & NKR fixup.
+// Compacts row r's (depth[r] + 1) visible ancestors into their exact serial logical indices so every 8-key CHUNK
+// and 32-key SPLIT online-softmax reduction boundary matches serial decode bit-for-bit.
+static inline int nth_anc(uint mask, int d) {
+  for (int i = 0; i < d; i++) mask &= mask - 1u;
+  return ctz(mask);
+}
+
+static inline long key_at_tree(global const int *IDS, int sparse, int r, int j, int pos0, uint anc_mask) {
+  if (!sparse) return j < pos0 ? (long)j : (long)(pos0 + nth_anc(anc_mask, j - pos0));
+  if (j < 2048) return (long)IDS[(long)r * 2052 + j];
+  const int tail_pos = (pos0 & ~3) + (j - 2048);
+  return tail_pos < pos0 ? (long)tail_pos : (long)(pos0 + nth_anc(anc_mask, tail_pos - pos0));
 }
 
 // Mask out unpooled partial/tree blocks b in [pos0/4 .. (pos0 + R)/4] from QSA top-512 competition.
@@ -235,13 +184,20 @@ KERNEL(16) void fn_tree_qsa_mask_scores(global float *SC, global const int *DPOS
   if (b <= b1 && b < nb_max) SC[(long)r * nb_max + b] = -INFINITY;
 }
 
-// Extend NKR[r] for sparse rows so the tail covers [pos0 & ~3, pos0 + r + 1) without overflowing IDS[r, 2052].
+// Set exact logical NKR[r] (and force dense SPR[r] = 0 when committed pooled blocks b0 <= 512).
 // Grid: (1), WG = 16.
-KERNEL(16) void fn_tree_qsa_fix_nkr(global int *NKR, global const int *SPR, global const int *DPOS, int R) {
+KERNEL(16) void fn_tree_qsa_fix_nkr(global int *NKR, global int *SPR, global const int *DPOS,
+                                    global const fn_tree_meta *TREE, int R) {
   const int r = get_local_id(0);
-  if (r < R && SPR[r] != 0) {
+  if (r < R) {
     const int pos0 = DPOS[0];
-    NKR[r] = 2048 + (pos0 + r + 1 - (pos0 & ~3));
+    const int dep = (int)TREE->depth[r];
+    if ((pos0 >> 2) <= 512) {
+      SPR[r] = 0;
+      NKR[r] = pos0 + dep + 1;
+    } else {
+      NKR[r] = 2048 + (pos0 & 3) + dep + 1;
+    }
   }
 }
 
@@ -292,7 +248,6 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
   local uint4 vs[CHUNK][16];
   local float ksc[CHUNK];
   local float vsc[CHUNK];
-  local uchar kvis[CHUNK];
   const int sp = get_group_id(0), hk = get_group_id(1), r = get_group_id(2);
   const int lid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
   const int GQA = NQ / NKV;
@@ -314,11 +269,8 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
 
   uint4 nk = (uint4)(0), nv = (uint4)(0);
   float nks = 0.0f, nvs = 0.0f;
-  uchar nvis = 0;
   if (j0 + k_idx < j1) {
-    const long kpos = key_at_tree(IDS, sparse, r, j0 + k_idx, pos0);
-    nvis = (kpos < pos0) ? 1 : (uchar)((anc_mask >> (int)(kpos - pos0)) & 1u);
-    const long kv = kpos * NKV + hk;
+    const long kv = key_at_tree(IDS, sparse, r, j0 + k_idx, pos0, anc_mask) * NKV + hk;
     nk = *(global const uint4 *)(KC + kv * 256 + c * 16);
     nv = *(global const uint4 *)(VC + kv * 256 + c * 16);
     nks = KS[kv] * k_mul;
@@ -332,14 +284,11 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
       if (c == 0) {
         ksc[k_idx] = nks;
         vsc[k_idx] = nvs;
-        kvis[k_idx] = nvis;
       }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (jb + CHUNK + k_idx < j1) {
-      const long kpos = key_at_tree(IDS, sparse, r, jb + CHUNK + k_idx, pos0);
-      nvis = (kpos < pos0) ? 1 : (uchar)((anc_mask >> (int)(kpos - pos0)) & 1u);
-      const long kv = kpos * NKV + hk;
+      const long kv = key_at_tree(IDS, sparse, r, jb + CHUNK + k_idx, pos0, anc_mask) * NKV + hk;
       nk = *(global const uint4 *)(KC + kv * 256 + c * 16);
       nv = *(global const uint4 *)(VC + kv * 256 + c * 16);
       nks = KS[kv] * k_mul;
@@ -350,24 +299,22 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
       float mn = m;
       UNROLL for (int t = 0; t < CHUNK; t++) {
         s[t] = -INFINITY;
-        if (t < bk && kvis[t]) {
+        if (t < bk) {
           s[t] = sub_group_reduce_add(dot16_i8(q, ks[t][lane])) * ksc[t];
           mn = fmax(mn, s[t]);
         }
       }
-      if (mn > -INFINITY) {
-        const float al = m == -INFINITY ? 0.0f : native_exp2(m - mn);
-        l *= al;
-        UNROLL for (int i = 0; i < 16; i++) o[i] *= al;
-        UNROLL for (int t = 0; t < CHUNK; t++) {
-          if (t < bk && kvis[t]) {
-            const float p = native_exp2(s[t] - mn);
-            l += p;
-            acc16_i8(o, p * vsc[t], vs[t][lane]);
-          }
+      const float al = m == -INFINITY ? 0.0f : native_exp2(m - mn);
+      l *= al;
+      UNROLL for (int i = 0; i < 16; i++) o[i] *= al;
+      UNROLL for (int t = 0; t < CHUNK; t++) {
+        if (t < bk) {
+          const float p = native_exp2(s[t] - mn);
+          l += p;
+          acc16_i8(o, p * vsc[t], vs[t][lane]);
         }
-        m = mn;
       }
+      m = mn;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
@@ -396,41 +343,30 @@ KERNEL(16) void fn_attn_sparse_int8_tree_dpos(global const ushort *Q, global con
   float m = -INFINITY, l = 0.0f;
   for (int jb = j0; jb < j1; jb += CHUNK) {
     const int bk = min(CHUNK, j1 - jb);
+    long kv[CHUNK];
     float s[CHUNK];
-    uint4 vs[CHUNK];
-    float vsc[CHUNK];
-    uchar vis[CHUNK];
     float mn = m;
     UNROLL for (int t = 0; t < CHUNK; t++) {
       s[t] = -INFINITY;
-      vis[t] = 0;
       if (t < bk) {
-        const long kpos = key_at_tree(IDS, sparse, r, jb + t, pos0);
-        const uchar v = (kpos < pos0) ? 1 : (uchar)((anc_mask >> (int)(kpos - pos0)) & 1u);
-        vis[t] = v;
-        if (v) {
-          const long kv = kpos * NKV + hk;
-          const uint4 kw = *(global const uint4 *)(KC + kv * 256 + lane * 16);
-          vs[t] = *(global const uint4 *)(VC + kv * 256 + lane * 16);
-          vsc[t] = VS[kv];
-          s[t] = sub_group_reduce_add(dot16_i8(q, kw)) * (KS[kv] * k_mul);
-          mn = fmax(mn, s[t]);
-        }
+        kv[t] = key_at_tree(IDS, sparse, r, jb + t, pos0, anc_mask) * NKV + hk;
+        const uint4 kw = *(global const uint4 *)(KC + kv[t] * 256 + lane * 16);
+        s[t] = sub_group_reduce_add(dot16_i8(q, kw)) * (KS[kv[t]] * k_mul);
+        mn = fmax(mn, s[t]);
       }
     }
-    if (mn > -INFINITY) {
-      const float al = m == -INFINITY ? 0.0f : native_exp2(m - mn);
-      l *= al;
-      UNROLL for (int i = 0; i < 16; i++) o[i] *= al;
-      UNROLL for (int t = 0; t < CHUNK; t++) {
-        if (t < bk && vis[t]) {
-          const float p = native_exp2(s[t] - mn);
-          l += p;
-          acc16_i8(o, p * vsc[t], vs[t]);
-        }
+    const float al = m == -INFINITY ? 0.0f : native_exp2(m - mn);
+    l *= al;
+    UNROLL for (int i = 0; i < 16; i++) o[i] *= al;
+    UNROLL for (int t = 0; t < CHUNK; t++) {
+      if (t < bk) {
+        const uint4 vw = *(global const uint4 *)(VC + kv[t] * 256 + lane * 16);
+        const float p = native_exp2(s[t] - mn);
+        l += p;
+        acc16_i8(o, p * VS[kv[t]], vw);
       }
-      m = mn;
     }
+    m = mn;
   }
   store_partials(PM, PL, PO, ((long)r * NQ + qh) * NS + sp, lane, m, l, o);
 }
@@ -445,7 +381,7 @@ KERNEL(256) void fn_tree_compact_kv_int8(global char *KC, global float *KS, glob
   const int g = get_group_id(0), d = get_local_id(0);
   const int HD = 256, IHD = 128;
   for (int i = 1; i < keep; i++) {
-    const int src_r = (int)((path_packed >> (i * 8)) & 0xFFul);
+    const int src_r = (int)((path_packed >> (i * 4)) & 0xFul);
     if (src_r == i) continue;
     if (g < NKV) {
       const long src = (long)(pos0 + src_r) * NKV + g;
@@ -478,7 +414,7 @@ KERNEL(256) void fn_tree_shift_ple(global ushort *TAIL, global const ushort *NRO
       next[j] = TAIL[(long)src * WIDE + ch];
     } else {
       const int pi = src - taps;
-      const int row = (int)((path_packed >> (pi * 8)) & 0xFFul);
+      const int row = (int)((path_packed >> (pi * 4)) & 0xFul);
       next[j] = NROW[(long)row * WIDE + ch];
     }
   }
@@ -491,7 +427,7 @@ KERNEL(256) void fn_tree_compact_rows(global ushort *BUF, int keep, int W, ulong
   const int ch = get_global_id(0);
   if (ch >= W) return;
   for (int i = 1; i < keep; i++) {
-    const int src_r = (int)((path_packed >> (i * 8)) & 0xFFul);
+    const int src_r = (int)((path_packed >> (i * 4)) & 0xFul);
     if (src_r != i) BUF[(long)i * W + ch] = BUF[(long)src_r * W + ch];
   }
 }

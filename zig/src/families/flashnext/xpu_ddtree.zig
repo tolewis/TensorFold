@@ -1,36 +1,36 @@
-//! 7-node best-first DDTree speculative verification for XPU FlashNext (`XPU_DDTREE=1`).
-//! Mirrors `b70-optimization-lab` Wave-8I (`qwen4_dflash2_host.hpp`):
-//! - `TreeMeta`: 128-byte packed struct shared byte-for-byte with OpenCL `fn_tree_meta`.
-//! - `finalizeMeta` / `setChainMeta`: DFS pre-order validation, ancestor masks, GDN save/restore slots, PLE ancestors.
-//! - `buildDdTree`: best-first frontier expansion over the DFlash-2 `[nd, 16, 16]` selector lattice.
+//! 16-node (`c = 1 + 1`) best-first DDTree speculative verification for XPU FlashNext (`XPU_DDTREE=1`).
+//! - `TreeMeta`: 256-byte packed struct shared byte-for-byte with OpenCL `fn_tree_meta`.
+//! - `finalizeMeta` / `setChainMeta`: DFS pre-order validation, 16-bit ancestor masks, GDN save/restore slots, PLE ancestors.
+//! - `buildDdTree`: best-first frontier expansion (`<= 15` draft nodes) over the DFlash-2 `[nd, 16, 16]` selector lattice.
 //! - `treeAccept`: lossless greedy acceptance along the tree (longest matching root-to-node path, lowest index on ties).
 const std = @import("std");
 
-pub const max_draft: usize = 7;
+pub const max_lattice_depth: usize = 7;
+pub const max_draft: usize = 15;
 pub const max_nodes: usize = max_draft + 1;
-pub const gdn_slots: usize = 4;
+pub const gdn_slots: usize = 8;
 pub const topk: usize = 16;
 
-/// 128-byte packed tree metadata shared byte-for-byte with OpenCL `struct fn_tree_meta`.
+/// 256-byte packed tree metadata shared byte-for-byte with OpenCL `struct fn_tree_meta`.
 pub const TreeMeta = extern struct {
-    parent: [max_nodes]i8 = @splat(-1), // parent[0] = -1, 0 <= parent[i] < i (DFS pre-order)
-    depth: [max_nodes]u8 = @splat(0), // depth[0] = 0, depth[i] = depth[parent[i]] + 1
-    anc_mask: [max_nodes]u8 = @splat(0), // bit k set iff node k is ancestor of i (including self)
-    gdn_save: [max_nodes]i8 = @splat(-1), // -1 or slot 0..3 to save H after row i (when nchild[i] >= 2)
-    gdn_restore: [max_nodes]i8 = @splat(-1), // -1 or slot 0..3 to restore H before row i (when parent[i] != i - 1)
-    ple_anc: [max_nodes][3]i8 = @splat(.{ -1, -1, -1 }), // ancestor row indices for offsets -1, -2, -3 (-1 => tail)
-    n_nodes: u8 = 1,
-    first_leaf: u8 = 0, // end of first-child chain 0..first_leaf
-    is_tree: u8 = 0, // 0 = linear chain, 1 = branching tree
-    _pad: [61]u8 = @splat(0),
+    anc_mask: [max_nodes]u16 = @splat(0), // 0..32: bit k set iff node k is ancestor of i (including self)
+    parent: [max_nodes]i8 = @splat(-1), // 32..48: parent[0] = -1, 0 <= parent[i] < i (DFS pre-order)
+    depth: [max_nodes]u8 = @splat(0), // 48..64: depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    gdn_save: [max_nodes]i8 = @splat(-1), // 64..80: -1 or slot 0..7 to save H after row i (when nchild[i] >= 2)
+    gdn_restore: [max_nodes]i8 = @splat(-1), // 80..96: -1 or slot 0..7 to restore H before row i (when parent[i] != i - 1)
+    ple_anc: [max_nodes][3]i8 = @splat(.{ -1, -1, -1 }), // 96..144: ancestor row indices for offsets -1, -2, -3 (-1 => tail)
+    n_nodes: u8 = 1, // 144
+    first_leaf: u8 = 0, // 145: end of first-child chain 0..first_leaf
+    is_tree: u8 = 0, // 146: 0 = linear chain, 1 = branching tree
+    _pad: [109]u8 = @splat(0), // 147..256
 };
 
 comptime {
-    if (@sizeOf(TreeMeta) != 128) @compileError("TreeMeta must be exactly 128 bytes");
+    if (@sizeOf(TreeMeta) != 256) @compileError("TreeMeta must be exactly 256 bytes");
 }
 
 pub const WalkParams = struct {
-    n_draft: usize = max_draft,
+    n_draft: usize = max_lattice_depth,
     n_min: usize = 0,
     p_min: f32 = 0.0,
     vocab_limit: u32 = 0,
@@ -44,8 +44,20 @@ pub const WalkResult = struct {
     n_out: usize = 0,
     draft: [max_draft]u32 = @splat(0), // tokens of nodes 1..n_out (DFS pre-order)
     probs: [max_draft]f32 = @splat(0), // per-edge softmax probability of each node
+    cum_probs: [max_draft]f32 = @splat(0), // cumulative root-to-node probability exp(cum_logp) of each node
     chosen_k: [max_draft]u32 = @splat(0), // candidate slot of each node in its lattice row
 };
+
+/// Pack up to 16 tree node indices (`0..15`) into 4-bit nibbles of a `u64`.
+pub fn packPath(path: []const u32) u64 {
+    std.debug.assert(path.len <= max_nodes);
+    var bits: u64 = 0;
+    for (path, 0..) |p, i| {
+        std.debug.assert(p < max_nodes);
+        bits |= (@as(u64, p) & 0xF) << @intCast(i * 4);
+    }
+    return bits;
+}
 
 pub const AcceptResult = struct {
     keep: usize, // number of accepted path nodes (1..max_nodes)
@@ -84,12 +96,12 @@ pub fn finalizeMeta(parents: []const i8) !TreeMeta {
         m.parent[i] = p_i8;
         m.depth[i] = m.depth[p] + 1;
         if (m.depth[i] > max_draft) return error.TreeDepthExceeded;
-        m.anc_mask[i] = m.anc_mask[p] | (@as(u8, 1) << @intCast(i));
+        m.anc_mask[i] = m.anc_mask[p] | (@as(u16, 1) << @intCast(i));
         nchild[p] += 1;
         last_child[p] = @intCast(i);
     }
 
-    var live: u8 = 0;
+    var live: u16 = 0;
     var is_tree: bool = false;
     for (0..n) |i| {
         m.gdn_restore[i] = -1;
@@ -102,7 +114,7 @@ pub fn finalizeMeta(parents: []const i8) !TreeMeta {
             }
             m.gdn_restore[i] = s;
             if (last_child[p] == @as(i8, @intCast(i))) {
-                live &= ~(@as(u8, 1) << @intCast(s));
+                live &= ~(@as(u16, 1) << @intCast(s));
             }
         }
         m.gdn_save[i] = -1;
@@ -110,7 +122,7 @@ pub fn finalizeMeta(parents: []const i8) !TreeMeta {
             var s: usize = 0;
             while (s < gdn_slots and ((live >> @intCast(s)) & 1) != 0) : (s += 1) {}
             if (s >= gdn_slots) return error.TooManyTreeGdnSlots;
-            live |= @as(u8, 1) << @intCast(s);
+            live |= @as(u16, 1) << @intCast(s);
             m.gdn_save[i] = @intCast(s);
         }
     }
@@ -159,8 +171,8 @@ fn idOk(tok: i32, vocab_limit: u32) bool {
 /// Nodes are renumbered in DFS pre-order with siblings ordered by descending `cum_logp`,
 /// so the first-child chain `0..first_leaf` is the highest-probability path.
 pub fn buildDdTree(cand_ids: []const i32, scores: []const f32, params: WalkParams) !WalkResult {
-    if (params.n_draft < 1 or params.n_draft > max_draft) return error.InvalidTreeParams;
-    if (params.n_min > params.n_draft) return error.InvalidTreeParams;
+    if (params.n_draft < 1 or params.n_draft > max_lattice_depth) return error.InvalidTreeParams;
+    if (params.n_min > max_draft) return error.InvalidTreeParams;
     if (!std.math.isFinite(params.p_min) or params.p_min < 0.0 or params.p_min > 1.0) return error.InvalidTreeParams;
     if (!std.math.isFinite(params.tree_temp) or params.tree_temp <= 0.0) return error.InvalidTreeParams;
     if (!std.math.isFinite(params.tree_cut) or params.tree_cut < 0.0 or params.tree_cut > 1.0) return error.InvalidTreeParams;
@@ -271,6 +283,32 @@ pub fn buildDdTree(cand_ids: []const i32, scores: []const f32, params: WalkParam
     var nn: usize = 1;
     buildKids(0, &nodes, &kids, cand_ids, scores, params, temp);
 
+    // Phase 1 (Lane 0): when budget exceeds n_draft + 1 (c = 1 + 1 wide tree), seed the full greedy primary spine
+    // up to n_draft first (matching fn_df2_walk without cumulative-product truncation) so branching never
+    // cannibalizes primary greedy walk depth.
+    if (clamped > params.n_draft) {
+        var tip: usize = 0;
+        while (nn < budget and nodes[tip].depth < params.n_draft) {
+            var kb = &kids[tip];
+            if (kb.next >= kb.n) break;
+            const c = nodes[tip].cum + kb.lp[kb.next];
+            const k = kb.k[kb.next];
+            nodes[nn] = .{
+                .parent = @intCast(tip),
+                .depth = nodes[tip].depth + 1,
+                .k = k,
+                .tok = @intCast(cand_ids[nodes[tip].depth * topk + k]),
+                .cum = c,
+                .prob = kb.pr[kb.next],
+            };
+            kb.next += 1;
+            buildKids(nn, &nodes, &kids, cand_ids, scores, params, temp);
+            tip = nn;
+            nn += 1;
+        }
+    }
+
+    // Phase 2 (Lane +1): best-first frontier expansion across all remaining open branch candidates.
     while (nn < budget) {
         var bu: ?usize = null;
         var bc: f32 = 0.0;
@@ -332,6 +370,7 @@ pub fn buildDdTree(cand_ids: []const i32, scores: []const f32, params: WalkParam
         parents[i] = @intCast(new_of[@intCast(nd.parent)]);
         res.draft[i - 1] = nd.tok;
         res.probs[i - 1] = nd.prob;
+        res.cum_probs[i - 1] = @exp(nd.cum);
         res.chosen_k[i - 1] = @intCast(nd.k);
     }
     res.n_out = nn - 1;
@@ -351,6 +390,17 @@ pub fn treeAccept(
     max_new: usize,
     stop_ids: []const u32,
 ) AcceptResult {
+    return treeAcceptMasked(meta, tree_tokens, target_picks, max_new, stop_ids, ~@as(u64, 0));
+}
+
+pub fn treeAcceptMasked(
+    meta: *const TreeMeta,
+    tree_tokens: []const u32,
+    target_picks: []const u32,
+    max_new: usize,
+    stop_ids: []const u32,
+    live_mask: u64,
+) AcceptResult {
     const n: usize = meta.n_nodes;
     std.debug.assert(n >= 1 and n <= max_nodes);
     std.debug.assert(tree_tokens.len >= n and target_picks.len >= n);
@@ -363,6 +413,7 @@ pub fn treeAccept(
         if (isStop(pred, stop_ids) or k >= max_new) break;
         var pick: ?usize = null;
         for (cur + 1..n) |c| {
+            if (((live_mask >> @intCast(c)) & 1) == 0) continue;
             if (meta.parent[c] == @as(i8, @intCast(cur)) and tree_tokens[c] == pred) {
                 pick = c;
                 break;

@@ -1325,7 +1325,7 @@ pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: 
             try d.launch(kg.qsa_refine, .{ .x = r_u }, .{ dpos, qf.hist, qf.cand, qf.cnt, qf.win, qf.meta, qf.offs, nb_max });
         }
         try d.launch(kg.qsa_emit, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.meta, qf.offs, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max });
-        try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, rows_i });
+        try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, dt.d_tree, rows_i });
     } else {
         const complete_max = pos0 / ld.index_ratio;
         const need_sparse = (pos0 + rows) / ld.index_ratio > ld.index_top;
@@ -1338,7 +1338,7 @@ pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: 
             try d.launch(kd.qsa_mask_scores, .{ .x = r_u }, .{ a.qsa_sc, dpos, nb_max, rows_i });
         }
         try qsaSelect(d, a, a.qsa_sc, pos0, rows, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max);
-        try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, rows_i });
+        try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, dt.d_tree, rows_i });
     }
 
     const args = .{ a.q, kv.kc, kv.kc_s.?, kv.vc, kv.vc_s.?, a.qsa_ids, a.qsa_nkr, a.qsa_spr, dpos, dt.d_tree, a.pm, a.pl, a.po, ns_i, nq_i, nkv_i };
