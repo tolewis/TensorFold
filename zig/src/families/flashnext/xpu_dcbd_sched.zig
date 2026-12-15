@@ -251,47 +251,52 @@ pub const DcbdTrim = struct {
         }
     }
 
-    fn chooseFn(ptr: *anyopaque, windows: []const trim.Window, alone: bool, _: Allocator, out: []trim.Choice) anyerror!void {
+    fn chooseFn(ptr: *anyopaque, windows: []const trim.Window, _: bool, _: Allocator, out: []trim.Choice) anyerror!void {
         const self: *DcbdTrim = @ptrCast(@alignCast(ptr));
         if (windows.len == 0) return;
 
-        // Solo C=1 round: Xe2 XMX DPAS runs M=2..8 in one 8-row systolic tile, so keep full block (<= 7 drafts, 8 rows)
-        // unless the lead draft probability collapsed completely.
-        if (alone or windows.len == 1) {
+        // Single-slot verify passes (C=1) use Runner.graphs[1..16] (one slot per exact row count, zero cache thrash);
+        // keep all offered drafts above the collapse floor without snapping 7->4 rows.
+        const n = @min(windows.len, max_sessions);
+        if (n == 1) {
             const w = windows[0];
             const offered = w.rows -| 1;
-            out[0] = .{ .count = offered };
-            if (!w.drafted or w.parents != null or offered == 0) return;
-            var raw_p: [max_drafts]f64 = @splat(0.0);
-            var cum_p: [max_drafts]f32 = @splat(0.0);
-            self.streamCumulativeProbs(w.stream, offered, &raw_p, &cum_p);
-            const keep: u32 = if (cum_p[0] < 0.015) 0 else offered;
-            out[0] = .{ .count = keep };
-            self.recordGrant(w.stream, keep, offered, raw_p[0..@min(offered, max_drafts)]);
+            if (w.drafted and w.parents == null and offered > 0) {
+                var raw0: [max_drafts]f64 = @splat(0.0);
+                var probs0: [max_drafts]f32 = @splat(0.0);
+                const lim = @min(offered, @as(u32, max_drafts));
+                self.streamCumulativeProbs(w.stream, lim, &raw0, &probs0);
+                const chosen: u32 = if (probs0[0] < 0.015) 0 else offered;
+                out[0] = .{ .count = chosen };
+                self.recordGrant(w.stream, chosen, offered, raw0[0..lim]);
+            } else {
+                out[0] = .{ .count = offered };
+            }
             return;
         }
 
-        // Multi-stream shared round (C >= 2): run DCBD static-bucket asymmetric scheduler across windows.
-        const n = @min(windows.len, max_sessions);
+        // Shared (C>=2) verify passes snap onto static_graph_buckets and prune collapsed draft tails.
         var probs_mat: [max_sessions][max_drafts]f32 = @splat(@splat(0.0));
         var raw_mat: [max_sessions][max_drafts]f64 = @splat(@splat(0.0));
         var avail: [max_sessions]u32 = @splat(0);
         var itl_ratios: [max_sessions]f32 = @splat(1.0);
         var fixed_extra: u32 = 0;
+        const fair_itl = self.solo_itl_ms * @max(@as(f32, 1.0), 0.65 + 0.35 * @as(f32, @floatFromInt(n)));
 
         for (0..n) |i| {
             const w = windows[i];
             const offered = w.rows -| 1;
-            if (w.drafted and w.parents == null) {
+            if (w.drafted and w.parents == null and offered > 0) {
                 avail[i] = @min(offered, @as(u32, max_drafts));
                 self.streamCumulativeProbs(w.stream, avail[i], &raw_mat[i], &probs_mat[i]);
+                if (probs_mat[i][0] < 0.015) avail[i] = 0;
             } else {
-                // Non-head windows (forced or context copy) run whole; reserve their extra rows from max_cap.
+                // Non-head or tree windows (forced, context copy, DDTree) run whole; reserve their extra rows.
                 avail[i] = 0;
                 fixed_extra += offered;
             }
             if (self.stats.get(w.stream)) |st| {
-                itl_ratios[i] = st.itl_ema_ms / self.solo_itl_ms;
+                itl_ratios[i] = st.itl_ema_ms / fair_itl;
             }
         }
 
@@ -302,7 +307,7 @@ pub const DcbdTrim = struct {
         for (0..n) |i| {
             const w = windows[i];
             const offered = w.rows -| 1;
-            if (w.drafted and w.parents == null) {
+            if (w.drafted and w.parents == null and offered > 0) {
                 const chosen = @min(assigned[i], offered);
                 out[i] = .{ .count = chosen };
                 self.recordGrant(w.stream, chosen, offered, raw_mat[i][0..@min(offered, max_drafts)]);

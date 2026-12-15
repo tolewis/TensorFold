@@ -65,6 +65,8 @@ const Hosted = struct {
     clock: lanes.backend.WallClock,
     core: lanes.Engine,
     host: api.LaneHost,
+    dcbd_trim: ?fn_xpu.dcbd_sched.DcbdTrim = null,
+    sam_factory: fn_xpu.sam_proposer.SamFactory = .{},
     startup: []u8 = &.{},
     cache: ?api.prompt_cache.Store = null,
     peak_bytes: u64 = 0,
@@ -82,6 +84,7 @@ const Hosted = struct {
         const h: *Hosted = @ptrCast(@alignCast(p));
         h.host.stop();
         if (h.cache) |*store| store.deinit();
+        if (h.dcbd_trim) |*dt| dt.deinit();
         h.core.deinit();
         h.cfg.deinit(h.gpa);
         h.backend.deinit();
@@ -162,8 +165,14 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const df2_tp_topk: bool = try settings.read(bool, "XPU_DF2_TP_TOPK", false);
     const df2_xmx_attn: bool = try settings.read(bool, "XPU_DF2_XMX_ATTN", false);
     const df2_async: bool = try settings.read(bool, "XPU_DF2_ASYNC", false);
+    const df2_packed: bool = try settings.read(bool, "XPU_DF2_PACKED", false);
+    const dcbd_sched_on: bool = try settings.read(bool, "XPU_DCBD_SCHED", false);
+    const sam_copy_on: bool = try settings.read(bool, "XPU_SAM_COPY", false);
+    const lazy_head: bool = try settings.read(bool, "XPU_LAZY_HEAD", false);
+    const moe_cutoff: u32 = try settings.read(u32, "XPU_MOE_CUTOFF", 0);
     const root_copies: bool = try settings.read(bool, "XPU_ROOT_COPIES", false);
     const copy_match: i64 = try settings.read(i64, "XPU_COPY_MATCH", if (root_copies) 4 else 8);
+    const sam_min_match: i64 = try settings.read(i64, "XPU_COPY_MATCH", 4);
     const ddtree_on: bool = try settings.read(bool, "XPU_DDTREE", false);
     const ddtree_temp: f64 = try settings.read(f64, "XPU_DDTREE_TEMP", 1.0);
     const ddtree_cut: f64 = try settings.read(f64, "XPU_DDTREE_CUT", 0.0);
@@ -209,6 +218,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .df2_tp_topk = df2_tp_topk,
         .df2_xmx_attn = df2_xmx_attn,
         .df2_async = df2_async,
+        .df2_packed = df2_packed,
+        .lazy_head = lazy_head,
+        .moe_cutoff = moe_cutoff,
         .ddtree = ddtree_on,
         .ddtree_temp = ddtree_temp,
         .ddtree_cut = ddtree_cut,
@@ -243,6 +255,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     errdefer gpa.destroy(h);
     h.gpa = gpa;
     h.engine = engine;
+    h.dcbd_trim = null;
+    h.sam_factory = .{ .min_match = sam_min_match };
     h.cache = null;
     h.startup = &.{};
     h.peak_bytes = @as(u64, engine.allocatedBytesPerRank()) * @as(u64, tp);
@@ -262,8 +276,18 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.cfg, h.backend.backend(), h.clock.clock());
     errdefer h.core.deinit();
+    errdefer if (h.dcbd_trim) |*dt| dt.deinit();
 
     const drafted = facts.exact_width > 1;
+    if (dcbd_sched_on and drafted) {
+        const b_iface = h.backend.backend();
+        const pr: ?fn_xpu.dcbd_sched.ProbReader = if (b_iface.vtable.probabilities) |pfn|
+            .{ .ctx = b_iface.ptr, .read = pfn }
+        else
+            null;
+        h.dcbd_trim = fn_xpu.dcbd_sched.DcbdTrim.init(gpa, @intCast(engine.multiCap()), 13.5, h.cfg.granted_depth, pr);
+        h.core.trim = h.dcbd_trim.?.policy();
+    }
     const variant = engine.r.shp.ms.name();
     const vram_gib = @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30);
     const ple_gib = @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30);
@@ -295,7 +319,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     defer gpa.free(p1);
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, pf_hc_q8={s}, tp_sp_hc={s}, ple={s}, moe_shard={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, pf_hc_q8={s}, tp_sp_hc={s}, ple={s}, moe_shard={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, dcbd_sched={s}, sam_copy={s}, df2_packed={s}, lazy_head={s}, moe_cutoff={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             p1,
             engine.attnPrefillName(),
@@ -311,6 +335,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             engine.cacheName(),
             if (root_copies) "on" else "off",
             copy_match,
+            if (h.dcbd_trim != null) "on" else "off",
+            if (sam_copy_on) "on" else "off",
+            if (engine.df2PackedOn()) "on" else "off",
+            if (engine.lazyHeadOn()) "on" else "off",
+            engine.moeCutoffCap(),
             chunks.busy,
             chunks.solo,
             vram_gib,
@@ -327,6 +356,13 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .startup = h.startup,
         .draft_sources = .{ .drafter = if (engine.r.df != null) .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter orelse "" } else null },
     });
+    if (sam_copy_on) {
+        h.host.proposers = .{
+            .ctx = &h.sam_factory,
+            .make = fn_xpu.sam_proposer.SamFactory.make,
+            .free = fn_xpu.sam_proposer.SamFactory.free,
+        };
+    }
 
     const left_after_streams = mem_free -| (@as(u64, extra) * per_seq);
     const cache_budget: u64 = fn_xpu.ld.resolveCacheBudget(host_cache, drafted, want_cache, left_after_streams, margin, tp);

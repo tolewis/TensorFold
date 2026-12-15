@@ -92,6 +92,24 @@ pub fn cpuSimulateCutoff(prev_mask: u64, rows: []const []const i32, fn_topk: usi
             return false;
         }
     }.call;
+    const countRow = struct {
+        fn call(seen_v: []const u32, row_picks: []const i32) i64 {
+            var added: i64 = 0;
+            for (row_picks, 0..) |fill_in, k| {
+                if (fill_in < 0) continue;
+                var dup = false;
+                for (row_picks[0..k]) |prev| {
+                    if (prev == fill_in) dup = true;
+                }
+                if (dup) continue;
+                const fill: u32 = @intCast(fill_in);
+                const bit: u32 = @as(u32, 1) << @as(u5, @intCast(fill % 32));
+                const idx: usize = @intCast(fill / 32);
+                if (idx < seen_v.len and (seen_v[idx] & bit) == 0) added += 1;
+            }
+            return added;
+        }
+    }.call;
     var cap: i64 = cutoff_cap_in;
     if (cap < 0) cap = 0;
     if (!is_multislot) {
@@ -106,14 +124,12 @@ pub fn cpuSimulateCutoff(prev_mask: u64, rows: []const []const i32, fn_topk: usi
                 mask &= (@as(u64, 1) << @intCast(r)) - 1;
                 break;
             }
-            var added: i64 = 0;
-            for (rows[r][0..fn_topk]) |id| {
-                if (mark(&seen, id)) added += 1;
-            }
+            const added = countRow(&seen, rows[r][0..fn_topk]);
             if (unique + added > cap) {
                 mask &= (@as(u64, 1) << @intCast(r)) - 1;
                 break;
             }
+            for (rows[r][0..fn_topk]) |id| _ = mark(&seen, id);
             mask |= @as(u64, 1) << @intCast(r);
             unique += added;
         }
@@ -129,6 +145,7 @@ pub fn cpuSimulateCutoff(prev_mask: u64, rows: []const []const i32, fn_topk: usi
     var unique: i64 = 0;
     for (0..slots) |s| {
         const rs: usize = @intCast(meta.row_start[s]);
+        mask |= @as(u64, 1) << @intCast(rs);
         for (rows[rs][0..fn_topk]) |id| {
             if (mark(&seen, id)) unique += 1;
         }
@@ -143,18 +160,22 @@ pub fn cpuSimulateCutoff(prev_mask: u64, rows: []const []const i32, fn_topk: usi
             if (slot_cut[s]) continue;
             const r = rs + d;
             if (((mask >> @intCast(r)) & 1) == 0) {
-                for (d..len) |q| res.cut_rows[rs + q] = true;
+                for (d..len) |q| {
+                    mask &= ~(@as(u64, 1) << @intCast(rs + q));
+                    res.cut_rows[rs + q] = true;
+                }
                 slot_cut[s] = true;
                 continue;
             }
-            var added: i64 = 0;
-            for (rows[r][0..fn_topk]) |id| {
-                if (mark(&seen, id)) added += 1;
-            }
+            const added = countRow(&seen, rows[r][0..fn_topk]);
             if (unique + added > cap) {
-                for (d..len) |q| res.cut_rows[rs + q] = true;
+                for (d..len) |q| {
+                    mask &= ~(@as(u64, 1) << @intCast(rs + q));
+                    res.cut_rows[rs + q] = true;
+                }
                 slot_cut[s] = true;
             } else {
+                for (rows[r][0..fn_topk]) |id| _ = mark(&seen, id);
                 mask |= @as(u64, 1) << @intCast(r);
                 unique += added;
             }

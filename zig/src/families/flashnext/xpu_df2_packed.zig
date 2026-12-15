@@ -80,6 +80,7 @@ pub const PackedStream = struct {
     nd: usize, // drafts after the anchor
     out_slot: usize,
     ring_addr: u64,
+    narrow: bool = false,
 };
 
 /// Fills `m` for `streams` (in order): per-row and per-slot tables, draft source rows, and header totals.
@@ -131,17 +132,16 @@ pub const SubBatch = struct {
     total_drafts: usize,
 };
 
-/// Splits jobs into sub-batches whose summed rows fit max_packed_rows and summed drafts fit max_packed_drafts
-/// (greedy, in order; one stream always fits: max_block (16) <= max_packed_rows (64)).
-pub fn splitPackedBatches(alloc: std.mem.Allocator, rows: []const usize, nd: []const usize) ![]SubBatch {
-    std.debug.assert(rows.len == nd.len and rows.len > 0);
-    var out = try std.ArrayList(SubBatch).initCapacity(alloc, rows.len);
+pub fn splitPackedBatchesBuf(rows: []const usize, nd: []const usize, out_buf: []SubBatch) usize {
+    std.debug.assert(rows.len == nd.len and rows.len > 0 and out_buf.len >= rows.len);
+    var count: usize = 0;
     var start: usize = 0;
     var sum_rows: usize = 0;
     var sum_drafts: usize = 0;
     for (rows, nd, 0..) |r, n, i| {
-        if (sum_rows + r > max_packed_rows or sum_drafts + n > max_packed_drafts) {
-            try out.append(std.heap.page_allocator, .{ .lo = start, .hi = i, .total_rows = sum_rows, .total_drafts = sum_drafts });
+        if ((sum_rows > 0 or sum_drafts > 0) and (sum_rows + r > max_packed_rows or sum_drafts + n > max_packed_drafts)) {
+            out_buf[count] = .{ .lo = start, .hi = i, .total_rows = sum_rows, .total_drafts = sum_drafts };
+            count += 1;
             start = i;
             sum_rows = 0;
             sum_drafts = 0;
@@ -149,20 +149,46 @@ pub fn splitPackedBatches(alloc: std.mem.Allocator, rows: []const usize, nd: []c
         sum_rows += r;
         sum_drafts += n;
     }
-    if (start < rows.len) try out.append(std.heap.page_allocator, .{ .lo = start, .hi = rows.len, .total_rows = sum_rows, .total_drafts = sum_drafts });
+    if (start < rows.len) {
+        out_buf[count] = .{ .lo = start, .hi = rows.len, .total_rows = sum_rows, .total_drafts = sum_drafts };
+        count += 1;
+    }
+    return count;
+}
+
+/// Splits jobs into sub-batches whose summed rows fit max_packed_rows and summed drafts fit max_packed_drafts
+/// (greedy, in order; one stream always fits: max_block (16) <= max_packed_rows (64)).
+pub fn splitPackedBatches(alloc: std.mem.Allocator, rows: []const usize, nd: []const usize) ![]SubBatch {
+    std.debug.assert(rows.len == nd.len and rows.len > 0);
+    var out: std.ArrayList(SubBatch) = .empty;
+    errdefer out.deinit(alloc);
+    var start: usize = 0;
+    var sum_rows: usize = 0;
+    var sum_drafts: usize = 0;
+    for (rows, nd, 0..) |r, n, i| {
+        if ((sum_rows > 0 or sum_drafts > 0) and (sum_rows + r > max_packed_rows or sum_drafts + n > max_packed_drafts)) {
+            try out.append(alloc, .{ .lo = start, .hi = i, .total_rows = sum_rows, .total_drafts = sum_drafts });
+            start = i;
+            sum_rows = 0;
+            sum_drafts = 0;
+        }
+        sum_rows += r;
+        sum_drafts += n;
+    }
+    if (start < rows.len) try out.append(alloc, .{ .lo = start, .hi = rows.len, .total_rows = sum_rows, .total_drafts = sum_drafts });
     return out.toOwnedSlice(alloc);
 }
 
 /// The packed kernel handles of `d.kf_df2_packed`: the eight kernels fn_df2_packed.cl builds.
 pub const PackedKernels = struct {
-    embed_norm_bf16: *anyopaque,
-    embed_norm_q4: *anyopaque,
-    conv0: *anyopaque,
-    conv_res_norm: *anyopaque,
-    block_qkv: *anyopaque,
-    attend_fast: *anyopaque,
-    gather_drafts: *anyopaque,
-    walk: *anyopaque,
+    embed_norm_bf16: ?*anyopaque,
+    embed_norm_q4: ?*anyopaque,
+    conv0: ?*anyopaque,
+    conv_res_norm: ?*anyopaque,
+    block_qkv: ?*anyopaque,
+    attend_fast: ?*anyopaque,
+    gather_drafts: ?*anyopaque,
+    walk: ?*anyopaque,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -225,10 +251,12 @@ pub fn cpuWalkPackedRef(
                 continue;
             }
             var acc: f32 = 0;
+            const prev_u: usize = @intCast(prev);
+            const cand_u: usize = @intCast(cand);
             for (0..rank) |j| {
-                const p = df.bfVal(pcb[(prev & 0x7fffffff) * rank + j]);
+                const p = df.bfVal(pcb[prev_u * rank + j]);
                 const h = df.bfVal(hid[(d_start + e) * rank + j]);
-                const s = df.bfVal(scb[(cand & 0x7fffffff) * rank + j]);
+                const s = df.bfVal(scb[cand_u * rank + j]);
                 acc = @mulAdd(f32, df.rbf(p * h), s, acc);
             }
             sc[k] = df.rbf(un + df.rbf(acc));
@@ -282,70 +310,89 @@ pub const PackedScratch = struct {
     merge_v: *anyopaque = undefined, // [2, max_packed_drafts, 16] f32
     merge_i: *anyopaque = undefined, // [2, max_packed_drafts, 16] i32
     hid: *anyopaque = undefined, // [max_packed_drafts, 256] bf16
+    out_id: *anyopaque = undefined, // [max_packed_slots, 16] i32
+    out_p: *anyopaque = undefined, // [max_packed_slots, 16] f32
 
-    pub fn alloc(df: *Drafter, d: *Dev) !*PackedScratch {
-        const ptr: *PackedScratch = @ptrCast(@alignCast(try d.allocZero(@sizeOf(PackedScratch))));
+    pub fn alloc(df: *const Drafter, d: *Dev) !PackedScratch {
+        var sc: PackedScratch = .{};
         const rows = max_packed_rows;
-        ptr.meta_dev = try d.allocZero(@sizeOf(Df2PackedMeta));
-        ptr.x = try d.allocZero(rows * dflash2.hidden * 2);
-        ptr.h = try d.allocZero(rows * dflash2.hidden * 2);
-        ptr.h2 = try d.allocZero(rows * dflash2.hidden * 2);
-        ptr.ao = try d.allocZero(rows * dflash2.hidden * 2);
-        ptr.o = try d.allocZero(rows * dflash2.hidden * 2);
-        ptr.dyn = try d.allocZero(rows * 512 * 2);
-        ptr.qkv = try d.allocZero(rows * dflash2.qkv_width * 2);
-        ptr.qb = try d.allocZero(rows * dflash2.hidden * 2);
-        ptr.kb = try d.allocZero(rows * dflash2.kv_width * 2);
-        ptr.vb = try d.allocZero(rows * dflash2.kv_width * 2);
-        ptr.gu = try d.allocZero(rows * 2 * df.cfg.inter * 2);
-        ptr.act = try d.allocZero(rows * df.cfg.inter * 2);
-        ptr.part = try d.allocZero(rows * dflash2.q_heads * df.maxChunks() * dflash2.part_floats * 4);
-        ptr.draft_h = try d.allocZero(max_packed_drafts * dflash2.hidden * 2);
-        ptr.logits = try d.allocZero(max_packed_drafts * df.vocab * 2);
-        ptr.logits_tail = if (df.shortlist_enabled) try d.allocZero(max_packed_drafts * shortlist.total_rows * 2) else try d.allocZero(2);
-        ptr.pv = try d.allocZero(max_packed_drafts * dflash2.topk_groups * dflash2.top_k * 4);
-        ptr.pi = try d.allocZero(max_packed_drafts * dflash2.topk_groups * dflash2.top_k * 4);
-        ptr.tv = try d.allocZero(max_packed_drafts * dflash2.top_k * 4);
-        ptr.ti = try d.allocZero(max_packed_drafts * dflash2.top_k * 4);
-        ptr.merge_v = try d.allocZero(2 * max_packed_drafts * dflash2.top_k * 4);
-        ptr.merge_i = try d.allocZero(2 * max_packed_drafts * dflash2.top_k * 4);
-        ptr.hid = try d.allocZero(max_packed_drafts * 256 * 2);
-        return ptr;
+        const meta_bytes = max_packed_slots * @sizeOf(Df2PackedMeta);
+        const meta_ptr = try d.g.hostAlloc(meta_bytes);
+        try d.g.makeResident(meta_ptr, meta_bytes);
+        sc.meta_host = @as([*]Df2PackedMeta, @ptrCast(@alignCast(meta_ptr)))[0..max_packed_slots];
+        @memset(sc.meta_host, .{});
+        sc.meta_dev = try d.allocZero(@sizeOf(Df2PackedMeta));
+        sc.x = try d.allocZero(rows * dflash2.hidden * 2);
+        sc.h = try d.allocZero(rows * dflash2.hidden * 2);
+        sc.h2 = try d.allocZero(rows * dflash2.hidden * 2);
+        sc.ao = try d.allocZero(rows * dflash2.hidden * 2);
+        sc.o = try d.allocZero(rows * dflash2.hidden * 2);
+        sc.dyn = try d.allocZero(rows * 512 * 2);
+        sc.qkv = try d.allocZero(rows * dflash2.qkv_width * 2);
+        sc.qb = try d.allocZero(rows * dflash2.hidden * 2);
+        sc.kb = try d.allocZero(rows * dflash2.kv_width * 2);
+        sc.vb = try d.allocZero(rows * dflash2.kv_width * 2);
+        sc.gu = try d.allocZero(rows * 2 * df.cfg.inter * 2);
+        sc.act = try d.allocZero(rows * df.cfg.inter * 2);
+        sc.part = try d.allocZero(rows * dflash2.q_heads * df.maxChunks() * dflash2.part_floats * 4);
+        sc.draft_h = try d.allocZero(max_packed_drafts * dflash2.hidden * 2);
+        sc.logits = try d.allocZero(max_packed_drafts * df.vocab * 2);
+        sc.logits_tail = try d.allocZero(max_packed_drafts * shortlist.tail_rows * 2);
+        sc.pv = try d.allocZero(max_packed_drafts * dflash2.topk_groups * dflash2.top_k * 4);
+        sc.pi = try d.allocZero(max_packed_drafts * dflash2.topk_groups * dflash2.top_k * 4);
+        sc.tv = try d.allocZero(max_packed_drafts * dflash2.top_k * 4);
+        sc.ti = try d.allocZero(max_packed_drafts * dflash2.top_k * 4);
+        sc.merge_v = try d.allocZero(2 * max_packed_drafts * dflash2.top_k * 4);
+        sc.merge_i = try d.allocZero(2 * max_packed_drafts * dflash2.top_k * 4);
+        sc.hid = try d.allocZero(max_packed_drafts * 256 * 2);
+        sc.out_id = try d.allocZero(max_packed_slots * dflash2.max_block * 4);
+        sc.out_p = try d.allocZero(max_packed_slots * dflash2.max_block * 4);
+        return sc;
     }
 
     /// XPU_DF2_PACKED=1: packs `streams` into sub-batches (each M_total <= max_packed_rows, N_draft <=
-    /// max_packed_drafts), fills one Meta per batch, then queues the embed + trunk + gather + top-16 +
-    /// selector + walk per batch on the in-order lists, no host wait. Returns the batches queued. Caller resets
-    /// and reads out_slots; use `finalize` after the sync to host-read the drafts.
-    pub fn submit(df: *Drafter, d: *Dev, sc: *PackedScratch, pk: PackedKernels, ew: ld.EmbedW, head: Q4, streams: []const PackedStream, fast_span: usize) ![]const SubBatch {
-        std.debug.assert(streams.len > 0 and streams.len <= max_packed_slots);
+    /// max_packed_drafts), fills one pinned Meta per sub-batch, then queues embed + 5-layer trunk + gather +
+    /// LM-head (or TP=1 shortlist) + top-16 + selector + multi-slot walk on the in-order list with zero host syncs.
+    pub fn submit(df: *Drafter, d: *Dev, sc: *PackedScratch, pk: PackedKernels, ew: ld.EmbedW, head: Q4, streams: []const PackedStream, fast_span: usize) !usize {
+        if (streams.len == 0) return 0;
+        std.debug.assert(streams.len <= max_packed_slots);
         const c = df.cfg;
         std.debug.assert(head.n == df.vocab);
-        var rows = try std.ArrayList(usize).initCapacity(std.heap.page_allocator, streams.len);
-        var nds = try std.ArrayList(usize).initCapacity(std.heap.page_allocator, streams.len);
-        for (streams) |st| {
-            try rows.append(st.rows);
-            try nds.append(st.nd);
+        var rows_buf: [max_packed_slots]usize = undefined;
+        var nds_buf: [max_packed_slots]usize = undefined;
+        for (streams, 0..) |st, idx| {
+            rows_buf[idx] = st.rows;
+            nds_buf[idx] = st.nd;
         }
-        const batches = try splitPackedBatches(std.heap.page_allocator, rows.items, nds.items);
-        std.heap.page_allocator.free(rows.items);
-        std.heap.page_allocator.free(nds.items);
+        var batch_buf: [max_packed_slots]SubBatch = undefined;
+        const n_batches = splitPackedBatchesBuf(rows_buf[0..streams.len], nds_buf[0..streams.len], batch_buf[0..streams.len]);
+        const batches = batch_buf[0..n_batches];
         const k = d.kf_df2.?;
-        for (batches) |b| {
+        const eps: f32 = @floatCast(c.eps);
+        const mult: f32 = @floatCast(c.out_mult);
+        const softcap: f32 = @floatCast(c.softcap);
+
+        for (batches, 0..) |b, bi| {
             const total_rows = b.total_rows;
             const total_drafts = b.total_drafts;
             if (total_drafts == 0) continue;
-            var m: Df2PackedMeta = .{};
-            try buildPackedMeta(&m, streams[b.lo..b.hi]);
-            m.header[3] = @intCast(df.maxChunks());
-            m.header[4] = @intCast(fast_span);
-            try d.copy(sc.meta_dev, @ptrCast(&m), @sizeOf(Df2PackedMeta));
+            const m = &sc.meta_host[bi];
+            try buildPackedMeta(m, streams[b.lo..b.hi]);
+            var max_nk: usize = 1;
+            for (streams[b.lo..b.hi]) |st| {
+                max_nk = @max(max_nk, (st.committed - st.first) + st.rows);
+            }
+            const batch_span: usize = if (max_nk <= 256) 256 else @max(fast_span, dflash2.attend_chunk);
+            const batch_chunks: u32 = @intCast(@max(@as(usize, 1), (max_nk + batch_span - 1) / batch_span));
+            m.header[3] = @intCast(batch_chunks);
+            m.header[4] = @intCast(batch_span);
+            try d.copy(sc.meta_dev, @ptrCast(m), @sizeOf(Df2PackedMeta));
             const rows_u: u32 = @intCast(total_rows);
-            const max_chunks: u32 = @intCast(df.maxChunks());
+            const drafts_u: u32 = @intCast(total_drafts);
             if (ew.dense) {
-                try d.launch(pk.embed_norm_bf16, .{ .x = rows_u }, .{ ew.w, df.layers[0].in_ln, sc.meta_dev, sc.x, sc.h, @as(f32, @floatCast(c.eps)) });
+                try d.launch(pk.embed_norm_bf16, .{ .x = rows_u }, .{ ew.w, df.layers[0].in_ln, sc.meta_dev, sc.x, sc.h, eps });
             } else {
-                try d.launch(pk.embed_norm_q4, .{ .x = rows_u }, .{ ew.w, ew.s.?, ew.b.?, df.layers[0].in_ln, sc.meta_dev, sc.x, sc.h, @as(f32, @floatCast(c.eps)) });
+                try d.launch(pk.embed_norm_q4, .{ .x = rows_u }, .{ ew.w, ew.s.?, ew.b.?, df.layers[0].in_ln, sc.meta_dev, sc.x, sc.h, eps });
             }
             for (0..c.layers) |l| {
                 const lw = &df.layers[l];
@@ -353,81 +400,103 @@ pub const PackedScratch = struct {
                 try ops.linearBf16(d, lw.a_dyn, sc.h, sc.dyn, total_rows);
                 try d.launch(pk.conv0, .{ .x = rows_u }, .{ sc.h, sc.dyn, lw.a_base, sc.meta_dev, sc.h2 });
                 try ops.linearBf16(d, lw.qkv, sc.h2, sc.qkv, total_rows);
-                try d.launch(pk.block_qkv, .{ .x = rows_u, .y = @intCast(dflash2.q_heads + c.kv_heads) }, .{ sc.qkv, lw.q_norm, lw.k_norm, df.inv_freq, sc.meta_dev, sc.qb, sc.kb, sc.vb, @as(f32, @floatCast(c.eps)) });
-                try d.launch(pk.attend_fast, .{ .x = @intCast(c.kv_heads), .y = rows_u, .z = max_chunks }, .{ sc.qb, sc.kb, sc.vb, sc.meta_dev, sc.ao, sc.part, @as(i32, @intCast(l)), @as(i32, @intCast(df.ring)), @as(i32, @intCast(c.window)), @as(i32, @intFromBool(c.causal)), @as(i32, @intCast(fast_span)) });
-                if (max_chunks > 1) try d.launch(k.attend_merge, .{ .x = dflash2.q_heads, .y = rows_u }, .{ sc.part, sc.ao, @as(i32, @intCast(max_chunks)) });
+                try d.launch(pk.block_qkv, .{ .x = rows_u, .y = @intCast(dflash2.q_heads + c.kv_heads) }, .{ sc.qkv, lw.q_norm, lw.k_norm, df.inv_freq, sc.meta_dev, sc.qb, sc.kb, sc.vb, eps });
+                try d.launch(pk.attend_fast, .{ .x = @intCast(c.kv_heads), .y = rows_u, .z = batch_chunks }, .{ sc.qb, sc.kb, sc.vb, sc.meta_dev, sc.ao, sc.part, @as(i32, @intCast(l)), @as(i32, @intCast(df.ring)), @as(i32, @intCast(c.window)), @as(i32, @intFromBool(c.causal)) });
+                if (batch_chunks > 1) try d.launch(k.attend_merge, .{ .x = dflash2.q_heads, .y = rows_u }, .{ sc.part, sc.ao, @as(i32, @intCast(batch_chunks)) });
                 try ops.linearBf16(d, lw.o, sc.ao, sc.o, total_rows);
-                try d.launch(pk.conv_res_norm, .{ .x = rows_u }, .{ sc.o, sc.dyn, lw.a_base, sc.meta_dev, sc.x, lw.post_ln, sc.h, @as(f32, @floatCast(c.eps)) });
+                try d.launch(pk.conv_res_norm, .{ .x = rows_u }, .{ sc.o, sc.dyn, lw.a_base, sc.meta_dev, sc.x, lw.post_ln, sc.h, eps });
                 try ops.linearBf16(d, lw.m_dyn, sc.h, sc.dyn, total_rows);
                 try d.launch(pk.conv0, .{ .x = rows_u }, .{ sc.h, sc.dyn, lw.m_base, sc.meta_dev, sc.h2 });
                 try ops.linearBf16(d, lw.gate_up, sc.h2, sc.gu, total_rows);
                 try d.launch(k.silu_mul, .{ .x = rows_u, .y = @intCast(c.inter / 256) }, .{ sc.gu, sc.act, @as(i32, @intCast(c.inter)) });
                 try ops.linearBf16(d, lw.down, sc.act, sc.o, total_rows);
-                try d.launch(pk.conv_res_norm, .{ .x = rows_u }, .{ sc.o, sc.dyn, lw.m_base, sc.meta_dev, sc.x, next_norm, sc.h, @as(f32, @floatCast(c.eps)) });
+                try d.launch(pk.conv_res_norm, .{ .x = rows_u }, .{ sc.o, sc.dyn, lw.m_base, sc.meta_dev, sc.x, next_norm, sc.h, eps });
             }
-            try d.launch(pk.gather_drafts, .{ .x = @intCast(total_drafts) }, .{ sc.h, sc.meta_dev, sc.draft_h });
-            // Selector top-16 over the draft rows, then hp projects them for the walk.
-            try d.launch(k.topk_1, .{ .x = dflash2.topk_groups, .y = @intCast(total_drafts) }, .{ sc.logits, @as(i32, @intCast(df.vocab)), @as(f32, @floatCast(c.out_mult)), @as(f32, @floatCast(c.softcap)), sc.pv, sc.pi });
-            try d.launch(k.topk_2, .{ .x = @intCast(total_drafts) }, .{ sc.pv, sc.pi, sc.tv, sc.ti });
+            try d.launch(pk.gather_drafts, .{ .x = drafts_u }, .{ sc.h, sc.meta_dev, sc.draft_h });
+
+            var all_narrow = df.shortlist_enabled and df.vocab == shortlist.vocab_qwen4;
+            for (streams[b.lo..b.hi]) |st| {
+                if (!st.narrow) all_narrow = false;
+            }
+            if (all_narrow) {
+                const src1_bytes = max_packed_drafts * dflash2.top_k * 4;
+                const head_slice = dflash2.rowView(head, 0, shortlist.head_rows);
+                try ops.linearBf16(d, head_slice, sc.draft_h, sc.logits, total_drafts);
+                try d.launch(k.topk_1_off, .{ .x = dflash2.topk_groups, .y = drafts_u }, .{
+                    sc.logits, @as(i32, @intCast(shortlist.head_rows)), @as(i32, 0), mult, softcap, sc.pv, sc.pi,
+                });
+                try d.launch(k.topk_2, .{ .x = drafts_u }, .{ sc.pv, sc.pi, sc.merge_v, sc.merge_i });
+
+                const tail_slice = dflash2.rowView(head, shortlist.tail_lo, shortlist.tail_rows);
+                try ops.linearBf16(d, tail_slice, sc.draft_h, sc.logits_tail, total_drafts);
+                try d.launch(k.topk_1_off, .{ .x = dflash2.topk_groups, .y = drafts_u }, .{
+                    sc.logits_tail, @as(i32, @intCast(shortlist.tail_rows)), @as(i32, @intCast(shortlist.tail_lo)), mult, softcap, sc.pv, sc.pi,
+                });
+                try d.launch(k.topk_2, .{ .x = drafts_u }, .{ sc.pv, sc.pi, ld.off(sc.merge_v, src1_bytes), ld.off(sc.merge_i, src1_bytes) });
+
+                try d.launch(k.topk_merge, .{ .x = drafts_u }, .{
+                    sc.merge_v, sc.merge_i, @as(i32, 2), @as(i32, @intCast(max_packed_drafts)), sc.tv, sc.ti,
+                });
+            } else {
+                try ops.linearBf16(d, head, sc.draft_h, sc.logits, total_drafts);
+                try d.launch(k.topk_1, .{ .x = dflash2.topk_groups, .y = drafts_u }, .{ sc.logits, @as(i32, @intCast(df.vocab)), mult, softcap, sc.pv, sc.pi });
+                try d.launch(k.topk_2, .{ .x = drafts_u }, .{ sc.pv, sc.pi, sc.tv, sc.ti });
+            }
+
             try ops.linearBf16(d, df.hp, sc.draft_h, sc.hid, total_drafts);
             if (total_rows > 16 or total_drafts > 16) ops.mixedDirty(d);
-            // One walk per job, then its pinned outputs copied in (no host wait: the caller reads after one sync).
+
+            // Launch all sessions' greedy candidate walks in parallel (`num_slots` work-groups), then DMA each slot to pinned host memory.
+            const num_slots_u: u32 = @intCast(b.hi - b.lo);
+            try d.launch(pk.walk, .{ .x = num_slots_u }, .{ sc.tv, sc.ti, sc.hid, df.pcb, df.scb, sc.meta_dev, @as(i32, @intCast(df.vocab)), sc.out_id, sc.out_p });
             for (streams[b.lo..b.hi]) |st| {
-                const slot_idx: u32 = @intCast(st.out_slot);
-                const nd_u: u32 = @intCast(st.nd);
-                try d.launch(pk.walk, .{ .x = 1 }, .{ sc.tv, sc.ti, sc.hid, df.pcb, df.scb, sc.meta_dev, @as(i32, @intCast(df.vocab)), df.out_id, df.out_p });
-                try d.copy(df.host_id_ms[slot_idx * dflash2.max_block ..].ptr, df.out_id, nd_u * 4);
-                try d.copy(df.host_p_ms[slot_idx * dflash2.max_block ..].ptr, df.out_p, nd_u * 4);
+                const slot_off = st.out_slot * dflash2.max_block;
+                const dev_off = slot_off * 4;
+                try d.copy(df.host_id_ms[slot_off..].ptr, ld.off(sc.out_id, dev_off), st.nd * 4);
+                try d.copy(df.host_p_ms[slot_off..].ptr, ld.off(sc.out_p, dev_off), st.nd * 4);
             }
         }
-        return batches;
+        return n_batches;
     }
 };
 
 /// XPU_DF2_PACKED=1: draftMany's batched propose. jobs[i] packs into a sub-batch whose ring must end at
 /// `committed` (a stale ring skips: count[i] = 0); each stream queues nd drafts after the anchor into pinned
-/// out slot i. Rows split over max_packed_rows and drafts over max_packed_drafts. Returns the batches queued.
-/// Caller calls d.sync() then df.readSlot(i, counts[i], ...) like draftMany does.
-pub fn proposePackedMany(df: *Drafter, d: *Dev, sc: *PackedScratch, pk: PackedKernels, ew: ld.EmbedW, head: Q4, jobs: []const multislot.DraftJob, counts: []usize, fast_span: usize) ![]const SubBatch {
+/// out slot i. Rows split over max_packed_rows and drafts over max_packed_drafts. Returns sub-batches queued.
+/// Caller calls d.sync() then reads df.host_id_ms / df.host_p_ms like draftMany does.
+pub fn proposePackedMany(df: *Drafter, d: *Dev, sc: *PackedScratch, pk: PackedKernels, ew: ld.EmbedW, head: Q4, jobs: []const multislot.DraftJob, counts: []usize, fast_span: usize) !usize {
     const c = df.cfg;
     if (jobs.len != counts.len or jobs.len == 0 or jobs.len > max_packed_slots) return error.WindowTooWide;
     if (head.n != df.vocab) {
         for (counts) |*ct| ct.* = 0;
         return error.DrafterVocabMismatch;
     }
-    const rows_l = try std.ArrayList(usize).initCapacity(std.heap.page_allocator, jobs.len);
-    const nd_l = try std.ArrayList(usize).initCapacity(std.heap.page_allocator, jobs.len);
-    var rows = rows_l;
-    var nds = nd_l;
-    var kept = std.ArrayList(PackedStream).init(std.heap.page_allocator);
+    var kept_buf: [max_packed_slots]PackedStream = undefined;
+    var kept_n: usize = 0;
     for (jobs, 0..) |j, i| {
         counts[i] = 0;
-        const nd = @min(j.want, dflash2.max_block - 1);
+        const nd = @min(j.want, c.block - 1);
         if (nd == 0) continue;
-        ops.checkIds(&.{j.anchor}) catch return error.InvalidTokenId;
+        try ops.checkIds(&.{j.anchor});
         const ss = &j.seq.df;
         ss.widen.observe(j.anchor);
         if (ss.cur.end != j.committed) continue; // stale ring: skip like proposeHidden
         counts[i] = nd;
-        rows.append(if (c.causal) nd + 1 else dflash2.max_block) catch return error.OutOfMemory;
-        nds.append(nd) catch return error.OutOfMemory;
-        try kept.append(.{
+        kept_buf[kept_n] = .{
             .anchor = j.anchor,
-            .mask_id = c.mask_id,
+            .mask_id = @intCast(c.mask_id),
             .committed = j.committed,
             .first = ss.cur.first(j.committed, c.window),
-            .rows = if (c.causal) nd + 1 else dflash2.max_block,
+            .rows = if (c.causal) nd + 1 else c.block,
             .nd = nd,
             .out_slot = i,
             .ring_addr = multinoff(ss.ring),
-        });
+            .narrow = df.isNarrow(ss),
+        };
+        kept_n += 1;
     }
-    std.heap.page_allocator.free(rows.items);
-    std.heap.page_allocator.free(nds.items);
-    const batches = try PackedScratch.submit(df, d, sc, pk, ew, head, kept.items, fast_span);
-    // drop the zero-count streams from the kept list matches submit's view
-    kept.deinit();
-    return batches;
+    if (kept_n == 0) return 0;
+    return PackedScratch.submit(df, d, sc, pk, ew, head, kept_buf[0..kept_n], fast_span);
 }
 
 fn multinoff(p: ?*anyopaque) u64 {

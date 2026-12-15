@@ -68,6 +68,24 @@ static inline int moe_cutoff_mark(local uint *seen, const int fill) {
   return 0;
 }
 
+static inline int moe_cutoff_count_row(local const uint *seen, global const int *row_picks) {
+  int added = 0;
+  for (int k = 0; k < FN_TOPK; k++) {
+    const int fill = row_picks[k];
+    if (fill < 0 || fill >= FN_EXPERTS) continue;
+    bool dup = false;
+    for (int j = 0; j < k; j++) {
+      if (row_picks[j] == fill) dup = true;
+    }
+    if (!dup && (seen[fill / 32] & (1u << (fill % 32))) == 0u) added += 1;
+  }
+  return added;
+}
+
+static inline void moe_cutoff_mark_row(local uint *seen, global const int *row_picks) {
+  for (int k = 0; k < FN_TOPK; k++) (void)moe_cutoff_mark(seen, row_picks[k]);
+}
+
 // Clear mask bits lo..hi (inclusive). total_rows <= 48 < 64, so hi <= 47.
 static inline ulong moe_cutoff_clear(ulong mask, int lo, int hi) {
   if (lo < 0) lo = 0;
@@ -83,89 +101,92 @@ KERNEL(16) void fn_moe_cutoff_init(global ulong *LIVE_MASK, int total_rows) {
   if (lane == 0) LIVE_MASK[0] = total_rows >= 64 ? ~0UL : ((1UL << total_rows) - 1UL);
 }
 
-// FN_MS_I32(i): the i-th int of the table (byte 4i), matching fn_multislot.cl's MS_I32 macro.
-#define MS_MS_I32(off, i) (((global const int *)(MS_META + (off)))[(i)])
+// FN_MS_I32(off, i): the i-th int starting at byte offset `off` of MS_META.
+#define MS_MS_I32(off, i) (MS_META[((off) >> 2) + (i)])
 
 // fn_moe_cutoff_mr: phase A (tid 0): walk LIVE_MASK, decide the cut mask (single-stream: rows 0..R-1, anchor =
 // row 0; multislot: anchors marked then the round-robin depth sweep d = 1..max_len - 1), write LIVE_MASK once,
-// barrier = device round-trip. Phase B: already_compacted = 0 re-runs the exact fn_route_topk_compact_mr_fast
-// tail over the live picks in PICK; already_compacted = 1 with a full mask returns at once (< 0.5 us). GRID: WG
-// = 256, dims (1, 1, 1). Dead rows never enter phase B (ple < 0 skips them), so no cut row is recomputed.
+// sentinel-clear PICK on every cut row, barrier = device round-trip. Phase B: already_compacted = 0 runs the
+// exact fn_route_topk_compact_mr_fast tail over the live picks in PICK; already_compacted = 1 returns at once
+// (< 0.5 us) when every row stayed live, or re-compacts when any speculative row was cut.
 KERNEL(256) void fn_moe_cutoff_mr(global int *restrict PICK, global int *restrict ACTIVE, global int *restrict EXP_GRP, global int *restrict N_ACT,
                                   global int *restrict ROW_LIST, global ulong *restrict LIVE_MASK, global const int *restrict MS_META, int R, int first_e,
                                   int local_e, int cutoff_cap, int is_multislot, int already_compacted) {
   local uint seen[FN_EXPERTS / 32]; // 64 B: 8 uints on 35B, 16 uints on 125B
   local ulong mask_seen;
   const int tid = get_local_id(0);
-  for (int x = tid; x < FN_EXPERTS / 32; x += 256) seen[x] = 0u;
+  if (R <= 0) return;
+  const ulong full_mask = (R >= 64) ? ~0UL : ((1UL << R) - 1UL);
   if (tid == 0) {
+    for (int x = 0; x < FN_EXPERTS / 32; x++) seen[x] = 0u;
+    ulong mask = LIVE_MASK[0] & full_mask;
+    if (cutoff_cap < 0) cutoff_cap = 0;
     if (is_multislot) {
-      for (int x = 0; x < FN_EXPERTS / 32; x++) seen[x] = 0u;
-      ulong mask = LIVE_MASK[0];
-      if (cutoff_cap < 0) cutoff_cap = 0;
       const int slots = MS_MS_I32(MS_OFF_HEADER, 0);
-      if (slots <= 0 || slots > MS_MAX_SLOTS) return;
-      int unique = 0;
-      for (int s = 0; s < slots; s++) { // anchor rows: marked and counted, never cut
-        const int r = MS_MS_I32(MS_OFF_ROW_START, s);
-        if (r < 0 || r * FN_SLOTS >= R) continue;
-        for (int k = 0; k < FN_TOPK; k++) unique += moe_cutoff_mark(seen, PICK[(long)r * FN_SLOTS + k]);
-      }
-      const int maxlen = MS_MS_I32(MS_OFF_HEADER, 2);
-      uint slot_cut = 0u;
-      for (int d = 1; d < maxlen && d < 48; d++) {
-        for (int s = 0; s < slots; s++) {
-          const int rs = MS_MS_I32(MS_OFF_ROW_START, s), len = MS_MS_I32(MS_OFF_ROW_LEN, s);
-          if (d >= len || (slot_cut >> s) & 1u || rs < 0 || len <= 0 || rs + len > 48) continue;
-          const int r = rs + d;
-          if (((mask >> (long)r) & 1UL) == 0) { // killed at an earlier layer: keep the tail cut, end the slot
-            slot_cut |= 1u << s;
-            mask = moe_cutoff_clear(mask, rs + d, rs + len - 1);
-            continue;
-          }
-          int added = 0;
-          for (int k = 0; k < FN_TOPK; k++) added += moe_cutoff_mark(seen, PICK[(long)r * FN_SLOTS + k]);
-          if (unique + added > cutoff_cap) {
-            slot_cut |= 1u << s;
-            mask = moe_cutoff_clear(mask, rs + d, rs + len - 1);
-          } else {
-            mask |= (ulong)1 << r;
-            unique += added;
+      if (slots > 0 && slots <= MS_MAX_SLOTS) {
+        int unique = 0;
+        for (int s = 0; s < slots; s++) { // anchor rows: marked and counted, never cut
+          const int r = MS_MS_I32(MS_OFF_ROW_START, s);
+          if (r < 0 || r >= R) continue;
+          mask |= (1UL << r);
+          for (int k = 0; k < FN_TOPK; k++) unique += moe_cutoff_mark(seen, PICK[(long)r * FN_SLOTS + k]);
+        }
+        const int maxlen = MS_MS_I32(MS_OFF_HEADER, 2);
+        uint slot_cut = 0u;
+        for (int d = 1; d < maxlen && d < 48; d++) {
+          for (int s = 0; s < slots; s++) {
+            const int rs = MS_MS_I32(MS_OFF_ROW_START, s), len = MS_MS_I32(MS_OFF_ROW_LEN, s);
+            if (d >= len || ((slot_cut >> s) & 1u) != 0u || rs < 0 || len <= 0 || rs + len > R) continue;
+            const int r = rs + d;
+            if (((mask >> (long)r) & 1UL) == 0UL) { // killed at an earlier layer: keep the tail cut, end the slot
+              slot_cut |= 1u << s;
+              mask = moe_cutoff_clear(mask, rs + d, rs + len - 1);
+              continue;
+            }
+            const int added = moe_cutoff_count_row(seen, PICK + (long)r * FN_SLOTS);
+            if (unique + added > cutoff_cap) {
+              slot_cut |= 1u << s;
+              mask = moe_cutoff_clear(mask, rs + d, rs + len - 1);
+            } else {
+              moe_cutoff_mark_row(seen, PICK + (long)r * FN_SLOTS);
+              mask |= (1UL << r);
+              unique += added;
+            }
           }
         }
       }
-      LIVE_MASK[0] = mask;
-      mask_seen = mask;
     } else {
-      for (int x = 0; x < FN_EXPERTS / 32; x++) seen[x] = 0u;
-      ulong mask = LIVE_MASK[0];
-      if (cutoff_cap < 0) cutoff_cap = 0;
       int unique = 0;
+      mask |= 1UL;
       for (int k = 0; k < FN_TOPK; k++) unique += moe_cutoff_mark(seen, PICK[k]); // row 0 = mandatory anchor
       for (int r = 1; r < R && r < 64; r++) {
-        if (((mask >> (long)r) & 1UL) == 0) { // killed in an earlier layer: clear the rest, stop
+        if (((mask >> (long)r) & 1UL) == 0UL) { // killed in an earlier layer: clear the rest, stop
           mask &= (1UL << r) - 1UL;
           break;
         }
-        int added = 0;
-        for (int k = 0; k < FN_TOPK; k++) added += moe_cutoff_mark(seen, PICK[(long)r * FN_SLOTS + k]);
+        const int added = moe_cutoff_count_row(seen, PICK + (long)r * FN_SLOTS);
         if (unique + added > cutoff_cap) {
           mask &= (1UL << r) - 1UL;
           break;
         }
-        mask |= (ulong)1 << r;
+        moe_cutoff_mark_row(seen, PICK + (long)r * FN_SLOTS);
+        mask |= (1UL << r);
         unique += added;
       }
-      LIVE_MASK[0] = mask;
-      mask_seen = mask;
     }
+    if (mask != full_mask) {
+      for (int r = 0; r < R && r < 64; r++) {
+        if (((mask >> (long)r) & 1UL) == 0UL) {
+          for (int k = 0; k < FN_TOPK; k++) PICK[(long)r * FN_SLOTS + k] = -1;
+        }
+      }
+    }
+    LIVE_MASK[0] = mask;
+    mask_seen = mask;
   }
-  barrier(CLK_LOCAL_MEM_FENCE); // device round-trip: every sub-group reads the new mask
-  if (already_compacted) {
-    // Mask-only mode (the type where fn_moe_compact64/128 follows): full mask = nothing cut, return at once.
-    if (LIVE_MASK[0] == (R >= 63 ? ~0UL : ((1UL << R) - 1UL))) return;
-  }
-  const int live = already_compacted ? 0 : (R > 16 ? 16 : R);
+  barrier(CLK_LOCAL_MEM_FENCE); // device round-trip: every sub-group reads the new mask & updated PICK
+  if (already_compacted && mask_seen == full_mask) return;
+  const int live = (R > 16) ? 16 : R;
   if (live <= 0) return;
   // Phase B: the exact fn_route_topk_compact_mr_fast tail over the live picks in PICK (sentinel rows skip via
   // ple < 0; each live row ends with its -1 terminator). The picking thread walks its own FN_TOPK slots with
@@ -254,55 +275,56 @@ KERNEL(256) void fn_moe_cutoff_mr(global int *restrict PICK, global int *restric
 // writes the mask, everyone round-trips at the single closing barrier.
 KERNEL(16) void fn_moe_cutoff_multi_picks(global int *restrict PICK, global ulong *restrict LIVE_MASK, global const int *restrict MS_META, int R,
                                          int cutoff_cap, int first_e) {
+  (void)first_e;
   const int tid = get_local_id(0);
   local uint seen[FN_EXPERTS / 32];
-  for (int x = tid; x < FN_EXPERTS / 32; x += 16) seen[x] = 0u;
-  if (cutoff_cap < 0) cutoff_cap = 0;
-  if (R < 0) return;
-  const int slots = MS_MS_I32(MS_OFF_HEADER, 0);
-  if (slots <= 0 || slots > MS_MAX_SLOTS) return;
-  ulong mask = LIVE_MASK[0];
-  int unique = 0;
-  for (int s = 0; s < slots; s++) { // anchor rows: marked and counted, never cut
-    const int r = MS_MS_I32(MS_OFF_ROW_START, s);
-    if (r < 0 || r * FN_SLOTS >= R) continue;
-    for (int k = 0; k < FN_TOPK; k++) unique += moe_cutoff_mark(seen, PICK[(long)r * FN_SLOTS + k]);
-  }
-  uint slot_cut = 0u;
-  const int maxlen = MS_MS_I32(MS_OFF_HEADER, 2);
-  local int break_slot[MS_MAX_SLOTS];
-  for (int s = 0; s < MS_MAX_SLOTS; s++) break_slot[s] = 0;
-  for (int d = 1; d < maxlen && d < 48; d++) {
-    for (int s = 0; s < slots; s++) {
-      const int rs = MS_MS_I32(MS_OFF_ROW_START, s), len = MS_MS_I32(MS_OFF_ROW_LEN, s);
-      if (d >= len || (slot_cut >> s) & 1u || rs < 0 || len <= 0 || rs + len > 48) continue;
-      const int r = rs + d;
-      if (((mask >> (long)r) & 1UL) == 0) {
-        slot_cut |= 1u << s;
-        mask = moe_cutoff_clear(mask, rs + d, rs + len - 1);
-        break_slot[s] = 1;
-        continue;
+  if (R <= 0) return;
+  const ulong full_mask = (R >= 64) ? ~0UL : ((1UL << R) - 1UL);
+  if (tid == 0) {
+    for (int x = 0; x < FN_EXPERTS / 32; x++) seen[x] = 0u;
+    if (cutoff_cap < 0) cutoff_cap = 0;
+    const int slots = MS_MS_I32(MS_OFF_HEADER, 0);
+    if (slots > 0 && slots <= MS_MAX_SLOTS) {
+      ulong mask = LIVE_MASK[0] & full_mask;
+      int unique = 0;
+      for (int s = 0; s < slots; s++) { // anchor rows: marked and counted, never cut
+        const int r = MS_MS_I32(MS_OFF_ROW_START, s);
+        if (r < 0 || r >= R) continue;
+        mask |= (1UL << r);
+        for (int k = 0; k < FN_TOPK; k++) unique += moe_cutoff_mark(seen, PICK[(long)r * FN_SLOTS + k]);
       }
-      int added = 0;
-      for (int k = 0; k < FN_TOPK; k++) added += moe_cutoff_mark(seen, PICK[(long)r * FN_SLOTS + k]);
-      if (unique + added > cutoff_cap) {
-        slot_cut |= 1u << s;
-        mask = moe_cutoff_clear(mask, rs + d, rs + len - 1);
-        break_slot[s] = 1;
-      } else {
-        mask |= (ulong)1 << r;
-        unique += added;
+      uint slot_cut = 0u;
+      const int maxlen = MS_MS_I32(MS_OFF_HEADER, 2);
+      for (int d = 1; d < maxlen && d < 48; d++) {
+        for (int s = 0; s < slots; s++) {
+          const int rs = MS_MS_I32(MS_OFF_ROW_START, s), len = MS_MS_I32(MS_OFF_ROW_LEN, s);
+          if (d >= len || ((slot_cut >> s) & 1u) != 0u || rs < 0 || len <= 0 || rs + len > R) continue;
+          const int r = rs + d;
+          if (((mask >> (long)r) & 1UL) == 0UL) {
+            slot_cut |= 1u << s;
+            mask = moe_cutoff_clear(mask, rs + d, rs + len - 1);
+            continue;
+          }
+          const int added = moe_cutoff_count_row(seen, PICK + (long)r * FN_SLOTS);
+          if (unique + added > cutoff_cap) {
+            slot_cut |= 1u << s;
+            mask = moe_cutoff_clear(mask, rs + d, rs + len - 1);
+          } else {
+            moe_cutoff_mark_row(seen, PICK + (long)r * FN_SLOTS);
+            mask |= (1UL << r);
+            unique += added;
+          }
+        }
+      }
+      LIVE_MASK[0] = mask;
+      if (mask != full_mask) {
+        for (int r = 0; r < R && r < 64; r++) {
+          if (((mask >> (long)r) & 1UL) == 0UL) {
+            for (int k = 0; k < FN_TOPK; k++) PICK[(long)r * FN_SLOTS + k] = -1;
+          }
+        }
       }
     }
   }
-  LIVE_MASK[0] = mask;
-  for (int s = 0; s < slots; s++) { // cut slots: sentinel every non-anchor row of the slot's tail
-    if (break_slot[s] == 0) continue;
-    const int rs = MS_MS_I32(MS_OFF_ROW_START, s), len = MS_MS_I32(MS_OFF_ROW_LEN, s);
-    for (int q = 1; q < len; q++)
-      for (int k = 0; k < FN_TOPK; k++) PICK[(long)(rs + q) * FN_SLOTS + k] = -1;
-  }
   barrier(CLK_LOCAL_MEM_FENCE);
-  const int tt = tid * 0; // dims (1,1,1) keep the tiny grid; nothing walks the rows here
-  (void)tt;
 }

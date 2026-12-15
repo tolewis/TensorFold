@@ -80,6 +80,8 @@ pub const Key = struct {
     bucket: u8,
     has_df_taps: bool,
     is_tree: bool = false,
+    moe_cutoff: bool = false,
+    lazy_head: bool = false,
 };
 
 pub const Entry = struct {

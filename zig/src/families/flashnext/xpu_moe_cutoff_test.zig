@@ -53,16 +53,36 @@ test "moecutoff: truncateVerifiedDrafts forces the first-cut row's own draft to 
 }
 
 test "moecutoff: multislot anchors immune even under tiny caps" {
-    // three slots with anchors at rows 0, 7, 13: all stay live even with cap 0
+    // three slots with anchors at rows 0, 8, 15: all stay live even with cap 0
     const rows: []const []const i32 = &[_][]const i32{
         mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(),
         mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(),
         mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(), mkAnchorPicks(),
     };
-    const meta = cutoff.mkMeta(.{ 0, 7, 13, 0, 0, 0, 0, 0 }, .{ 8, 7, 6, 0, 0, 0, 0, 0 }, .{ 3, 21, 8, 0, 0, 0, 0, 0 });
+    const meta = cutoff.mkMeta(.{ 0, 8, 15, 0, 0, 0, 0, 0 }, .{ 8, 7, 6, 0, 0, 0, 0, 0 }, .{ 3, 21, 8, 0, 0, 0, 0, 0 });
     const res = cutoff.cpuSimulateCutoff(fullMask(21), rows, 8, 0, true, meta);
     try testing.expect(res.mask & 1 == 1);
-    try testing.expect((res.mask >> 16) & 1 == 1); // second anchor live (duplicates never clear the start bit)
+    try testing.expect((res.mask >> 8) & 1 == 1);
+    try testing.expect((res.mask >> 15) & 1 == 1);
+    // Speculative rows 1..7, 9..14, 16..20 are all cut under cap 0.
+    try testing.expect((res.mask >> 1) & 1 == 0);
+    try testing.expect((res.mask >> 9) & 1 == 0);
+    try testing.expect((res.mask >> 16) & 1 == 0);
+}
+
+test "moecutoff: rejected multislot row does not mark seen for sibling slot" {
+    // Anchors at 0 and 2 use experts 0..7 (unique = 8). Cap = 9.
+    // Slot 0 row 1 needs experts {8, 9} (+2 -> 10 > 9, rejected).
+    // Slot 1 row 3 needs experts {8, 10} (+2 -> 10 > 9, MUST also be rejected since 8 was never dispatched).
+    const rows: []const []const i32 = &[_][]const i32{
+        &[_]i32{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        &[_]i32{ 8, 9, 0, 1, 2, 3, 4, 5 },
+        &[_]i32{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        &[_]i32{ 8, 10, 0, 1, 2, 3, 4, 5 },
+    };
+    const meta = cutoff.mkMeta(.{ 0, 2, 0, 0, 0, 0, 0, 0 }, .{ 2, 2, 0, 0, 0, 0, 0, 0 }, .{ 2, 4, 2, 0, 0, 0, 0, 0 });
+    const res = cutoff.cpuSimulateCutoff(fullMask(4), rows, 8, 9, true, meta);
+    try testing.expectEqual(@as(u64, 0b0101), res.mask);
 }
 
 test "moecutoff: sentinel (-1) picks never budget" {

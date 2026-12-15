@@ -702,6 +702,15 @@ pub const DFlash2FastKernels = struct {
     cproj_conv0: ze.H,
     attend_fast: ze.H,
 };
+
+/// WP-K15 DCBD Stage 3 packed multi-stream DFlash2 (`XPU_DF2_PACKED=1`, `fn_df2_packed.cl`, image flashnext_df2packed).
+pub const DFlash2PackedKernels = @import("xpu_df2_packed.zig").PackedKernels;
+
+/// DCBD Stage 4 certified lossless XMX Q2 sketch + sparse Q4 rescore (`XPU_LAZY_HEAD=1`, `fn_lazy_head.cl`).
+pub const LazyHeadKernels = @import("xpu_lazy_head.zig").Kernels(ze.H);
+
+/// DCBD Stage 5 prefix-safe MoE expert cutoff (`XPU_MOE_CUTOFF=1..512`, `fn_moe_cutoff.cl`).
+pub const MoeCutoffKernels = @import("xpu_moe_cutoff.zig").MoeCutoffKernels;
 /// QSA fast-select partitions of a score row (QSA_P in fn_ctrl_fast.cl) and its coarse histogram bins (QSA_NB).
 pub const qsa_parts: usize = 16;
 pub const qsa_bins: usize = 2048;
@@ -739,6 +748,9 @@ pub const Dev = struct {
     ple_vram: ?PleVramKernels = null, // set by loadPleVram (XPU_PLE_VRAM=1): sharded VRAM PLE gather + dequant
     kf_df2: ?DFlash2Kernels = null, // set by loadDFlash2 (`--drafter`)
     kf_df2_fast: ?DFlash2FastKernels = null, // set by loadDFlash2Fast (`XPU_DF2_FAST=1`)
+    kf_df2_packed: ?DFlash2PackedKernels = null, // set by loadDFlash2Packed (`XPU_DF2_PACKED=1`)
+    kf_lazy_head: ?LazyHeadKernels = null, // set by loadLazyHead (`XPU_LAZY_HEAD=1`)
+    kf_moe_cutoff: ?MoeCutoffKernels = null, // set by loadMoeCutoff (`XPU_MOE_CUTOFF=1..512`)
     kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
     kf_vf: ?VerifyFuseKernels = null, // set by loadVerifyFuse (XPU_VERIFY_FUSE=1): fused verify router + route, down + combine, HC up-mix
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
@@ -1222,6 +1234,43 @@ pub const Dev = struct {
             .conv_res_norm = try d.loadK(m, "fn_df2_conv_res_norm", 256),
             .cproj_conv0 = try d.loadK(m, "fn_df2_cproj_conv0", 256),
             .attend_fast = try d.loadK(m, "fn_df2_attend_fast", 128),
+        };
+    }
+
+    /// Load the DCBD Stage 3 packed multi-stream DFlash2 image (`XPU_DF2_PACKED=1`) into `d.kf_df2_packed`.
+    pub fn loadDFlash2Packed(d: *Dev) !void {
+        const m = try d.g.module(&kbin.flashnext_df2packed);
+        d.kf_df2_packed = .{
+            .embed_norm_bf16 = try d.loadK(m, "fn_df2_embed_norm_packed_bf16", 256),
+            .embed_norm_q4 = try d.loadK(m, "fn_df2_embed_norm_packed_q4", 256),
+            .conv0 = try d.loadK(m, "fn_df2_conv0_packed", 256),
+            .conv_res_norm = try d.loadK(m, "fn_df2_conv_res_norm_packed", 256),
+            .block_qkv = try d.loadK(m, "fn_df2_block_qkv_packed", 16),
+            .attend_fast = try d.loadK(m, "fn_df2_attend_fast_packed", 128),
+            .gather_drafts = try d.loadK(m, "fn_df2_gather_drafts", 256),
+            .walk = try d.loadK(m, "fn_df2_walk_packed", 256),
+        };
+    }
+
+    /// Load the DCBD Stage 4 certified lossless lazy LM-head image (`XPU_LAZY_HEAD=1`) into `d.kf_lazy_head`.
+    pub fn loadLazyHead(d: *Dev) !void {
+        const m = try d.g.module(&kbin.flashnext_lazyhead);
+        d.kf_lazy_head = .{
+            .prep = try d.loadK(m, "fn_lazy_head_prep", 256),
+            .q2_scan = try d.loadK(m, "fn_lazy_head_q2_scan", 64),
+            .filter = try d.loadK(m, "fn_lazy_head_filter", 256),
+            .q4_rescore = try d.loadK(m, "fn_lazy_head_q4_rescore", 128),
+            .best = try d.loadK(m, "fn_lazy_head_best", 256),
+        };
+    }
+
+    /// Load the DCBD Stage 5 prefix-safe MoE expert cutoff image (`XPU_MOE_CUTOFF=1..512`) into `d.kf_moe_cutoff`.
+    pub fn loadMoeCutoff(d: *Dev, shape_35: bool) !void {
+        const m = try d.g.module(if (shape_35) &kbin.flashnext35_moecutoff else &kbin.flashnext_moecutoff);
+        d.kf_moe_cutoff = .{
+            .init = try d.loadK(m, "fn_moe_cutoff_init", 16),
+            .cutoff_mr = try d.loadK(m, "fn_moe_cutoff_mr", 256),
+            .cutoff_multi_picks = try d.loadK(m, "fn_moe_cutoff_multi_picks", 16),
         };
     }
 

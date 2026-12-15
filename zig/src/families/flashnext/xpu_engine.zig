@@ -3,6 +3,11 @@ const std = @import("std");
 pub const ple = @import("xpu_ple.zig");
 pub const ld = @import("xpu_load.zig");
 pub const fwd = @import("xpu_forward.zig");
+pub const dcbd_sched = @import("xpu_dcbd_sched.zig");
+pub const sam_proposer = @import("xpu_sam_proposer.zig");
+pub const df2_packed = fwd.df2_packed;
+pub const lazy_head = fwd.lazy_head;
+pub const moe_cutoff = fwd.moe_cutoff;
 
 pub fn nowNs() u64 {
     var ts: std.c.timespec = undefined;
@@ -99,6 +104,12 @@ pub const Options = struct {
     df2_xmx_attn: bool = false,
     /// XPU_DF2_ASYNC=1: async commit/absorb/propose pipelining and batched multi-stream DFlash2 drafting.
     df2_async: bool = false,
+    /// XPU_DF2_PACKED=1: packed multi-stream TP=1 DFlash2 proposal across concurrent sessions.
+    df2_packed: bool = false,
+    /// XPU_LAZY_HEAD=1: certified lossless Xe2 XMX 2-bit sketch + sparse Q4 rescore for greedy TP=1 LM-head argmax.
+    lazy_head: bool = false,
+    /// XPU_MOE_CUTOFF=0..512: prefix-safe routed-MoE unique-expert cap per layer on verify passes (0 = off).
+    moe_cutoff: u32 = 0,
     /// XPU_DDTREE=1: 7-node best-first DDTree speculative verification (requires XPU_KV_INT8=1 and DFlash2).
     ddtree: bool = false,
     ddtree_temp: f64 = 1.0,
@@ -206,6 +217,18 @@ pub const Engine = struct {
         };
         if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed, o.df2_fast, o.df2_shortlist, o.df2_tp_topk, o.df2_xmx_attn, o.df2_async) catch |err| {
             std.log.err("the DFlash2 drafter in {s} did not load: {s}", .{ dd, @errorName(err) });
+            runner.deinit();
+            return err;
+        };
+        if (o.df2_packed) runner.loadDf2Packed() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.lazy_head) runner.loadLazyHead() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.moe_cutoff > 0) runner.loadMoeCutoff(o.moe_cutoff) catch |err| {
             runner.deinit();
             return err;
         };
@@ -485,8 +508,33 @@ pub const Engine = struct {
         e.m.pos = e.r.cur.pos;
     }
 
+    pub fn stepRowOpts(e: *Engine, token: u32, greedy: bool) !void {
+        try e.r.forwardPassOpts(&.{token}, true, .last, null, .{ .greedy = greedy });
+        e.m.pos = e.r.cur.pos;
+    }
+
     pub fn verifyRows(e: *Engine, ids: []const u32) !void {
         try e.r.forwardPass(ids, false, .all, null);
+    }
+
+    pub fn verifyRowsOpts(e: *Engine, ids: []const u32, greedy: bool, cutoff_on: bool) !void {
+        try e.r.forwardPassOpts(ids, false, .all, null, .{ .greedy = greedy, .moe_cutoff = cutoff_on });
+    }
+
+    pub fn df2PackedOn(e: *const Engine) bool {
+        return e.r.df2_packed_on;
+    }
+
+    pub fn lazyHeadOn(e: *const Engine) bool {
+        return e.r.lazy_head_on;
+    }
+
+    pub fn moeCutoffCap(e: *const Engine) u32 {
+        return e.r.moe_cutoff;
+    }
+
+    pub fn lastMoeLiveMask(e: *const Engine) u64 {
+        return e.r.lastMoeLiveMask();
     }
 
     pub fn ddtreeOn(e: *const Engine) bool {
@@ -523,10 +571,14 @@ pub const Engine = struct {
     }
 
     pub fn verifyMulti(e: *Engine, slots_in: []const u32, wins: []const []const u32) !void {
+        return e.verifyMultiOpts(slots_in, wins, false, false);
+    }
+
+    pub fn verifyMultiOpts(e: *Engine, slots_in: []const u32, wins: []const []const u32, greedy: bool, cutoff_on: bool) !void {
         var sqs: [8]*Sequence = undefined;
         if (slots_in.len > sqs.len) return error.WindowTooWide;
         for (slots_in, 0..) |sl, i| sqs[i] = e.seqs[sl] orelse return error.UnknownStream;
-        try e.r.verifyMulti(sqs[0..slots_in.len], wins);
+        try e.r.verifyMultiOpts(sqs[0..slots_in.len], wins, .{ .greedy = greedy, .moe_cutoff = cutoff_on });
     }
 
     pub fn keepRows(e: *Engine, c: u32) !void {
@@ -769,6 +821,12 @@ test {
     _ = @import("xpu_multislot_test.zig");
     _ = @import("xpu_ddtree_test.zig");
     _ = @import("xpu_sample_test.zig");
+    _ = @import("xpu_dcbd_sched.zig");
+    _ = @import("xpu_sam_proposer.zig");
+    _ = @import("xpu_dcbd_host_test.zig");
+    _ = @import("xpu_df2_packed_test.zig");
+    _ = @import("xpu_lazy_head_test.zig");
+    _ = @import("xpu_moe_cutoff_test.zig");
 }
 
 test "flashnext xpu: TP={1,2,4} sharding geometry and invalid degree refusal" {

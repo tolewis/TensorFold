@@ -56,6 +56,9 @@ pub fn main(init: std.process.Init) !void {
     const df2_tp_topk: bool = try env.read(bool, "XPU_DF2_TP_TOPK", false);
     const df2_xmx_attn: bool = try env.read(bool, "XPU_DF2_XMX_ATTN", false);
     const df2_async: bool = try env.read(bool, "XPU_DF2_ASYNC", false);
+    const df2_packed: bool = try env.read(bool, "XPU_DF2_PACKED", false);
+    const lazy_head: bool = try env.read(bool, "XPU_LAZY_HEAD", false);
+    const moe_cutoff: u32 = try env.read(u32, "XPU_MOE_CUTOFF", 0);
     const ddtree_on: bool = try env.read(bool, "XPU_DDTREE", false);
     const ddtree_temp: f64 = try env.read(f64, "XPU_DDTREE_TEMP", 1.0);
     const ddtree_cut: f64 = try env.read(f64, "XPU_DDTREE_CUT", 0.0);
@@ -114,6 +117,9 @@ pub fn main(init: std.process.Init) !void {
         .df2_tp_topk = df2_tp_topk,
         .df2_xmx_attn = df2_xmx_attn,
         .df2_async = df2_async,
+        .df2_packed = df2_packed,
+        .lazy_head = lazy_head,
+        .moe_cutoff = moe_cutoff,
         .ddtree = ddtree_on,
         .ddtree_temp = ddtree_temp,
         .ddtree_cut = ddtree_cut,
@@ -330,11 +336,18 @@ fn runVerifyTest(e: *Engine, prompt: []const u32, serial: []const u32) !void {
                 const at = got.items.len - 1 + j;
                 block[j] = if (perfect and at < serial.len) serial[at] else 0;
             }
-            try e.verifyRows(&block);
+            const cutoff_ok = e.moeCutoffCap() > 0;
+            try e.verifyRowsOpts(&block, true, cutoff_ok);
             var g: [8]i32 = undefined;
             try e.rowTokens(&g);
+            var live_limit: u32 = 8;
+            if (cutoff_ok) {
+                if (eng.moe_cutoff.firstCutoffLocalRow(e.lastMoeLiveMask(), 0, 8)) |fc| {
+                    live_limit = @intCast(fc);
+                }
+            }
             var acc: u32 = 0;
-            while (acc + 1 < 8 and @as(u32, @intCast(g[acc])) == block[acc + 1]) acc += 1;
+            while (acc + 1 < live_limit and @as(u32, @intCast(g[acc])) == block[acc + 1]) acc += 1;
             try e.keepRows(acc + 1);
             for (g[0 .. acc + 1]) |t| try got.append(gpa, @intCast(t));
             rounds += 1;
@@ -468,7 +481,7 @@ fn runMtpFromReady(e: *Engine, prompt: []const u32, first_tok: u32, serial: []co
         prev_start = e.m.pos;
         const v0 = eng.nowSec();
         if (win_len == 1) {
-            try e.stepRow(win[0]);
+            try e.stepRowOpts(win[0], true);
             const next_tok = try e.argmax();
             prev_kept[0] = next_tok;
             prev_kept_n = 1;
@@ -495,11 +508,18 @@ fn runMtpFromReady(e: *Engine, prompt: []const u32, first_tok: u32, serial: []co
             total_accepted += acc_res.keep - 1;
             root_copy_miss = false;
         } else {
-            try e.verifyRows(win[0..win_len]);
+            const cutoff_ok = e.moeCutoffCap() > 0 and !used_lookup;
+            try e.verifyRowsOpts(win[0..win_len], true, cutoff_ok);
             var g: [16]i32 = undefined;
             try e.rowTokens(g[0..win_len]);
+            var nd_live = nd;
+            if (cutoff_ok) {
+                if (eng.moe_cutoff.firstCutoffLocalRow(e.lastMoeLiveMask(), 0, win_len)) |fc| {
+                    nd_live = @min(nd, fc - 1);
+                }
+            }
             var acc: usize = 0;
-            while (acc < nd and @as(u32, @intCast(g[acc])) == drafts[acc]) acc += 1;
+            while (acc < nd_live and @as(u32, @intCast(g[acc])) == drafts[acc]) acc += 1;
             try e.keepRows(@intCast(acc + 1));
             for (0..acc + 1) |k| {
                 const tok: u32 = @intCast(g[k]);

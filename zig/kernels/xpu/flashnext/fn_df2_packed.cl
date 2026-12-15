@@ -349,10 +349,10 @@ KERNEL(256) void fn_df2_gather_drafts(global const ushort *H, global const int *
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Kernel 5: the CandidateSelector walk, greedy, over the packed draft rows. Grid (num_slots), WG 16 (sub-group k
+// Kernel 5: the CandidateSelector walk, greedy, over the packed draft rows. Grid (num_slots), WG 256 (sub-group k
 // candidate k), per work-group session s anchored at its slot anchor, writing OUT_ID / OUT_P at out_slot * 16.
 
-KERNEL(16) void fn_df2_walk_packed(global const float *TV, global const int *TI, global const ushort *HID, global const ushort *PCB,
+KERNEL(256) void fn_df2_walk_packed(global const float *TV, global const int *TI, global const ushort *HID, global const ushort *PCB,
                                    global const ushort *SCB, global const int *META, int vocab, global int *OUT_ID,
                                    global float *OUT_P) {
   local float sc[DF_TOPK];

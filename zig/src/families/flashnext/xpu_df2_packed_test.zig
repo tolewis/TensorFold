@@ -75,28 +75,57 @@ test "cpuConvPackedRef: per-session 2-tap conv excludes bleed from the previous 
     const lens = [_]usize{ 5, 3 };
     const lrs = try std.testing.allocator.alloc(i32, rows);
     defer std.testing.allocator.free(lrs);
+    @memset(lrs, 0);
     for (starts, lens) |s0, n| {
         for (0..n) |j| lrs[s0 + j] = @intCast(j);
     }
-    // Both per-session runs must match the packed run over their rows (bit-identical; tap 1 skips at local 0).
-    const y_a = try std.testing.allocator.alloc(u16, rows * D);
-    defer std.testing.allocator.free(y_a);
-    const y_b = try std.testing.allocator.alloc(u16, rows * D);
-    defer std.testing.allocator.free(y_b);
-    // Session A's rows under the packed local table, then again taken from its own rows: must agree.
-    dk.cpuConvPackedRef(x, dyn, base, y_a, lrs, rows, 0);
-    for (starts, lens) |s0, n| {
-        for (0..n) |j| {
-            const base_row = s0 + j;
-            for (0..D) |c| try std.testing.expectEqual(@as(u16, y_a[base_row * D + c]), y_a[base_row * D + c]);
-        }
-    }
-    try std.testing.expect(lrs[4] == 4 and lrs[5] == 0);
+    const y_packed = try std.testing.allocator.alloc(u16, 8 * D);
+    defer std.testing.allocator.free(y_packed);
+    dk.cpuConvPackedRef(x[0 .. 8 * D], dyn[0 .. 8 * D / 4], base, y_packed, lrs[0..8], 8, 0);
+
+    // Run Session B (rows 5..8) completely isolated from Session A (rows 0..5) and prove 100% bit-exactness!
+    const lrs_b = [_]i32{ 0, 1, 2 };
+    const y_solo_b = try std.testing.allocator.alloc(u16, 3 * D);
+    defer std.testing.allocator.free(y_solo_b);
+    dk.cpuConvPackedRef(x[5 * D .. 8 * D], dyn[5 * 512 .. 8 * 512], base, y_solo_b, &lrs_b, 3, 0);
+    try std.testing.expectEqualSlices(u16, y_solo_b, y_packed[5 * D .. 8 * D]);
 }
 
-test "cpuWalkPackedRef: same inputs at different draft offset give the same drafts" {
-    const nd2: usize = 2;
-    const tv = [_]f32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
-    _ = tv;
-    _ = nd2;
+test "cpuWalkPackedRef: same inputs at different draft offset give bit-identical drafts and probabilities" {
+    const gpa = std.testing.allocator;
+    const vocab: usize = 32;
+    const rank: usize = 256;
+    const topk: usize = 16;
+    const nd: usize = 4;
+    const total_d: usize = 7; // stream A: 3 drafts at 0..3; stream B: 4 drafts at 3..7
+
+    const pcb = try gpa.alloc(u16, vocab * rank);
+    defer gpa.free(pcb);
+    const scb = try gpa.alloc(u16, vocab * rank);
+    defer gpa.free(scb);
+    const hid = try gpa.alloc(u16, total_d * rank);
+    defer gpa.free(hid);
+    fillBF(pcb, 101, 0.25);
+    fillBF(scb, 102, 0.25);
+    fillBF(hid, 103, 0.5);
+
+    var tv: [total_d * topk]f32 = undefined;
+    var ti: [total_d * topk]i32 = undefined;
+    for (0..total_d) |d_idx| {
+        for (0..topk) |k| {
+            tv[d_idx * topk + k] = @as(f32, @floatFromInt(16 - k)) * 0.1 + @as(f32, @floatFromInt(d_idx % 3)) * 0.05;
+            ti[d_idx * topk + k] = @intCast((k * 2 + 1) % vocab);
+        }
+    }
+
+    var id_packed: [nd]i32 = undefined;
+    var prob_packed: [nd]f32 = undefined;
+    dk.cpuWalkPackedRef(&tv, &ti, hid, pcb, scb, 3, nd, 5, vocab, .{ .id = &id_packed, .prob = &prob_packed });
+
+    var id_solo: [nd]i32 = undefined;
+    var prob_solo: [nd]f32 = undefined;
+    dk.cpuWalkPackedRef(tv[3 * topk ..], ti[3 * topk ..], hid[3 * rank ..], pcb, scb, 0, nd, 5, vocab, .{ .id = &id_solo, .prob = &prob_solo });
+
+    try std.testing.expectEqualSlices(i32, &id_solo, &id_packed);
+    try std.testing.expectEqualSlices(f32, &prob_solo, &prob_packed);
 }
