@@ -7,7 +7,7 @@ const LaneHost = @import("lane_host.zig").LaneHost;
 pub const Ask = struct {
     kind: enum { score, decide, readout_hidden, fetch_embed } = .score,
     /// The prompt scored, or the decision's trunk.
-    prompt: []const u32,
+    prompt: []const u32 = &.{},
     labels: []const u32 = &.{},
     logits: []f64 = &.{},
     hidden: []f32 = &.{},
