@@ -804,6 +804,13 @@ pub fn newSeq(r: *Runner) !*Seq {
     return s;
 }
 
+pub fn newSeqCap(r: *Runner, cap: usize) !*Seq {
+    const s = try r.gpa.create(Seq);
+    errdefer r.gpa.destroy(s);
+    s.* = try r.initSeqValue(cap);
+    return s;
+}
+
 pub fn freeSeq(r: *Runner, s: *Seq) void {
     if (s == &r.own) return;
     if (r.cur == s) r.cur = &r.own;

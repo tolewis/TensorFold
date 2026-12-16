@@ -131,6 +131,7 @@ pub const Engine = struct {
     load_seconds: f64,
     head: ?u8 = null,
     own: fwd.Seq = undefined,
+    decision_seq: ?*fwd.Seq = null,
     seqs: [64]?*fwd.Seq = @splat(null),
     m: struct { pos: u32 = 0 } = .{},
 
@@ -515,19 +516,24 @@ pub const Engine = struct {
     /// The readout hidden outward: after `forwardPass` with `.none`, copy the last token's readout.mixed
     /// row (bf16, r.shp.ms.dims values) to host. No decode, no logits.
     pub fn readoutHidden(e: *Engine, prompt: []const u32, hidden: []f32) !void {
-        try e.r.resetSeq(e.r.cur);
+        const prev_cur = e.r.cur;
+        const prev_pos = e.m.pos;
+        if (e.decision_seq == null) e.decision_seq = try e.r.newSeqCap(4096);
+        const ds = e.decision_seq.?;
+        if (prompt.len > ds.cap) return error.WindowTooWide;
+        e.r.bind(ds);
+        try e.r.resetSeq(ds);
         const step = @min(@as(usize, 64), e.r.chunk_cap);
         var t: usize = 0;
         while (t < prompt.len) {
             const n = @min(step, prompt.len - t);
             const last = (t + n == prompt.len);
             try e.r.forwardPass(prompt[t .. t + n], true, if (last) .last else .none, null);
-            e.m.pos = e.r.cur.pos;
             t += n;
         }
         try e.r.fetchRowHidden(hidden, 1);
-        try e.r.discardRows();
-        e.m.pos = 0;
+        e.r.bind(prev_cur);
+        e.m.pos = prev_pos;
     }
 
     /// The backbone's input embedding rows for `ids`, f32 [ids.len, hidden_size].
@@ -537,10 +543,24 @@ pub const Engine = struct {
 
     /// Baseline decision: label logits at the row after `prompt` + the vocab logsumexp when `mass`.
     pub fn score(e: *Engine, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{ Failed, Unsupported }!f64 {
-        e.r.promptScores(prompt, labels, logits, mass) catch return error.Failed;
-        const out = e.r.labelLogSum(labels, logits, mass) catch return error.Failed;
-        e.r.discardRows() catch return error.Failed;
-        e.m.pos = 0;
+        const prev_cur = e.r.cur;
+        const prev_pos = e.m.pos;
+        if (e.decision_seq == null) e.decision_seq = e.r.newSeqCap(4096) catch return error.Failed;
+        const ds = e.decision_seq.?;
+        if (prompt.len > ds.cap) return error.Failed;
+        e.r.bind(ds);
+        e.r.promptScores(prompt, labels, logits, mass) catch {
+            e.r.bind(prev_cur);
+            e.m.pos = prev_pos;
+            return error.Failed;
+        };
+        const out = e.r.labelLogSum(labels, logits, mass) catch {
+            e.r.bind(prev_cur);
+            e.m.pos = prev_pos;
+            return error.Failed;
+        };
+        e.r.bind(prev_cur);
+        e.m.pos = prev_pos;
         return out;
     }
 
