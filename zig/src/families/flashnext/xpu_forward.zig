@@ -80,6 +80,7 @@ pub const DfRankTopk = struct {
 
 pub const Runner = struct {
     gpa: std.mem.Allocator,
+    last_lse: f64 = 0,
     io: std.Io,
     tp: usize,
     shp: TpShape,
@@ -1086,9 +1087,55 @@ pub const Runner = struct {
     }
 
     /// Copies the last readout row (.mixed bf16, hidden_size values) to host as f32.
-    pub fn fetchRowHidden(r: *const Runner, out: []const f32, rows: usize) !void {
-        const a = r.cur.acts[0].mixed + rows * r.shp.ms.dims * 2;
-        try r.devs[0].copyDtoH(a, 0, @as([]const u16, @ptrCast(out[0 .. r.shp.ms.dims / 2])));
+    pub fn fetchRowHidden(r: *Runner, out: []f32, rows: usize) !void {
+        const d0 = &r.devs[0];
+        const a0 = &r.cur.acts[0];
+        const dims = r.shp.ms.dims;
+        const src = off(a0.mixed, (rows - 1) * dims * 2);
+        const buf = try r.gpa.alloc(u8, dims * 2);
+        defer r.gpa.free(buf);
+        try d0.copy(buf, src, dims * 2);
+        try d0.sync();
+        const pair = @as([*]const u16, @ptrCast(buf))[0..dims];
+        for (0..dims) |i| {
+            const t = @as(u32, pair[i]) << 16;
+            out[i] = @as(*const f32, @ptrCast(&t)).*;
+        }
+    }
+
+    /// `prompt` + labels -> row at the last forward, label logits in out, and last_lse.
+    pub fn promptScores(r: *Runner, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) !void {
+        try r.resetSeq(r.cur);
+        try r.forwardPass(prompt, false, .last, null);
+        const row = try r.gpa.alloc(f32, vocab);
+        defer r.gpa.free(row);
+        try r.fetchRowLogits(row);
+        if (logits.len != labels.len) return error.ScalarNeeded;
+        for (labels, 0..) |label, i| {
+            if (label >= vocab) return error.LookaheadVertexTooShort;
+            logits[i] = row[label];
+            if (mass) r.last_lse = logsumexpF32(row);
+        }
+    }
+
+    pub fn labelLogSum(r: *const Runner, labels: []const u32, logits: []f64, mass: bool) !f64 {
+        _ = labels;
+        _ = logits;
+        _ = mass;
+        return r.last_lse;
+    }
+
+    pub fn discardRows(r: *Runner) !void {
+        try r.resetSeq(r.cur);
+    }
+
+    /// Final row of GB200's fetchRowLogits, row is empty.
+    pub fn logsumexpF32(row: []const f32) f64 {
+        var m: f64 = -std.math.inf(f64);
+        for (row) |x| m = @max(m, @as(f64, x));
+        var sum: f64 = 0;
+        for (row) |x| sum += @exp(@as(f64, x) - m);
+        return @log(sum) + m;
     }
 
     pub fn forwardPassOpts(r: *Runner, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque, opts: PassOpts) !void {
