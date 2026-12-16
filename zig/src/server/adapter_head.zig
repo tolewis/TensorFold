@@ -78,7 +78,7 @@ pub fn logits(weight: []const u8, max_options: usize, w_dim: usize, hidden: []co
 }
 
 /// A bf16 u16 pair as f32: high 16 bits hold the value, low eight zero.
-pub pub fn bits(pair: u16) f32 {
+pub fn bits(pair: u16) f32 {
     var bytes: [4]u8 = .{ 0, 0, 0, 0 };
     std.mem.writeInt(u32, &bytes, @as(u32, pair) << 16, .little);
     return @as(*const f32, @ptrCast(&bytes)).*;

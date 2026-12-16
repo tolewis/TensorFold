@@ -377,7 +377,7 @@ pub const Engine = struct {
         /// Each branch's label logits at its last row after the decision's shared trunk.
         decide: ?*const fn (ctx: *anyopaque, d: *Decision) error{ Failed, Refused }!void = null,
         /// The last token's readout hidden (2048 f32 values) after `prompt` prefills; no logits, no decode.
-        readout_hidden: ?*const fn (ctx: *anyopaque, prompt: []const u32, hidden: []u16) error{ Failed, Unsupported }!void = null,
+        readout_hidden: ?*const fn (ctx: *anyopaque, prompt: []const u32, hidden: []f32) error{ Failed, Unsupported }!void = null,
         /// Queue `request` for the family's learner; it stays valid until `done`. Null: this engine does not learn.
         learn: ?*const fn (ctx: *anyopaque, request: *const LearnRequest, sink: LearnSink) LearnError!void = null,
         /// Recall's record for every later request's drafts and writes, before any request (null: no record read).

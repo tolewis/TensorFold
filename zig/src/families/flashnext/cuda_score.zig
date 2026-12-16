@@ -104,7 +104,7 @@ pub fn withoutScore(comptime scored: @import("lanes").backend.Backend.VTable) @i
 /// (readout.mixed: 2048 bf16 values for qwen4) to `hidden`. No decode, no logits.
 pub fn ReadoutHiddenHook(comptime Cuda: type, comptime Tri: type) type {
     return struct {
-        pub fn call(ptr: *anyopaque, prompt: []const u32, hidden: []f32) anyerror!void {
+        pub fn call(ptr: *anyopaque, prompt: []const u32, hidden: []u16) anyerror!void {
             const self: *Cuda = @ptrCast(@alignCast(ptr));
             if (self.ranks != null) return error.UnsupportedRankOperation;
             if (prompt.len == 0 or prompt.len > self.context) return error.PromptOutsideContext;

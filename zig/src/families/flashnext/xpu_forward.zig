@@ -1085,6 +1085,12 @@ pub const Runner = struct {
         return r.forwardPassOpts(ids, inplace, logits_mode, save_prompt_streams, .{});
     }
 
+    /// Copies the last readout row (.mixed bf16, hidden_size values) to host as f32.
+    pub fn fetchRowHidden(r: *const Runner, out: []const f32, rows: usize) !void {
+        const a = r.cur.acts[0].mixed + rows * r.shp.ms.dims * 2;
+        try r.devs[0].copyDtoH(a, 0, @as([]const u16, @ptrCast(out[0 .. r.shp.ms.dims / 2])));
+    }
+
     pub fn forwardPassOpts(r: *Runner, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque, opts: PassOpts) !void {
         const s = r.cur;
         if (s.win_open) try r.keepRows(s.win_rows);

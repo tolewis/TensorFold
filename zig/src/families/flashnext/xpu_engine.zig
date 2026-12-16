@@ -514,7 +514,7 @@ pub const Engine = struct {
 
     /// The readout hidden outward: after `forwardPass` with `.none`, copy the last token's readout.mixed
     /// row (bf16, r.shp.ms.dims values) to host. No decode, no logits.
-    pub fn readoutHidden(e: *Engine, prompt: []const u32, hidden: []u16) !void {
+    pub fn readoutHidden(e: *Engine, prompt: []const u32, hidden: []f32) !void {
         try e.r.forwardPass(prompt, false, .none, null);
         try e.r.fetchRowHidden(hidden, prompt.len);
     }
