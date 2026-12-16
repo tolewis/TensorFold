@@ -296,8 +296,10 @@ fn contentOf(a: Allocator, input: []const u8, lines: []const []const u8) Allocat
 
 fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.Refused!Prepared {
     var adapter = false;
+    var returns_hidden = false;
     if (question == .object) {
         if (question.get("adapter")) |v| adapter = v == .bool and v.bool;
+        if (question.get("return_hidden")) |v| returns_hidden = v == .bool and v.bool;
     }
     const word = try wording(cx, input, question);
     const prompt_text = try renderPrompt(srv, cx, word.content);
@@ -311,6 +313,7 @@ fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.
         .prompt_ids = prompt_ids,
         .label_ids = if (adapter) &.{} else try labelIds(srv, cx, prompt_text, prompt_ids, word.labels),
         .adapter = adapter,
+        .returns_hidden = returns_hidden,
         .n_options = word.names.len,
     };
 }
