@@ -912,8 +912,8 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const route = .{ a.router_l, a.picks, a.wts, a.active, a.exp_grp, a.n_act, a.row_list };
     const cutoff_on = r.moe_cutoff_active and rows >= 2 and d.kf_moe_cutoff != null and a.d_moe_live_mask != null;
     const cutoff_cap_i: i32 = @intCast(r.moe_cutoff);
-    const cutoff_ms_i: i32 = @intFromBool(r.moe_cutoff_multislot);
-    const ms_meta = a.d_ms orelse a.dummy;
+    const cutoff_ms_i: i32 = if (r.moe_cutoff_tree) 2 else @intFromBool(r.moe_cutoff_multislot);
+    const ms_meta = if (r.moe_cutoff_tree) a.ddtree.?.d_tree else (a.d_ms orelse a.dummy);
     if (vplan.route) {
         // routed by fn_vf_router_route_mr above
         if (cutoff_on) {

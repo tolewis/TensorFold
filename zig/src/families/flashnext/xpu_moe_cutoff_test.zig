@@ -96,3 +96,39 @@ test "moecutoff: sentinel (-1) picks never budget" {
     const res = cutoff.cpuSimulateCutoff(fullMask(4), rows, 8, 0, false, undefined);
     try testing.expect(res.mask == fullMask(4)); // sentinel unique = 0, cap cut twice over
 }
+
+test "moecutoff: subtree-closed DDTree cutoff prunes over-cap branch descendants while preserving sibling branches" {
+    const ddtree = @import("xpu_ddtree.zig");
+    // Tree: 0 -> 1 -> 2 -> 3 (spine), plus helper branch 0 -> 4 -> 5.
+    const parents = [_]i32{ -1, 0, 1, 2, 0, 4 };
+    const meta = try ddtree.finalizeMetaI32(&parents);
+    try testing.expect(cutoff.eligibleTreeWindow(0, 5, true, 6));
+
+    // Root 0 uses {0..7} (unique = 8). Cap = 10.
+    // Node 1 adds {8} (unique = 9 <= 10, live).
+    // Node 2 adds {9, 10} (9 + 2 = 11 > 10, CUT!).
+    // Node 3 shares {0..7} (+0), MUST STILL BE CUT because its parent node 2 was cut!
+    // Node 4 (child of root 0!) adds {9} (9 + 1 = 10 <= 10, SURVIVES!).
+    // Node 5 (child of node 4!) shares {0..7, 8, 9} (+0, 10 + 0 = 10 <= 10, SURVIVES!).
+    const rows: []const []const i32 = &[_][]const i32{
+        &[_]i32{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        &[_]i32{ 0, 1, 2, 3, 4, 5, 6, 8 },
+        &[_]i32{ 0, 1, 2, 3, 4, 5, 9, 10 },
+        &[_]i32{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        &[_]i32{ 0, 1, 2, 3, 4, 5, 6, 9 },
+        &[_]i32{ 0, 1, 2, 3, 4, 5, 8, 9 },
+    };
+    const res = cutoff.cpuSimulateTreeCutoff(fullMask(6), rows, meta.anc_mask[0..6], 8, 10);
+    // Live nodes: 0, 1, 4, 5 -> 0b110011
+    try testing.expectEqual(@as(u64, 0b110011), res.mask);
+
+    // Verify truncateVerifiedTreeDrafts flips only cut nodes (2 and 3) against their parent's sampled pick
+    const sampled = [_]u32{ 104, 102, 103, 999, 105, 777 };
+    var drafts = [_]u32{ 101, 102, 103, 104, 105 };
+    const cut_n = cutoff.truncateVerifiedTreeDrafts(res.mask, &parents, 6, &sampled, &drafts);
+    try testing.expectEqual(@as(usize, 2), cut_n);
+    try testing.expect(drafts[2 - 1] != sampled[1]); // node 2 flipped against parent 1
+    try testing.expect(drafts[3 - 1] != sampled[2]); // node 3 flipped against parent 2
+    try testing.expectEqual(@as(u32, 104), drafts[4 - 1]); // sibling branch node 4 intact!
+    try testing.expectEqual(@as(u32, 105), drafts[5 - 1]); // sibling branch node 5 intact!
+}

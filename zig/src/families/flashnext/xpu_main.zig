@@ -374,12 +374,14 @@ fn runVerifyTest(e: *Engine, prompt: []const u32, serial: []const u32) !void {
             if (at1 < serial.len) block[13] = serial[at1];
             if (at1 + 1 < serial.len) block[14] = serial[at1 + 1];
             if (at1 + 2 < serial.len) block[15] = serial[at1 + 2];
-            try e.verifyTree(&block, &parents);
+            const cutoff_ok = e.moeCutoffCap() > 0;
+            try e.verifyTreeOpts(&block, &parents, true, cutoff_ok);
             var g: [16]i32 = undefined;
             try e.rowTokens(&g);
             var picks: [16]u32 = undefined;
             for (0..16) |i| picks[i] = @intCast(g[i]);
-            const acc = ddtree.treeAccept(&e.r.cur.win_tree_meta, &block, &picks, serial.len - got.items.len, &.{});
+            const live_mask: u64 = if (cutoff_ok) e.lastMoeLiveMask() else ~@as(u64, 0);
+            const acc = ddtree.treeAcceptMasked(&e.r.cur.win_tree_meta, &block, &picks, serial.len - got.items.len, &.{}, live_mask);
             try e.keepPath(acc.path[0..acc.keep]);
             for (0..acc.keep) |k| try got.append(gpa, acc.emit[k]);
             rounds += 1;
@@ -494,12 +496,14 @@ fn runMtpFromReady(e: *Engine, prompt: []const u32, first_tok: u32, serial: []co
         } else if (use_tree) {
             var win_parents: [ddtree.max_nodes]i32 = @splat(-1);
             for (0..nd) |i| win_parents[i + 1] = parents_draft[i];
-            try e.verifyTree(win[0..win_len], win_parents[0..win_len]);
+            const cutoff_ok = e.moeCutoffCap() > 0;
+            try e.verifyTreeOpts(win[0..win_len], win_parents[0..win_len], true, cutoff_ok);
             var g: [ddtree.max_nodes]i32 = undefined;
             try e.rowTokens(g[0..win_len]);
             var picks: [ddtree.max_nodes]u32 = undefined;
             for (0..win_len) |i| picks[i] = @intCast(g[i]);
-            const acc_res = ddtree.treeAccept(&e.r.cur.win_tree_meta, win[0..win_len], picks[0..win_len], serial.len - got.items.len, &.{});
+            const live_mask: u64 = if (cutoff_ok) e.lastMoeLiveMask() else ~@as(u64, 0);
+            const acc_res = ddtree.treeAcceptMasked(&e.r.cur.win_tree_meta, win[0..win_len], picks[0..win_len], serial.len - got.items.len, &.{}, live_mask);
             try e.keepPath(acc_res.path[0..acc_res.keep]);
             for (0..acc_res.keep) |k| {
                 prev_kept[k] = acc_res.emit[k];

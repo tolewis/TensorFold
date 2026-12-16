@@ -163,6 +163,7 @@ pub const Runner = struct {
     moe_cutoff: u32 = 0,
     moe_cutoff_active: bool = false,
     moe_cutoff_multislot: bool = false,
+    moe_cutoff_tree: bool = false,
     host_moe_live_mask: []u64 = &.{},
     // Sequence binding
     own: Seq = undefined,
@@ -1590,9 +1591,13 @@ pub const Runner = struct {
         s.win_open = false;
     }
 
-    /// XPU_DDTREE=1: verify an `n_nodes` (`1..8`) tree (`ids[0]` = anchor, `parents[0] == -1`, DFS pre-order).
+    /// XPU_DDTREE=1: verify an `n_nodes` (`1..16`) tree (`ids[0]` = anchor, `parents[0] == -1`, DFS pre-order).
     /// Supports both L0 graph replay (`graph.Key.is_tree = true`) and immediate submission.
     pub fn verifyTree(r: *Runner, ids: []const u32, parents: []const i32) !void {
+        return r.verifyTreeOpts(ids, parents, .{});
+    }
+
+    pub fn verifyTreeOpts(r: *Runner, ids: []const u32, parents: []const i32, opts: PassOpts) !void {
         if (!r.ddtree_on) return error.DdTreeOff;
         if (ids.len == 0 or ids.len > ddtree.max_nodes or parents.len != ids.len) return error.WindowTooWide;
         try ops.checkIds(ids);
@@ -1604,6 +1609,23 @@ pub const Runner = struct {
         s.win_tree_meta = meta;
         const pos0 = s.pos;
         const rows = ids.len;
+
+        const use_cutoff = opts.moe_cutoff and rows >= 2 and r.moe_cutoff > 0 and
+            r.devs[0].kf_moe_cutoff != null and r.acts[0].d_moe_live_mask != null;
+        const use_lazy = opts.greedy and rows > 0 and r.tp == 1 and r.lazy_head_on and r.lazy_head_bufs != null and
+            lazy_head.eligible(r.weights[0].head.k, r.weights[0].head.n, rows, r.lazy_head_bufs.?.max_rows);
+        r.moe_cutoff_active = use_cutoff;
+        r.moe_cutoff_multislot = false;
+        r.moe_cutoff_tree = use_cutoff;
+        r.lazy_head_greedy = use_lazy;
+        defer {
+            r.moe_cutoff_active = false;
+            r.moe_cutoff_tree = false;
+            r.lazy_head_greedy = false;
+        }
+        if (r.host_moe_live_mask.len > 0) {
+            r.host_moe_live_mask[0] = if (rows >= 64) ~@as(u64, 0) else ((@as(u64, 1) << @intCast(rows)) - 1);
+        }
 
         s.win_pos0 = pos0;
         s.win_rows = @intCast(rows);
@@ -1645,6 +1667,8 @@ pub const Runner = struct {
             .bucket = bucket,
             .has_df_taps = df_taps != null,
             .is_tree = true,
+            .moe_cutoff = r.moe_cutoff_active,
+            .lazy_head = r.lazy_head_greedy,
         };
         const lists = r.graphs.get(key) orelse r.recordGraphTree(s, ids, meta, key, df_taps, pos0) catch |err| {
             std.log.warn("XPU_L0_GRAPH: recording a {d}-row tree pass failed ({s}); passes run on the immediate lists from now on", .{ rows, @errorName(err) });
@@ -1726,6 +1750,9 @@ pub const Runner = struct {
                 try d.launch(d.k.embed_bf16, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
             } else {
                 try d.launch(d.k.embed_q4, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
+            }
+            if (r.moe_cutoff_active) {
+                try d.launch(d.kf_moe_cutoff.?.init, .{ .x = 1 }, .{ a.d_moe_live_mask.?, @as(i32, @intCast(rows)) });
             }
         }
 
@@ -1859,6 +1886,15 @@ pub const Runner = struct {
         }
 
         // Final head & argmax over all `rows` tree nodes
+        if (r.lazy_head_greedy) {
+            const d0 = &r.devs[0];
+            const a0 = &r.acts[0];
+            try ops.hcReadout(d0, a0, r.weights[0].mixer, a0.h, a0.dummy, a0.dummy, 0, rows);
+            try r.lazy_head_bufs.?.launchGreedyArgmax(d0, d0.kf_lazy_head.?, r.weights[0].head, a0.mixed, rows, a0.out_tok.?);
+            if (r.moe_cutoff_active) try d0.copy(r.host_moe_live_mask.ptr, a0.d_moe_live_mask.?, 8);
+            try d0.copy(r.host_tok.ptr, a0.out_tok.?, rows * 4);
+            return;
+        }
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
@@ -1888,6 +1924,7 @@ pub const Runner = struct {
         try d0.launch(d0.k.logits_best, .{ .x = @intCast(rows) }, .{
             a0.part_v.?, a0.part_i.?, a0.part_s.?, a0.out_tok.?, a0.out_best.?,
         });
+        if (r.moe_cutoff_active) try d0.copy(r.host_moe_live_mask.ptr, a0.d_moe_live_mask.?, 8);
         try d0.copy(r.host_tok.ptr, a0.out_tok.?, rows * 4);
         try d0.copy(r.host_best.ptr, a0.out_best.?, rows * 16);
     }

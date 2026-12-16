@@ -201,39 +201,47 @@ KERNEL(16) void fn_tree_qsa_fix_nkr(global int *NKR, global int *SPR, global con
   }
 }
 
-static inline void load_q16(global const ushort *Q, long head_row, int lane, float q[16]) {
-  const ushort8 lo = vload8(0, Q + head_row * 256 + lane * 16);
-  const ushort8 hi = vload8(0, Q + head_row * 256 + lane * 16 + 8);
-  q[0] = bf(lo.s0); q[1] = bf(lo.s1); q[2] = bf(lo.s2); q[3] = bf(lo.s3);
-  q[4] = bf(lo.s4); q[5] = bf(lo.s5); q[6] = bf(lo.s6); q[7] = bf(lo.s7);
-  q[8] = bf(hi.s0); q[9] = bf(hi.s1); q[10] = bf(hi.s2); q[11] = bf(hi.s3);
-  q[12] = bf(hi.s4); q[13] = bf(hi.s5); q[14] = bf(hi.s6); q[15] = bf(hi.s7);
+static inline void load_q16(global const ushort *Q, long at, int lane, float q[16]) {
+  const uint8 u = *(global const uint8 *)(Q + at * 256 + lane * 16);
+  q[0] = as_float(u.s0 << 16), q[1] = as_float(u.s0 & 0xffff0000u);
+  q[2] = as_float(u.s1 << 16), q[3] = as_float(u.s1 & 0xffff0000u);
+  q[4] = as_float(u.s2 << 16), q[5] = as_float(u.s2 & 0xffff0000u);
+  q[6] = as_float(u.s3 << 16), q[7] = as_float(u.s3 & 0xffff0000u);
+  q[8] = as_float(u.s4 << 16), q[9] = as_float(u.s4 & 0xffff0000u);
+  q[10] = as_float(u.s5 << 16), q[11] = as_float(u.s5 & 0xffff0000u);
+  q[12] = as_float(u.s6 << 16), q[13] = as_float(u.s6 & 0xffff0000u);
+  q[14] = as_float(u.s7 << 16), q[15] = as_float(u.s7 & 0xffff0000u);
 }
 
-static inline float dot16_i8(const float q[16], uint4 w) {
-  const char4 b0 = as_char4(w.x), b1 = as_char4(w.y), b2 = as_char4(w.z), b3 = as_char4(w.w);
-  float s = q[0] * (float)b0.x + q[1] * (float)b0.y + q[2] * (float)b0.z + q[3] * (float)b0.w;
-  s += q[4] * (float)b1.x + q[5] * (float)b1.y + q[6] * (float)b1.z + q[7] * (float)b1.w;
-  s += q[8] * (float)b2.x + q[9] * (float)b2.y + q[10] * (float)b2.z + q[11] * (float)b2.w;
-  s += q[12] * (float)b3.x + q[13] * (float)b3.y + q[14] * (float)b3.z + q[15] * (float)b3.w;
-  return s;
+static inline float dot16_i8(const float q[16], uint4 codes) {
+  const float16 k = convert_float16(as_char16(codes));
+  float d = q[0] * k.s0;
+  d = fma(q[1], k.s1, d), d = fma(q[2], k.s2, d), d = fma(q[3], k.s3, d);
+  d = fma(q[4], k.s4, d), d = fma(q[5], k.s5, d), d = fma(q[6], k.s6, d), d = fma(q[7], k.s7, d);
+  d = fma(q[8], k.s8, d), d = fma(q[9], k.s9, d), d = fma(q[10], k.sa, d), d = fma(q[11], k.sb, d);
+  d = fma(q[12], k.sc, d), d = fma(q[13], k.sd, d), d = fma(q[14], k.se, d), d = fma(q[15], k.sf, d);
+  return d;
 }
 
-static inline void acc16_i8(float o[16], float w, uint4 v) {
-  const char4 b0 = as_char4(v.x), b1 = as_char4(v.y), b2 = as_char4(v.z), b3 = as_char4(v.w);
-  o[0] += w * (float)b0.x; o[1] += w * (float)b0.y; o[2] += w * (float)b0.z; o[3] += w * (float)b0.w;
-  o[4] += w * (float)b1.x; o[5] += w * (float)b1.y; o[6] += w * (float)b1.z; o[7] += w * (float)b1.w;
-  o[8] += w * (float)b2.x; o[9] += w * (float)b2.y; o[10] += w * (float)b2.z; o[11] += w * (float)b2.w;
-  o[12] += w * (float)b3.x; o[13] += w * (float)b3.y; o[14] += w * (float)b3.z; o[15] += w * (float)b3.w;
+static inline void acc16_i8(float o[16], float pv, uint4 codes) {
+  const float16 v = convert_float16(as_char16(codes));
+  o[0] = fma(pv, v.s0, o[0]), o[1] = fma(pv, v.s1, o[1]), o[2] = fma(pv, v.s2, o[2]), o[3] = fma(pv, v.s3, o[3]);
+  o[4] = fma(pv, v.s4, o[4]), o[5] = fma(pv, v.s5, o[5]), o[6] = fma(pv, v.s6, o[6]), o[7] = fma(pv, v.s7, o[7]);
+  o[8] = fma(pv, v.s8, o[8]), o[9] = fma(pv, v.s9, o[9]), o[10] = fma(pv, v.sa, o[10]), o[11] = fma(pv, v.sb, o[11]);
+  o[12] = fma(pv, v.sc, o[12]), o[13] = fma(pv, v.sd, o[13]), o[14] = fma(pv, v.se, o[14]), o[15] = fma(pv, v.sf, o[15]);
 }
 
-static inline void store_partials(global float *PM, global float *PL, global float *PO, long slot, int lane, float m,
+static inline void store_partials(global float *PM, global float *PL, global float *PO, long base, int lane, float m,
                                   float l, const float o[16]) {
   if (lane == 0) {
-    PM[slot] = m;
-    PL[slot] = l;
+    PM[base] = m;
+    PL[base] = l;
   }
-  UNROLL for (int i = 0; i < 16; i++) PO[slot * 256 + lane * 16 + i] = o[i];
+  global float4 *dst = (global float4 *)(PO + base * 256 + lane * 16);
+  dst[0] = (float4)(o[0], o[1], o[2], o[3]);
+  dst[1] = (float4)(o[4], o[5], o[6], o[7]);
+  dst[2] = (float4)(o[8], o[9], o[10], o[11]);
+  dst[3] = (float4)(o[12], o[13], o[14], o[15]);
 }
 
 // Grid: (NS, NKV, R), WG = 128.

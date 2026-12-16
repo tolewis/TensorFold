@@ -121,7 +121,7 @@ KERNEL(256) void fn_moe_cutoff_mr(global int *restrict PICK, global int *restric
     for (int x = 0; x < FN_EXPERTS / 32; x++) seen[x] = 0u;
     ulong mask = LIVE_MASK[0] & full_mask;
     if (cutoff_cap < 0) cutoff_cap = 0;
-    if (is_multislot) {
+    if (is_multislot == 1) {
       const int slots = MS_MS_I32(MS_OFF_HEADER, 0);
       if (slots > 0 && slots <= MS_MAX_SLOTS) {
         int unique = 0;
@@ -154,6 +154,28 @@ KERNEL(256) void fn_moe_cutoff_mr(global int *restrict PICK, global int *restric
             }
           }
         }
+      }
+    } else if (is_multislot == 2) {
+      // Subtree-closed DDTree cutoff (MS_META points to fn_tree_meta; bytes 0..32 hold ushort anc_mask[16]):
+      // pruning a node kills only that node and its descendants, preserving live sibling helper branches.
+      global const ushort *anc = (global const ushort *)MS_META;
+      int unique = 0;
+      mask |= 1UL;
+      for (int k = 0; k < FN_TOPK; k++) unique += moe_cutoff_mark(seen, PICK[k]); // root 0 = mandatory anchor
+      for (int r = 1; r < R && r < 16; r++) {
+        const ulong req = (ulong)(anc[r] & (ushort)~(1u << r));
+        if (((mask >> (long)r) & 1UL) == 0UL || (mask & req) != req) {
+          mask &= ~(1UL << r);
+          continue;
+        }
+        const int added = moe_cutoff_count_row(seen, PICK + (long)r * FN_SLOTS);
+        if (unique + added > cutoff_cap) {
+          mask &= ~(1UL << r);
+          continue;
+        }
+        moe_cutoff_mark_row(seen, PICK + (long)r * FN_SLOTS);
+        mask |= (1UL << r);
+        unique += added;
       }
     } else {
       int unique = 0;

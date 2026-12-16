@@ -295,15 +295,15 @@ KERNEL(FN_GDN_WG) void fn_gdn_replay_path(global const ushort *P, global ushort 
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (sg < 2) {
-      float ss = 0.0f;
+      float v8[8], ss = 0.0f;
       for (int i = 0; i < 8; i++) {
-        const float v = xs[sg * 128 + lane * 8 + i];
-        ss += v * v;
+        v8[i] = xs[sg * 128 + lane * 8 + i];
+        ss += v8[i] * v8[i];
       }
       ss = sub_group_reduce_add(ss);
       float inv = rsqrt(ss + 1e-6f);
       if (sg == 0) inv *= rsqrt(128.0f);
-      for (int i = 0; i < 8; i++) xs[sg * 128 + lane * 8 + i] *= inv;
+      for (int i = 0; i < 8; i++) xs[sg * 128 + lane * 8 + i] = v8[i] * inv;
     } else if (sg == 2 && lane < FN_GDN_RATIO) {
       const int h = kh * FN_GDN_RATIO + lane;
       const float b = bf(P[(long)r * PW + C + NV * 128 + h]);

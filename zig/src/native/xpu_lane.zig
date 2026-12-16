@@ -465,11 +465,20 @@ pub fn Xpu(comptime S: type) type {
                 }
                 const greedy = if (w.stream.sampling) |s| s.temperature <= 0 else true;
                 const cutoff_ok = if (comptime @hasDecl(S.Engine, "moeCutoffCap") and @hasDecl(S.Engine, "moe_cutoff"))
-                    (e.moeCutoffCap() > 0 and S.Engine.moe_cutoff.eligibleWindow(w.held, w.tokens.len, is_tree, rows))
+                    (e.moeCutoffCap() > 0 and (if (is_tree)
+                        S.Engine.moe_cutoff.eligibleTreeWindow(w.held, w.tokens.len, true, rows)
+                    else
+                        S.Engine.moe_cutoff.eligibleWindow(w.held, w.tokens.len, false, rows)))
                 else
                     false;
                 if (is_tree) {
-                    if (comptime has_ddtree) try e.verifyTree(ids[0..rows], w.parents.?) else return error.TreesNotBuilt;
+                    if (comptime has_ddtree) {
+                        if (comptime @hasDecl(S.Engine, "verifyTreeOpts")) {
+                            try e.verifyTreeOpts(ids[0..rows], w.parents.?, greedy, cutoff_ok);
+                        } else {
+                            try e.verifyTree(ids[0..rows], w.parents.?);
+                        }
+                    } else return error.TreesNotBuilt;
                 } else if (comptime @hasDecl(S.Engine, "verifyRowsOpts")) {
                     try e.verifyRowsOpts(ids[0..rows], greedy, cutoff_ok);
                 } else {
@@ -479,7 +488,11 @@ pub fn Xpu(comptime S: type) type {
                 @memcpy(o.drafts, ids[1..rows]);
                 if (comptime @hasDecl(S.Engine, "lastMoeLiveMask") and @hasDecl(S.Engine, "moe_cutoff")) {
                     if (cutoff_ok) {
-                        _ = S.Engine.moe_cutoff.truncateVerifiedDrafts(e.lastMoeLiveMask(), 0, rows, o.sampled[0..rows], o.drafts[0 .. rows - 1]);
+                        if (is_tree) {
+                            _ = S.Engine.moe_cutoff.truncateVerifiedTreeDrafts(e.lastMoeLiveMask(), w.parents.?, rows, o.sampled[0..rows], o.drafts[0 .. rows - 1]);
+                        } else {
+                            _ = S.Engine.moe_cutoff.truncateVerifiedDrafts(e.lastMoeLiveMask(), 0, rows, o.sampled[0..rows], o.drafts[0 .. rows - 1]);
+                        }
                     }
                 }
                 l.pending = @intCast(rows);

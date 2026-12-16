@@ -549,6 +549,10 @@ pub const Engine = struct {
         try e.r.verifyTree(ids, parents);
     }
 
+    pub fn verifyTreeOpts(e: *Engine, ids: []const u32, parents: []const i32, greedy: bool, cutoff_on: bool) !void {
+        try e.r.verifyTreeOpts(ids, parents, .{ .greedy = greedy, .moe_cutoff = cutoff_on });
+    }
+
     pub fn keepPath(e: *Engine, path: []const u32) !void {
         try e.r.keepRowsPath(path);
         e.m.pos = @intCast(e.r.cur.pos);
