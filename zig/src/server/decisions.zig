@@ -166,7 +166,7 @@ const Wording = struct {
     content: []const u8,
 };
 
-fn wording(cx: *Cx, input: []const u8, question: Value) errors.Refused!Wording {
+fn wording(cx: *Cx, input: []const u8, question: Value, adapter: bool) errors.Refused!Wording {
     const kind_value = question.get("type") orelse .null;
     const kind: Kind = if (kind_value == .string and std.mem.eql(u8, kind_value.string, "choice"))
         .choice
@@ -182,12 +182,14 @@ fn wording(cx: *Cx, input: []const u8, question: Value) errors.Refused!Wording {
             try rejectUnknown(cx, question.object, &choice_fields);
             const listed = try choiceList(cx, question);
             try lines.append(cx.a, try questionLine(cx, question));
-            for (listed.labels, listed.names, listed.details) |label, name, detail| {
-                const line = if (detail.len > 0)
-                    try std.fmt.allocPrint(cx.a, "{s}: {s} - {s}", .{ label, name, detail })
-                else
-                    try std.fmt.allocPrint(cx.a, "{s}: {s}", .{ label, name });
-                try lines.append(cx.a, line);
+            if (!adapter) {
+                for (listed.labels, listed.names, listed.details) |label, name, detail| {
+                    const line = if (detail.len > 0)
+                        try std.fmt.allocPrint(cx.a, "{s}: {s} - {s}", .{ label, name, detail })
+                    else
+                        try std.fmt.allocPrint(cx.a, "{s}: {s}", .{ label, name });
+                    try lines.append(cx.a, line);
+                }
             }
             break :blk .{ listed.names, listed.details, listed.labels };
         },
@@ -212,7 +214,7 @@ fn wording(cx: *Cx, input: []const u8, question: Value) errors.Refused!Wording {
         },
     };
     const closing = switch (kind) {
-        .choice => "Answer with the letter of one option only.",
+        .choice => if (adapter) "Answer with one option label only." else "Answer with the letter of one option only.",
         .score => "Answer with the number of one level only.",
         .yes_no => "Answer with yes or no only.",
     };
@@ -311,7 +313,7 @@ fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.
         if (question.get("adapter")) |v| adapter = v == .bool and v.bool;
         if (question.get("return_hidden")) |v| returns_hidden = v == .bool and v.bool;
     }
-    const word = try wording(cx, input, question);
+    const word = try wording(cx, input, question, adapter);
     if (adapter and word.kind != .choice) return cx.refuse("the adapter head scores choice questions only");
     const prompt_text = try renderPrompt(srv, cx, word.content);
     const prompt_ids = try encodePrompt(srv, cx, prompt_text);
