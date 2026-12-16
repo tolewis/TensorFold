@@ -36,7 +36,7 @@ const Prepared = struct {
     n_options: usize = 2,
 };
 
-const Scored = struct { logits: []f64, logsumexp: f64 };
+const Scored = struct { logits: []f64, logsumexp: f64, hidden: []f32 = &.{} };
 
 pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     var cx: Cx = .{ .a = a };
@@ -297,7 +297,11 @@ fn contentOf(a: Allocator, input: []const u8, lines: []const []const u8) Allocat
 fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.Refused!Prepared {
     var adapter = false;
     if (question == .object) {
+<<<<<<< HEAD
         if (question.get("adapter")) |v| { adapter = v == .bool and v.bool; }
+=======
+        if (question.get("adapter")) |v| adapter = v == .bool and v.bool;
+>>>>>>> 90f1cd66af (fix(xpu): scoreFn of(ptr), adapter flag braces)
     }
     const word = try wording(cx, input, question);
     const prompt_text = try renderPrompt(srv, cx, word.content);
@@ -375,8 +379,9 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
     const hidden = cx.a.alloc(f32, head.hidden_size) catch return error.OutOfMemory;
     @memset(hidden, 0);
     srv.engine.readoutHidden(item.prompt_ids, hidden) catch |e| switch (e) {
-        .Failed => return cx.refuse("the hidden stopped at the readout"),
-        .Unsupported, .Refused => return error.NotAllowed,
+        error.Failed => return cx.fail(.server, "decision adapter failed", .{}),
+        error.Unsupported => return cx.refuse("decision adapter is not supported by this engine yet"),
+        error.Refused => return cx.refuse("decision adapter refused"),
     };
     const logits = try cx.a.alloc(f64, item.n_options);
     adapter_head.logits(head.weight, head.max_options, head.hidden_size, hidden, logits);
