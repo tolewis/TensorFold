@@ -32,8 +32,8 @@ pub fn load(a: Allocator) LoadError!Head {
 fn readWeightData(a: Allocator, file: std.fs.File, name: []const u8) LoadError![]const u8 {
     const header_len = blk: {
         var len_bytes: [8]u8 = undefined;
-        file.readAll(len_bytes[0..8]) catch return LoadError.BadHead;
-        break :blk std.mem.bytesToValue(u32, len_bytes[0..4]);
+        file.readAll(len_bytes) catch return LoadError.BadHead;
+        break :blk std.mem.bytesToValue(u64, len_bytes);
     };
     const header = try a.alloc(u8, header_len);
     file.readAll(header) catch return LoadError.BadHead;
@@ -66,12 +66,13 @@ fn readAll(a: Allocator, f: std.fs.File) LoadError![]u8 {
 }
 
 /// logit_o = sum(hidden[i] * rows[i * max_options + o]); rows is f32 [w_dim, max_options].
-pub fn logits(weight: []const u8, max_options: usize, w_dim: usize, hidden: []const f32, out: []f64) void {
-    const rows = std.mem.bytesToValue([]const f32, weight[0 .. w_dim * max_options * 4]);
+pub fn logits(weight: []const u8, max_options: usize, w_dim: usize, hidden: []const u16, out: []f64) void {
+    const rows = std.mem.bytesAsSlice(f32, weight[0 .. w_dim * max_options * 4]);
+    const hiddenf = hidden;
     for (0..out.len) |o| {
         var sum: f32 = 0;
         for (0..w_dim) |i| {
-            sum += hidden[i] * rows[i * max_options + o];
+            sum += bits(hiddenf[i]) * rows[i * max_options + o];
         }
         out[o] = sum;
     }

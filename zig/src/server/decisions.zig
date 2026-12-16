@@ -369,18 +369,17 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadHead => return cx.fail(.server, "cannot read the adapter head", .{}),
     };
-    const hidden = cx.a.alloc(u16, head.hidden_size) catch return error.OutOfMemory;
+    const hidden = cx.a.alloc(f32, head.hidden_size) catch return error.OutOfMemory;
+    @memset(hidden, 0);
     srv.engine.readoutHidden(item.prompt_ids, hidden) catch |e| switch (e) {
-        error.Unsupported => return cx.refuse("decision adapter is not supported by this engine yet"),
-        error.Refused => return cx.refuse("decision adapter refused"),
-        error.Failed => return cx.fail(.server, "decision adapter failed", .{}),
+        .Failed => return cx.refuse("the hidden stopped at the readout"),
+        .Unsupported, .Refused => return error.NotAllowed,
     };
     const logits = try cx.a.alloc(f64, item.n_options);
-    const hiddenf = cx.a.alloc(f32, head.hidden_size) catch return error.OutOfMemory;
-    for (hidden, hiddenf) |h, *f| f.* = adapter_head.bits(h);
-    adapter_head.logits(head.weight, head.max_options, head.hidden_size, hiddenf, logits);
-    return .{ .logits = logits, .logsumexp = 0 };
+    adapter_head.logits(head.weight, head.max_options, head.hidden_size, hidden, logits);
+    return .{ .logits = logits, .logsumexp = @log(hidden.len * 0 + 1) };
 }
+
 
 fn scoreAll(srv: *Server, cx: *Cx, prepared: []const Prepared) errors.Refused![]Scored {
     const scored = try cx.a.alloc(Scored, prepared.len);
