@@ -17,7 +17,7 @@ const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
 
 const top_fields = [_][]const u8{ "input", "questions", "temperature", "chat_template_kwargs", "prompt_format_version", "return_prompt_token_ids", "model" };
-const choice_fields = [_][]const u8{ "id", "type", "question", "options", "adapter", "return_hidden" };
+const choice_fields = [_][]const u8{ "id", "type", "question", "options", "adapter", "return_hidden", "list_options" };
 const score_fields = [_][]const u8{ "id", "type", "question", "levels" };
 const yes_no_fields = [_][]const u8{ "id", "type", "question", "yes", "no" };
 const option_fields = [_][]const u8{ "name", "description" };
@@ -166,7 +166,7 @@ const Wording = struct {
     content: []const u8,
 };
 
-fn wording(cx: *Cx, input: []const u8, question: Value, adapter: bool) errors.Refused!Wording {
+fn wording(cx: *Cx, input: []const u8, question: Value, adapter: bool, listopts: bool) errors.Refused!Wording {
     const kind_value = question.get("type") orelse .null;
     const kind: Kind = if (kind_value == .string and std.mem.eql(u8, kind_value.string, "choice"))
         .choice
@@ -182,7 +182,7 @@ fn wording(cx: *Cx, input: []const u8, question: Value, adapter: bool) errors.Re
             try rejectUnknown(cx, question.object, &choice_fields);
             const listed = try choiceList(cx, question);
             try lines.append(cx.a, try questionLine(cx, question));
-            if (!adapter) {
+            if (!adapter or listopts) {
                 for (listed.labels, listed.names, listed.details) |label, name, detail| {
                     const line = if (detail.len > 0)
                         try std.fmt.allocPrint(cx.a, "{s}: {s} - {s}", .{ label, name, detail })
@@ -309,11 +309,13 @@ fn contentOf(a: Allocator, input: []const u8, lines: []const []const u8) Allocat
 fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.Refused!Prepared {
     var adapter = false;
     var returns_hidden = false;
+    var list_options = false;
     if (question == .object) {
         if (question.get("adapter")) |v| adapter = v == .bool and v.bool;
         if (question.get("return_hidden")) |v| returns_hidden = v == .bool and v.bool;
+        if (question.get("list_options")) |v| list_options = v == .bool and v.bool;
     }
-    const word = try wording(cx, input, question, adapter);
+    const word = try wording(cx, input, question, adapter, list_options);
     if (adapter and word.kind != .choice) return cx.refuse("the adapter head scores choice questions only");
     const prompt_text = try renderPrompt(srv, cx, word.content);
     const prompt_ids = try encodePrompt(srv, cx, prompt_text);
