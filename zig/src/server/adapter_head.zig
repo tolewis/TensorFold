@@ -45,13 +45,15 @@ fn readWeightData(a: Allocator, io: std.Io, file: std.Io.File, name: []const u8)
     const dtype = tensor.object.get("dtype") orelse return LoadError.BadHead;
     if (!std.mem.eql(u8, dtype.string, "F32")) return LoadError.BadHead;
     const shape = tensor.object.get("shape") orelse return LoadError.BadHead;
+    const offsets = tensor.object.get("data_offsets") orelse return LoadError.BadHead;
+    const start: usize = @intCast(offsets.array.items[0].integer);
     const total = blk: {
         var total: usize = 1;
         for (shape.array.items) |dim| total *= @intCast(dim.integer);
         break :blk total * 4;
     };
     const data = try a.alloc(u8, total);
-    if ((file.readPositionalAll(io, data, 8 + header_len) catch return LoadError.BadHead) != data.len) return LoadError.BadHead;
+    if ((file.readPositionalAll(io, data, 8 + header_len + start) catch return LoadError.BadHead) != data.len) return LoadError.BadHead;
     return data;
 }
 
