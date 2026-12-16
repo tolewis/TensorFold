@@ -1094,7 +1094,7 @@ pub const Runner = struct {
         const src = off(a0.mixed, (rows - 1) * hdims * 2);
         const buf = try r.gpa.alloc(u8, hdims * 2);
         defer r.gpa.free(buf);
-        try d0.copy(buf, src, hdims * 2);
+        try d0.copy(buf.ptr, src, hdims * 2);
         try d0.sync();
         const pair = @as([*]const u16, @ptrCast(buf))[0..hdims];
         for (0..hdims) |i| {

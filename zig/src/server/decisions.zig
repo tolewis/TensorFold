@@ -368,7 +368,7 @@ fn labelRefuse(cx: *Cx, label: []const u8) errors.Refused {
 
 /// Scores a question through the adapter head: readout hidden, then dot with the head weight.
 fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
-    const head = adapter_head.load(cx.a) catch |e| switch (e) {
+    const head = adapter_head.load(cx.a, srv.io) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadHead => return cx.fail(.server, "cannot read the adapter head", .{}),
     };

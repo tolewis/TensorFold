@@ -210,7 +210,7 @@ pub const LaneHost = struct {
     fn readoutHiddenFn(ctx: *anyopaque, prompt: []const u32, hidden: []f32) error{ Failed, Unsupported }!void {
         const h = self(ctx);
         const f = h.core.backend.vtable.readout_hidden orelse return error.Unsupported;
-        return f(h.core.backend.ptr, prompt, hidden);
+        return f(h.core.backend.ptr, prompt, hidden) catch return error.Failed;
     }
 
     fn infoFn(ctx: *anyopaque) Info {
