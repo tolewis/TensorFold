@@ -37,7 +37,7 @@ const Prepared = struct {
     n_options: usize = 2,
 };
 
-const Scored = struct { logits: []f64, logsumexp: f64, hidden: []f32 = &.{} };
+const Scored = struct { logits: []f64, logsumexp: f64, hidden: []f32 = &.{}, option_token_ids: []const []const u32 = &.{}, option_embs: []const f32 = &.{} };
 
 pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     var cx: Cx = .{ .a = a };
@@ -395,6 +395,7 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
         error.Refused => return cx.refuse("decision adapter refused"),
     };
     const option_embs = try cx.a.alloc(f32, item.n_options * head.hidden_size);
+    const option_token_ids = try cx.a.alloc([]const u32, item.n_options);
     for (0..item.n_options) |o| {
         const name = item.names[o];
         const detail = if (o < item.details.len) item.details[o] else "";
@@ -403,6 +404,7 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
             error.OutOfMemory => return error.OutOfMemory,
             error.Template => return cx.fail(.request, "cannot tokenize option text", .{}),
         };
+        option_token_ids[o] = ids;
         const token_embs = try cx.a.alloc(f32, ids.len * head.hidden_size);
         srv.engine.fetchEmbedRows(ids, token_embs) catch |e| switch (e) {
             error.Failed => return cx.fail(.server, "decision adapter failed", .{}),
@@ -422,7 +424,7 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
     }
     const logits = try cx.a.alloc(f64, item.n_options);
     adapter_head.logits(head.q, head.p, head.hidden_size, head.rank, hidden, option_embs, item.n_options, logits);
-    return .{ .logits = logits, .logsumexp = 0, .hidden = hidden };
+    return .{ .logits = logits, .logsumexp = 0, .hidden = hidden, .option_token_ids = option_token_ids, .option_embs = option_embs };
 }
 
 fn scoreAll(srv: *Server, cx: *Cx, prepared: []const Prepared) errors.Refused![]Scored {
@@ -461,6 +463,24 @@ fn build(cx: *Cx, body: Value, prepared: []const Prepared, scored: []const Score
             const items = try a.alloc(Value, row.hidden.len);
             for (row.hidden, items) |h, *slot| slot.* = .{ .float = h };
             try one.put(a, "hidden", .{ .array = items });
+            if (row.option_token_ids.len > 0) {
+                const ids_arr = try a.alloc(Value, row.option_token_ids.len);
+                for (row.option_token_ids, ids_arr) |ids, *slot| {
+                    const inner = try a.alloc(Value, ids.len);
+                    for (ids, inner) |id, *s2| s2.* = .{ .integer = @intCast(id) };
+                    slot.* = .{ .array = inner };
+                }
+                try one.put(a, "option_token_ids", .{ .array = ids_arr });
+            }
+            if (row.option_embs.len > 0) {
+                const embs_arr = try a.alloc(Value, row.option_token_ids.len);
+                for (0..row.option_token_ids.len) |o| {
+                    const inner = try a.alloc(Value, 5);
+                    for (0..5) |d| inner[d] = .{ .float = row.option_embs[o * 2048 + d] };
+                    embs_arr[o] = .{ .array = inner };
+                }
+                try one.put(a, "option_embs_head", .{ .array = embs_arr });
+            }
         }
         try one.put(a, "label_mass", .{ .float = labelMass(row.logits, row.logsumexp) });
         switch (item.kind) {
