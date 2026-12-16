@@ -8,8 +8,8 @@ pub const Ask = struct {
     kind: enum { score, decide, readout_hidden } = .score,
     /// The prompt scored, or the decision's trunk.
     prompt: []const u32,
-    labels: []const u32,
-    logits: []f64,
+    labels: []const u32 = &.{},
+    logits: []f64 = &.{},
     hidden: []f32 = &.{},
     mass: bool = false,
     branches: []const []const u32 = &.{},
