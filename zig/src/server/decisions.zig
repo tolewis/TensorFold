@@ -467,7 +467,7 @@ fn build(cx: *Cx, body: Value, prepared: []const Prepared, scored: []const Score
                 const ids_arr = try a.alloc(Value, row.option_token_ids.len);
                 for (row.option_token_ids, ids_arr) |ids, *slot| {
                     const inner = try a.alloc(Value, ids.len);
-                    for (ids, inner) |id, *s2| s2.* = .{ .integer = @intCast(id) };
+                    for (ids, inner) |id, *s2| s2.* = .{ .int = try std.fmt.allocPrint(a, "{d}", .{id}) };
                     slot.* = .{ .array = inner };
                 }
                 try one.put(a, "option_token_ids", .{ .array = ids_arr });
