@@ -138,7 +138,7 @@ routes still require when keys are on. Without the flag no reply carries a CORS 
 | `POST /score`, `POST /v1/score` | Text-pair scores in request order, using the configured reranker |
 | `POST /rerank`, `POST /v1/rerank` | Ranked documents; a `texts` body selects the TEI response shape |
 | `POST /v2/rerank` | Cohere-style ranked `results` over the same score hook |
-| `POST /v1/decisions` | Choice, score, and yes/no probabilities from the next-token logits; no text is generated |
+| `POST /v1/decisions` | Choice, score, and yes/no probabilities from the next-token logits; no text is generated. Decision objects take `adapter: true` (the adapter head scores from readout hidden instead of decode) and `return_hidden: true` (adds `"hidden"`: 2048 f32 values per answer) |
 | `POST /v1/imprint/resume` | How much of a chat body's conversation resumes, and from where ([on disk](#conversations-on-disk)) |
 | `POST /v1/imprint/load` | A chat body's conversation state read from disk into RAM now |
 | `DELETE /v1/imprint` | This model's conversation states on disk forgotten |
