@@ -2,6 +2,7 @@
 const std = @import("std");
 const json = @import("json");
 const errors = @import("errors.zig");
+const adapter_head = @import("adapter_head.zig");
 const fields = @import("fields.zig");
 const pyrepr = @import("pyrepr.zig");
 const reply_text = @import("reply_text.zig");
@@ -16,7 +17,7 @@ const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
 
 const top_fields = [_][]const u8{ "input", "questions", "temperature", "chat_template_kwargs", "prompt_format_version", "return_prompt_token_ids", "model" };
-const choice_fields = [_][]const u8{ "id", "type", "question", "options" };
+const choice_fields = [_][]const u8{ "id", "type", "question", "options", "adapter", "return_hidden" };
 const score_fields = [_][]const u8{ "id", "type", "question", "levels" };
 const yes_no_fields = [_][]const u8{ "id", "type", "question", "yes", "no" };
 const option_fields = [_][]const u8{ "name", "description" };
@@ -30,6 +31,8 @@ const Prepared = struct {
     names: []const []const u8,
     prompt_ids: []const u32,
     label_ids: []const u32,
+    adapter: bool = false,
+    n_options: usize = 2,
 };
 
 const Scored = struct { logits: []f64, logsumexp: f64 };
@@ -291,6 +294,8 @@ fn contentOf(a: Allocator, input: []const u8, lines: []const []const u8) Allocat
 }
 
 fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.Refused!Prepared {
+    var adapter = false;
+    if (question == .object) if (question.get("adapter")) |v| adapter = v == .bool and v.bool;
     const word = try wording(cx, input, question);
     const prompt_text = try renderPrompt(srv, cx, word.content);
     const prompt_ids = try encodePrompt(srv, cx, prompt_text);
@@ -301,7 +306,9 @@ fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.
         .kind = word.kind,
         .names = word.names,
         .prompt_ids = prompt_ids,
-        .label_ids = try labelIds(srv, cx, prompt_text, prompt_ids, word.labels),
+        .label_ids = if (adapter) &.{} else try labelIds(srv, cx, prompt_text, prompt_ids, word.labels),
+        .adapter = adapter,
+        .n_options = word.names.len,
     };
 }
 
@@ -356,9 +363,30 @@ fn labelRefuse(cx: *Cx, label: []const u8) errors.Refused {
     return cx.fail(.request, "the answer label {s} is not one distinct token after the chat prompt for this tokenizer, so this model is not supported", .{pyrepr.repr(cx.a, .{ .string = label }) catch label});
 }
 
+/// Scores a question through the adapter head: readout hidden, then dot with the head weight.
+fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
+    const head = adapter_head.load(cx.a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadHead => return cx.fail(.server, "cannot read the adapter head", .{}),
+    };
+    const hidden = cx.a.alloc(u16, head.hidden_size) catch return error.OutOfMemory;
+    srv.engine.readoutHidden(item.prompt_ids, hidden) catch |e| switch (e) {
+        error.Unsupported => return cx.refuse("decision adapter is not supported by this engine yet"),
+        error.Refused => return cx.refuse("decision adapter refused"),
+        error.Failed => return cx.fail(.server, "decision adapter failed", .{}),
+    };
+    const logits = try cx.a.alloc(f64, item.n_options);
+    adapter_head.logits(head.weight, head.max_options, head.hidden_size, hidden, logits) catch return cx.refuse("the head shape does not match the options");
+    return .{ .logits = logits, .logsumexp = 0 };
+}
+
 fn scoreAll(srv: *Server, cx: *Cx, prepared: []const Prepared) errors.Refused![]Scored {
     const scored = try cx.a.alloc(Scored, prepared.len);
     for (prepared, scored) |item, *row| {
+        if (item.adapter) {
+            row.* = try adapterScore(srv, cx, item);
+            continue;
+        }
         const logits = try cx.a.alloc(f64, item.label_ids.len);
         @memset(logits, 0);
         const logsumexp = srv.engine.score(item.prompt_ids, item.label_ids, logits, true) catch |e| switch (e) {
