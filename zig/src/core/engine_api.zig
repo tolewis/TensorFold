@@ -378,6 +378,8 @@ pub const Engine = struct {
         decide: ?*const fn (ctx: *anyopaque, d: *Decision) error{ Failed, Refused }!void = null,
         /// The last token's readout hidden (2048 f32 values) after `prompt` prefills; no logits, no decode.
         readout_hidden: ?*const fn (ctx: *anyopaque, prompt: []const u32, hidden: []f32) error{ Failed, Unsupported }!void = null,
+        /// The backbone's input embedding rows for `ids`, f32 [ids.len, hidden_size].
+        fetch_embed: ?*const fn (ctx: *anyopaque, ids: []const u32, out: []f32) error{ Failed, Unsupported }!void = null,
         /// Queue `request` for the family's learner; it stays valid until `done`. Null: this engine does not learn.
         learn: ?*const fn (ctx: *anyopaque, request: *const LearnRequest, sink: LearnSink) LearnError!void = null,
         /// Recall's record for every later request's drafts and writes, before any request (null: no record read).
@@ -469,6 +471,12 @@ pub const Engine = struct {
     pub fn readoutHidden(e: Engine, prompt: []const u32, hidden: []f32) error{ Failed, Refused, Unsupported }!void {
         const f = e.vtable.readout_hidden orelse return error.Unsupported;
         return f(e.ctx, prompt, hidden);
+    }
+
+    /// The input-embedding lookup hook, or Unsupported when this engine keeps none.
+    pub fn fetchEmbedRows(e: Engine, ids: []const u32, out: []f32) error{ Failed, Refused, Unsupported }!void {
+        const f = e.vtable.fetch_embed orelse return error.Unsupported;
+        return f(e.ctx, ids, out);
     }
 
     /// The Sliding Weights hook, or Unsupported when this engine does not learn.

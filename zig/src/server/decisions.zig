@@ -29,6 +29,7 @@ const Prepared = struct {
     id: []const u8,
     kind: Kind,
     names: []const []const u8,
+    details: []const []const u8 = &.{},
     prompt_ids: []const u32,
     label_ids: []const u32,
     adapter: bool = false,
@@ -160,6 +161,7 @@ fn questionWhere(cx: *Cx, question: Value, index: usize) Allocator.Error![]const
 const Wording = struct {
     kind: Kind,
     names: []const []const u8,
+    details: []const []const u8,
     labels: []const []const u8,
     content: []const u8,
 };
@@ -175,7 +177,7 @@ fn wording(cx: *Cx, input: []const u8, question: Value) errors.Refused!Wording {
     else
         return cx.fail(.request, "unknown question type {s}", .{try pyrepr.repr(cx.a, kind_value)});
     var lines: std.ArrayList([]const u8) = .empty;
-    const names, const labels = switch (kind) {
+    const names, const details, const labels = switch (kind) {
         .choice => blk: {
             try rejectUnknown(cx, question.object, &choice_fields);
             const listed = try choiceList(cx, question);
@@ -187,14 +189,14 @@ fn wording(cx: *Cx, input: []const u8, question: Value) errors.Refused!Wording {
                     try std.fmt.allocPrint(cx.a, "{s}: {s}", .{ label, name });
                 try lines.append(cx.a, line);
             }
-            break :blk .{ listed.names, listed.labels };
+            break :blk .{ listed.names, listed.details, listed.labels };
         },
         .score => blk: {
             try rejectUnknown(cx, question.object, &score_fields);
             const listed = try scoreList(cx, question);
             try lines.append(cx.a, try questionLine(cx, question));
             for (listed.labels, listed.details) |label, detail| try lines.append(cx.a, try std.fmt.allocPrint(cx.a, "{s}: {s}", .{ label, detail }));
-            break :blk .{ listed.names, listed.labels };
+            break :blk .{ listed.names, listed.details, listed.labels };
         },
         .yes_no => blk: {
             try rejectUnknown(cx, question.object, &yes_no_fields);
@@ -206,7 +208,7 @@ fn wording(cx: *Cx, input: []const u8, question: Value) errors.Refused!Wording {
             if (yes.len > 0) try lines.append(cx.a, try std.fmt.allocPrint(cx.a, "yes: {s}", .{yes}));
             if (no.len > 0) try lines.append(cx.a, try std.fmt.allocPrint(cx.a, "no: {s}", .{no}));
             const names = [_][]const u8{ "yes", "no" };
-            break :blk .{ try cx.a.dupe([]const u8, &names), try cx.a.dupe([]const u8, &names) };
+            break :blk .{ try cx.a.dupe([]const u8, &names), &.{}, try cx.a.dupe([]const u8, &names) };
         },
     };
     const closing = switch (kind) {
@@ -215,7 +217,7 @@ fn wording(cx: *Cx, input: []const u8, question: Value) errors.Refused!Wording {
         .yes_no => "Answer with yes or no only.",
     };
     try lines.append(cx.a, closing);
-    return .{ .kind = kind, .names = names, .labels = labels, .content = try contentOf(cx.a, input, lines.items) };
+    return .{ .kind = kind, .names = names, .details = details, .labels = labels, .content = try contentOf(cx.a, input, lines.items) };
 }
 
 const Listed = struct {
@@ -302,6 +304,7 @@ fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.
         if (question.get("return_hidden")) |v| returns_hidden = v == .bool and v.bool;
     }
     const word = try wording(cx, input, question);
+    if (adapter and word.kind != .choice) return cx.refuse("the adapter head scores choice questions only");
     const prompt_text = try renderPrompt(srv, cx, word.content);
     const prompt_ids = try encodePrompt(srv, cx, prompt_text);
     try thinkOpen(cx, prompt_text);
@@ -310,6 +313,7 @@ fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.
         .id = question.strField("id") orelse "",
         .kind = word.kind,
         .names = word.names,
+        .details = word.details,
         .prompt_ids = prompt_ids,
         .label_ids = if (adapter) &.{} else try labelIds(srv, cx, prompt_text, prompt_ids, word.labels),
         .adapter = adapter,
@@ -382,8 +386,34 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
         error.Unsupported => return cx.refuse("decision adapter is not supported by this engine yet"),
         error.Refused => return cx.refuse("decision adapter refused"),
     };
+    const option_embs = try cx.a.alloc(f32, item.n_options * head.hidden_size);
+    for (0..item.n_options) |o| {
+        const name = item.names[o];
+        const detail = if (o < item.details.len) item.details[o] else "";
+        const text = if (detail.len > 0) try std.fmt.allocPrint(cx.a, "{s} {s}", .{ name, detail }) else name;
+        const ids = srv.text.encodePlain(cx.a, text) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Template => return cx.fail(.request, "cannot tokenize option text", .{}),
+        };
+        const token_embs = try cx.a.alloc(f32, ids.len * head.hidden_size);
+        srv.engine.fetchEmbedRows(ids, token_embs) catch |e| switch (e) {
+            error.Failed => return cx.fail(.server, "decision adapter failed", .{}),
+            error.Unsupported => return cx.refuse("decision adapter is not supported by this engine yet"),
+            error.Refused => return cx.refuse("decision adapter refused"),
+        };
+        const dst = option_embs[o * head.hidden_size ..][0..head.hidden_size];
+        @memset(dst, 0);
+        if (ids.len > 0) {
+            for (0..ids.len) |t| {
+                const src = token_embs[t * head.hidden_size ..][0..head.hidden_size];
+                for (dst, src) |*d, v| d.* += v;
+            }
+            const inv: f32 = 1.0 / @as(f32, @floatFromInt(ids.len));
+            for (dst) |*d| d.* *= inv;
+        }
+    }
     const logits = try cx.a.alloc(f64, item.n_options);
-    adapter_head.logits(head.weight, head.max_options, head.hidden_size, hidden, logits);
+    adapter_head.logits(head.q, head.p, head.hidden_size, head.rank, hidden, option_embs, item.n_options, logits);
     return .{ .logits = logits, .logsumexp = 0, .hidden = hidden };
 }
 

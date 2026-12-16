@@ -1,17 +1,18 @@
-// The adapter head: trained weights, applied as dot products on readout hidden rows.
+// The adapter head: bilinear low-rank weights over option text embeddings.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Head = struct {
-    weight: []const u8, // bf16 [hidden_size, max_options], row-major
+    q: []const u8, // f32 [hidden_size, rank], row-major
+    p: []const u8, // f32 [hidden_size, rank], row-major
     hidden_size: usize,
-    max_options: usize,
+    rank: usize,
 };
 
 pub const LoadError = error{ BadHead, OutOfMemory };
 
-/// Loads head_config.json (hidden_size, max_options) and reads head_weight.safetensors
-/// (8-byte little-endian header length, json header, tensor data).
+/// Loads head_config.json (hidden_size, rank) and reads head_weight.safetensors
+/// (8-byte little-endian header length, json header, tensor data) for head_q/head_p.
 pub fn load(a: Allocator, io: std.Io) LoadError!Head {
     const cfg_path = if (std.c.getenv("TF_ADAPTER_HEAD_CONFIG")) |v| std.mem.span(v) else return LoadError.BadHead;
     const weight_path = if (std.c.getenv("TF_ADAPTER_HEAD_WEIGHTS")) |v| std.mem.span(v) else return LoadError.BadHead;
@@ -22,10 +23,12 @@ pub fn load(a: Allocator, io: std.Io) LoadError!Head {
     const cfg_bytes = try readAll(a, io, cfg);
     const cfg_json = std.json.parseFromSlice(std.json.Value, a, cfg_bytes, .{}) catch return LoadError.BadHead;
     const head_size = asUsize(cfg_json.value.object.get("hidden_size"));
-    const n_options = asUsize(cfg_json.value.object.get("max_options"));
-    const weight = try readWeightData(a, io, weight_file, "head_weight");
-    if (weight.len < head_size * n_options * 2) return LoadError.BadHead;
-    return .{ .weight = weight, .hidden_size = head_size, .max_options = n_options };
+    const rank = asUsize(cfg_json.value.object.get("rank"));
+    if (head_size == 0 or rank == 0) return LoadError.BadHead;
+    const q = try readWeightData(a, io, weight_file, "head_q");
+    const p = try readWeightData(a, io, weight_file, "head_p");
+    if (q.len < head_size * rank * 4 or p.len < head_size * rank * 4) return LoadError.BadHead;
+    return .{ .q = q, .p = p, .hidden_size = head_size, .rank = rank };
 }
 
 /// The named tensor's bytes from a safetensors file: 8-byte header length, json, then data.
@@ -40,7 +43,7 @@ fn readWeightData(a: Allocator, io: std.Io, file: std.Io.File, name: []const u8)
     const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return LoadError.BadHead;
     const tensor = parsed.value.object.get(name) orelse return LoadError.BadHead;
     const dtype = tensor.object.get("dtype") orelse return LoadError.BadHead;
-    if (!std.mem.eql(u8, dtype.string, "F32")) return LoadError.BadHead; // the train loop's dtype
+    if (!std.mem.eql(u8, dtype.string, "F32")) return LoadError.BadHead;
     const shape = tensor.object.get("shape") orelse return LoadError.BadHead;
     const total = blk: {
         var total: usize = 1;
@@ -66,15 +69,27 @@ fn readAll(a: Allocator, io: std.Io, f: std.Io.File) LoadError![]u8 {
     return buf;
 }
 
-/// logit_o = sum(hidden[i] * rows[i * max_options + o]); rows is f32 [w_dim, max_options].
-pub fn logits(weight: []const u8, max_options: usize, w_dim: usize, hidden: []const f32, out: []f64) void {
-    const rows = std.mem.bytesAsSlice(f32, weight[0 .. w_dim * max_options * 4]);
-    for (0..out.len) |o| {
+/// Bilinear score: logit_o = (hidden @ Q) . (option_emb_o @ P).
+/// q/p are f32 [hidden_size, rank]; option_embs is f32 [n_options, hidden_size].
+pub fn logits(q_bytes: []const u8, p_bytes: []const u8, hidden_size: usize, rank: usize, hidden: []const f32, option_embs: []const f32, n_options: usize, out: []f64) void {
+    const q_rows = std.mem.bytesAsSlice(f32, q_bytes[0 .. hidden_size * rank * 4]);
+    const p_rows = std.mem.bytesAsSlice(f32, p_bytes[0 .. hidden_size * rank * 4]);
+    var qv: [256]f32 = undefined;
+    const r = @min(rank, qv.len);
+    for (0..r) |k| {
         var sum: f32 = 0;
-        for (0..w_dim) |i| {
-            sum += hidden[i] * rows[i * max_options + o];
+        for (0..hidden_size) |i| sum += hidden[i] * q_rows[i * rank + k];
+        qv[k] = sum;
+    }
+    for (0..n_options) |o| {
+        const e = option_embs[o * hidden_size ..][0..hidden_size];
+        var score: f32 = 0;
+        for (0..r) |k| {
+            var pv: f32 = 0;
+            for (0..hidden_size) |i| pv += e[i] * p_rows[i * rank + k];
+            score += qv[k] * pv;
         }
-        out[o] = sum;
+        out[o] = score;
     }
 }
 

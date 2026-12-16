@@ -5,12 +5,14 @@ const LaneHost = @import("lane_host.zig").LaneHost;
 
 /// One scoring question, on the asking thread's stack until `done`: a prompt's labels, or a decision's branches.
 pub const Ask = struct {
-    kind: enum { score, decide, readout_hidden } = .score,
+    kind: enum { score, decide, readout_hidden, fetch_embed } = .score,
     /// The prompt scored, or the decision's trunk.
     prompt: []const u32,
     labels: []const u32 = &.{},
     logits: []f64 = &.{},
     hidden: []f32 = &.{},
+    ids: []const u32 = &.{},
+    embed_out: []f32 = &.{},
     mass: bool = false,
     branches: []const []const u32 = &.{},
     counts: []const usize = &.{},
@@ -41,6 +43,15 @@ pub fn score(ctx: *anyopaque, prompt: []const u32, labels: []const u32, logits: 
 pub fn readoutHidden(ctx: *anyopaque, prompt: []const u32, hidden: []f32) error{ Failed, Unsupported }!void {
     const h: *LaneHost = @ptrCast(@alignCast(ctx));
     var ask: Ask = .{ .kind = .readout_hidden, .prompt = prompt, .hidden = hidden };
+    try put(h, &ask);
+    if (ask.unsupported) return error.Unsupported;
+    if (ask.failed) return error.Failed;
+}
+
+/// Engine.fetchEmbedRows: queued for the engine thread, which copies the backbone's input embedding rows.
+pub fn fetchEmbedRows(ctx: *anyopaque, ids: []const u32, out: []f32) error{ Failed, Unsupported }!void {
+    const h: *LaneHost = @ptrCast(@alignCast(ctx));
+    var ask: Ask = .{ .kind = .fetch_embed, .ids = ids, .embed_out = out };
     try put(h, &ask);
     if (ask.unsupported) return error.Unsupported;
     if (ask.failed) return error.Failed;
@@ -133,6 +144,20 @@ pub fn answer(h: *LaneHost) void {
                         a.unsupported = true;
                     } else {
                         std.log.warn("lane host: a readout hidden failed ({s})", .{@errorName(err)});
+                        a.failed = true;
+                    }
+                }
+            },
+            .fetch_embed => {
+                const run = backend.vtable.fetch_embed orelse {
+                    a.unsupported = true;
+                    continue;
+                };
+                if (run(backend.ptr, a.ids, a.embed_out)) |_| {} else |err| {
+                    if (err == error.Unsupported) {
+                        a.unsupported = true;
+                    } else {
+                        std.log.warn("lane host: a fetch embed failed ({s})", .{@errorName(err)});
                         a.failed = true;
                     }
                 }

@@ -1106,6 +1106,40 @@ pub const Runner = struct {
         }
     }
 
+    /// Copies the backbone's input embedding rows for `ids` to host as f32 [ids.len, hidden_size].
+    pub fn fetchEmbedRows(r: *Runner, ids: []const u32, out: []f32) !void {
+        if (ids.len == 0) return;
+        const d0 = &r.devs[0];
+        const ew = r.weights[0].embed;
+        const hdims = r.shp.ms.dims;
+        const ids_bytes = ids.len * 4;
+        const out_bytes = ids.len * hdims * 2;
+        const ids_dev = try d0.allocBuf(ids_bytes);
+        defer d0.freeBuf(ids_dev, ids_bytes);
+        const out_dev = try d0.allocBuf(out_bytes);
+        defer d0.freeBuf(out_dev, out_bytes);
+        try d0.copyIn(ids_dev, std.mem.sliceAsBytes(ids));
+        if (ew.dense) {
+            try d0.launch(d0.k.embed_bf16, .{ .x = @intCast(ids.len) }, .{ ids_dev, ew.w, out_dev, @as(i32, @intCast(hdims)), @as(i32, 1) });
+        } else {
+            try d0.launch(d0.k.embed_q4, .{ .x = @intCast(ids.len) }, .{ ids_dev, ew.w, ew.s.?, ew.b.?, out_dev, @as(i32, @intCast(hdims)), @as(i32, 1) });
+        }
+        try d0.sync();
+        if (d0.staging.len < out_bytes) {
+            const cap: usize = @max(out_bytes, 8 << 20);
+            d0.staging = @as([*]u8, @ptrCast(try d0.g.hostAlloc(cap)))[0..cap];
+        }
+        try d0.copy(d0.staging.ptr, out_dev, out_bytes);
+        try d0.sync();
+        for (0..ids.len) |row| {
+            for (0..hdims) |i| {
+                const pair = std.mem.readInt(u16, d0.staging[(row * hdims + i) * 2 ..][0..2], .little);
+                const t = @as(u32, pair) << 16;
+                out[row * hdims + i] = @as(*const f32, @ptrCast(&t)).*;
+            }
+        }
+    }
+
     /// `prompt` + labels -> row at the last forward, label logits in out, and last_lse.
     pub fn promptScores(r: *Runner, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) !void {
         try r.resetSeq(r.cur);

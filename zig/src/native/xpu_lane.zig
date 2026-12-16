@@ -162,6 +162,7 @@ pub fn Xpu(comptime S: type) type {
                     .release = releaseFn,
                     .score = if (@hasDecl(S.Engine, "score")) scoreFn else null,
                     .readout_hidden = if (@hasDecl(S.Engine, "readoutHidden")) readoutHiddenFn else null,
+                    .fetch_embed = if (@hasDecl(S.Engine, "fetchEmbedRows")) fetchEmbedFn else null,
                 },
             };
         }
@@ -468,6 +469,11 @@ pub fn Xpu(comptime S: type) type {
         /// The readout hidden, on the engine thread: forward the prompt, then copy the last row of readout.mixed.
         fn readoutHiddenFn(ptr: *anyopaque, prompt: []const u32, hidden: []f32) anyerror!void {
             return of(ptr).e.readoutHidden(prompt, hidden);
+        }
+
+        /// The backbone's input embedding rows, on the engine thread.
+        fn fetchEmbedFn(ptr: *anyopaque, ids: []const u32, out: []f32) anyerror!void {
+            return of(ptr).e.fetchEmbedRows(ids, out);
         }
 
         /// Every stream's window in turn, each on its own sequence (a stream's bits never depend on the others').

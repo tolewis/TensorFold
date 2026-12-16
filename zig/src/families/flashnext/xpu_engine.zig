@@ -528,6 +528,11 @@ pub const Engine = struct {
         try e.r.fetchRowHidden(hidden, 1);
     }
 
+    /// The backbone's input embedding rows for `ids`, f32 [ids.len, hidden_size].
+    pub fn fetchEmbedRows(e: *Engine, ids: []const u32, out: []f32) !void {
+        try e.r.fetchEmbedRows(ids, out);
+    }
+
     /// Baseline decision: label logits at the row after `prompt` + the vocab logsumexp when `mass`.
     pub fn score(e: *Engine, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{ Failed, Unsupported }!f64 {
         e.r.promptScores(prompt, labels, logits, mass) catch return error.Failed;
