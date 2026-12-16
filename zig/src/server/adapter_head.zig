@@ -13,8 +13,8 @@ pub const LoadError = error{ BadHead, OutOfMemory };
 /// Loads head_config.json (hidden_size, max_options) and reads head_weight.safetensors
 /// (8-byte little-endian header length, json header, tensor data).
 pub fn load(a: Allocator) LoadError!Head {
-    const cfg_path = std.posix.getenv("TF_ADAPTER_HEAD_CONFIG") orelse return LoadError.BadHead;
-    const weight_path = std.posix.getenv("TF_ADAPTER_HEAD_WEIGHTS") orelse return LoadError.BadHead;
+    const cfg_path = if (std.c.getenv("TF_ADAPTER_HEAD_CONFIG")) |v| std.mem.span(v) else return LoadError.BadHead;
+    const weight_path = if (std.c.getenv("TF_ADAPTER_HEAD_WEIGHTS")) |v| std.mem.span(v) else return LoadError.BadHead;
     const cfg = std.fs.openFileAbsolute(cfg_path, .{}) catch return LoadError.BadHead;
     defer cfg.close();
     const weight_file = std.fs.openFileAbsolute(weight_path, .{}) catch return LoadError.BadHead;
@@ -66,13 +66,12 @@ fn readAll(a: Allocator, f: std.fs.File) LoadError![]u8 {
 }
 
 /// logit_o = sum(hidden[i] * rows[i * max_options + o]); rows is f32 [w_dim, max_options].
-pub fn logits(weight: []const u8, max_options: usize, w_dim: usize, hidden: []const u16, out: []f64) void {
+pub fn logits(weight: []const u8, max_options: usize, w_dim: usize, hidden: []const f32, out: []f64) void {
     const rows = std.mem.bytesAsSlice(f32, weight[0 .. w_dim * max_options * 4]);
-    const hiddenf = hidden;
     for (0..out.len) |o| {
         var sum: f32 = 0;
         for (0..w_dim) |i| {
-            sum += bits(hiddenf[i]) * rows[i * max_options + o];
+            sum += hidden[i] * rows[i * max_options + o];
         }
         out[o] = sum;
     }

@@ -521,9 +521,9 @@ pub const Engine = struct {
 
     /// Baseline decision: label logits at the row after `prompt` + the vocab logsumexp when `mass`.
     pub fn score(e: *Engine, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{ Failed, Unsupported }!f64 {
-        try e.r.promptScores(prompt, labels, logits, mass);
-        const out = try e.r.labelLogSum(labels, logits, mass);
-        e.r.discardRows();
+        e.r.promptScores(prompt, labels, logits, mass) catch return error.Failed;
+        const out = e.r.labelLogSum(labels, logits, mass) catch return error.Failed;
+        e.r.discardRows() catch return error.Failed;
         return out;
     }
 

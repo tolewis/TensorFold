@@ -1089,12 +1089,12 @@ pub const Runner = struct {
     /// Copies the last readout row (.mixed bf16, hidden_size values) to host as f32.
     pub fn fetchRowHidden(r: *Runner, out: []f32, rows: usize) !void {
         const d0 = &r.devs[0];
-        const a0 = &r.cur.acts[0];
+        const a0 = &r.acts[0];
         const hdims = r.shp.ms.dims;
         const src = off(a0.mixed, (rows - 1) * hdims * 2);
         const buf = try r.gpa.alloc(u8, hdims * 2);
         defer r.gpa.free(buf);
-        try d0.copy(buf, src, dims * 2);
+        try d0.copy(buf, src, hdims * 2);
         try d0.sync();
         const pair = @as([*]const u16, @ptrCast(buf))[0..hdims];
         for (0..hdims) |i| {
