@@ -6,6 +6,7 @@
 //! counts, while bounding per-user p99 ITL under asymmetric multi-tenant workloads.
 const std = @import("std");
 const lanes = @import("lanes");
+const ddtree = @import("xpu_ddtree.zig");
 const Allocator = std.mem.Allocator;
 const Stream = lanes.Stream;
 const trim = lanes.trim;
@@ -251,17 +252,124 @@ pub const DcbdTrim = struct {
         }
     }
 
-    fn chooseFn(ptr: *anyopaque, windows: []const trim.Window, _: bool, _: Allocator, out: []trim.Choice) anyerror!void {
+    fn streamTreeProbs(self: *DcbdTrim, s: *Stream, parents: []const i32, count: usize, out_f64: []f64, out_f32: *[max_drafts]f32) void {
+        @memset(out_f32, 0.0);
+        const n = @min(count, @min(parents.len, max_drafts));
+        if (n == 0) return;
+
+        var have_head = false;
+        if (self.probs_reader) |pr| {
+            have_head = pr.read(pr.ctx, s, out_f64[0..n]) catch false;
+        }
+
+        if (have_head) {
+            for (0..n) |j| {
+                const hp: f32 = @floatCast(std.math.clamp(out_f64[j], 0.0, 1.0));
+                out_f32[j] = hp;
+            }
+        } else {
+            const st = self.stats.get(s) orelse StreamStats{};
+            var depth_of: [max_drafts]usize = @splat(0);
+            for (0..n) |j| {
+                const par = parents[j];
+                const d = if (par >= 0 and par < @as(i32, @intCast(j))) depth_of[@intCast(par)] + 1 else 0;
+                depth_of[j] = @min(d, max_drafts - 1);
+                var emp_cum: f32 = 1.0;
+                for (0..depth_of[j] + 1) | step_d| emp_cum *= st.alpha_ema[step_d];
+                out_f32[j] = emp_cum;
+                out_f64[j] = emp_cum;
+            }
+        }
+
+        s.draft_chances.clearRetainingCapacity();
+        s.draft_chances.appendSlice(self.gpa, out_f64[0..n]) catch {};
+        s.draft_chances_cut = null;
+    }
+
+    fn allocRangeNodes(arena: Allocator, len: u32) ![]u32 {
+        const nodes = try arena.alloc(u32, len);
+        for (nodes, 0..) |*dst, idx| dst.* = @intCast(idx);
+        return nodes;
+    }
+
+    fn chooseFn(ptr: *anyopaque, windows: []const trim.Window, alone: bool, arena: Allocator, out: []trim.Choice) anyerror!void {
         const self: *DcbdTrim = @ptrCast(@alignCast(ptr));
         if (windows.len == 0) return;
 
-        // Single-slot verify passes (C=1) use Runner.graphs[1..16] (one slot per exact row count, zero cache thrash);
-        // keep all offered drafts above the collapse floor without snapping 7->4 rows.
+        // Single-slot verify passes (C=1) use Runner.graphs[1..16] (one slot per exact row count, zero cache thrash).
         const n = @min(windows.len, max_sessions);
         if (n == 1) {
             const w = windows[0];
             const offered = w.rows -| 1;
-            if (w.drafted and w.parents == null and offered > 0) {
+            if (w.drafted and offered > 0) {
+                if (w.parents) |parents| {
+                    var raw0: [max_drafts]f64 = @splat(0.0);
+                    var probs0: [max_drafts]f32 = @splat(0.0);
+                    const lim = @min(offered, @as(u32, @intCast(@min(parents.len, max_drafts))));
+                    self.streamTreeProbs(w.stream, parents, lim, &raw0, &probs0);
+                    if (!alone) {
+                        // Another stream is active (c >= 2): yield all +1 helper branches to the primary greedy spine!
+                        const spine: u32 = @intCast(@min(ddtree.primarySpineLen(parents[0..lim]), lim));
+                        if (spine == 0 or probs0[0] < 0.015) {
+                            out[0] = .{ .count = 0 };
+                            self.recordGrant(w.stream, 0, offered, raw0[0..lim]);
+                        } else if (spine >= offered) {
+                            out[0] = .{ .count = offered };
+                            self.recordGrant(w.stream, offered, offered, raw0[0..lim]);
+                        } else {
+                            out[0] = .{ .count = spine, .nodes = try allocRangeNodes(arena, spine) };
+                            self.recordGrant(w.stream, spine, offered, raw0[0..spine]);
+                        }
+                        return;
+                    }
+                    // Solo stream (c = 1 + 1): compare 1-tile Xe2 dpas32_8 subtree (<= 7 drafts, 8 rows = 13.85 ms)
+                    // against 2-tile wide c = 1 + 1 subtrees (8..15 drafts, 9..16 rows = 17.40 + 0.22 * (k - 7) ms).
+                    if (probs0[0] < 0.015) {
+                        out[0] = .{ .count = 0 };
+                        self.recordGrant(w.stream, 0, offered, raw0[0..lim]);
+                        return;
+                    }
+                    var sel1: [max_drafts]u32 = undefined;
+                    const n1 = ddtree.selectBestSubtree(parents[0..lim], probs0[0..lim], @min(@as(usize, 7), lim), 0.03, &sel1);
+                    var exp1: f32 = 1.0;
+                    for (sel1[0..n1]) |u| exp1 += probs0[u];
+                    const gp1 = exp1 / 13.85;
+
+                    var best_n: usize = n1;
+                    var best_gp: f32 = gp1;
+                    var best_sel: [max_drafts]u32 = sel1;
+                    if (lim > 7) {
+                        var k_cap: usize = 8;
+                        while (k_cap <= lim) : (k_cap += 1) {
+                            var sel2: [max_drafts]u32 = undefined;
+                            const n2 = ddtree.selectBestSubtree(parents[0..lim], probs0[0..lim], k_cap, 0.05, &sel2);
+                            if (n2 <= 7) break;
+                            var exp2: f32 = 1.0;
+                            for (sel2[0..n2]) |u| exp2 += probs0[u];
+                            const est2_ms: f32 = 17.40 + 0.22 * @as(f32, @floatFromInt(n2 - 7));
+                            const gp2 = exp2 / est2_ms;
+                            if (gp2 > best_gp) {
+                                best_gp = gp2;
+                                best_n = n2;
+                                best_sel = sel2;
+                            }
+                        }
+                    }
+                    if (best_n == 0) {
+                        out[0] = .{ .count = 0 };
+                        self.recordGrant(w.stream, 0, offered, raw0[0..lim]);
+                    } else if (best_n >= offered) {
+                        out[0] = .{ .count = offered };
+                        self.recordGrant(w.stream, offered, offered, raw0[0..lim]);
+                    } else {
+                        const nodes = try arena.dupe(u32, best_sel[0..best_n]);
+                        out[0] = .{ .count = @intCast(best_n), .nodes = nodes };
+                        var chosen_probs: [max_drafts]f64 = @splat(0.0);
+                        for (best_sel[0..best_n], 0..) |u, idx| chosen_probs[idx] = raw0[u];
+                        self.recordGrant(w.stream, @intCast(best_n), offered, chosen_probs[0..best_n]);
+                    }
+                    return;
+                }
                 var raw0: [max_drafts]f64 = @splat(0.0);
                 var probs0: [max_drafts]f32 = @splat(0.0);
                 const lim = @min(offered, @as(u32, max_drafts));
@@ -275,10 +383,12 @@ pub const DcbdTrim = struct {
             return;
         }
 
-        // Shared (C>=2) verify passes snap onto static_graph_buckets and prune collapsed draft tails.
+        // Shared (C>=2) verify passes yield any DDTree +1 helper branches to each stream's primary greedy spine,
+        // snap onto static_graph_buckets, and prune collapsed draft tails.
         var probs_mat: [max_sessions][max_drafts]f32 = @splat(@splat(0.0));
         var raw_mat: [max_sessions][max_drafts]f64 = @splat(@splat(0.0));
         var avail: [max_sessions]u32 = @splat(0);
+        var tree_spine: [max_sessions]bool = @splat(false);
         var itl_ratios: [max_sessions]f32 = @splat(1.0);
         var fixed_extra: u32 = 0;
         const fair_itl = self.solo_itl_ms * @max(@as(f32, 1.0), 0.65 + 0.35 * @as(f32, @floatFromInt(n)));
@@ -290,8 +400,18 @@ pub const DcbdTrim = struct {
                 avail[i] = @min(offered, @as(u32, max_drafts));
                 self.streamCumulativeProbs(w.stream, avail[i], &raw_mat[i], &probs_mat[i]);
                 if (probs_mat[i][0] < 0.015) avail[i] = 0;
+            } else if (w.drafted and w.parents != null and offered > 0) {
+                const parents = w.parents.?;
+                const lim = @min(offered, @as(u32, @intCast(@min(parents.len, max_drafts))));
+                const spine: u32 = @intCast(@min(ddtree.primarySpineLen(parents[0..lim]), lim));
+                tree_spine[i] = true;
+                avail[i] = spine;
+                if (spine > 0) {
+                    self.streamTreeProbs(w.stream, parents, spine, &raw_mat[i], &probs_mat[i]);
+                    if (probs_mat[i][0] < 0.015) avail[i] = 0;
+                }
             } else {
-                // Non-head or tree windows (forced, context copy, DDTree) run whole; reserve their extra rows.
+                // Non-head windows (forced, context copy) run whole; reserve their extra rows.
                 avail[i] = 0;
                 fixed_extra += offered;
             }
@@ -311,6 +431,14 @@ pub const DcbdTrim = struct {
                 const chosen = @min(assigned[i], offered);
                 out[i] = .{ .count = chosen };
                 self.recordGrant(w.stream, chosen, offered, raw_mat[i][0..@min(offered, max_drafts)]);
+            } else if (tree_spine[i]) {
+                const chosen = @min(assigned[i], avail[i]);
+                if (chosen == 0) {
+                    out[i] = .{ .count = 0 };
+                } else {
+                    out[i] = .{ .count = chosen, .nodes = try allocRangeNodes(arena, chosen) };
+                }
+                self.recordGrant(w.stream, chosen, offered, raw_mat[i][0..chosen]);
             } else {
                 out[i] = .{ .count = offered };
             }
@@ -373,4 +501,68 @@ test "dcbd scheduler: static graph bucket snapping and asymmetric stream allocat
     const tight_total = scheduleAsymmetric(2, &probs, &avail, &hot_itls, 32, &depths);
     try std.testing.expect(tight_total <= 8);
     try std.testing.expect(std.mem.indexOfScalar(u32, &static_graph_buckets, tight_total) != null);
+}
+
+test "dcbd trim: c=1+1 DDTree solo 1-tile vs 2-tile selection and c>=2 helper-branch yield" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    var s1 = try Stream.init(gpa, .{ .id = "s1", .prompt = &.{ 1, 2 }, .max_new = 64 });
+    defer s1.deinit(gpa);
+    var s2 = try Stream.init(gpa, .{ .id = "s2", .prompt = &.{ 3, 4 }, .max_new = 64 });
+    defer s2.deinit(gpa);
+
+    const MockProbs = struct {
+        p1: [15]f64,
+        p2: [15]f64,
+        s1_ptr: *const Stream,
+        fn read(ctx: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            const src = if (s == self.s1_ptr) &self.p1 else &self.p2;
+            const n = @min(out.len, src.len);
+            @memcpy(out[0..n], src[0..n]);
+            return true;
+        }
+    };
+
+    // 15-draft DFS tree: 0..6 primary spine, 7..10 root fork, 11..14 depth-1 fork.
+    const tree_parents = [_]i32{ -1, 0, 1, 2, 3, 4, 5, -1, 7, 8, 9, 0, 11, 12, 13 };
+
+    // Case A: confident single spine + tiny side branches -> solo (alone=true) trims to 7-node 1-tile subtree (8 rows).
+    var mock_a = MockProbs{
+        .p1 = .{ 0.94, 0.90, 0.86, 0.82, 0.78, 0.74, 0.70, 0.05, 0.04, 0.03, 0.02, 0.05, 0.04, 0.03, 0.02 },
+        .p2 = .{ 0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20, 0, 0, 0, 0, 0, 0, 0, 0 },
+        .s1_ptr = &s1,
+    };
+    var dt = DcbdTrim.init(gpa, 32, 13.5, true, .{ .ctx = &mock_a, .read = MockProbs.read });
+    defer dt.deinit();
+
+    var out1: [1]trim.Choice = undefined;
+    try dt.policy().choose(&.{.{ .stream = &s1, .drafted = true, .rows = 16, .parents = &tree_parents }}, true, arena.allocator(), &out1);
+    try std.testing.expectEqual(@as(u32, 7), out1[0].count);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6 }, out1[0].nodes.?);
+
+    // Case B: genuine multi-way fork with high branch mass -> solo (alone=true) expands into 2-tile c=1+1 wide tree (> 7 drafts).
+    mock_a.p1 = .{ 0.38, 0.36, 0.34, 0.32, 0.30, 0.28, 0.26, 0.35, 0.33, 0.31, 0.29, 0.27, 0.25, 0.24, 0.23 };
+    try dt.policy().choose(&.{.{ .stream = &s1, .drafted = true, .rows = 16, .parents = &tree_parents }}, true, arena.allocator(), &out1);
+    try std.testing.expect(out1[0].count > 7);
+
+    // Case C: another stream becomes active (`alone = false`) -> yields all +1 helper branches to primary spine (<= 7 drafts, 0..count-1).
+    try dt.policy().choose(&.{.{ .stream = &s1, .drafted = true, .rows = 16, .parents = &tree_parents }}, false, arena.allocator(), &out1);
+    try std.testing.expectEqual(@as(u32, 7), out1[0].count);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6 }, out1[0].nodes.?);
+
+    // Case D: C=2 shared round with s1 holding a 15-node tree and s2 holding a 7-node chain -> yields helper branches and snaps total to static bucket.
+    var out2: [2]trim.Choice = undefined;
+    try dt.policy().choose(&.{
+        .{ .stream = &s1, .drafted = true, .rows = 16, .parents = &tree_parents },
+        .{ .stream = &s2, .drafted = true, .rows = 8, .parents = null },
+    }, false, arena.allocator(), &out2);
+    try std.testing.expect(out2[0].count <= 7);
+    if (out2[0].count > 0) {
+        for (out2[0].nodes.?, 0..) |nd, idx| try std.testing.expectEqual(@as(u32, @intCast(idx)), nd);
+    }
+    const total_rows: u32 = 2 + out2[0].count + out2[1].count;
+    try std.testing.expect(std.mem.indexOfScalar(u32, &static_graph_buckets, total_rows) != null);
 }

@@ -216,6 +216,7 @@ pub const Seq = struct {
     ranks: [max_tp]RankSeq = undefined,
     // Pending verify-window rollback bookkeeping
     win_open: bool = false,
+    win_is_tree: bool = false,
     win_pos0: u32 = 0,
     win_rows: u32 = 0,
     win_tree_meta: ddtree.TreeMeta = .{},
@@ -859,6 +860,7 @@ pub fn resetSeq(r: *Runner, s: *Seq) !void {
     s.pos = 0;
     s.history = .{ r.eos, r.eos };
     s.win_open = false;
+    s.win_is_tree = false;
     s.win_rows = 0;
 }
 
@@ -1202,6 +1204,7 @@ pub fn snapRestore(r: *Runner, sn: *const Snap) !void {
     s.pos = sn.at;
     s.history = sn.history;
     s.win_open = false;
+    s.win_is_tree = false;
     s.win_rows = 0;
 }
 
@@ -1285,6 +1288,7 @@ fn snapRestoreHost(r: *Runner, sn: *const Snap, s: *Seq) !void {
     s.pos = sn.at;
     s.history = sn.history;
     s.win_open = false;
+    s.win_is_tree = false;
     s.win_rows = 0;
 }
 

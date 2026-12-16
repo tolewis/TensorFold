@@ -386,5 +386,6 @@ pub fn restoreFast(r: *fwd.Runner, sn: *const st.Snap, s: *st.Seq) !void {
     s.pos = sn.at;
     s.history = sn.history;
     s.win_open = false;
+    s.win_is_tree = false;
     s.win_rows = 0;
 }

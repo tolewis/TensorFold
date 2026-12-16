@@ -423,3 +423,34 @@ test "ddtree: 16-node c=1+1 expansion keeps full 7-step spine plus helper branch
         try std.testing.expectEqual(@as(u32, @intCast(i)), nib);
     }
 }
+
+test "ddtree: primarySpineLen and selectBestSubtree preserve DFS pre-order and prioritize strong helper forks" {
+    // 15 draft nodes (lanes convention: -1 = pending root):
+    // 0..6: primary 7-step spine (-1, 0, 1, 2, 3, 4, 5)
+    // 7..9: strong secondary branch off root (-1, 7, 8)
+    // 10..11: branch off draft 1 (1, 10)
+    // 12..14: weak branch off draft 2 (2, 12, 13)
+    const parents = [_]i32{ -1, 0, 1, 2, 3, 4, 5, -1, 7, 8, 1, 10, 2, 12, 13 };
+    try std.testing.expectEqual(@as(usize, 7), ddtree.primarySpineLen(&parents));
+
+    // Spine tail 4..6 is weak (0.04..0.02), while root helper branch 7..9 is strong (0.42..0.34).
+    const probs = [_]f32{ 0.56, 0.50, 0.44, 0.25, 0.04, 0.03, 0.02, 0.42, 0.38, 0.34, 0.22, 0.18, 0.05, 0.04, 0.03 };
+    var sel7: [15]u32 = undefined;
+    const n7 = ddtree.selectBestSubtree(&parents, &probs, 7, 0.03, &sel7);
+    try std.testing.expectEqual(@as(usize, 7), n7);
+    // Ascending indices: 0, 1, 2, 3 (strong spine prefix) + 7, 8, 9 (strong root helper branch), skipping weak 4..6!
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 7, 8, 9 }, sel7[0..n7]);
+
+    // Verify induced subtree re-indexing produces a 100% valid TreeMeta (DFS pre-order & gdn_slots < 8).
+    var map: [15]i8 = @splat(-1);
+    var meta_parents: [8]i8 = undefined;
+    meta_parents[0] = -1;
+    for (sel7[0..n7], 0..) |u, idx| {
+        map[u] = @intCast(idx + 1);
+        const p = parents[u];
+        meta_parents[idx + 1] = if (p < 0) 0 else map[@intCast(p)];
+    }
+    const sub_meta = try ddtree.finalizeMeta(&meta_parents);
+    try std.testing.expectEqual(@as(u8, 8), sub_meta.n_nodes);
+    try std.testing.expectEqual(@as(u8, 1), sub_meta.is_tree);
+}

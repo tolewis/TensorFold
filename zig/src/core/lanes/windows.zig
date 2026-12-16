@@ -90,9 +90,22 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
         } else if (s.drafts and queued != null) {
             const q = queued.?;
             if (q.tokens) |t| {
-                p.tokens = try a.dupe(u32, t);
                 if (q.parents) |parents| {
-                    if (!accept.isChain(parents)) p.parents = try a.dupe(i32, parents);
+                    if (!accept.isChain(parents)) {
+                        if (e.alone) {
+                            p.tokens = try a.dupe(u32, t);
+                            p.parents = try a.dupe(i32, parents);
+                        } else {
+                            // Shared round (c >= 2): yield +1 helper branches to the primary first-child greedy spine.
+                            var spine: usize = 0;
+                            while (spine < t.len and spine < parents.len and parents[spine] == @as(i32, @intCast(spine)) - 1) : (spine += 1) {}
+                            p.tokens = try a.dupe(u32, t[0..spine]);
+                        }
+                    } else {
+                        p.tokens = try a.dupe(u32, t);
+                    }
+                } else {
+                    p.tokens = try a.dupe(u32, t);
                 }
             } else {
                 p.held = q.count;
@@ -573,4 +586,35 @@ pub fn tokens(e: *Engine, w: be.Window, o: be.Verified) ![]u32 {
     @memcpy(out[1 .. 1 + w.held], o.drafts[0..w.held]);
     @memcpy(out[1 + w.held ..], w.tokens);
     return out;
+}
+
+test "plan yields host-token tree helper branches to primary spine when not alone" {
+    const a = std.testing.allocator;
+    var cfg = try @import("config.zig").Config.init(a, .{ .exact_width = 16, .drafts = 15, .batch_rows = 48, .mtp = true, .speculate = true }, 16, 15);
+    defer cfg.deinit(a);
+    var target: @import("fake.zig").Fake = .{ .gpa = a };
+    defer target.deinit();
+    var clock: @import("fake.zig").FixedClock = .{};
+    var e = Engine.init(a, &cfg, target.backend(), clock.clock());
+    defer e.deinit();
+    var s = try Stream.init(a, .{ .id = "tree", .prompt = &.{ 1, 2 }, .max_new = 64 });
+    defer s.deinit(a);
+
+    const toks = [_]u32{ 10, 11, 12, 20, 21 };
+    const pars = [_]i32{ -1, 0, 1, -1, 3 };
+
+    // Solo round (`e.alone = true`): keeps the full 5-draft tree with its parents.
+    e.alone = true;
+    s.next = .{ .count = 5, .tokens = try a.dupe(u32, &toks), .parents = try a.dupe(i32, &pars) };
+    const p_solo = try plan(&e, &s, null);
+    try std.testing.expectEqualSlices(u32, &toks, p_solo.tokens);
+    try std.testing.expect(p_solo.parents != null);
+    try std.testing.expectEqualSlices(i32, &pars, p_solo.parents.?);
+
+    // Shared round (`e.alone = false`): collapses helper branch (20, 21) to the 3-token primary greedy spine (10, 11, 12).
+    e.alone = false;
+    s.next = .{ .count = 5, .tokens = try a.dupe(u32, &toks), .parents = try a.dupe(i32, &pars) };
+    const p_shared = try plan(&e, &s, null);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, p_shared.tokens);
+    try std.testing.expect(p_shared.parents == null);
 }

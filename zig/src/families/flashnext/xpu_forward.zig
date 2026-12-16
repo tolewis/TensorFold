@@ -1142,8 +1142,10 @@ pub const Runner = struct {
         if (inplace) {
             s.pos += @intCast(rows);
             s.win_open = false;
+            s.win_is_tree = false;
         } else {
             s.win_open = true;
+            s.win_is_tree = false;
         }
     }
 
@@ -1525,6 +1527,18 @@ pub const Runner = struct {
     pub fn keepRowsSeq(r: *Runner, s: *Seq, kept: u32) !void {
         if (!s.win_open) return;
         if (kept == 0 or kept > s.win_rows) return error.CannotRewind;
+        if (s.win_is_tree) {
+            if (kept > ddtree.max_nodes) return error.CannotRewind;
+            var prefix_path: [ddtree.max_nodes]u32 = undefined;
+            for (0..kept) |i| prefix_path[i] = @intCast(i);
+            return r.keepRowsPathSeq(s, prefix_path[0..kept]);
+        }
+        return r.keepRowsLinearSeq(s, kept);
+    }
+
+    fn keepRowsLinearSeq(r: *Runner, s: *Seq, kept: u32) !void {
+        if (!s.win_open) return;
+        if (kept == 0 or kept > s.win_rows) return error.CannotRewind;
 
         const k: usize = kept;
         const k_i: i32 = @intCast(k);
@@ -1589,6 +1603,7 @@ pub const Runner = struct {
         }
         s.pos = s.win_pos0 + kept;
         s.win_open = false;
+        s.win_is_tree = false;
     }
 
     /// XPU_DDTREE=1: verify an `n_nodes` (`1..16`) tree (`ids[0]` = anchor, `parents[0] == -1`, DFS pre-order).
@@ -1602,6 +1617,7 @@ pub const Runner = struct {
         if (ids.len == 0 or ids.len > ddtree.max_nodes or parents.len != ids.len) return error.WindowTooWide;
         try ops.checkIds(ids);
         const s = r.cur;
+        if (s.win_open) try r.keepRowsSeq(s, s.win_rows);
         if (s.pos + ids.len > s.cap) return error.PromptTooLong;
 
         const meta = try ddtree.finalizeMetaI32(parents);
@@ -1632,6 +1648,7 @@ pub const Runner = struct {
         s.win_history = s.history;
         @memcpy(s.win_ids[0..rows], ids);
         s.win_open = true;
+        s.win_is_tree = true;
 
         const df_taps: ?*anyopaque = if (r.df != null) s.df.vtaps else null;
         const can_graph = (graph.Conditions{
@@ -1938,10 +1955,10 @@ pub const Runner = struct {
         if (!s.win_open) return;
         if (path.len == 0 or path.len > s.win_rows or path.len > ddtree.max_nodes or path[0] != 0) return error.CannotRewind;
 
-        // If the path is a contiguous prefix 0..k-1 and not a tree pass, delegate to keepRowsSeq.
-        if (!r.ddtree_on) {
+        // If the open window was verified by a linear pass (not verifyTree), delegate to keepRowsLinearSeq.
+        if (!r.ddtree_on or !s.win_is_tree) {
             for (path, 0..) |p, i| if (p != i) return error.CannotRewind;
-            return r.keepRowsSeq(s, @intCast(path.len));
+            return r.keepRowsLinearSeq(s, @intCast(path.len));
         }
 
         const k = path.len;
@@ -2046,6 +2063,7 @@ pub const Runner = struct {
         s.history = hist;
         s.pos = @intCast(pos0 + k);
         s.win_open = false;
+        s.win_is_tree = false;
     }
 
     pub const MtpPick = struct { token: u32, prob: f64 };

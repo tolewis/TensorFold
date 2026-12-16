@@ -195,7 +195,7 @@ pub fn Xpu(comptime S: type) type {
                 .draft_slack = if (fixed_block and has_probs) max_drafts else 0,
                 .root_copies = self.root_copies,
                 .copy_match = if (self.root_copies) self.copy_match else 8,
-                .head_trees = self.ddtreeOn(),
+                .head_trees = false,
             };
         }
 
@@ -267,7 +267,36 @@ pub fn Xpu(comptime S: type) type {
             if (comptime !has_head) return;
             const rows = l.pending orelse return;
             l.pending = null;
+            l.pending_tree = false;
             try self.e.keepRows(@intCast(kept orelse rows));
+        }
+
+        /// Commit the lane's last window along `path` (handling both linear prefix windows and DDTree paths).
+        fn settlePath(self: *Self, l: *Lane, path: ?[]const u32) !void {
+            if (comptime !has_head) return;
+            const rows = l.pending orelse {
+                if (path) |p| if (!self.ddtreeOn()) {
+                    for (p, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
+                };
+                return;
+            };
+            const was_tree = l.pending_tree;
+            l.pending = null;
+            l.pending_tree = false;
+            if (comptime has_ddtree) {
+                if (was_tree) {
+                    if (path) |p| {
+                        try self.e.keepPath(p);
+                        return;
+                    }
+                }
+            }
+            if (path) |p| {
+                for (p, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
+                try self.e.keepRows(@intCast(p.len));
+            } else {
+                try self.e.keepRows(@intCast(rows));
+            }
         }
 
         fn of(ptr: *anyopaque) *Self {
@@ -596,6 +625,7 @@ pub fn Xpu(comptime S: type) type {
                                 }
                             }
                             lns[i].pending = @intCast(rows);
+                            lns[i].pending_tree = false;
                             base_c += rows;
                         }
                         w0 += sub_n;
@@ -613,6 +643,7 @@ pub fn Xpu(comptime S: type) type {
                         }
                     }
                     lns[i].pending = @intCast(rows);
+                    lns[i].pending_tree = false;
                     base += rows;
                 }
                 w0 += sub_n;
@@ -621,6 +652,12 @@ pub fn Xpu(comptime S: type) type {
 
         fn ddtreeOn(self: *const Self) bool {
             return if (comptime has_ddtree) self.e.ddtreeOn() else false;
+        }
+
+        /// `c = 1 + 1` helper-branch trees run only when a single stream is active on the backend (`c == 1`).
+        /// Under multi-stream concurrency (`batch_len > 1` or `lane_of.count() > 1`), helper branches yield (`c = 1 + 0`).
+        fn helperTreeAllowed(self: *const Self, batch_len: usize) bool {
+            return self.ddtreeOn() and batch_len <= 1 and self.lane_of.count() <= 1;
         }
 
         /// One-row rounds were fed in place; drafted windows keep their path's rows (chain prefix or DDTree path).
@@ -632,18 +669,12 @@ pub fn Xpu(comptime S: type) type {
                     continue;
                 }
                 if (path.len == 0) return error.EmptyPath;
-                if (comptime has_ddtree) {
-                    if (self.e.ddtreeOn()) {
-                        const l = try self.bound(w.stream);
-                        if (l.pending != null) {
-                            try self.e.keepPath(path);
-                            l.pending = null;
-                        }
-                        continue;
-                    }
+                if (comptime has_head) {
+                    const l = try self.bound(w.stream);
+                    try self.settlePath(l, path);
+                } else {
+                    for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
                 }
-                for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
-                if (comptime has_head) try self.settle(try self.bound(w.stream), path.len);
             }
         }
 
@@ -652,6 +683,7 @@ pub fn Xpu(comptime S: type) type {
             const self = of(ptr);
             if (comptime !has_head) return error.NoDraftHead;
             if (!self.drafting()) return error.NoDraftHead;
+            const use_tree = self.helperTreeAllowed(requests.len);
             if (comptime has_draft_batch) {
                 if (requests.len > 1 and self.e.draftBatchOn()) {
                     try self.draftBatched(requests);
@@ -659,18 +691,15 @@ pub fn Xpu(comptime S: type) type {
                 }
             }
             if (comptime has_df2_async) {
-                if (self.e.df2AsyncOn() and !self.ddtreeOn()) {
+                if (self.e.df2AsyncOn() and !use_tree) {
                     return self.draftAsyncBatch(requests);
                 }
             }
             for (requests) |r| {
                 const l = try self.bound(r.stream);
                 if (comptime has_ddtree) {
-                    if (self.e.ddtreeOn()) {
-                        if (l.pending != null) {
-                            if (r.rows) |path| try self.e.keepPath(path) else try self.e.keepRows(1);
-                            l.pending = null;
-                        }
+                    if (use_tree) {
+                        try self.settlePath(l, r.rows);
                         if (r.position != self.e.m.pos + 1) return error.PositionMismatch;
                         const depth = @min(r.depth, max_rows - 1);
                         if (r.rows) |path| {
@@ -687,11 +716,11 @@ pub fn Xpu(comptime S: type) type {
                         continue;
                     }
                 }
-                try self.settle(l, if (r.rows) |path| path.len else null);
+                try self.settlePath(l, r.rows);
                 if (r.position != self.e.m.pos + 1) return error.PositionMismatch;
                 const depth = @min(r.depth, max_rows - 1);
+                l.held_tree = false;
                 if (r.rows) |path| {
-                    for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
                     l.held_n = if (comptime has_probs)
                         try self.e.draftKeptProbs(r.follow[0..path.len], l.start, depth, &l.held, &l.probs)
                     else
@@ -727,11 +756,11 @@ pub fn Xpu(comptime S: type) type {
                 var n: usize = 0;
                 for (sub) |r| {
                     const l = try self.bound(r.stream);
-                    try self.settle(l, if (r.rows) |path| path.len else null);
+                    try self.settlePath(l, r.rows);
                     if (r.position != self.e.m.pos + 1) return error.PositionMismatch;
+                    l.held_tree = false;
                     const depth = @min(r.depth, max_rows - 1);
                     const anchor: u32 = if (r.rows) |path| blk: {
-                        for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
                         if (path.len == 0) {
                             l.held_n = 0;
                             continue;
@@ -773,11 +802,11 @@ pub fn Xpu(comptime S: type) type {
                 errdefer if (any_submitted) self.e.dflashResetAllEvents();
                 for (batch, 0..) |r, slot| {
                     const l = try self.bound(r.stream);
-                    try self.settle(l, if (r.rows) |path| path.len else null);
+                    try self.settlePath(l, r.rows);
                     if (r.position != self.e.m.pos + 1) return error.PositionMismatch;
+                    l.held_tree = false;
                     const depth = @min(r.depth, max_rows - 1);
                     const nd = if (r.rows) |path| blk: {
-                        for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
                         break :blk try self.e.draftSubmitKept(r.follow[0..path.len], depth, slot);
                     } else blk: {
                         const first = r.first orelse return error.NoFirstToken;

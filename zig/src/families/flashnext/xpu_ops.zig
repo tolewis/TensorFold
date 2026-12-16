@@ -1617,7 +1617,10 @@ pub fn verifyMultiOpts(r: *Runner, seqs: []*Seq, wins: []const []const u32, opts
         try d0.copy(r.host_tok.ptr, a0.out_tok.?, total * 4);
         try d0.sync();
         r.last_rows = @intCast(total);
-        for (seqs) |sq| sq.win_open = true;
+        for (seqs) |sq| {
+            sq.win_open = true;
+            sq.win_is_tree = false;
+        }
         return;
     }
     try r.syncAll();
@@ -1645,5 +1648,8 @@ pub fn verifyMultiOpts(r: *Runner, seqs: []*Seq, wins: []const []const u32, opts
     try d0.copy(r.host_tok.ptr, a0.out_tok.?, total * 4);
     try d0.sync();
     r.last_rows = @intCast(total);
-    for (seqs) |sq| sq.win_open = true;
+    for (seqs) |sq| {
+        sq.win_open = true;
+        sq.win_is_tree = false;
+    }
 }

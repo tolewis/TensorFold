@@ -75,6 +75,64 @@ pub fn ddtreeFirstLeaf(m: *const TreeMeta) u8 {
     return if (n > 0) @intCast(n - 1) else 0;
 }
 
+/// Length of the contiguous primary first-child greedy spine (`parents[i] == i - 1`) in `lanes`-convention
+/// draft parents (`-1` = pending anchor row, `0..n-1` = draft node index). Under concurrent load (`c >= 2`),
+/// collapsing a DFS pre-order DDTree to `0..primarySpineLen(parents)` yields all `+1` helper branches in O(1)
+/// while preserving the primary greedy walk chain.
+pub fn primarySpineLen(parents: []const i32) usize {
+    var k: usize = 0;
+    while (k < parents.len and parents[k] == @as(i32, @intCast(k)) - 1) : (k += 1) {}
+    return k;
+}
+
+/// Select up to `max_keep` draft nodes (`lanes`-convention `parents`, `-1` = root) maximizing cumulative
+/// root-to-node probability `cum_probs` subject to root connectivity (`parent == -1` or `selected[parent]`)
+/// and `cum_probs[u] >= min_prob` (after node 0 when `cum_probs[0] >= 0.015`). Writes strictly ascending
+/// draft indices into `out_nodes[0..n_sel]`, which mathematically preserves valid DFS pre-order and `gdn_slots < 8`.
+pub fn selectBestSubtree(
+    parents: []const i32,
+    cum_probs: []const f32,
+    max_keep: usize,
+    min_prob: f32,
+    out_nodes: []u32,
+) usize {
+    const n = @min(parents.len, @min(cum_probs.len, max_draft));
+    const cap = @min(max_keep, @min(n, out_nodes.len));
+    if (cap == 0 or n == 0) return 0;
+    if (cum_probs[0] < 0.015) return 0;
+
+    var selected: [max_draft]bool = @splat(false);
+    var count: usize = 0;
+    while (count < cap) {
+        var best_u: ?usize = null;
+        var best_p: f32 = -1.0;
+        for (0..n) |u| {
+            if (selected[u]) continue;
+            const par = parents[u];
+            if (par >= @as(i32, @intCast(u))) continue;
+            if (par >= 0 and !selected[@intCast(par)]) continue;
+            const p = cum_probs[u];
+            if (count > 0 and p < min_prob) continue;
+            if (best_u == null or p > best_p) {
+                best_u = u;
+                best_p = p;
+            }
+        }
+        const pick = best_u orelse break;
+        selected[pick] = true;
+        count += 1;
+    }
+
+    var out_n: usize = 0;
+    for (0..n) |u| {
+        if (selected[u]) {
+            out_nodes[out_n] = @intCast(u);
+            out_n += 1;
+        }
+    }
+    return out_n;
+}
+
 /// Completes and validates `TreeMeta` from `parent[0..n_nodes]` (DFS pre-order).
 pub fn finalizeMeta(parents: []const i8) !TreeMeta {
     if (parents.len < 1 or parents.len > max_nodes) return error.InvalidTreeNodeCount;

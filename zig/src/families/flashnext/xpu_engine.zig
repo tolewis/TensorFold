@@ -772,6 +772,7 @@ pub const Engine = struct {
                 try e.rowTokens(g[0..width]);
                 e.r.cur.history = e.r.cur.win_history;
                 e.r.cur.win_open = false;
+                e.r.cur.win_is_tree = false;
                 e.r.cur.pos = base_pos;
                 rv.* = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
             }

@@ -311,7 +311,10 @@ pub fn verifyOpts(r: *Runner, seqs: []*Seq, wins: []const []const u32, opts: Ver
     const graphed = graphUsable(r, lay.total) and try graphPass(r, seqs, wins, lay, fuse_hc);
     if (!graphed) try body(r, seqs, wins, lay, fuse_hc, false);
     r.last_rows = @intCast(lay.total);
-    for (seqs) |sq| sq.win_open = true;
+    for (seqs) |sq| {
+        sq.win_open = true;
+        sq.win_is_tree = false;
+    }
 }
 
 /// The host side of the Layer 1 PLE rows: the hashed ids (XPU_PLE_VRAM=1) or the gathered rows, and each stream's
