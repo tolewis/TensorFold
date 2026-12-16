@@ -129,3 +129,103 @@ test "cpuWalkPackedRef: same inputs at different draft offset give bit-identical
     try std.testing.expectEqualSlices(i32, &id_solo, &id_packed);
     try std.testing.expectEqualSlices(f32, &prob_solo, &prob_packed);
 }
+
+test "cpuConvResNormPackedRef: subgroup-coalesced conv(side=1)+res+norm isolates sessions bit-for-bit" {
+    const gpa = std.testing.allocator;
+    const rows: usize = 8; // session A: 0..5, session B: 5..8
+    const ao = try gpa.alloc(u16, rows * D);
+    defer gpa.free(ao);
+    const dyn = try gpa.alloc(u16, rows * 512);
+    defer gpa.free(dyn);
+    const base = try gpa.alloc(u16, 4 * D);
+    defer gpa.free(base);
+    const nw = try gpa.alloc(u16, D);
+    defer gpa.free(nw);
+    const x_init = try gpa.alloc(u16, rows * D);
+    defer gpa.free(x_init);
+    fillBF(ao, 31, 0.5);
+    fillBF(dyn, 32, 0.25);
+    fillBF(base, 33, 0.5);
+    fillBF(nw, 34, 1.0);
+    fillBF(x_init, 35, 0.5);
+
+    // Subgroup block-read channel layout maps every lane in subgroup sg to conv group g0 + j.
+    for (0..16) |sg| {
+        for (0..8) |j| {
+            for (0..16) |lane| {
+                const c = sg * 128 + j * 16 + lane;
+                try std.testing.expectEqual(sg * 8 + j, c / 16);
+            }
+        }
+    }
+
+    const lrs = [_]i32{ 0, 1, 2, 3, 4, 0, 1, 2 };
+    const x_packed = try gpa.dupe(u16, x_init);
+    defer gpa.free(x_packed);
+    const h_packed = try gpa.alloc(u16, rows * D);
+    defer gpa.free(h_packed);
+    dk.cpuConvResNormPackedRef(ao, dyn, base, &lrs, x_packed, nw, h_packed, rows, 1e-6);
+
+    const lrs_b = [_]i32{ 0, 1, 2 };
+    const x_solo_b = try gpa.dupe(u16, x_init[5 * D .. 8 * D]);
+    defer gpa.free(x_solo_b);
+    const h_solo_b = try gpa.alloc(u16, 3 * D);
+    defer gpa.free(h_solo_b);
+    dk.cpuConvResNormPackedRef(ao[5 * D .. 8 * D], dyn[5 * 512 .. 8 * 512], base, &lrs_b, x_solo_b, nw, h_solo_b, 3, 1e-6);
+
+    try std.testing.expectEqualSlices(u16, x_solo_b, x_packed[5 * D .. 8 * D]);
+    try std.testing.expectEqualSlices(u16, h_solo_b, h_packed[5 * D .. 8 * D]);
+
+    // Conv part of side=1 matches cpuConvPackedRef(..., which=1) bit-for-bit on residual x_packed.
+    const y_conv1 = try gpa.alloc(u16, rows * D);
+    defer gpa.free(y_conv1);
+    dk.cpuConvPackedRef(ao, dyn, base, y_conv1, &lrs, rows, 1);
+    for (0..rows * D) |i| {
+        const expected = df.toBf(df.rbf(df.bfVal(x_init[i]) + df.bfVal(y_conv1[i])));
+        try std.testing.expectEqual(expected, x_packed[i]);
+    }
+}
+
+test "cpuWalkPackedRef: deterministic lowest-id tie-break and invalid pred/cand/NaN guards" {
+    const gpa = std.testing.allocator;
+    const vocab: usize = 16;
+    const rank: usize = 256;
+    const topk: usize = 16;
+
+    const pcb = try gpa.alloc(u16, vocab * rank);
+    defer gpa.free(pcb);
+    const scb = try gpa.alloc(u16, vocab * rank);
+    defer gpa.free(scb);
+    const hid = try gpa.alloc(u16, 2 * rank);
+    defer gpa.free(hid);
+    @memset(pcb, 0);
+    @memset(scb, 0);
+    @memset(hid, 0);
+
+    // Step 0: tie between candidate ids 9 and 3 (both score 2.0), plus NaN and out-of-vocab entries.
+    // Deterministic lowest-id tie-break must pick 3.
+    var tv: [2 * topk]f32 = @splat(-std.math.inf(f32));
+    var ti: [2 * topk]i32 = @splat(-1);
+    tv[0] = std.math.nan(f32);
+    ti[0] = 1;
+    tv[1] = 2.0;
+    ti[1] = 9;
+    tv[2] = 2.0;
+    ti[2] = 3;
+    tv[3] = 5.0;
+    ti[3] = 99; // out of vocab, ignored
+
+    // Step 1: all invalid -> falls back to prev with prob 0.
+    var out_id: [2]i32 = undefined;
+    var out_p: [2]f32 = undefined;
+    dk.cpuWalkPackedRef(&tv, &ti, hid, pcb, scb, 0, 2, 4, vocab, .{ .id = &out_id, .prob = &out_p });
+    try std.testing.expectEqual(@as(i32, 3), out_id[0]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), out_p[0], 1e-6);
+    try std.testing.expectEqual(@as(i32, 3), out_id[1]);
+    try std.testing.expectEqual(@as(f32, 0.0), out_p[1]);
+
+    // Out-of-vocab anchor stays safe and emits prob 0.
+    dk.cpuWalkPackedRef(&tv, &ti, hid, pcb, scb, 0, 1, 999, vocab, .{ .id = out_id[0..1], .prob = out_p[0..1] });
+    try std.testing.expectEqual(@as(i32, 999), out_id[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), out_p[0]);
+}

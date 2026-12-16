@@ -100,6 +100,7 @@ pub const Runner = struct {
     fast_ctrl: bool = false, // XPU_FAST_CTRL=1: the fn_ctrl_fast.cl control kernels (devs[rk].kf_ctrl) replace the stock ones where they apply
     gpu_sample: bool = false, // XPU_GPU_SAMPLE=1: sampled draws race on rank 0 (devs[0].kf_sample, acts[0].race); set by loadSample
     verify_fuse: bool = false, // XPU_VERIFY_FUSE=1: fn_verify_fuse.cl router + route, down + combine and HC up-mix on 2..16 rows (devs[rk].kf_vf); set by loadVerifyFuse
+    moe_xmx: bool = false, // XPU_MOE_XMX_DPAS=1: fn_moe_xmx_dpas.cl 1..48-row Layer MoE Xe2 XMX DPAS kernels (devs[rk].kf_moe_xmx); set by loadMoeXmx
     fuse_step: bool = false, // XPU_FUSE_STEP=1: fused GDN step and MoE step kernels (devs[rk].kf_gdnx, kf_fuse) on 1..16 rows; set by loadFuse
     df: ?*dflash2.Drafter = null, // --drafter: the DFlash2 drafter on rank 0 (no MTP head); TP > 1 shards its LM head
     // --drafter on TP > 1: 2 ping-pong sets of device-scope events ([0] rank 0's draft rows ready, [rk] rank rk done)
@@ -360,6 +361,15 @@ pub const Runner = struct {
             r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
         }
         r.verify_fuse = true;
+    }
+
+    /// XPU_MOE_XMX_DPAS=1: loads the DCBD Stage 4 Layer MoE Xe2 XMX DPAS image (`fn_moe_xmx_dpas.cl`) on every rank.
+    pub fn loadMoeXmx(r: *Runner) !void {
+        for (0..r.tp) |rk| {
+            try r.devs[rk].loadMoeXmx(r.shp.ms.variant(), r.shp.moe_ishard);
+            r.gpus[rk] = r.devs[rk].g; // keep the module and kernel handles tracked in gpus[rk].owned
+        }
+        r.moe_xmx = true;
     }
 
     /// XPU_FAST_PREFILL=1|2: loads the rows > 16 prefill image (fn_prefill_fast.cl) on every rank. Mode 1 uses no

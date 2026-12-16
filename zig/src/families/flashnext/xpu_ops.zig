@@ -6,6 +6,7 @@ const st = @import("xpu_state.zig");
 const fwd = @import("xpu_forward.zig");
 const ple = @import("xpu_ple.zig");
 const q4f = @import("xpu_q4fast.zig");
+const moe_xmx = @import("xpu_moe_xmx.zig");
 const pf = @import("xpu_prefill.zig");
 const graph = @import("xpu_graph.zig");
 const multislot = @import("xpu_multislot.zig");
@@ -914,6 +915,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const cutoff_cap_i: i32 = @intCast(r.moe_cutoff);
     const cutoff_ms_i: i32 = if (r.moe_cutoff_tree) 2 else @intFromBool(r.moe_cutoff_multislot);
     const ms_meta = if (r.moe_cutoff_tree) a.ddtree.?.d_tree else (a.d_ms orelse a.dummy);
+    const xmx_on = moe_xmx.active(rows, d.kf_moe_xmx != null);
     if (vplan.route) {
         // routed by fn_vf_router_route_mr above
         if (cutoff_on) {
@@ -934,7 +936,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         }
     } else {
         try d.launch(if (kf_ctrl) |f| f.route_topk else d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
-        if (rows > 16) if (d.kf_prefill) |kp| {
+        if (rows > 16 and !xmx_on) if (d.kf_prefill) |kp| {
             if (cutoff_on and r.moe_cutoff_multislot and rows <= ld.max_multi_rows) {
                 try d.launch(d.kf_moe_cutoff.?.cutoff_multi_picks, .{ .x = 1 }, .{
                     a.picks, a.d_moe_live_mask.?, ms_meta, r_i, cutoff_cap_i, first_e,
@@ -952,11 +954,17 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
                 a.picks, a.active, a.exp_grp, a.n_act, a.row_list, a.d_moe_live_mask.?, ms_meta, r_i, first_e, local_e, cutoff_cap_i, cutoff_ms_i, @as(i32, 0),
             });
         } else {
+            if (cutoff_on and r.moe_cutoff_multislot and rows > 16 and rows <= ld.max_multi_rows) {
+                try d.launch(d.kf_moe_cutoff.?.cutoff_multi_picks, .{ .x = 1 }, .{
+                    a.picks, a.d_moe_live_mask.?, ms_meta, r_i, cutoff_cap_i, first_e,
+                });
+            }
             const compact = if (kf_ctrl != null and rows <= 16) kf_ctrl.?.moe_compact else d.k.moe_compact;
             try d.launch(compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
         }
     }
 
+    if (xmx_on) return moeXmxDpas(d, a, lw, shp, rows, vplan.down_combine, out_f32);
     if (plan.down_combine) return moeFused(d, a, lw, shp, fuse.?, out_f32);
     if (plan.up_all) try moeUpAll(d, a, lw, shp, fuse.?, rows);
 
@@ -1030,6 +1038,65 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     if (vplan.down_combine) return moeVerifyDownCombine(d, a, lw, shp, rows, out_f32);
     try d.launch(if (kf_ctrl) |f| f.moe_combine else d.k.moe_combine, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
         a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(shp.sh_w > 0)), r_i,
+    });
+}
+
+/// XPU_MOE_XMX_DPAS=1 (DCBD Stage 4): 1..48-row Layer MoE Xe2 XMX DPAS gate+up+SwiGLU and down projections.
+/// Fuses routed + shared gate+up+SwiGLU (sharing X loads and `xs = dpas(X, ONES)` across gate and up) and
+/// routed + shared down (0 B SLM, 0 barriers), followed by the exact f32 combine (or verify-fused down+combine).
+fn moeXmxDpas(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, rows: usize, vf_down_combine: bool, out_f32: *anyopaque) !void {
+    const km = d.kf_moe_xmx.?;
+    const has_sh = shp.sh_w > 0;
+    const has_sh_i: i32 = @intFromBool(has_sh);
+    const r_i: i32 = @intCast(rows);
+    const sh_w_i: i32 = @intCast(shp.sh_w);
+    const gate = lw.routed_gate;
+    const up = lw.routed_up;
+    const down = lw.routed_down;
+    const sg = lw.shared_gate;
+    const su = lw.shared_up;
+    const sd = lw.shared_down;
+    const sg_w = if (has_sh) sg.w.? else gate.w.?;
+    const sg_s = if (has_sh) sg.s.? else gate.s.?;
+    const sg_b = if (has_sh) sg.b.? else gate.b.?;
+    const su_w = if (has_sh) su.w.? else up.w.?;
+    const su_s = if (has_sh) su.s.? else up.s.?;
+    const su_b = if (has_sh) su.b.? else up.b.?;
+
+    if (rows == 1) {
+        try d.launch(km.up_all_1, .{
+            .x = moe_xmx.up1GridX(shp.local_moe_w, shp.sh_w),
+            .y = moe_xmx.up1GridY(rows, shp.ms.topk, shp.local_e, has_sh),
+        }, .{
+            a.mixed, a.active, a.n_act,
+            gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
+            sg_w, sg_s, sg_b, su_w, su_s, su_b, a.sh_act, sh_w_i, has_sh_i,
+        });
+    } else {
+        try d.launch(km.up_all, .{
+            .x = moe_xmx.upGridX(shp.local_moe_w, shp.sh_w),
+            .y = moe_xmx.gridY(rows, shp.ms.topk, shp.local_e, has_sh),
+        }, .{
+            a.mixed, a.active, a.exp_grp, a.n_act,
+            gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
+            sg_w, sg_s, sg_b, su_w, su_s, su_b, a.sh_act, sh_w_i, r_i, has_sh_i,
+        });
+    }
+
+    if (vf_down_combine) return moeVerifyDownCombine(d, a, lw, shp, rows, out_f32);
+    const sh_k: i32 = if (has_sh) @intCast(sd.k) else 0;
+    const sh_ks: i32 = if (has_sh) @intCast(q4f.qmvPlan(sd.k, sd.n).ks) else 1;
+    try d.launch(km.down_all, .{
+        .x = moe_xmx.downGridX(shp.ms.dims),
+        .y = moe_xmx.gridY(rows, shp.ms.topk, shp.local_e, has_sh),
+    }, .{
+        a.moe_act, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
+        a.sh_act,
+        if (has_sh) sd.w.? else down.w.?, if (has_sh) sd.s.? else down.s.?, if (has_sh) sd.b.? else down.b.?,
+        a.sh_out, sh_k, sh_ks, r_i, has_sh_i,
+    });
+    try d.launch(if (d.kf_ctrl) |f| f.moe_combine else d.k.moe_combine, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
+        a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, has_sh_i, r_i,
     });
 }
 

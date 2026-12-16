@@ -78,6 +78,18 @@ static inline void df_norm_row(float8 v, global const ushort *W, global ushort *
   vstore8(to_bf8(bf8(vload8(lid, W)) * rbf8(v * inv)), lid, y);
 }
 
+// Subgroup-coalesced RMSNorm for block-read layout: subgroup sg owns channels b = sg * 128 .. b + 127,
+// lane l holds channels b + j * 16 + l (j = 0..7). Matches intel_sub_group_block_{read,write}_us8.
+static inline void df_norm_row_sg(float8 v, global const ushort *W, global ushort *y, int b, float eps,
+                                  local float *red) {
+  const float8 sq = v * v;
+  const float ss = ((sq.s0 + sq.s1) + (sq.s2 + sq.s3)) + ((sq.s4 + sq.s5) + (sq.s6 + sq.s7));
+  const float tot = wg_sum256(ss, red);
+  const float inv = rsqrt(tot / (float)DF_D + eps);
+  const float8 nw = bf8(intel_sub_group_block_read_us8(W + b));
+  intel_sub_group_block_write_us8(y + b, to_bf8(nw * rbf8(v * inv)));
+}
+
 // Per-head RMSNorm and NeoX RoPE of one 128-wide head; lane l holds channels l + 16 j (j < 4: the first half).
 static inline void df_norm_rope(global const ushort *src, global const ushort *W, global const float *INV, long pos,
                                 float eps, float o[8]) {
@@ -104,11 +116,12 @@ KERNEL(256) void fn_df2_embed_norm_packed_bf16(global const ushort *E, global co
                                               global ushort *X, global ushort *H, float eps) {
   local float red[16];
   const long r = get_group_id(0);
-  const int lid = get_local_id(0);
+  const int sg = get_sub_group_id();
+  const int b = sg * 128;
   const long tok = META[PK_OFF_ROW_TOK + r];
-  const ushort8 raw = vload8(lid, E + tok * DF_D);
-  vstore8(raw, lid, X + r * DF_D);
-  df_norm_row(bf8(raw), NW, H + r * DF_D, eps, red);
+  const ushort8 raw = intel_sub_group_block_read_us8(E + tok * DF_D + b);
+  intel_sub_group_block_write_us8(X + r * DF_D + b, raw);
+  df_norm_row_sg(bf8(raw), NW, H + r * DF_D, b, eps, red);
 }
 
 KERNEL(256) void fn_df2_embed_norm_packed_q4(global const uint *W, global const ushort *S, global const ushort *B,
@@ -147,7 +160,7 @@ KERNEL(256) void fn_df2_conv0_packed(global const ushort *X, global const ushort
   float8 o = rbf8(k0 * v0);
   o = rbf8(fma(dy0, v0, o));
   const int local_r = META[PK_OFF_ROW_LOCAL + r];
-  if (local_r >= 1) {
+  if (r >= 1 && local_r >= 1) {
     const float8 v1 = bf8(intel_sub_group_block_read_us8(X + (long)(r - 1) * DF_D + b));
     const float8 k1 = bf8(intel_sub_group_block_read_us8(BASE + base_side + DF_D));
     const float8 dy1 = bf8(vload8(0, DYN + dyn_row + DF_GROUPS));
@@ -159,29 +172,38 @@ KERNEL(256) void fn_df2_conv0_packed(global const ushort *X, global const ushort
 
 // ---------------------------------------------------------------------------------------------------------------
 // Kernel 2b: fused conv(side=1) + residual add + RMSNorm over the packed rows. Grid (M_total), WG 256.
+// Subgroup-coalesced block reads/writes match DCBD Stage 3 (DF_CONV_G = 16 == SIMD16: every lane in subgroup sg
+// shares dy[j] across channels sg*128 + j*16 + lane). Tap 1 is strictly gated on r >= 1 && local_r >= 1.
 
 KERNEL(256) void fn_df2_conv_res_norm_packed(global const ushort *AO, global const ushort *DYN, global const ushort *BASE,
                                             global const int *META, global ushort *X, global const ushort *NW,
                                             global ushort *H, float eps) {
   local float red[16];
   const int r = get_group_id(0);
-  const int lid = get_local_id(0);
-  const int g = lid >> 1;
-  const int local_r = META[PK_OFF_ROW_LOCAL + r];
+  const int sg = get_sub_group_id();
+  const int b = sg * 128;
+  const int g0 = sg * 8;
+  const long dyn_row = (long)r * DF_DYN + (long)(DF_TAPS * DF_GROUPS + g0);
+  const long base_side = (long)DF_TAPS * DF_D + b;
 
-  float8 o = (float8)(0.0f);
-  for (int t = 0; t < DF_TAPS; t++) {
-    if (local_r >= t) {
-      const float8 v = bf8(vload8(lid, AO + (long)(r - t) * DF_D));
-      const float8 k = bf8(vload8(lid, BASE + (long)(DF_TAPS + t) * DF_D));
-      o = rbf8(o + rbf8(k * v));
-      const float dy = bf(DYN[(long)r * DF_DYN + (DF_TAPS * DF_GROUPS) + t * DF_GROUPS + g]);
-      o = rbf8(fma((float8)(dy), v, o));
-    }
+  const float8 v0 = bf8(intel_sub_group_block_read_us8(AO + (long)r * DF_D + b));
+  const float8 k0 = bf8(intel_sub_group_block_read_us8(BASE + base_side));
+  const float8 dy0 = bf8(vload8(0, DYN + dyn_row));
+  float8 o = rbf8(k0 * v0);
+  o = rbf8(fma(dy0, v0, o));
+
+  const int local_r = META[PK_OFF_ROW_LOCAL + r];
+  if (r >= 1 && local_r >= 1) {
+    const float8 v1 = bf8(intel_sub_group_block_read_us8(AO + (long)(r - 1) * DF_D + b));
+    const float8 k1 = bf8(intel_sub_group_block_read_us8(BASE + base_side + DF_D));
+    const float8 dy1 = bf8(vload8(0, DYN + dyn_row + DF_GROUPS));
+    o = rbf8(o + rbf8(k1 * v1));
+    o = rbf8(fma(dy1, v1, o));
   }
-  const float8 xv = rbf8(bf8(vload8(lid, X + (long)r * DF_D)) + o);
-  vstore8(to_bf8(xv), lid, X + (long)r * DF_D);
-  df_norm_row(xv, NW, H + (long)r * DF_D, eps, red);
+
+  const float8 xv = rbf8(bf8(intel_sub_group_block_read_us8(X + (long)r * DF_D + b)) + o);
+  intel_sub_group_block_write_us8(X + (long)r * DF_D + b, to_bf8(xv));
+  df_norm_row_sg(xv, NW, H + (long)r * DF_D, b, eps, red);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -343,19 +365,26 @@ KERNEL(128) void fn_df2_attend_fast_packed(global const ushort *QB, global const
 
 KERNEL(256) void fn_df2_gather_drafts(global const ushort *H, global const int *META, global ushort *DRAFT_H) {
   const long d = get_group_id(0);
-  const int lid = get_local_id(0);
+  const int sg = get_sub_group_id();
+  const int b = sg * 128;
   const int src_r = META[PK_OFF_DRAFT_SRC_ROW + d];
-  vstore8(vload8(lid, H + (long)src_r * DF_D), lid, DRAFT_H + d * DF_D);
+  intel_sub_group_block_write_us8(DRAFT_H + d * DF_D + b,
+                                  intel_sub_group_block_read_us8(H + (long)src_r * DF_D + b));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Kernel 5: the CandidateSelector walk, greedy, over the packed draft rows. Grid (num_slots), WG 256 (sub-group k
 // candidate k), per work-group session s anchored at its slot anchor, writing OUT_ID / OUT_P at out_slot * 16.
+// DCBD Stage 3 upgrade: computes rbf(PCB[pred] * HID[slot]) once across all 256 threads into SLM ph_s[256] (16x
+// fewer global reads of PCB/HID), block-reads SCB[cand] via 2x intel_sub_group_block_read_us8 in exact lane+16*j
+// order, caches cand_s[16] in SLM, guards pred/cand/isfinite, and breaks ties deterministically by lowest id.
 
 KERNEL(256) void fn_df2_walk_packed(global const float *TV, global const int *TI, global const ushort *HID, global const ushort *PCB,
                                    global const ushort *SCB, global const int *META, int vocab, global int *OUT_ID,
                                    global float *OUT_P) {
   local float sc[DF_TOPK];
+  local int cand_s[DF_TOPK];
+  local float ph_s[256];
   local int pred_s;
   const int lid = get_local_id(0);
   const int k = get_sub_group_id(), lane = get_sub_group_local_id();
@@ -368,36 +397,73 @@ KERNEL(256) void fn_df2_walk_packed(global const float *TV, global const int *TI
   barrier(CLK_LOCAL_MEM_FENCE);
   for (int e = 0; e < nd; e++) {
     const long pred = pred_s;
-    const int cand = TI[(d_start + e) * DF_TOPK + k];
-    const float un = TV[(d_start + e) * DF_TOPK + k];
-    const bool valid = cand >= 0 && cand < vocab;
+    const long slot = (long)(d_start + e);
+    if (pred < 0 || pred >= vocab) {
+      if (lid == 0) {
+        OUT_ID[(long)out_slot * DF_TOPK + e] = (int)pred;
+        OUT_P[(long)out_slot * DF_TOPK + e] = 0.0f;
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      continue;
+    }
+    ph_s[lid] = rbf(bf(PCB[pred * 256 + lid]) * bf(HID[slot * 256 + lid]));
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int cand = TI[slot * DF_TOPK + k];
+    const float un = TV[slot * DF_TOPK + k];
+    const bool valid = (cand >= 0 && cand < vocab) && isfinite(un);
     float acc = 0.0f;
     if (valid) {
-      for (int j = 0; j < 16; j++) {
-        const int r = lane + 16 * j;
-        const float ph = rbf(bf(PCB[pred * 256 + r]) * bf(HID[(d_start + e) * 256 + r]));
-        acc = fma(ph, bf(SCB[(long)cand * 256 + r]), acc);
-      }
+      global const ushort *s_row = SCB + (long)cand * 256;
+      const float8 s0 = bf8(intel_sub_group_block_read_us8(s_row));
+      const float8 s1 = bf8(intel_sub_group_block_read_us8(s_row + 128));
+      acc = fma(ph_s[lane +   0], s0.s0, acc);
+      acc = fma(ph_s[lane +  16], s0.s1, acc);
+      acc = fma(ph_s[lane +  32], s0.s2, acc);
+      acc = fma(ph_s[lane +  48], s0.s3, acc);
+      acc = fma(ph_s[lane +  64], s0.s4, acc);
+      acc = fma(ph_s[lane +  80], s0.s5, acc);
+      acc = fma(ph_s[lane +  96], s0.s6, acc);
+      acc = fma(ph_s[lane + 112], s0.s7, acc);
+      acc = fma(ph_s[lane + 128], s1.s0, acc);
+      acc = fma(ph_s[lane + 144], s1.s1, acc);
+      acc = fma(ph_s[lane + 160], s1.s2, acc);
+      acc = fma(ph_s[lane + 176], s1.s3, acc);
+      acc = fma(ph_s[lane + 192], s1.s4, acc);
+      acc = fma(ph_s[lane + 208], s1.s5, acc);
+      acc = fma(ph_s[lane + 224], s1.s6, acc);
+      acc = fma(ph_s[lane + 240], s1.s7, acc);
     }
     const float dot = sub_group_reduce_add(acc);
-    if (lane == 0) sc[k] = valid ? rbf(un + rbf(dot)) : -INFINITY;
+    if (lane == 0) {
+      const float tot = valid ? rbf(un + rbf(dot)) : -INFINITY;
+      sc[k] = isfinite(tot) ? tot : -INFINITY;
+      cand_s[k] = cand;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (lid == 0) {
       float best = -INFINITY;
+      int best_id = -1;
       int bk = -1;
-      for (int c = 0; c < DF_TOPK; c++)
-        if (sc[c] > best) {
-          best = sc[c];
-          bk = c;
+      for (int c = 0; c < DF_TOPK; c++) {
+        const float v = sc[c];
+        const int id = cand_s[c];
+        if (id >= 0 && id < vocab && isfinite(v)) {
+          if (bk < 0 || v > best || (v == best && id < best_id)) {
+            best = v;
+            best_id = id;
+            bk = c;
+          }
         }
+      }
       int tok = (int)pred;
       float prob = 0.0f;
       if (bk >= 0) {
         float den = 0.0f;
         for (int c = 0; c < DF_TOPK; c++)
-          if (sc[c] != -INFINITY) den += exp(sc[c] - best);
-        tok = TI[(d_start + e) * DF_TOPK + bk];
-        prob = 1.0f / den;
+          if (cand_s[c] >= 0 && cand_s[c] < vocab && isfinite(sc[c])) den += exp(sc[c] - best);
+        tok = best_id;
+        prob = den > 0.0f ? (1.0f / den) : 0.0f;
       }
       OUT_ID[(long)out_slot * DF_TOPK + e] = tok;
       OUT_P[(long)out_slot * DF_TOPK + e] = prob;

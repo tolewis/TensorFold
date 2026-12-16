@@ -42,6 +42,9 @@ pub const Options = struct {
     /// XPU_VERIFY_FUSE=1: run the 2..16-row verify critical path on fn_verify_fuse.cl (fused router + route, routed +
     /// shared down + combine, HC up-mix). Opt in; it stacks on XPU_FAST_Q4=1 and XPU_FUSE_STEP=1, TP, XPU_L0_GRAPH=1.
     verify_fuse: bool = false,
+    /// XPU_MOE_XMX_DPAS=1: run 1..48-row Layer MoE gate + up + SwiGLU and down projections on the Xe2 XMX DPAS kernels
+    /// (`fn_moe_xmx_dpas.cl`). Opt in (default false); compatible with TP, XPU_L0_GRAPH=1, DDTree, and XPU_MULTISLOT=1.
+    moe_xmx: bool = false,
     /// XPU_FAST_PREFILL: 0 stock, 1 the rows > 16 Q4 projections on the fast BF16 prefill kernels, 2 on the per-group
     /// W4A8 int8 kernels (fn_prefill_fast.cl; xpu_prefill.zig Mode).
     fast_prefill: u32 = 0,
@@ -151,6 +154,10 @@ pub const Engine = struct {
             return err;
         };
         if (o.verify_fuse) runner.loadVerifyFuse() catch |err| {
+            runner.deinit();
+            return err;
+        };
+        if (o.moe_xmx) runner.loadMoeXmx() catch |err| {
             runner.deinit();
             return err;
         };
@@ -288,6 +295,11 @@ pub const Engine = struct {
     /// The verify fusion for the startup banner: "on" (XPU_VERIFY_FUSE=1) or "off".
     pub fn verifyFuseName(e: *const Engine) []const u8 {
         return if (e.r.verify_fuse) "on" else "off";
+    }
+
+    /// The Layer MoE Xe2 XMX DPAS path for the startup banner: "on" (XPU_MOE_XMX_DPAS=1) or "off".
+    pub fn moeXmxName(e: *const Engine) []const u8 {
+        return if (e.r.moe_xmx) "on" else "off";
     }
 
     /// The GDN prefill for the startup banner: "on" (XPU_GDN_CHUNK=1, chunked-WY) or "off" (fn_gdn_rows).
@@ -511,6 +523,19 @@ pub const Engine = struct {
     pub fn stepRow(e: *Engine, token: u32) !void {
         try e.r.forwardPass(&.{token}, true, .last, null);
         e.m.pos = e.r.cur.pos;
+    }
+
+    pub fn stepRowOpts(e: *Engine, token: u32, greedy: bool) !void {
+        try e.r.forwardPassOpts(&.{token}, true, .last, null, .{ .greedy = greedy });
+        e.m.pos = e.r.cur.pos;
+    }
+
+    pub fn verifyRows(e: *Engine, ids: []const u32) !void {
+        try e.r.forwardPass(ids, false, .all, null);
+    }
+
+    pub fn verifyRowsOpts(e: *Engine, ids: []const u32, greedy: bool, cutoff_on: bool) !void {
+        try e.r.forwardPassOpts(ids, false, .all, null, .{ .greedy = greedy, .moe_cutoff = cutoff_on });
     }
 
     /// The readout hidden outward: after `forwardPass` with `.none`, copy the last token's readout.mixed
@@ -875,6 +900,7 @@ test {
     _ = @import("xpu_df2_packed_test.zig");
     _ = @import("xpu_lazy_head_test.zig");
     _ = @import("xpu_moe_cutoff_test.zig");
+    _ = @import("xpu_moe_xmx_test.zig");
 }
 
 test "flashnext xpu: TP={1,2,4} sharding geometry and invalid degree refusal" {

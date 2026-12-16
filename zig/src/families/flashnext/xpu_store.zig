@@ -434,6 +434,15 @@ pub const VerifyFuseKernels = struct {
     hc_upmix: ze.H,
 };
 
+/// XPU_MOE_XMX_DPAS=1 (DCBD Stage 4) Layer MoE Xe2 XMX DPAS kernels from `fn_moe_xmx_dpas.cl` (image
+/// flashnext_moexmx / flashnext35_moexmx[_is2], 128 GRF, SIMD16, 0 B spill): fused routed + shared gate+up+SwiGLU
+/// (`up_all_1` for R=1, `up_all` for R=2..48) and fused routed + shared down (`down_all` for R=1..48).
+pub const MoeXmxKernels = struct {
+    up_all_1: ze.H,
+    up_all: ze.H,
+    down_all: ze.H,
+};
+
 /// Work-group sizes of the verify fusion kernels (their reqd_work_group_size).
 pub const vf_wg_router_route: u32 = 512;
 pub const vf_wg_down_combine: u32 = 256;
@@ -756,6 +765,7 @@ pub const Dev = struct {
     kf_moe_cutoff: ?MoeCutoffKernels = null, // set by loadMoeCutoff (`XPU_MOE_CUTOFF=1..512`)
     kf_fuse: ?FuseKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): fused MoE step on 1..16 rows
     kf_vf: ?VerifyFuseKernels = null, // set by loadVerifyFuse (XPU_VERIFY_FUSE=1): fused verify router + route, down + combine, HC up-mix
+    kf_moe_xmx: ?MoeXmxKernels = null, // set by loadMoeXmx (XPU_MOE_XMX_DPAS=1): 1..48-row Layer MoE Xe2 XMX DPAS kernels
     kf_gdnx: ?GdnExactKernels = null, // set by loadFuse (XPU_FUSE_STEP=1): one-launch Gated DeltaNet step on 1..16 rows
     kf_prefill: ?PrefillFastKernels = null, // set by loadPrefillFast (XPU_FAST_PREFILL=1|2): Q4 projections on rows > 16
     kf_qmmv3: ?Qmmv3Kernels = null, // set by loadQmmv3 (XPU_PF_QMM4=1|2|3): direct-build W4A8 tile kernels (256 GRF)
@@ -927,6 +937,22 @@ pub const Dev = struct {
             .router_route = try d.loadK(m, "fn_vf_router_route_mr", vf_wg_router_route),
             .down_combine = try d.loadK(m, "fn_vf_moe_down_combine_mr", vf_wg_down_combine),
             .hc_upmix = try d.loadK(m, "fn_vf_hc_upmix_mr_dpas", vf_wg_hc_upmix),
+        };
+    }
+
+    /// Load the XPU_MOE_XMX_DPAS=1 image for `variant` into `d.kf_moe_xmx`.
+    pub fn loadMoeXmx(d: *Dev, variant: Variant, moe_ishard: bool) !void {
+        const moe_xmx = @import("xpu_moe_xmx.zig");
+        const is35 = variant == .qwen4_35b;
+        const is2 = is35 and moe_ishard;
+        const m = try d.g.module(if (is35)
+            (if (is2) &kbin.flashnext35_moexmx_is2 else &kbin.flashnext35_moexmx)
+        else
+            &kbin.flashnext_moexmx);
+        d.kf_moe_xmx = .{
+            .up_all_1 = try d.loadK(m, "fn_moe_xmx_up_all_1", moe_xmx.wg_up_1),
+            .up_all = try d.loadK(m, "fn_moe_xmx_up_all", moe_xmx.wg_up),
+            .down_all = try d.loadK(m, "fn_moe_xmx_down_all", moe_xmx.wg_down),
         };
     }
 

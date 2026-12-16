@@ -141,6 +141,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const fast_ctrl: bool = try settings.read(bool, "XPU_FAST_CTRL", false);
     const fuse_step: bool = try settings.read(bool, "XPU_FUSE_STEP", false);
     const verify_fuse: bool = try settings.read(bool, "XPU_VERIFY_FUSE", false);
+    const moe_xmx: bool = try settings.read(bool, "XPU_MOE_XMX_DPAS", false);
     const fast_prefill: u32 = try settings.read(u32, "XPU_FAST_PREFILL", 0);
     const gdn_chunk: bool = try settings.read(bool, "XPU_GDN_CHUNK", false);
     const pf_gdn4: bool = try settings.read(bool, "XPU_PF_GDN4", false);
@@ -193,6 +194,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .fast_ctrl = fast_ctrl,
         .fuse_step = fuse_step,
         .verify_fuse = verify_fuse,
+        .moe_xmx = moe_xmx,
         .fast_prefill = fast_prefill,
         .gdn_chunk = gdn_chunk,
         .pf_gdn4 = pf_gdn4,
@@ -321,7 +323,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     defer gpa.free(p1);
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, pf_hc_q8={s}, tp_sp_hc={s}, ple={s}, moe_shard={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, dcbd_sched={s}, sam_copy={s}, df2_packed={s}, lazy_head={s}, moe_cutoff={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, pf_hc_q8={s}, tp_sp_hc={s}, ple={s}, moe_shard={s}, moe_xmx={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, dcbd_sched={s}, sam_copy={s}, df2_packed={s}, lazy_head={s}, moe_cutoff={d}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             p1,
             engine.attnPrefillName(),
@@ -331,6 +333,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             engine.tpSpHcName(),
             engine.pleName(),
             engine.moeShardName(),
+            engine.moeXmxName(),
             engine.l0GraphName(),
             if (multislot) "on" else "off",
             engine.sampleName(),

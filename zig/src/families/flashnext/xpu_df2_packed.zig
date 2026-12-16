@@ -194,7 +194,7 @@ pub const PackedKernels = struct {
 // ---------------------------------------------------------------------------------------------------------------
 // CPU references: conv and walk computed exactly as the packed kernels read them.
 
-/// Session-isolated 2-tap packed conv, tap 1 gated by local_r >= 1 (no bleed across session boundaries).
+/// Session-isolated 2-tap packed conv, tap 1 gated by r >= 1 and local_r >= 1 (no bleed across session boundaries).
 pub fn cpuConvPackedRef(x: []const u16, dyn: []const u16, base: []const u16, y: []u16, row_local: []const i32, rows: usize, which: usize) void {
     const df = dflash2;
     const DF_D: usize = dflash2.hidden;
@@ -204,13 +204,12 @@ pub fn cpuConvPackedRef(x: []const u16, dyn: []const u16, base: []const u16, y: 
     for (0..rows) |r| {
         for (0..DF_D) |c| {
             const g = c / conv_g;
-            var o: f32 = 0;
             const v = df.bfVal(x[r * DF_D + c]);
             const k = df.bfVal(base[(which * 2 + 0) * DF_D + c]);
-            o = df.rbf(o + df.rbf(k * v));
+            var o: f32 = df.rbf(k * v);
             const dy = df.bfVal(dyn[r * DF_DYN + which * (2 * groups) + g]);
             o = df.rbf(@mulAdd(f32, dy, v, o));
-            if (row_local[r] >= 1) {
+            if (r >= 1 and row_local[r] >= 1) {
                 const v1 = df.bfVal(x[(r - 1) * DF_D + c]);
                 const k1 = df.bfVal(base[(which * 2 + 1) * DF_D + c]);
                 o = df.rbf(o + df.rbf(k1 * v1));
@@ -222,8 +221,67 @@ pub fn cpuConvPackedRef(x: []const u16, dyn: []const u16, base: []const u16, y: 
     }
 }
 
-/// One session's greedy walk, exactly the fn_df2_walk math (unary_k + (pred CB . hid) * succ CB), top score is
-/// the draft and out.prob the softmax over the 16 live candidates. Writes out.id[e] / out.prob[e].
+/// CPU mirror of `fn_df2_conv_res_norm_packed`: subgroup-coalesced conv(side=1) + residual add + RMSNorm.
+/// Subgroup sg owns channels sg*128 .. sg*128+127 (lane l holds sg*128 + j*16 + l, j=0..7).
+pub fn cpuConvResNormPackedRef(
+    ao: []const u16,
+    dyn: []const u16,
+    base: []const u16,
+    row_local: []const i32,
+    x: []u16,
+    nw: []const u16,
+    h: []u16,
+    rows: usize,
+    eps: f32,
+) void {
+    const df = dflash2;
+    const DF_D: usize = dflash2.hidden;
+    const DF_DYN: usize = 512;
+    const groups: usize = 128;
+    for (0..rows) |r| {
+        var xv_row: [DF_D]f32 = undefined;
+        var red: [16]f32 = @splat(0);
+        for (0..16) |sg| {
+            const b = sg * 128;
+            const g0 = sg * 8;
+            var sg_sum: f32 = 0;
+            for (0..16) |lane| {
+                var sq: [8]f32 = undefined;
+                for (0..8) |j| {
+                    const c = b + j * 16 + lane;
+                    const v0 = df.bfVal(ao[r * DF_D + c]);
+                    const k0 = df.bfVal(base[2 * DF_D + c]);
+                    const dy0 = df.bfVal(dyn[r * DF_DYN + 2 * groups + g0 + j]);
+                    var o = df.rbf(k0 * v0);
+                    o = df.rbf(@mulAdd(f32, dy0, v0, o));
+                    if (r >= 1 and row_local[r] >= 1) {
+                        const v1 = df.bfVal(ao[(r - 1) * DF_D + c]);
+                        const k1 = df.bfVal(base[3 * DF_D + c]);
+                        const dy1 = df.bfVal(dyn[r * DF_DYN + 3 * groups + g0 + j]);
+                        o = df.rbf(o + df.rbf(k1 * v1));
+                        o = df.rbf(@mulAdd(f32, dy1, v1, o));
+                    }
+                    const xv = df.rbf(df.bfVal(x[r * DF_D + c]) + o);
+                    x[r * DF_D + c] = df.toBf(xv);
+                    xv_row[c] = xv;
+                    sq[j] = xv * xv;
+                }
+                const ss = ((sq[0] + sq[1]) + (sq[2] + sq[3])) + ((sq[4] + sq[5]) + (sq[6] + sq[7]));
+                sg_sum += ss;
+            }
+            red[sg] = sg_sum;
+        }
+        var tot: f32 = 0;
+        for (red) |s| tot += s;
+        const inv = 1.0 / @sqrt(tot / @as(f32, @floatFromInt(DF_D)) + eps);
+        for (0..DF_D) |c| {
+            h[r * DF_D + c] = df.toBf(df.bfVal(nw[c]) * df.rbf(xv_row[c] * inv));
+        }
+    }
+}
+
+/// One session's greedy walk, matching `fn_df2_walk_packed` (unary_k + (pred CB . hid) * succ CB), top score is
+/// the draft (ties broken by lowest token id) and out.prob the softmax over live candidates. Writes out.id / out.prob.
 pub fn cpuWalkPackedRef(
     tv: []const f32,
     ti: []const i32,
@@ -239,43 +297,73 @@ pub fn cpuWalkPackedRef(
     const df = dflash2;
     const rank: usize = 256; // candidate selector rank
     const topk: usize = dflash2.top_k;
+    const vocab_i: i32 = @intCast(vocab);
     var prev: i32 = @intCast(anchor);
     for (0..nd) |e| {
+        if (prev < 0 or prev >= vocab_i) {
+            out.id[e] = prev;
+            out.prob[e] = 0.0;
+            continue;
+        }
+        const prev_u: usize = @intCast(prev);
+        var ph: [rank]f32 = undefined;
+        for (0..rank) |r| {
+            ph[r] = df.rbf(df.bfVal(pcb[prev_u * rank + r]) * df.bfVal(hid[(d_start + e) * rank + r]));
+        }
         var sc: [topk]f32 = undefined;
+        var cand_s: [topk]i32 = undefined;
         for (0..topk) |k| {
             const cand = ti[(d_start + e) * topk + k];
             const un = tv[(d_start + e) * topk + k];
-            const valid = cand >= 0 and cand < @as(i32, @intCast(vocab));
+            cand_s[k] = cand;
+            const valid = cand >= 0 and cand < vocab_i and std.math.isFinite(un);
             if (!valid) {
                 sc[k] = -std.math.inf(f32);
                 continue;
             }
-            var acc: f32 = 0;
-            const prev_u: usize = @intCast(prev);
             const cand_u: usize = @intCast(cand);
-            for (0..rank) |j| {
-                const p = df.bfVal(pcb[prev_u * rank + j]);
-                const h = df.bfVal(hid[(d_start + e) * rank + j]);
-                const s = df.bfVal(scb[cand_u * rank + j]);
-                acc = @mulAdd(f32, df.rbf(p * h), s, acc);
+            var lane_acc: [16]f32 = @splat(0);
+            for (0..16) |lane| {
+                var acc: f32 = 0;
+                for (0..16) |j| {
+                    const r = lane + 16 * j;
+                    acc = @mulAdd(f32, ph[r], df.bfVal(scb[cand_u * rank + r]), acc);
+                }
+                lane_acc[lane] = acc;
             }
-            sc[k] = df.rbf(un + df.rbf(acc));
+            var dot: f32 = 0;
+            for (lane_acc) |a| dot += a;
+            const tot = df.rbf(un + df.rbf(dot));
+            sc[k] = if (std.math.isFinite(tot)) tot else -std.math.inf(f32);
         }
         var best: f32 = -std.math.inf(f32);
-        var bk: usize = 0;
+        var best_id: i32 = -1;
+        var bk: ?usize = null;
         for (0..topk) |k| {
-            if (sc[k] > best) {
-                best = sc[k];
-                bk = k;
+            const v = sc[k];
+            const id = cand_s[k];
+            if (id >= 0 and id < vocab_i and std.math.isFinite(v)) {
+                if (bk == null or v > best or (v == best and id < best_id)) {
+                    best = v;
+                    best_id = id;
+                    bk = k;
+                }
             }
         }
-        var den: f32 = 0;
-        for (0..topk) |k| {
-            if (sc[k] != -std.math.inf(f32)) den += std.math.exp(sc[k] - best);
+        var tok = prev;
+        var prob: f32 = 0.0;
+        if (bk != null) {
+            var den: f32 = 0;
+            for (0..topk) |k| {
+                if (cand_s[k] >= 0 and cand_s[k] < vocab_i and std.math.isFinite(sc[k])) {
+                    den += std.math.exp(sc[k] - best);
+                }
+            }
+            tok = best_id;
+            prob = if (den > 0.0) 1.0 / den else 0.0;
         }
-        const tok = ti[(d_start + e) * topk + bk];
         out.id[e] = tok;
-        out.prob[e] = 1.0 / den;
+        out.prob[e] = prob;
         prev = tok;
     }
 }
