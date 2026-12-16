@@ -1090,14 +1090,14 @@ pub const Runner = struct {
     pub fn fetchRowHidden(r: *Runner, out: []f32, rows: usize) !void {
         const d0 = &r.devs[0];
         const a0 = &r.cur.acts[0];
-        const dims = r.shp.ms.dims;
-        const src = off(a0.mixed, (rows - 1) * dims * 2);
-        const buf = try r.gpa.alloc(u8, dims * 2);
+        const hdims = r.shp.ms.dims;
+        const src = off(a0.mixed, (rows - 1) * hdims * 2);
+        const buf = try r.gpa.alloc(u8, hdims * 2);
         defer r.gpa.free(buf);
         try d0.copy(buf, src, dims * 2);
         try d0.sync();
-        const pair = @as([*]const u16, @ptrCast(buf))[0..dims];
-        for (0..dims) |i| {
+        const pair = @as([*]const u16, @ptrCast(buf))[0..hdims];
+        for (0..hdims) |i| {
             const t = @as(u32, pair[i]) << 16;
             out[i] = @as(*const f32, @ptrCast(&t)).*;
         }

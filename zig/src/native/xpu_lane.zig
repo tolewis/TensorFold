@@ -467,7 +467,7 @@ pub fn Xpu(comptime S: type) type {
 
         /// The readout hidden, on the engine thread: forward the prompt, then copy the last row of readout.mixed.
         fn readoutHiddenFn(ptr: *anyopaque, prompt: []const u32, hidden: []f32) anyerror!void {
-            return self(ptr).e.readoutHidden(prompt, hidden);
+            return of(ptr).e.readoutHidden(prompt, hidden);
         }
 
         /// Every stream's window in turn, each on its own sequence (a stream's bits never depend on the others').

@@ -296,7 +296,7 @@ fn contentOf(a: Allocator, input: []const u8, lines: []const []const u8) Allocat
 
 fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.Refused!Prepared {
     var adapter = false;
-    if (question == .object) if (question.get("adapter")) |v| adapter = v == .bool and v.bool;
+    if (question == .object) if (question.get("adapter")) |v| { adapter = v == .bool and v.bool; }
     const word = try wording(cx, input, question);
     const prompt_text = try renderPrompt(srv, cx, word.content);
     const prompt_ids = try encodePrompt(srv, cx, prompt_text);
@@ -413,7 +413,11 @@ fn build(cx: *Cx, body: Value, prepared: []const Prepared, scored: []const Score
         const map = try json.newObject(a);
         for (item.names, probs) |name, p| try map.put(a, name, .{ .float = p });
         try one.put(a, "probabilities", .{ .object = map });
-        if (item.returns_hidden and row.hidden.len > 0) try one.put(a, "hidden", .{ .array = .{ .sizes = &.{one_dim}, .ptr = @constCast(row.hidden), .type = .f32 } });
+        if (item.returns_hidden and row.hidden.len > 0) {
+            const items = try a.alloc(Value, row.hidden.len);
+            for (row.hidden, items) |h, *slot| slot.* = .{ .float = h };
+            try one.put(a, "hidden", .{ .array = items });
+        }
         try one.put(a, "label_mass", .{ .float = labelMass(row.logits, row.logsumexp) });
         switch (item.kind) {
             .choice => {

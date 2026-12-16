@@ -31,7 +31,7 @@ pub fn load(a: Allocator) LoadError!Head {
 /// The named tensor's bytes from a safetensors file: 8-byte header length, json, then data.
 fn readWeightData(a: Allocator, file: std.fs.File, name: []const u8) LoadError![]const u8 {
     const header_len = blk: {
-        var len_bytes: [8]u8 = undefined;
+        const len_bytes: [8]u8 = undefined;
         file.readAll(len_bytes) catch return LoadError.BadHead;
         break :blk std.mem.bytesToValue(u64, len_bytes);
     };
