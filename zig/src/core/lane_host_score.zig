@@ -5,11 +5,12 @@ const LaneHost = @import("lane_host.zig").LaneHost;
 
 /// One scoring question, on the asking thread's stack until `done`: a prompt's labels, or a decision's branches.
 pub const Ask = struct {
-    kind: enum { score, decide } = .score,
+    kind: enum { score, decide, readout_hidden } = .score,
     /// The prompt scored, or the decision's trunk.
     prompt: []const u32,
     labels: []const u32,
     logits: []f64,
+    hidden: []f32 = &.{},
     mass: bool = false,
     branches: []const []const u32 = &.{},
     counts: []const usize = &.{},
@@ -18,6 +19,7 @@ pub const Ask = struct {
     refused: bool = false,
     problem: []const u8 = "",
     failed: bool = false,
+    unsupported: bool = false,
     done: bool = false,
 };
 
@@ -33,6 +35,15 @@ pub fn score(ctx: *anyopaque, prompt: []const u32, labels: []const u32, logits: 
     var ask: Ask = .{ .prompt = prompt, .labels = labels, .logits = logits, .mass = mass };
     try put(h, &ask);
     return ask.logsumexp;
+}
+
+/// Engine.readoutHidden: queued for the engine thread, which forwards the prompt and copies the last hidden row.
+pub fn readoutHidden(ctx: *anyopaque, prompt: []const u32, hidden: []f32) error{ Failed, Unsupported }!void {
+    const h: *LaneHost = @ptrCast(@alignCast(ctx));
+    var ask: Ask = .{ .kind = .readout_hidden, .prompt = prompt, .hidden = hidden };
+    try put(h, &ask);
+    if (ask.unsupported) return error.Unsupported;
+    if (ask.failed) return error.Failed;
 }
 
 /// Engine.decide: one queued question for every branch, answered as `score` is; text only (no pictures).
@@ -111,6 +122,20 @@ pub fn answer(h: *LaneHost) void {
                     std.log.warn("lane host: a packed decision failed ({s})", .{@errorName(err)});
                     a.failed = true;
                 };
+            },
+            .readout_hidden => {
+                const run = backend.vtable.readout_hidden orelse {
+                    a.unsupported = true;
+                    continue;
+                };
+                if (run(backend.ptr, a.prompt, a.hidden)) |_| {} else |err| {
+                    if (err == error.Unsupported) {
+                        a.unsupported = true;
+                    } else {
+                        std.log.warn("lane host: a readout hidden failed ({s})", .{@errorName(err)});
+                        a.failed = true;
+                    }
+                }
             },
         }
     }

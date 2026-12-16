@@ -182,7 +182,7 @@ pub const LaneHost = struct {
     const scored_vtable: Engine.VTable = blk: {
         var v = plain_vtable;
         v.score = scoring.score;
-        v.readout_hidden = readoutHiddenFn;
+        v.readout_hidden = scoring.readoutHidden;
         break :blk v;
     };
 
@@ -194,7 +194,7 @@ pub const LaneHost = struct {
 
     const readout_vtable: Engine.VTable = blk: {
         var v = plain_vtable;
-        v.readout_hidden = readoutHiddenFn;
+        v.readout_hidden = scoring.readoutHidden;
         break :blk v;
     };
 
