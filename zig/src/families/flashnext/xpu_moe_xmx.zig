@@ -15,7 +15,7 @@ pub const tiles_per_wg: usize = 4;
 
 /// Work-group sizes (work-items), matching each kernel's `reqd_work_group_size`.
 pub const wg_up_1: u32 = 128; // MU_KS = 8 sub-groups (8-way split-K at R = 1, 2 KiB SLM)
-pub const wg_up: u32 = 64; // 4 sub-groups = 4-way split-K, 8 KiB SLM (16 WGs/Xe-core = 100% B70 occupancy)
+pub const wg_up: u32 = 128; // MU_KS = 8 sub-groups (8-way split-K at R = 2..48, 8 KiB SLM = 100% B70 occupancy)
 pub const wg_down: u32 = 64; // 4 sub-groups = 4 N-tiles, 0 B SLM, 0 barriers
 
 /// True when `XPU_MOE_XMX_DPAS=1` takes the MoE gate+up+SwiGLU and down projections for `rows`.
@@ -33,7 +33,7 @@ pub fn up1GridY(rows: usize, topk: usize, local_e: usize, has_sh: bool) u32 {
     return q4f.moePairs(rows, topk, local_e) + @as(u32, @intFromBool(has_sh));
 }
 
-/// Grid X for `fn_moe_xmx_up_all` (R = 2..48): one 4-way split-K work-group per 16-col tile of max(routed, shared).
+/// Grid X for `fn_moe_xmx_up_all` (R = 2..48): one 8-way split-K work-group per 16-col tile of max(routed, shared).
 pub fn upGridX(local_moe_w: usize, sh_w: usize) u32 {
     return @intCast(@max(local_moe_w, sh_w) / 16);
 }

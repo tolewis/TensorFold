@@ -88,7 +88,6 @@ pub fn locateFast(h: Hash, row: i64) !struct { shard: usize, local: usize } {
     return try h.locate(row);
 }
 
-
 pub const Hash = struct {
     n: usize,
     per: usize,
@@ -165,7 +164,9 @@ fn splitmix64(value: u64) u64 {
 }
 
 fn isPrime(value: u64) bool {
-    comptime { @setEvalBranchQuota(10_000); }
+    comptime {
+        @setEvalBranchQuota(10_000);
+    }
     if (value < 2) return false;
     if (value % 2 == 0) return value == 2;
     var d: u64 = 3;
@@ -553,14 +554,139 @@ pub const Ngram = struct {
         }
     };
 
+    pub const exp07_max_entries: usize = 1024;
+
+    const Entry = struct { shard: usize, local: usize, off: usize };
+
+    /// exp07: walk shard range `[s_lo, s_hi)` of shard-sorted `entries`, dequantizing each unique
+    /// `(shard, local)` once with `pf_dist` prefetch and memcpy-ing to duplicate destination slots.
+    fn walkShards(g: *const Ngram, sorted: []const Entry, bucket: []const usize, out: []u16, s_lo: usize, s_hi: usize) !usize {
+        const dh = g.hash.dh;
+        const lo = bucket[s_lo];
+        const hi = bucket[s_hi];
+        var unique: usize = 0;
+        var i = lo;
+        while (i < hi) {
+            const e = sorted[i];
+            if (i + pf_dist < hi) {
+                const pf = sorted[i + pf_dist];
+                @prefetch(&g.w[pf.shard][pf.local * (dh / 8) * 4], .{ .rw = .read, .locality = 0, .cache = .data });
+                @prefetch(&g.s[pf.shard][pf.local * (dh / 32) * 2], .{ .rw = .read, .locality = 0, .cache = .data });
+                @prefetch(&g.b[pf.shard][pf.local * (dh / 32) * 2], .{ .rw = .read, .locality = 0, .cache = .data });
+            }
+            const row = out[e.off..][0..dh];
+            try dequantRow(g.w[e.shard], g.s[e.shard], g.b[e.shard], dh, e.local, g.scale, row);
+            var j = i + 1;
+            while (j < hi and sorted[j].shard == e.shard and sorted[j].local == e.local) : (j += 1) {
+                @memcpy(out[sorted[j].off..][0..dh], row);
+            }
+            unique += 1;
+            i = j;
+        }
+        return unique;
+    }
+
+    /// exp07: zero-heap shard-sorted deduplicated PLE gather for `ids.len <= exp07_max_entries`
+    /// (`R <= 16`, `heads <= 64`). Counting-sorts entries into `128` shard buckets, insertion-sorts
+    /// each bucket by `local`, and partitions shard buckets across `g.pool` when `items >= 16`
+    /// (`n_threads = min(max_parts, items / 8)`) so duplicates stay within one thread's shard range
+    /// while overlapping host-RAM PLE fetches across `R = 2..16`. Returns the unique `(shard, local)` count.
+    pub fn fillSortDedup(g: *const Ngram, ids: []const i64, out: []u16) !usize {
+        const dh = g.hash.dh;
+        const items = ids.len;
+        if (out.len < items * dh) return error.UnexpectedTensor;
+        if (items > exp07_max_entries) return error.TooManyEntries;
+        if (items == 0) return 0;
+
+        var entries: [exp07_max_entries]Entry = undefined;
+        var shard_counts: [max_shards]usize = @splat(0);
+        for (0..items) |i| {
+            const loc = try g.hash.locate(ids[i]);
+            entries[i] = .{ .shard = loc.shard, .local = loc.local, .off = i * dh };
+            shard_counts[loc.shard] += 1;
+        }
+
+        var bucket: [max_shards + 1]usize = undefined;
+        var at: usize = 0;
+        for (0..max_shards) |s| {
+            bucket[s] = at;
+            at += shard_counts[s];
+        }
+        bucket[max_shards] = at;
+
+        var entries_sorted: [exp07_max_entries]Entry = undefined;
+        var cursor: [max_shards]usize = @splat(0);
+        for (entries[0..items]) |e| {
+            const dst = bucket[e.shard] + cursor[e.shard];
+            entries_sorted[dst] = e;
+            cursor[e.shard] += 1;
+        }
+        for (0..max_shards) |s| {
+            const start = bucket[s];
+            const end = bucket[s + 1];
+            if (end <= start + 1) continue;
+            var i = start + 1;
+            while (i < end) : (i += 1) {
+                const cur = entries_sorted[i];
+                var j = i;
+                while (j > start and entries_sorted[j - 1].local > cur.local) : (j -= 1) {
+                    entries_sorted[j] = entries_sorted[j - 1];
+                }
+                entries_sorted[j] = cur;
+            }
+        }
+
+        const n_threads = @min(host_pool.max_parts, items / 8);
+        if (n_threads > 1 and g.pool != null) {
+            var bounds: [host_pool.max_parts + 1]usize = undefined;
+            bounds[0] = 0;
+            var s_cur: usize = 0;
+            for (1..n_threads) |t| {
+                const target = t * items / n_threads;
+                while (s_cur < max_shards and bucket[s_cur] < target) : (s_cur += 1) {}
+                bounds[t] = s_cur;
+            }
+            bounds[n_threads] = max_shards;
+            var uniques: [host_pool.max_parts]usize = @splat(0);
+            const PoolTask = struct {
+                g: *const Ngram,
+                sorted: []const Entry,
+                bucket: []const usize,
+                out: []u16,
+                bounds: []const usize,
+                uniques: []usize,
+
+                fn part(ctx: *const anyopaque, idx: usize) anyerror!void {
+                    const self: *const @This() = @ptrCast(@alignCast(ctx));
+                    self.uniques[idx] = try self.g.walkShards(self.sorted, self.bucket, self.out, self.bounds[idx], self.bounds[idx + 1]);
+                }
+            };
+            const task: PoolTask = .{
+                .g = g,
+                .sorted = entries_sorted[0..items],
+                .bucket = &bucket,
+                .out = out,
+                .bounds = bounds[0 .. n_threads + 1],
+                .uniques = uniques[0..n_threads],
+            };
+            try g.pool.?.run(n_threads, .{ .ctx = &task, .run = PoolTask.part });
+            var total_unique: usize = 0;
+            for (uniques[0..n_threads]) |u| total_unique += u;
+            return total_unique;
+        }
+        return g.walkShards(entries_sorted[0..items], &bucket, out, 0, max_shards);
+    }
+
     /// Gather `[tokens.len, 2560]` bf16 PLE embeddings from host RAM/mmap and advance `history`.
     pub fn rows(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16) !void {
         const heads = g.hash.heads;
         const w = g.width();
         if (history.len != g.hash.n - 1 or out.len != tokens.len * w) return error.UnexpectedTensor;
         const items = tokens.len * heads;
-        const ids = try g.gpa.alloc(i64, items);
-        defer g.gpa.free(ids);
+        var stack_ids: [exp07_max_entries]i64 = undefined;
+        const heap_ids: ?[]i64 = if (items <= exp07_max_entries) null else try g.gpa.alloc(i64, items);
+        defer if (heap_ids) |buf| g.gpa.free(buf);
+        const ids: []i64 = if (heap_ids) |buf| buf else stack_ids[0..items];
         var hist: [max_n]i64 = undefined;
         @memcpy(hist[0..history.len], history);
         for (tokens, 0..) |token, t| {
@@ -568,12 +694,16 @@ pub const Ngram = struct {
             for (0..history.len - 1) |i| hist[i] = hist[i + 1];
             hist[history.len - 1] = token;
         }
-        const n_threads = @min(host_pool.max_parts, items / 4);
-        if (n_threads <= 1 or g.pool == null) {
-            try g.fill(ids, out, 0, items);
+        if (items <= exp07_max_entries) {
+            _ = try g.fillSortDedup(ids, out);
         } else {
-            const split: Split = .{ .g = g, .ids = ids, .out = out, .per = (items + n_threads - 1) / n_threads };
-            try g.pool.?.run(n_threads, .{ .ctx = &split, .run = Split.part });
+            const n_threads = @min(host_pool.max_parts, items / 4);
+            if (n_threads <= 1 or g.pool == null) {
+                try g.fill(ids, out, 0, items);
+            } else {
+                const split: Split = .{ .g = g, .ids = ids, .out = out, .per = (items + n_threads - 1) / n_threads };
+                try g.pool.?.run(n_threads, .{ .ctx = &split, .run = Split.part });
+            }
         }
         @memcpy(history, hist[0..history.len]);
     }
@@ -615,9 +745,15 @@ pub const Ngram = struct {
             return error.UnexpectedTensor;
         }
         const items = tokens.len * heads;
-        const ids = try g.gpa.alloc(i64, items);
-        defer g.gpa.free(ids);
+        var stack_ids: [exp07_max_entries]i64 = undefined;
+        const heap_ids: ?[]i64 = if (items <= exp07_max_entries) null else try g.gpa.alloc(i64, items);
+        defer if (heap_ids) |buf| g.gpa.free(buf);
+        const ids: []i64 = if (heap_ids) |buf| buf else stack_ids[0..items];
         try treeIds(g.hash, history, tokens, parents, ids);
+        if (items <= exp07_max_entries) {
+            _ = try g.fillSortDedup(ids, out);
+            return;
+        }
         const n_threads = @min(host_pool.max_parts, items / 4);
         if (n_threads <= 1 or g.pool == null) {
             try g.fill(ids, out, 0, items);
@@ -627,12 +763,15 @@ pub const Ngram = struct {
         }
     }
 
-
     /// WP-K14f: gather host PLE rows for precomputed IDs with caller-supplied scratch (no heap allocation),
     /// matching rows' thread count via the shared pool so a worker's gather runs in parallel.
     pub fn fillIds(g: *const Ngram, ids: []const i64, out: []u16) !void {
         const dh = g.hash.dh;
         if (out.len < ids.len * dh) return error.UnexpectedTensor;
+        if (ids.len <= exp07_max_entries) {
+            _ = try g.fillSortDedup(ids, out);
+            return;
+        }
         const n_threads = @min(host_pool.max_parts, ids.len / 4);
         if (n_threads <= 1 or g.pool == null) {
             try g.fill(ids, out, 0, ids.len);

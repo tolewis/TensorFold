@@ -82,6 +82,9 @@ test "xpu moe xmx: launch geometry, active bounds, and partition divisibility at
     try std.testing.expectEqual(@as(u32, 8), xmx.up1GridY(1, 8, 256, false));
     try std.testing.expectEqual(@as(u32, 121), xmx.gridY(15, 8, 256, true));
     try std.testing.expectEqual(@as(u32, 120), xmx.gridY(15, 8, 256, false));
+    try std.testing.expectEqual(@as(u32, 128), xmx.wg_up_1);
+    try std.testing.expectEqual(@as(u32, 128), xmx.wg_up);
+    try std.testing.expectEqual(@as(u32, 64), xmx.wg_down);
     try std.testing.expectEqual(@as(usize, 2048), xmx.slm_up_1);
     try std.testing.expectEqual(@as(usize, 8192), xmx.slm_up);
     try std.testing.expectEqual(@as(usize, 0), xmx.slm_down);

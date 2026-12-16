@@ -8,7 +8,7 @@ const std = @import("std");
 pub const max_lattice_depth: usize = 7;
 pub const max_draft: usize = 15;
 pub const max_nodes: usize = max_draft + 1;
-pub const gdn_slots: usize = 8;
+pub const gdn_slots: usize = 4;
 pub const topk: usize = 16;
 
 /// 256-byte packed tree metadata shared byte-for-byte with OpenCL `struct fn_tree_meta`.
@@ -22,7 +22,8 @@ pub const TreeMeta = extern struct {
     n_nodes: u8 = 1, // 144
     first_leaf: u8 = 0, // 145: end of first-child chain 0..first_leaf
     is_tree: u8 = 0, // 146: 0 = linear chain, 1 = branching tree
-    _pad: [109]u8 = @splat(0), // 147..256
+    ple_dil_anc: [max_nodes][3]i8 = @splat(.{ -1, -1, -1 }), // 147..195: dilated ancestors at -3, -6, -9 (-1 => tail)
+    _pad: [61]u8 = @splat(0), // 195..256
 };
 
 comptime {
@@ -191,6 +192,13 @@ pub fn finalizeMeta(parents: []const i8) !TreeMeta {
         for (0..3) |off| {
             m.ple_anc[i][off] = cur;
             if (cur >= 0) cur = m.parent[@intCast(cur)];
+        }
+        var dcur: i8 = @intCast(i);
+        for (1..10) |step| {
+            if (dcur >= 0) dcur = m.parent[@intCast(dcur)];
+            if (step == 3) m.ple_dil_anc[i][0] = dcur;
+            if (step == 6) m.ple_dil_anc[i][1] = dcur;
+            if (step == 9) m.ple_dil_anc[i][2] = dcur;
         }
     }
 
@@ -366,6 +374,38 @@ pub fn buildDdTree(cand_ids: []const i32, scores: []const f32, params: WalkParam
         }
     }
 
+    const liveSlotsFit = struct {
+        // Compute DFS pre-order with candidate node attached to `cand_parent` and verify `<= gdn_slots` live slots.
+        fn run(ns: *const [max_nodes]Node, n_cur: usize, cand_parent: i32) bool {
+            const total = n_cur + 1;
+            var new_of: [max_nodes]usize = undefined;
+            var stack: [max_nodes]usize = undefined;
+            var p_dfs: [max_nodes]i8 = @splat(-1);
+            var sp: usize = 0;
+            var no: usize = 0;
+            stack[sp] = 0;
+            sp += 1;
+            while (sp > 0) {
+                sp -= 1;
+                const u = stack[sp];
+                new_of[u] = no;
+                const up: i32 = if (u == n_cur) cand_parent else ns[u].parent;
+                p_dfs[no] = if (no == 0) -1 else @intCast(new_of[@intCast(up)]);
+                no += 1;
+                var c_idx: usize = total;
+                while (c_idx > 1) {
+                    c_idx -= 1;
+                    const cp: i32 = if (c_idx == n_cur) cand_parent else ns[c_idx].parent;
+                    if (cp == @as(i32, @intCast(u))) {
+                        stack[sp] = c_idx;
+                        sp += 1;
+                    }
+                }
+            }
+            if (finalizeMeta(p_dfs[0..total])) |_| return true else |_| return false;
+        }
+    }.run;
+
     // Phase 2 (Lane +1): best-first frontier expansion across all remaining open branch candidates.
     while (nn < budget) {
         var bu: ?usize = null;
@@ -382,6 +422,10 @@ pub fn buildDdTree(cand_ids: []const i32, scores: []const f32, params: WalkParam
         const best_u = bu orelse break;
         if (params.tree_cut > 0.0 and @exp(bc) < params.tree_cut) break;
         var kb = &kids[best_u];
+        if (!liveSlotsFit(&nodes, nn, @intCast(best_u))) {
+            kb.next = kb.n;
+            continue;
+        }
         const k = kb.k[kb.next];
         nodes[nn] = .{
             .parent = @intCast(best_u),

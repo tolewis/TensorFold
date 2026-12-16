@@ -373,7 +373,7 @@ pub const DdTreeKernels = struct {
     df2_lattice: ze.H,
     ple_conv_tree: ze.H,
     attn_prep_tree: ze.H,
-    qsa_mask_scores: ze.H,
+    qsa_tail_scores: ze.H,
     qsa_fix_nkr: ze.H,
     attn_sparse_gqa8_tree: ze.H,
     attn_sparse_tree: ze.H,
@@ -382,6 +382,7 @@ pub const DdTreeKernels = struct {
     compact_rows: ze.H,
     gdn_tree_front: ze.H,
     gdn_tree_rec: ze.H,
+    gdn_replay_path: ze.H,
     gdn_replay_front: ze.H,
     gdn_replay_rec: ze.H,
     gdn_shift_conv: ze.H,
@@ -1160,19 +1161,21 @@ pub const Dev = struct {
         const tm = try d.g.module(tree_bin);
         const gm = try d.g.module(gdn_bin);
         const ratio: usize = if (shape_35) 2 else 3;
+        const gdn_wg: u32 = @intCast(256 * ratio);
         d.kf_ddtree = .{
             .df2_lattice = try d.loadK(tm, "fn_df2_lattice", 256),
             .ple_conv_tree = try d.loadK(gm, "fn_ple_conv_tree", 512),
             .attn_prep_tree = try d.loadK(tm, "fn_attn_prep_int8_tree_dpos", 256),
-            .qsa_mask_scores = try d.loadK(tm, "fn_tree_qsa_mask_scores", 16),
+            .qsa_tail_scores = try d.loadK(tm, "fn_tree_qsa_tail_scores", 128),
             .qsa_fix_nkr = try d.loadK(tm, "fn_tree_qsa_fix_nkr", 16),
             .attn_sparse_gqa8_tree = try d.loadK(tm, "fn_attn_sparse_gqa8_int8_tree_dpos", 128),
             .attn_sparse_tree = try d.loadK(tm, "fn_attn_sparse_int8_tree_dpos", 16),
             .compact_kv = try d.loadK(tm, "fn_tree_compact_kv_int8", 256),
             .shift_ple = try d.loadK(tm, "fn_tree_shift_ple", 256),
             .compact_rows = try d.loadK(tm, "fn_tree_compact_rows", 256),
-            .gdn_tree_front = try d.loadK(gm, "fn_gdn_tree_front", 256),
+            .gdn_tree_front = try d.loadK(gm, "fn_gdn_tree_front", gdn_wg),
             .gdn_tree_rec = try d.loadK(gm, "fn_gdn_tree_rec_1read", 128),
+            .gdn_replay_path = try d.loadK(gm, "fn_gdn_replay_path_exact", gdn_wg),
             .gdn_replay_front = try d.loadK(gm, "fn_gdn_replay_front", 128),
             .gdn_replay_rec = try d.loadK(gm, "fn_gdn_replay_rec", 128),
             .gdn_shift_conv = try d.loadK(gm, "fn_tree_shift_gdn_conv", 256),

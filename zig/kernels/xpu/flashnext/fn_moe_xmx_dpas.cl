@@ -8,9 +8,9 @@
 //     gate+up+SwiGLU. Each sub-group loads activations (al, ah) ONCE and computes `xs = dpas(al, ah, ONES_BF16)`
 //     ONCE per K-group, sharing both across gate and up (50% fewer X loads, 25% fewer DPAS vs separate gate/up SGs)
 //     while saturating B70's 2048 hardware thread slots at R = 1 (32 * 9 * 8 = 2304 threads).
-//   - `fn_moe_xmx_up_all` (R = 2..48): WG = 64 (4 sub-groups = 4-way split-K, 8 KiB SLM = 16 WGs/Xe-core = 100%
-//     occupancy on B70's 128 KiB SLM), fusing routed+shared gate+up+SwiGLU. Shares (al, ah) and `xs` across gate
-//     and up in 8-row XMX DPAS tiles (routed, MU_KS=8) and 4-row XMX DPAS tiles (shared, SH_KS=16).
+//   - `fn_moe_xmx_up_all` (R = 2..48): WG = 128 (8 sub-groups = 8-way split-K, 8 KiB SLM = 100% occupancy on B70's
+//     128 KiB SLM), fusing routed+shared gate+up+SwiGLU. Shares (al, ah) and `xs` across gate and up with specialized
+//     1/2/4/8-row XMX DPAS tiles (routed, MU_KS=8) and 1/2/4-row XMX DPAS tiles (shared, SH_KS=16).
 //   - `fn_moe_xmx_down_all` (R = 1..48): WG = 64 (4 sub-groups = 4 N-tiles), 0 B SLM, 0 barriers, fused routed down +
 //     shared down in one launch (exact BF16 across R = 1..48).
 //
@@ -67,6 +67,11 @@ INLINE ushort swiglu(float g, float u) { return to_bf(bsilu(rbf(g)) * rbf(u)); }
 
 INLINE float dpas32_1(short a0, short a1, int8 b0, int8 b1) {
   const float d = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, 0.0f);
+  return intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, d);
+}
+
+INLINE float2 dpas32_2(short2 a0, short2 a1, int8 b0, int8 b1) {
+  const float2 d = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float2)(0.0f));
   return intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, d);
 }
 
@@ -159,6 +164,37 @@ INLINE void xmx_gu_chunk1(global const ushort *xr,
     gq = fma(xs, gba, fma(dpas32_1(al, ah, b0, b1), gsc, gq));
     q4_unpack(uw, &b0, &b1);
     uq = fma(xs, uba, fma(dpas32_1(al, ah, b0, b1), usc, uq));
+  }
+  *g_out = gq;
+  *u_out = uq;
+}
+
+// 2-row fused gate+up chunk [g0, g0 + n) using native Xe2 dpas.8x2 (shares gw/uw unpack and xs across 2 rows).
+INLINE void xmx_gu_chunk2(global const ushort *X, int r0, int r1,
+                          global const uint *GW, global const ushort *GS, global const ushort *GB,
+                          global const uint *UW, global const ushort *US, global const ushort *UB,
+                          int tgb, int g0, int n, int lane, float2 *g_out, float2 *u_out) {
+  float2 gq = (float2)(0.0f);
+  float2 uq = (float2)(0.0f);
+  for (int j = 0; j < n; j++) {
+    const int g = g0 + j;
+    const int tg = tgb + g;
+    const uint4 gw = q4_w(GW, tg);
+    const float gsc = bf(q4_s(GS, tg));
+    const float gba = fma(-128.0f, gsc, bf(q4_s(GB, tg)));
+    const uint4 uw = q4_w(UW, tg);
+    const float usc = bf(q4_s(US, tg));
+    const float uba = fma(-128.0f, usc, bf(q4_s(UB, tg)));
+    const int k0 = g * 32 + lane;
+    const int k1 = k0 + 16;
+    const short2 al = (short2)((short)X[(long)r0 * FN_D + k0], (short)X[(long)r1 * FN_D + k0]);
+    const short2 ah = (short2)((short)X[(long)r0 * FN_D + k1], (short)X[(long)r1 * FN_D + k1]);
+    const float2 xs = dpas32_2(al, ah, ONES_BF16, ONES_BF16);
+    int8 b0, b1;
+    q4_unpack(gw, &b0, &b1);
+    gq = fma(xs, (float2)(gba), fma(dpas32_2(al, ah, b0, b1), (float2)(gsc), gq));
+    q4_unpack(uw, &b0, &b1);
+    uq = fma(xs, (float2)(uba), fma(dpas32_2(al, ah, b0, b1), (float2)(usc), uq));
   }
   *g_out = gq;
   *u_out = uq;
@@ -276,6 +312,59 @@ INLINE float xmx_down_chunk1(global const ushort *xr,
   return q;
 }
 
+// 2-row contiguous down chunk [g0, g0 + n) using native Xe2 dpas.8x2.
+INLINE float2 xmx_down_chunk2(global const ushort *xbase, int xstride,
+                              global const uint *W, global const ushort *S, global const ushort *B,
+                              int tgb, int g0, int n, int lane) {
+  float2 q = (float2)(0.0f);
+  for (int j = 0; j < n; j++) {
+    const int g = g0 + j;
+    const int tg = tgb + g;
+    const uint4 wv = q4_w(W, tg);
+    const float sc = bf(q4_s(S, tg));
+    const float ba = fma(-128.0f, sc, bf(q4_s(B, tg)));
+    const int k0 = g * 32 + lane;
+    const int k1 = k0 + 16;
+    const short2 al = (short2)((short)xbase[k0], (short)xbase[(long)xstride + k0]);
+    const short2 ah = (short2)((short)xbase[k1], (short)xbase[(long)xstride + k1]);
+    int8 b0, b1;
+    q4_unpack(wv, &b0, &b1);
+    q = fma(dpas32_2(al, ah, ONES_BF16, ONES_BF16), (float2)(ba), fma(dpas32_2(al, ah, b0, b1), (float2)(sc), q));
+  }
+  return q;
+}
+
+// 3..4-row contiguous down chunk [g0, g0 + n) using native Xe2 dpas.8x4.
+INLINE float4 xmx_down_chunk4(global const ushort *xbase, int xstride, int mm,
+                              global const uint *W, global const ushort *S, global const ushort *B,
+                              int tgb, int g0, int n, int lane) {
+  const int r1 = min(1, mm - 1);
+  const int r2 = min(2, mm - 1);
+  const int r3 = min(3, mm - 1);
+  float4 q = (float4)(0.0f);
+  for (int j = 0; j < n; j++) {
+    const int g = g0 + j;
+    const int tg = tgb + g;
+    const uint4 wv = q4_w(W, tg);
+    const float sc = bf(q4_s(S, tg));
+    const float ba = fma(-128.0f, sc, bf(q4_s(B, tg)));
+    const int k0 = g * 32 + lane;
+    const int k1 = k0 + 16;
+    const short4 al = (short4)((short)xbase[k0],
+                               (short)xbase[(long)r1 * xstride + k0],
+                               (short)xbase[(long)r2 * xstride + k0],
+                               (short)xbase[(long)r3 * xstride + k0]);
+    const short4 ah = (short4)((short)xbase[k1],
+                               (short)xbase[(long)r1 * xstride + k1],
+                               (short)xbase[(long)r2 * xstride + k1],
+                               (short)xbase[(long)r3 * xstride + k1]);
+    int8 b0, b1;
+    q4_unpack(wv, &b0, &b1);
+    q = fma(dpas32_4(al, ah, ONES_BF16, ONES_BF16), (float4)(ba), fma(dpas32_4(al, ah, b0, b1), (float4)(sc), q));
+  }
+  return q;
+}
+
 // Multi-row (2..8 contiguous rows starting at `xbase`, stride `xstride`, valid rows `mm`) down chunk [g0, g0 + n).
 INLINE float8 xmx_down_chunk8(global const ushort *xbase, int xstride, int mm,
                               global const uint *W, global const ushort *S, global const ushort *B,
@@ -323,6 +412,11 @@ INLINE float xmx_fold(local const float *p, const int n, const int stride) {
   float s = p[0];
   for (int k = 1; k < n; k++) s += p[k * stride];
   return s;
+}
+
+INLINE void kp_put2(local float *dst, int lane, float2 v) {
+  dst[0 * 16 + lane] = v.s0;
+  dst[1 * 16 + lane] = v.s1;
 }
 
 INLINE void kp_put4(local float *dst, int lane, float4 v) {
@@ -397,17 +491,17 @@ KERNEL(128) void fn_moe_xmx_up_all_1(global const ushort *X, global const int *A
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Kernel 1: High-occupancy 4-way split-K fused routed + shared gate+up+SwiGLU on Xe2 XMX DPAS.
-// Grid: (max(FN_MOE_TILES, sh_w / 16), max_groups + has_sh), WG = 64 (4 sub-groups = 4-way split-K).
-// 8 KiB SLM (16 WGs/Xe-core = 64 SGs/Xe-core = 100% B70 occupancy), handles R = 1..48 (any m <= 63 pairs/group).
-KERNEL(64) void fn_moe_xmx_up_all(global const ushort *X, global const int *ACTIVE, global const int *EXP_GRP,
-                                  global const int *N_ACT,
-                                  global const uint *GW, global const ushort *GS, global const ushort *GB,
-                                  global const uint *UW, global const ushort *US, global const ushort *UB,
-                                  global ushort *MOE_ACT,
-                                  global const uint *SGW, global const ushort *SGS, global const ushort *SGB,
-                                  global const uint *SUW, global const ushort *SUS, global const ushort *SUB,
-                                  global ushort *SH_ACT, int sh_w, int R, int has_sh) {
+// Kernel 1: High-occupancy 8-way split-K fused routed + shared gate+up+SwiGLU on Xe2 XMX DPAS.
+// Grid: (max(FN_MOE_TILES, sh_w / 16), max_groups + has_sh), WG = 128 (MU_KS = 8 sub-groups).
+// 8 KiB SLM (100% B70 occupancy), handles R = 1..48 with specialized mm=1, mm=2, mm<=4, mm<=8 DPAS tiles.
+KERNEL(128) void fn_moe_xmx_up_all(global const ushort *X, global const int *ACTIVE, global const int *EXP_GRP,
+                                   global const int *N_ACT,
+                                   global const uint *GW, global const ushort *GS, global const ushort *GB,
+                                   global const uint *UW, global const ushort *US, global const ushort *UB,
+                                   global ushort *MOE_ACT,
+                                   global const uint *SGW, global const ushort *SGS, global const ushort *SGB,
+                                   global const uint *SUW, global const ushort *SUS, global const ushort *SUB,
+                                   global ushort *SH_ACT, int sh_w, int R, int has_sh) {
   local float kp[2 * MU_KS * 8 * 16]; // 8192 B: [2, 8, 8, 16] for routed OR [2, 16, 4, 16] for shared
   const int sg = get_sub_group_id();
   const int lane = get_sub_group_local_id();
@@ -418,42 +512,58 @@ KERNEL(64) void fn_moe_xmx_up_all(global const ushort *X, global const int *ACTI
   if (has_sh && grp_idx == (int)get_num_groups(1) - 1) {
     if (nb_col >= sh_w / 16) return;
     const int tgb = nb_col * FN_D_GROUPS;
+    const int c0 = sg * 2;
+    const int c1 = c0 + 1;
     for (int j0 = 0; j0 < R; j0 += 4) {
       const int mm = min(4, R - j0);
       if (mm == 1) {
         global const ushort *xr = X + (long)j0 * FN_D;
-        for (int k = 0; k < 4; k++) {
-          const int c = sg * 4 + k;
-          float gc, uc;
-          xmx_gu_chunk1(xr, SGW, SGS, SGB, SUW, SUS, SUB, tgb, c * QB, QB, lane, &gc, &uc);
-          kp[c * 16 + lane] = gc;
-          kp[(SH_KS + c) * 16 + lane] = uc;
-        }
+        float gc0, uc0, gc1, uc1;
+        xmx_gu_chunk1(xr, SGW, SGS, SGB, SUW, SUS, SUB, tgb, c0 * QB, QB, lane, &gc0, &uc0);
+        xmx_gu_chunk1(xr, SGW, SGS, SGB, SUW, SUS, SUB, tgb, c1 * QB, QB, lane, &gc1, &uc1);
+        kp[c0 * 16 + lane] = gc0;
+        kp[(SH_KS + c0) * 16 + lane] = uc0;
+        kp[c1 * 16 + lane] = gc1;
+        kp[(SH_KS + c1) * 16 + lane] = uc1;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (lid < 16) {
           SH_ACT[(long)j0 * sh_w + nb_col * 16 + lid] =
               swiglu(xmx_fold(kp + lid, SH_KS, 16), xmx_fold(kp + SH_KS * 16 + lid, SH_KS, 16));
         }
+      } else if (mm == 2) {
+        float2 gc0, uc0, gc1, uc1;
+        xmx_gu_chunk2(X, j0, j0 + 1, SGW, SGS, SGB, SUW, SUS, SUB, tgb, c0 * QB, QB, lane, &gc0, &uc0);
+        xmx_gu_chunk2(X, j0, j0 + 1, SGW, SGS, SGB, SUW, SUS, SUB, tgb, c1 * QB, QB, lane, &gc1, &uc1);
+        kp_put2(kp + c0 * 32, lane, gc0);
+        kp_put2(kp + (SH_KS + c0) * 32, lane, uc0);
+        kp_put2(kp + c1 * 32, lane, gc1);
+        kp_put2(kp + (SH_KS + c1) * 32, lane, uc1);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 32) {
+          const int r = lid >> 4, l = lid & 15;
+          SH_ACT[(long)(j0 + r) * sh_w + nb_col * 16 + l] =
+              swiglu(xmx_fold(kp + r * 16 + l, SH_KS, 32), xmx_fold(kp + SH_KS * 32 + r * 16 + l, SH_KS, 32));
+        }
       } else {
         const int r0 = j0;
-        const int r1 = j0 + min(1, mm - 1);
-        const int r2 = j0 + min(2, mm - 1);
+        const int r1 = j0 + 1;
+        const int r2 = j0 + 2;
         const int r3 = j0 + min(3, mm - 1);
-        for (int k = 0; k < 4; k++) {
-          const int c = sg * 4 + k;
-          float4 gc, uc;
-          xmx_gu_chunk4(X, r0, r1, r2, r3, SGW, SGS, SGB, SUW, SUS, SUB, tgb, c * QB, QB, lane, &gc, &uc);
-          kp_put4(kp + c * 64, lane, gc);
-          kp_put4(kp + (SH_KS + c) * 64, lane, uc);
-        }
+        float4 gc0, uc0, gc1, uc1;
+        xmx_gu_chunk4(X, r0, r1, r2, r3, SGW, SGS, SGB, SUW, SUS, SUB, tgb, c0 * QB, QB, lane, &gc0, &uc0);
+        xmx_gu_chunk4(X, r0, r1, r2, r3, SGW, SGS, SGB, SUW, SUS, SUB, tgb, c1 * QB, QB, lane, &gc1, &uc1);
+        kp_put4(kp + c0 * 64, lane, gc0);
+        kp_put4(kp + (SH_KS + c0) * 64, lane, uc0);
+        kp_put4(kp + c1 * 64, lane, gc1);
+        kp_put4(kp + (SH_KS + c1) * 64, lane, uc1);
         barrier(CLK_LOCAL_MEM_FENCE);
         if (lid < mm * 16) {
           const int r = lid >> 4, l = lid & 15;
           SH_ACT[(long)(j0 + r) * sh_w + nb_col * 16 + l] =
               swiglu(xmx_fold(kp + r * 16 + l, SH_KS, 64), xmx_fold(kp + SH_KS * 64 + r * 16 + l, SH_KS, 64));
         }
-        if (j0 + 4 < R) barrier(CLK_LOCAL_MEM_FENCE);
       }
+      if (j0 + 4 < R) barrier(CLK_LOCAL_MEM_FENCE);
     }
     return;
   }
@@ -464,51 +574,68 @@ KERNEL(64) void fn_moe_xmx_up_all(global const ushort *X, global const int *ACTI
   const int m = (int)((grp >> 16) & 0x3Fu);
   const int p0 = (int)(grp & 0xFFFFu);
   const int tgb = (le * FN_MOE_TILES + nb_col) * FN_D_GROUPS;
-  const int c0 = sg * 2;
-  const int c1 = c0 + 1;
+  const int g0 = sg * (2 * QB);
 
   for (int j0 = 0; j0 < m; j0 += 8) {
     const int mm = min(8, m - j0);
     const int r0 = (ACTIVE[p0 + j0] >> 14) & 0x3FFF;
     if (mm == 1) {
       global const ushort *xr = X + (long)r0 * FN_D;
-      float gc0, uc0, gc1, uc1;
-      xmx_gu_chunk1(xr, GW, GS, GB, UW, US, UB, tgb, c0 * (2 * QB), 2 * QB, lane, &gc0, &uc0);
-      xmx_gu_chunk1(xr, GW, GS, GB, UW, US, UB, tgb, c1 * (2 * QB), 2 * QB, lane, &gc1, &uc1);
-      kp[c0 * 16 + lane] = gc0;
-      kp[(MU_KS + c0) * 16 + lane] = uc0;
-      kp[c1 * 16 + lane] = gc1;
-      kp[(MU_KS + c1) * 16 + lane] = uc1;
+      float gc, uc;
+      xmx_gu_chunk1(xr, GW, GS, GB, UW, US, UB, tgb, g0, 2 * QB, lane, &gc, &uc);
+      kp[sg * 16 + lane] = gc;
+      kp[(MU_KS + sg) * 16 + lane] = uc;
       barrier(CLK_LOCAL_MEM_FENCE);
       if (lid < 16) {
         MOE_ACT[(long)(p0 + j0) * FN_MOE_W + nb_col * 16 + lid] =
             swiglu(xmx_fold(kp + lid, MU_KS, 16), xmx_fold(kp + MU_KS * 16 + lid, MU_KS, 16));
       }
-    } else {
-      const int r1 = (ACTIVE[p0 + j0 + min(1, mm - 1)] >> 14) & 0x3FFF;
-      const int r2 = (ACTIVE[p0 + j0 + min(2, mm - 1)] >> 14) & 0x3FFF;
+    } else if (mm == 2) {
+      const int r1 = (ACTIVE[p0 + j0 + 1] >> 14) & 0x3FFF;
+      float2 gc, uc;
+      xmx_gu_chunk2(X, r0, r1, GW, GS, GB, UW, US, UB, tgb, g0, 2 * QB, lane, &gc, &uc);
+      kp_put2(kp + sg * 32, lane, gc);
+      kp_put2(kp + (MU_KS + sg) * 32, lane, uc);
+      barrier(CLK_LOCAL_MEM_FENCE);
+      if (lid < 32) {
+        const int r = lid >> 4, l = lid & 15;
+        MOE_ACT[(long)(p0 + j0 + r) * FN_MOE_W + nb_col * 16 + l] =
+            swiglu(xmx_fold(kp + r * 16 + l, MU_KS, 32), xmx_fold(kp + MU_KS * 32 + r * 16 + l, MU_KS, 32));
+      }
+    } else if (mm <= 4) {
+      const int r1 = (ACTIVE[p0 + j0 + 1] >> 14) & 0x3FFF;
+      const int r2 = (ACTIVE[p0 + j0 + 2] >> 14) & 0x3FFF;
       const int r3 = (ACTIVE[p0 + j0 + min(3, mm - 1)] >> 14) & 0x3FFF;
-      const int r4 = (ACTIVE[p0 + j0 + min(4, mm - 1)] >> 14) & 0x3FFF;
+      float4 gc, uc;
+      xmx_gu_chunk4(X, r0, r1, r2, r3, GW, GS, GB, UW, US, UB, tgb, g0, 2 * QB, lane, &gc, &uc);
+      kp_put4(kp + sg * 64, lane, gc);
+      kp_put4(kp + (MU_KS + sg) * 64, lane, uc);
+      barrier(CLK_LOCAL_MEM_FENCE);
+      if (lid < mm * 16) {
+        const int r = lid >> 4, l = lid & 15;
+        MOE_ACT[(long)(p0 + j0 + r) * FN_MOE_W + nb_col * 16 + l] =
+            swiglu(xmx_fold(kp + r * 16 + l, MU_KS, 64), xmx_fold(kp + MU_KS * 64 + r * 16 + l, MU_KS, 64));
+      }
+    } else {
+      const int r1 = (ACTIVE[p0 + j0 + 1] >> 14) & 0x3FFF;
+      const int r2 = (ACTIVE[p0 + j0 + 2] >> 14) & 0x3FFF;
+      const int r3 = (ACTIVE[p0 + j0 + 3] >> 14) & 0x3FFF;
+      const int r4 = (ACTIVE[p0 + j0 + 4] >> 14) & 0x3FFF;
       const int r5 = (ACTIVE[p0 + j0 + min(5, mm - 1)] >> 14) & 0x3FFF;
       const int r6 = (ACTIVE[p0 + j0 + min(6, mm - 1)] >> 14) & 0x3FFF;
       const int r7 = (ACTIVE[p0 + j0 + min(7, mm - 1)] >> 14) & 0x3FFF;
-      float8 gc0, uc0, gc1, uc1;
-      xmx_gu_chunk8(X, r0, r1, r2, r3, r4, r5, r6, r7, GW, GS, GB, UW, US, UB, tgb, c0 * (2 * QB), 2 * QB, lane, &gc0,
-                    &uc0);
-      xmx_gu_chunk8(X, r0, r1, r2, r3, r4, r5, r6, r7, GW, GS, GB, UW, US, UB, tgb, c1 * (2 * QB), 2 * QB, lane, &gc1,
-                    &uc1);
-      kp_put8(kp + c0 * 128, lane, gc0);
-      kp_put8(kp + (MU_KS + c0) * 128, lane, uc0);
-      kp_put8(kp + c1 * 128, lane, gc1);
-      kp_put8(kp + (MU_KS + c1) * 128, lane, uc1);
+      float8 gc, uc;
+      xmx_gu_chunk8(X, r0, r1, r2, r3, r4, r5, r6, r7, GW, GS, GB, UW, US, UB, tgb, g0, 2 * QB, lane, &gc, &uc);
+      kp_put8(kp + sg * 128, lane, gc);
+      kp_put8(kp + (MU_KS + sg) * 128, lane, uc);
       barrier(CLK_LOCAL_MEM_FENCE);
-      for (int it = lid; it < mm * 16; it += 64) {
-        const int r = it >> 4, l = it & 15;
+      if (lid < mm * 16) {
+        const int r = lid >> 4, l = lid & 15;
         MOE_ACT[(long)(p0 + j0 + r) * FN_MOE_W + nb_col * 16 + l] =
             swiglu(xmx_fold(kp + r * 16 + l, MU_KS, 128), xmx_fold(kp + MU_KS * 128 + r * 16 + l, MU_KS, 128));
       }
-      if (j0 + 8 < m) barrier(CLK_LOCAL_MEM_FENCE);
     }
+    if (j0 + 8 < m) barrier(CLK_LOCAL_MEM_FENCE);
   }
 }
 
@@ -543,6 +670,24 @@ KERNEL(64) void fn_moe_xmx_down_all(global const ushort *MOE_ACT, global const i
           q_tot = (c == 0) ? qc : (q_tot + qc);
         }
         SH_OUT[(long)j0 * FN_D + col] = q_tot;
+      } else if (mm == 2) {
+        float2 q_tot = (float2)(0.0f);
+        for (int c = 0; c < sh_ks; c++) {
+          const float2 qc = xmx_down_chunk2(xbase, sh_k, SW, SS, SB, tgb, c * gps, gps, lane);
+          q_tot = (c == 0) ? qc : (q_tot + qc);
+        }
+        SH_OUT[(long)(j0 + 0) * FN_D + col] = q_tot.s0;
+        SH_OUT[(long)(j0 + 1) * FN_D + col] = q_tot.s1;
+      } else if (mm <= 4) {
+        float4 q_tot = (float4)(0.0f);
+        for (int c = 0; c < sh_ks; c++) {
+          const float4 qc = xmx_down_chunk4(xbase, sh_k, mm, SW, SS, SB, tgb, c * gps, gps, lane);
+          q_tot = (c == 0) ? qc : (q_tot + qc);
+        }
+        SH_OUT[(long)(j0 + 0) * FN_D + col] = q_tot.s0;
+        SH_OUT[(long)(j0 + 1) * FN_D + col] = q_tot.s1;
+        SH_OUT[(long)(j0 + 2) * FN_D + col] = q_tot.s2;
+        if (3 < mm) SH_OUT[(long)(j0 + 3) * FN_D + col] = q_tot.s3;
       } else {
         float8 q_tot = (float8)(0.0f);
         for (int c = 0; c < sh_ks; c++) {
@@ -579,6 +724,24 @@ KERNEL(64) void fn_moe_xmx_down_all(global const ushort *MOE_ACT, global const i
         q_tot = (c == 0) ? qc : (q_tot + qc);
       }
       MOE_DOWN[(long)(p0 + j0) * FN_D + col] = q_tot;
+    } else if (mm == 2) {
+      float2 q_tot = (float2)(0.0f);
+      for (int c = 0; c < MD_KS; c++) {
+        const float2 qc = xmx_down_chunk2(xbase, FN_MOE_W, DW, DS, DB, tgb, c * QB, QB, lane);
+        q_tot = (c == 0) ? qc : (q_tot + qc);
+      }
+      MOE_DOWN[(long)(p0 + j0 + 0) * FN_D + col] = q_tot.s0;
+      MOE_DOWN[(long)(p0 + j0 + 1) * FN_D + col] = q_tot.s1;
+    } else if (mm <= 4) {
+      float4 q_tot = (float4)(0.0f);
+      for (int c = 0; c < MD_KS; c++) {
+        const float4 qc = xmx_down_chunk4(xbase, FN_MOE_W, mm, DW, DS, DB, tgb, c * QB, QB, lane);
+        q_tot = (c == 0) ? qc : (q_tot + qc);
+      }
+      MOE_DOWN[(long)(p0 + j0 + 0) * FN_D + col] = q_tot.s0;
+      MOE_DOWN[(long)(p0 + j0 + 1) * FN_D + col] = q_tot.s1;
+      MOE_DOWN[(long)(p0 + j0 + 2) * FN_D + col] = q_tot.s2;
+      if (3 < mm) MOE_DOWN[(long)(p0 + j0 + 3) * FN_D + col] = q_tot.s3;
     } else {
       float8 q_tot = (float8)(0.0f);
       for (int c = 0; c < MD_KS; c++) {

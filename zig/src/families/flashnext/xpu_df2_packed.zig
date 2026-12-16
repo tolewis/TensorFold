@@ -485,19 +485,19 @@ pub const PackedScratch = struct {
             for (0..c.layers) |l| {
                 const lw = &df.layers[l];
                 const next_norm = if (l + 1 < c.layers) df.layers[l + 1].in_ln else df.norm;
-                try ops.linearBf16(d, lw.a_dyn, sc.h, sc.dyn, total_rows);
+                try ops.linearBf16Exact(d, lw.a_dyn, sc.h, sc.dyn, total_rows);
                 try d.launch(pk.conv0, .{ .x = rows_u }, .{ sc.h, sc.dyn, lw.a_base, sc.meta_dev, sc.h2 });
-                try ops.linearBf16(d, lw.qkv, sc.h2, sc.qkv, total_rows);
+                try ops.linearBf16Exact(d, lw.qkv, sc.h2, sc.qkv, total_rows);
                 try d.launch(pk.block_qkv, .{ .x = rows_u, .y = @intCast(dflash2.q_heads + c.kv_heads) }, .{ sc.qkv, lw.q_norm, lw.k_norm, df.inv_freq, sc.meta_dev, sc.qb, sc.kb, sc.vb, eps });
                 try d.launch(pk.attend_fast, .{ .x = @intCast(c.kv_heads), .y = rows_u, .z = batch_chunks }, .{ sc.qb, sc.kb, sc.vb, sc.meta_dev, sc.ao, sc.part, @as(i32, @intCast(l)), @as(i32, @intCast(df.ring)), @as(i32, @intCast(c.window)), @as(i32, @intFromBool(c.causal)) });
                 if (batch_chunks > 1) try d.launch(k.attend_merge, .{ .x = dflash2.q_heads, .y = rows_u }, .{ sc.part, sc.ao, @as(i32, @intCast(batch_chunks)) });
-                try ops.linearBf16(d, lw.o, sc.ao, sc.o, total_rows);
+                try ops.linearBf16Exact(d, lw.o, sc.ao, sc.o, total_rows);
                 try d.launch(pk.conv_res_norm, .{ .x = rows_u }, .{ sc.o, sc.dyn, lw.a_base, sc.meta_dev, sc.x, lw.post_ln, sc.h, eps });
-                try ops.linearBf16(d, lw.m_dyn, sc.h, sc.dyn, total_rows);
+                try ops.linearBf16Exact(d, lw.m_dyn, sc.h, sc.dyn, total_rows);
                 try d.launch(pk.conv0, .{ .x = rows_u }, .{ sc.h, sc.dyn, lw.m_base, sc.meta_dev, sc.h2 });
-                try ops.linearBf16(d, lw.gate_up, sc.h2, sc.gu, total_rows);
+                try ops.linearBf16Exact(d, lw.gate_up, sc.h2, sc.gu, total_rows);
                 try d.launch(k.silu_mul, .{ .x = rows_u, .y = @intCast(c.inter / 256) }, .{ sc.gu, sc.act, @as(i32, @intCast(c.inter)) });
-                try ops.linearBf16(d, lw.down, sc.act, sc.o, total_rows);
+                try ops.linearBf16Exact(d, lw.down, sc.act, sc.o, total_rows);
                 try d.launch(pk.conv_res_norm, .{ .x = rows_u }, .{ sc.o, sc.dyn, lw.m_base, sc.meta_dev, sc.x, next_norm, sc.h, eps });
             }
             try d.launch(pk.gather_drafts, .{ .x = drafts_u }, .{ sc.h, sc.meta_dev, sc.draft_h });
@@ -509,14 +509,14 @@ pub const PackedScratch = struct {
             if (all_narrow) {
                 const src1_bytes = max_packed_drafts * dflash2.top_k * 4;
                 const head_slice = dflash2.rowView(head, 0, shortlist.head_rows);
-                try ops.linearBf16(d, head_slice, sc.draft_h, sc.logits, total_drafts);
+                try ops.linearBf16Exact(d, head_slice, sc.draft_h, sc.logits, total_drafts);
                 try d.launch(k.topk_1_off, .{ .x = dflash2.topk_groups, .y = drafts_u }, .{
                     sc.logits, @as(i32, @intCast(shortlist.head_rows)), @as(i32, 0), mult, softcap, sc.pv, sc.pi,
                 });
                 try d.launch(k.topk_2, .{ .x = drafts_u }, .{ sc.pv, sc.pi, sc.merge_v, sc.merge_i });
 
                 const tail_slice = dflash2.rowView(head, shortlist.tail_lo, shortlist.tail_rows);
-                try ops.linearBf16(d, tail_slice, sc.draft_h, sc.logits_tail, total_drafts);
+                try ops.linearBf16Exact(d, tail_slice, sc.draft_h, sc.logits_tail, total_drafts);
                 try d.launch(k.topk_1_off, .{ .x = dflash2.topk_groups, .y = drafts_u }, .{
                     sc.logits_tail, @as(i32, @intCast(shortlist.tail_rows)), @as(i32, @intCast(shortlist.tail_lo)), mult, softcap, sc.pv, sc.pi,
                 });
@@ -526,13 +526,12 @@ pub const PackedScratch = struct {
                     sc.merge_v, sc.merge_i, @as(i32, 2), @as(i32, @intCast(max_packed_drafts)), sc.tv, sc.ti,
                 });
             } else {
-                try ops.linearBf16(d, head, sc.draft_h, sc.logits, total_drafts);
+                try ops.linearBf16Exact(d, head, sc.draft_h, sc.logits, total_drafts);
                 try d.launch(k.topk_1, .{ .x = dflash2.topk_groups, .y = drafts_u }, .{ sc.logits, @as(i32, @intCast(df.vocab)), mult, softcap, sc.pv, sc.pi });
                 try d.launch(k.topk_2, .{ .x = drafts_u }, .{ sc.pv, sc.pi, sc.tv, sc.ti });
             }
 
-            try ops.linearBf16(d, df.hp, sc.draft_h, sc.hid, total_drafts);
-            if (total_rows > 16 or total_drafts > 16) ops.mixedDirty(d);
+            try ops.linearBf16Exact(d, df.hp, sc.draft_h, sc.hid, total_drafts);
 
             // Launch all sessions' greedy candidate walks in parallel (`num_slots` work-groups), then DMA each slot to pinned host memory.
             const num_slots_u: u32 = @intCast(b.hi - b.lo);

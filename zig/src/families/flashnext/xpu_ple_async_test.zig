@@ -135,3 +135,56 @@ test "wp-k14f: PleAsync double-buffered worker bit-exact with sync rows + prefet
     try std.testing.expect(pa.findPrefetched(0x1234, 0, ple_async.hashChunk(&hist0, &c0), 4 * dims) == null);
     try std.testing.expect(pa.busy_slot == null);
 }
+
+test "exp07: fillSortDedup is bit-exact vs fill across descending locals, duplicates, rowsTree, and pool" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ng = try makeTinyNgram(gpa, io);
+    defer freeTinyNgram(&ng);
+
+    // 1. Descending local order within the same shard + duplicates (catches insertion-sort start-boundary bugs).
+    var ids: [64]i64 = undefined;
+    for (0..16) |i| ids[i] = @intCast(63 - i);
+    for (0..16) |i| ids[16 + i] = ids[15 - i]; // exact duplicates in reverse order
+    for (0..32) |i| ids[32 + i] = ids[i % 4];
+
+    var ref: [64 * 32]u16 = undefined;
+    var got: [64 * 32]u16 = undefined;
+    try ng.fill(&ids, &ref, 0, ids.len);
+    const uniq = try ng.fillSortDedup(&ids, &got);
+    try std.testing.expectEqualSlices(u16, &ref, &got);
+    try std.testing.expectEqual(@as(usize, 16), uniq);
+
+    // 2. Pool-backed shard-partitioned gather across both small (items=64) and large (items=256) batches.
+    const host_pool = @import("host_pool.zig");
+    const pool = try host_pool.Pool.create(gpa, io);
+    defer pool.destroy();
+    ng.pool = pool;
+    defer ng.pool = null;
+
+    var mid_got: [64 * 32]u16 = undefined;
+    const mid_uniq = try ng.fillSortDedup(&ids, &mid_got);
+    try std.testing.expectEqualSlices(u16, &ref, &mid_got);
+    try std.testing.expectEqual(@as(usize, 16), mid_uniq);
+
+    var big_ids: [256]i64 = undefined;
+    for (0..256) |i| big_ids[i] = @intCast((i * 7) % 48);
+    var big_ref: [256 * 32]u16 = undefined;
+    var big_got: [256 * 32]u16 = undefined;
+    try ng.fill(&big_ids, &big_ref, 0, big_ids.len);
+    const big_uniq = try ng.fillSortDedup(&big_ids, &big_got);
+    try std.testing.expectEqualSlices(u16, &big_ref, &big_got);
+    try std.testing.expectEqual(@as(usize, 48), big_uniq);
+
+    // 3. rowsTree bit-exact vs manual treeIds + fill.
+    const toks = [_]u32{ 11, 21, 31, 41, 21, 51, 11, 61 };
+    const parents = [_]i8{ -1, 0, 1, 2, 0, 4, 0, 6 };
+    const hist = [_]i64{ 3, 7 };
+    var tids: [8 * 4]i64 = undefined;
+    try ple.Ngram.treeIds(ng.hash, &hist, &toks, &parents, &tids);
+    var tref: [8 * 128]u16 = undefined;
+    var tgot: [8 * 128]u16 = undefined;
+    try ng.fill(&tids, &tref, 0, tids.len);
+    try ng.rowsTree(&hist, &toks, &parents, &tgot);
+    try std.testing.expectEqualSlices(u16, &tref, &tgot);
+}

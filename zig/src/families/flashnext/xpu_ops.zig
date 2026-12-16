@@ -75,6 +75,40 @@ pub fn linearBf16(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !vo
     }
 }
 
+/// Exact BF16-activation Q4 linear (never quantizes activations to W4A8 int8).
+/// Used by packed DFlash2 (`XPU_DF2_PACKED=1`) so C >= 4 batches (`rows > 16`) keep full BF16 draft
+/// probabilities and split-K occupancy on narrow projections (`q.n <= 4096`) while reading wide weights
+/// (`gate_up`, shortlist/full `lm_head`) once via `fn_qmm_bf16_fast`.
+pub fn linearBf16Exact(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !void {
+    if (q.n == 0 or rows == 0) return;
+    if (rows <= q4f.max_rows) return linearBf16(d, q, x, y, rows);
+    const k_i: i32 = @intCast(q.k);
+    const n_i: i32 = @intCast(q.n);
+    const r_i: i32 = @intCast(rows);
+    if (d.kf_q4) |kf| if (q.n <= 4096 or d.kf_prefill == null) {
+        const plan = q4f.qmvPlan(q.k, q.n);
+        const ks: i32 = @intCast(plan.ks);
+        var r0: usize = 0;
+        while (r0 < rows) {
+            const chunk = @min(q4f.max_rows, rows - r0);
+            const xp = off(x, r0 * q.k * 2);
+            const yp = off(y, r0 * q.n * 2);
+            if (chunk == 1) {
+                try d.launch(kf.qmv1_bf16, .{ .x = plan.x }, .{ q.w.?, q.s.?, q.b.?, xp, yp, k_i, n_i, ks });
+            } else {
+                try d.launch(kf.qmv16_bf16, .{ .x = plan.x }, .{ q.w.?, q.s.?, q.b.?, xp, yp, k_i, n_i, @as(i32, @intCast(chunk)), ks });
+            }
+            r0 += chunk;
+        }
+        return;
+    };
+    if (d.kf_prefill) |kp| {
+        try d.launch(kp.qmm_bf16, .{ .x = pf.qmmX(q.n), .y = pf.rowTiles(rows) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
+    } else {
+        try d.launch(d.k.qmm_bf16, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast((rows + 31) / 32) }, .{ q.w.?, q.s.?, q.b.?, x, y, k_i, n_i, r_i });
+    }
+}
+
 pub fn linearF32(d: *Dev, q: Q4, x: *anyopaque, y: *anyopaque, rows: usize) !void {
     if (q.n == 0 or rows == 0) return;
     const k_i: i32 = @intCast(q.k);
@@ -915,7 +949,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const cutoff_cap_i: i32 = @intCast(r.moe_cutoff);
     const cutoff_ms_i: i32 = if (r.moe_cutoff_tree) 2 else @intFromBool(r.moe_cutoff_multislot);
     const ms_meta = if (r.moe_cutoff_tree) a.ddtree.?.d_tree else (a.d_ms orelse a.dummy);
-    const xmx_on = moe_xmx.active(rows, d.kf_moe_xmx != null);
+    const xmx_on = moe_xmx.active(rows, d.kf_moe_xmx != null) and (rows <= q4f.max_rows or d.kf_prefill == null);
     if (vplan.route) {
         // routed by fn_vf_router_route_mr above
         if (cutoff_on) {
@@ -1068,32 +1102,46 @@ fn moeXmxDpas(d: *Dev, a: *RankActs, lw: *const LayerW, shp: ld.TpShape, rows: u
             .x = moe_xmx.up1GridX(shp.local_moe_w, shp.sh_w),
             .y = moe_xmx.up1GridY(rows, shp.ms.topk, shp.local_e, has_sh),
         }, .{
-            a.mixed, a.active, a.n_act,
-            gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
-            sg_w, sg_s, sg_b, su_w, su_s, su_b, a.sh_act, sh_w_i, has_sh_i,
+            a.mixed,   a.active, a.n_act,
+            gate.w.?,  gate.s.?, gate.b.?,
+            up.w.?,    up.s.?,   up.b.?,
+            a.moe_act, sg_w,     sg_s,
+            sg_b,      su_w,     su_s,
+            su_b,      a.sh_act, sh_w_i,
+            has_sh_i,
         });
     } else {
         try d.launch(km.up_all, .{
             .x = moe_xmx.upGridX(shp.local_moe_w, shp.sh_w),
             .y = moe_xmx.gridY(rows, shp.ms.topk, shp.local_e, has_sh),
         }, .{
-            a.mixed, a.active, a.exp_grp, a.n_act,
-            gate.w.?, gate.s.?, gate.b.?, up.w.?, up.s.?, up.b.?, a.moe_act,
-            sg_w, sg_s, sg_b, su_w, su_s, su_b, a.sh_act, sh_w_i, r_i, has_sh_i,
+            a.mixed,  a.active, a.exp_grp, a.n_act,
+            gate.w.?, gate.s.?, gate.b.?,  up.w.?,
+            up.s.?,   up.b.?,   a.moe_act, sg_w,
+            sg_s,     sg_b,     su_w,      su_s,
+            su_b,     a.sh_act, sh_w_i,    r_i,
+            has_sh_i,
         });
     }
 
     if (vf_down_combine) return moeVerifyDownCombine(d, a, lw, shp, rows, out_f32);
     const sh_k: i32 = if (has_sh) @intCast(sd.k) else 0;
     const sh_ks: i32 = if (has_sh) @intCast(q4f.qmvPlan(sd.k, sd.n).ks) else 1;
+    if (rows == 1 and has_sh) if (d.kf_fuse) |kf| {
+        const d_tiles: u32 = @intCast(shp.ms.dims / 16);
+        try d.launch(kf.down_combine_1, .{ .x = d_tiles }, .{
+            a.moe_act, a.active, a.n_act, a.row_list, a.wts,   down.w.?, down.s.?, down.b.?,
+            a.sh_act,  sd.w.?,   sd.s.?,  sd.b.?,     out_f32, sh_k,     sh_ks,    @as(i32, 1),
+        });
+        return;
+    };
     try d.launch(km.down_all, .{
         .x = moe_xmx.downGridX(shp.ms.dims),
         .y = moe_xmx.gridY(rows, shp.ms.topk, shp.local_e, has_sh),
     }, .{
-        a.moe_act, a.exp_grp, a.n_act, down.w.?, down.s.?, down.b.?, a.moe_down,
-        a.sh_act,
-        if (has_sh) sd.w.? else down.w.?, if (has_sh) sd.s.? else down.s.?, if (has_sh) sd.b.? else down.b.?,
-        a.sh_out, sh_k, sh_ks, r_i, has_sh_i,
+        a.moe_act, a.exp_grp,                        a.n_act,                          down.w.?,                         down.s.?, down.b.?, a.moe_down,
+        a.sh_act,  if (has_sh) sd.w.? else down.w.?, if (has_sh) sd.s.? else down.s.?, if (has_sh) sd.b.? else down.b.?, a.sh_out, sh_k,     sh_ks,
+        r_i,       has_sh_i,
     });
     try d.launch(if (d.kf_ctrl) |f| f.moe_combine else d.k.moe_combine, .{ .x = @intCast(shp.ms.dims / 256), .y = @intCast(rows) }, .{
         a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, has_sh_i, r_i,
@@ -1333,7 +1381,7 @@ pub fn pleRankTree(r: *Runner, rk: usize, lw: *const LayerW, rs: *RankSeq, rows:
 
 /// XPU_DDTREE=1 single-read SLM tree GDN step (`fn_gdn_tree_front` + `fn_gdn_tree_rec_1read` + `gdn_norm`,
 /// FP_CONTRACT OFF, no -cl-mad-enable). Reads `rs.state[li]` once across 512 work-groups, keeps all 8 branch
-/// slots in 32 KiB on-chip SLM, and saves `first_leaf` state into `rs.tmp_state[li]`.
+/// slots in 16 KiB on-chip SLM, and saves `first_leaf` state into `rs.tmp_state[li]`.
 pub fn gdnRankTree(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq, rows: usize, out_f32: *anyopaque) !void {
     const d = &r.devs[rk];
     const a = &r.acts[rk];
@@ -1344,7 +1392,7 @@ pub fn gdnRankTree(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *Ran
     const nv_i: i32 = @intCast(shp.nv);
 
     try linearBf16(d, lw.proj, a.mixed, rs.saved_proj[li], rows);
-    try d.launch(kd.gdn_tree_front, .{ .x = @intCast(rows), .y = @intCast(shp.nk + shp.nv) }, .{
+    try d.launch(kd.gdn_tree_front, .{ .x = @intCast(rows), .y = @intCast(shp.nk) }, .{
         rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, dt.d_tree, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
     });
     try d.launch(kd.gdn_tree_rec, .{ .x = 16, .y = @intCast(shp.nv) }, .{
@@ -1377,9 +1425,9 @@ pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: 
         a.iq,   kv.ikc, eps,       pw_i,         nq_i,         nkv_i,
     });
 
-    const max_keys = @min(pos0 + rows, 2048 + 3 + rows);
+    const max_keys = @min(pos0 + rows, 2048 + 3);
     const ns: usize = if (d.graph_dpos != null)
-        @max(graph.slices, (2048 + 3 + rows + 31) / 32)
+        @max(graph.slices, (2048 + 3 + 31) / 32)
     else
         (max_keys + 31) / 32;
     const ns_i: i32 = @intCast(ns);
@@ -1392,7 +1440,9 @@ pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: 
             try d.launch(kg.qsa_scores, .{ .x = @intCast((rows + 15) / 16), .y = graph.scoreColumns(d.graph_bucket, @intCast(nb_max)) }, .{
                 a.iq, kv.pooled, kv.pooled_s.?, dpos, a.qsa_sc, nb_max, rows_i,
             });
-            try d.launch(kd.qsa_mask_scores, .{ .x = r_u }, .{ a.qsa_sc, dpos, nb_max, rows_i });
+            try d.launch(kd.qsa_tail_scores, .{ .x = r_u, .y = 4 }, .{
+                a.iq, kv.ikc, lw.ik_scale.?, r.weights[rk].inv_freq, dpos, dt.d_tree, a.qsa_sc, eps, nb_max, rows_i,
+            });
             try d.launch(kg.qsa_hist, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.hist, nb_max });
             try d.launch(kg.qsa_collect, .{ .x = parts, .y = r_u }, .{ a.qsa_sc, dpos, qf.hist, qf.cand, qf.cnt, qf.win, nb_max });
             try d.launch(kg.qsa_refine, .{ .x = r_u }, .{ dpos, qf.hist, qf.cand, qf.cnt, qf.win, qf.meta, qf.offs, nb_max });
@@ -1408,7 +1458,9 @@ pub fn attnRankTree(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, pos0: 
                     a.iq, kv.pooled, kv.pooled_s.?, @as(i32, @intCast(pos0)), a.qsa_sc, nb_max, rows_i,
                 });
             }
-            try d.launch(kd.qsa_mask_scores, .{ .x = r_u }, .{ a.qsa_sc, dpos, nb_max, rows_i });
+            try d.launch(kd.qsa_tail_scores, .{ .x = r_u, .y = 4 }, .{
+                a.iq, kv.ikc, lw.ik_scale.?, r.weights[rk].inv_freq, dpos, dt.d_tree, a.qsa_sc, eps, nb_max, rows_i,
+            });
         }
         try qsaSelect(d, a, a.qsa_sc, pos0, rows, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max);
         try d.launch(kd.qsa_fix_nkr, .{ .x = 1 }, .{ a.qsa_nkr, a.qsa_spr, dpos, dt.d_tree, rows_i });

@@ -1731,6 +1731,9 @@ pub const Runner = struct {
         const meta = try ddtree.finalizeMetaI32(parents);
         r.last_tree_meta = meta;
         s.win_tree_meta = meta;
+        if (meta.is_tree == 0) {
+            return r.forwardPassOpts(ids, false, .all, null, opts);
+        }
         const pos0 = s.pos;
         const rows = ids.len;
 
@@ -2124,22 +2127,12 @@ pub const Runner = struct {
                     });
                 }
             } else {
-                const a = &r.acts[rk];
-                const gdn_pw_i: i32 = @intCast(r.shp.gdn_pw);
-                const gdn_c_i: i32 = @intCast(r.shp.gdn_conv);
-                const conv_wg: u32 = @intCast((r.shp.gdn_conv + 255) / 256);
                 for (0..r.shp.ms.layers_n) |l| {
                     if (!ld.linearLayer(l)) continue;
                     const li = ld.linearIndex(l);
                     const lw = &r.weights[rk].layers[l];
-                    try d.launch(kd.gdn_replay_front, .{ .x = @intCast(k), .y = @intCast(r.shp.nk + r.shp.nv) }, .{
-                        rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, path_packed, a.gk, a.gv, a.ggb, nk_i, nv_i,
-                    });
-                    try d.launch(kd.gdn_replay_rec, .{ .x = 16, .y = @intCast(r.shp.nv) }, .{
-                        a.gk, a.gv, a.ggb, rs.state[li], k_i, nk_i, nv_i,
-                    });
-                    try d.launch(kd.gdn_shift_conv, .{ .x = conv_wg }, .{
-                        rs.conv[li], rs.saved_proj[li], gdn_pw_i, k_i, gdn_c_i, path_packed,
+                    try d.launch(kd.gdn_replay_path, .{ .x = @intCast(r.shp.nk) }, .{
+                        rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, rs.state[li], k_i, nk_i, nv_i, path_packed,
                     });
                 }
             }

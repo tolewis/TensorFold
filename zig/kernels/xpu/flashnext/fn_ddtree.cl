@@ -25,7 +25,8 @@ typedef struct __attribute__((packed)) {
   uchar n_nodes;        // 144
   uchar first_leaf;     // 145
   uchar is_tree;        // 146
-  uchar _pad[109];      // 147..256
+  char ple_dil_anc[16][3]; // 147..195
+  uchar _pad[61];       // 195..256
 } fn_tree_meta;
 
 static inline float bf(ushort h) { return as_float((uint)h << 16); }
@@ -40,6 +41,16 @@ static inline float wg_sum(float v, local float *red, int nsg) {
   for (int i = 0; i < nsg; i++) tot += red[i];
   barrier(CLK_LOCAL_MEM_FENCE);
   return tot;
+}
+
+static inline float wg_max(float v, local float *red, int nsg) {
+  const float s = sub_group_reduce_max(v);
+  if (get_sub_group_local_id() == 0) red[get_sub_group_id()] = s;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float m = 0.0f;
+  for (int i = 0; i < nsg; i++) m = fmax(m, red[i]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return m;
 }
 
 static inline char q8(float x, float inv) { return (char)convert_int_sat(clamp(rint(x * inv), -127.0f, 127.0f)); }
@@ -164,39 +175,101 @@ static inline int nth_anc(uint mask, int d) {
   return ctz(mask);
 }
 
-static inline long key_at_tree(global const int *IDS, int sparse, int r, int j, int pos0, uint anc_mask) {
-  if (!sparse) return j < pos0 ? (long)j : (long)(pos0 + nth_anc(anc_mask, j - pos0));
-  if (j < 2048) return (long)IDS[(long)r * 2052 + j];
-  const int tail_pos = (pos0 & ~3) + (j - 2048);
-  return tail_pos < pos0 ? (long)tail_pos : (long)(pos0 + nth_anc(anc_mask, tail_pos - pos0));
+static inline long key_at_tree(global const int *IDS, int sparse, int r, int j, int pos0, int dep, uint anc_mask) {
+  int lk;
+  if (!sparse) {
+    lk = j;
+  } else if (j < 2048) {
+    lk = IDS[(long)r * 2052 + j];
+  } else {
+    lk = ((pos0 + dep + 1) & ~3) + (j - 2048);
+  }
+  return lk < pos0 ? (long)lk : (long)(pos0 + nth_anc(anc_mask, lk - pos0));
 }
 
-// Mask out unpooled partial/tree blocks b in [pos0/4 .. (pos0 + R)/4] from QSA top-512 competition.
-// Grid: (R), WG = 16.
-KERNEL(16) void fn_tree_qsa_mask_scores(global float *SC, global const int *DPOS, int nb_max, int R) {
+// Compute exact pooled QSA block scores for tree-overlapping blocks b in [pos0/4 .. pos0/4 + 3] per row r,
+// and mask out blocks >= (pos0 + depth[r] + 1) / 4 with -INFINITY so QSA top-512 matches serial decode
+// bit-for-bit at any context length (>= 2048 tokens).
+// Grid: (R, 4), WG = 128.
+KERNEL(128) void fn_tree_qsa_tail_scores(global const ushort *IQ, global const ushort *IKC, global const float *W,
+                                         global const float *INV, global const int *DPOS,
+                                         global const fn_tree_meta *TREE, global float *SC, float eps, int nb_max,
+                                         int R) {
+  local float red[8];
+  local float xs[128];
+  local char pk[128];
   const int r = get_group_id(0);
-  const int lid = get_local_id(0);
+  const int kb = get_group_id(1);
+  const int d = get_local_id(0);
   if (r >= R) return;
   const int pos0 = DPOS[0];
   const int b0 = pos0 / 4;
-  const int b1 = (pos0 + R) / 4;
-  const int b = b0 + lid;
-  if (b <= b1 && b < nb_max) SC[(long)r * nb_max + b] = -INFINITY;
+  const int b = b0 + kb;
+  if (b >= nb_max) return;
+  const int dep = (int)TREE->depth[r];
+  const int complete_r = (pos0 + dep + 1) / 4;
+  if (complete_r <= 512 || b >= complete_r) {
+    if (d == 0) SC[(long)r * nb_max + b] = -INFINITY;
+    return;
+  }
+  const int DI = 128, HALF = 32, RATIO = 4;
+  const uint anc_mask = (uint)TREE->anc_mask[r];
+  const int lp0 = RATIO * b;
+  const int ph0 = lp0 < pos0 ? lp0 : (pos0 + nth_anc(anc_mask, lp0 - pos0));
+  float acc = bf(IKC[(long)(ph0 & IKC_MASK) * DI + d]);
+  for (int k = 1; k < RATIO; k++) {
+    const int lp = lp0 + k;
+    const int ph = lp < pos0 ? lp : (pos0 + nth_anc(anc_mask, lp - pos0));
+    acc += bf(IKC[(long)(ph & IKC_MASK) * DI + d]);
+  }
+  const float x = rbf(acc * 0.25f);
+  xs[d] = x;
+  const float tot = wg_sum(x * x, red, 8);
+  const float rinv = rsqrt(tot / (float)DI + eps);
+  const int p = partner_dim(d, HALF);
+  const float xn = rbf((x * rinv) * W[d]);
+  const float xpn = rbf((xs[p] * rinv) * W[p]);
+  const float out = rbf(apply_rope(xn, xpn, d, HALF, lp0, INV));
+  const float amax = wg_max(fabs(out), red, 8);
+  pk[d] = q8(out, q8_inv(amax));
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (get_sub_group_id() == 0) {
+    const int lane = get_sub_group_local_id();
+    const int base = lane * 8;
+    const float8 k8 = (float8)((float)pk[base + 0], (float)pk[base + 1], (float)pk[base + 2], (float)pk[base + 3],
+                               (float)pk[base + 4], (float)pk[base + 5], (float)pk[base + 6], (float)pk[base + 7]);
+    const float scale = q8_scale(amax) * 0.08838834764831845f; // 1 / sqrt(128)
+    float total = 0.0f;
+    UNROLL for (int h = 0; h < 4; h++) {
+      const long q0 = ((long)r * 4 + h) * DI + base;
+      float part = k8.s0 * bf(IQ[q0]);
+      part = fma(k8.s1, bf(IQ[q0 + 1]), part);
+      part = fma(k8.s2, bf(IQ[q0 + 2]), part);
+      part = fma(k8.s3, bf(IQ[q0 + 3]), part);
+      part = fma(k8.s4, bf(IQ[q0 + 4]), part);
+      part = fma(k8.s5, bf(IQ[q0 + 5]), part);
+      part = fma(k8.s6, bf(IQ[q0 + 6]), part);
+      part = fma(k8.s7, bf(IQ[q0 + 7]), part);
+      total += fmax(sub_group_reduce_add(part), 0.0f);
+    }
+    if (lane == 0) SC[(long)r * nb_max + b] = total * scale;
+  }
 }
 
-// Set exact logical NKR[r] (and force dense SPR[r] = 0 when committed pooled blocks b0 <= 512).
+// Set exact logical NKR[r] and SPR[r] matching serial decode at pos = pos0 + depth[r].
 // Grid: (1), WG = 16.
 KERNEL(16) void fn_tree_qsa_fix_nkr(global int *NKR, global int *SPR, global const int *DPOS,
                                     global const fn_tree_meta *TREE, int R) {
   const int r = get_local_id(0);
   if (r < R) {
     const int pos0 = DPOS[0];
-    const int dep = (int)TREE->depth[r];
-    if ((pos0 >> 2) <= 512) {
+    const int end = pos0 + (int)TREE->depth[r] + 1;
+    if ((end >> 2) <= 512) {
       SPR[r] = 0;
-      NKR[r] = pos0 + dep + 1;
+      NKR[r] = end;
     } else {
-      NKR[r] = 2048 + (pos0 & 3) + dep + 1;
+      SPR[r] = 1;
+      NKR[r] = 2048 + (end & 3);
     }
   }
 }
@@ -264,6 +337,7 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
   if (j0 >= nkeys) return;
   const int j1 = min(j0 + SPLIT, nkeys);
   const int pos0 = DPOS[0];
+  const int dep = (int)TREE->depth[r];
   const uint anc_mask = (uint)TREE->anc_mask[r];
   const bool active = sg < GQA;
   const int qh = hk * GQA + sg;
@@ -278,7 +352,7 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
   uint4 nk = (uint4)(0), nv = (uint4)(0);
   float nks = 0.0f, nvs = 0.0f;
   if (j0 + k_idx < j1) {
-    const long kv = key_at_tree(IDS, sparse, r, j0 + k_idx, pos0, anc_mask) * NKV + hk;
+    const long kv = key_at_tree(IDS, sparse, r, j0 + k_idx, pos0, dep, anc_mask) * NKV + hk;
     nk = *(global const uint4 *)(KC + kv * 256 + c * 16);
     nv = *(global const uint4 *)(VC + kv * 256 + c * 16);
     nks = KS[kv] * k_mul;
@@ -296,7 +370,7 @@ KERNEL(128) void fn_attn_sparse_gqa8_int8_tree_dpos(global const ushort *Q, glob
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (jb + CHUNK + k_idx < j1) {
-      const long kv = key_at_tree(IDS, sparse, r, jb + CHUNK + k_idx, pos0, anc_mask) * NKV + hk;
+      const long kv = key_at_tree(IDS, sparse, r, jb + CHUNK + k_idx, pos0, dep, anc_mask) * NKV + hk;
       nk = *(global const uint4 *)(KC + kv * 256 + c * 16);
       nv = *(global const uint4 *)(VC + kv * 256 + c * 16);
       nks = KS[kv] * k_mul;
@@ -342,6 +416,7 @@ KERNEL(16) void fn_attn_sparse_int8_tree_dpos(global const ushort *Q, global con
   if (j0 >= nkeys) return;
   const int j1 = min(j0 + SPLIT, nkeys);
   const int pos0 = DPOS[0];
+  const int dep = (int)TREE->depth[r];
   const uint anc_mask = (uint)TREE->anc_mask[r];
   const float k_mul = LOG2E / 16.0f;
 
@@ -357,7 +432,7 @@ KERNEL(16) void fn_attn_sparse_int8_tree_dpos(global const ushort *Q, global con
     UNROLL for (int t = 0; t < CHUNK; t++) {
       s[t] = -INFINITY;
       if (t < bk) {
-        kv[t] = key_at_tree(IDS, sparse, r, jb + t, pos0, anc_mask) * NKV + hk;
+        kv[t] = key_at_tree(IDS, sparse, r, jb + t, pos0, dep, anc_mask) * NKV + hk;
         const uint4 kw = *(global const uint4 *)(KC + kv[t] * 256 + lane * 16);
         s[t] = sub_group_reduce_add(dot16_i8(q, kw)) * (KS[kv[t]] * k_mul);
         mn = fmax(mn, s[t]);

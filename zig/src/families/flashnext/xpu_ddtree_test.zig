@@ -331,7 +331,7 @@ test "ddtree: host mirror of fn_tree_compact_kv_int8 + ancestor mask matches ser
     try std.testing.expectEqualSlices(i8, &.{ 50, 51, 52, 54, 55 }, kv[pos0 .. pos0 + path.len]);
 }
 
-test "ddtree: QSA sparse tree key_at_tree + mask_scores + fix_nkr at pos0=2044, 2048, 2053, 8195" {
+test "ddtree: QSA sparse tree key_at_tree + tail_scores + fix_nkr matches serial at pos0=2044, 2048, 2053, 8195" {
     const parents = [_]i8{ -1, 0, 1, 2, 2, 4, 0, 6 };
     const meta = try ddtree.finalizeMeta(&parents);
     const rows: usize = 8;
@@ -345,35 +345,34 @@ test "ddtree: QSA sparse tree key_at_tree + mask_scores + fix_nkr at pos0=2044, 
     }.run;
 
     for ([_]usize{ 2044, 2048, 2053, 8195 }) |pos0| {
-        const b0 = pos0 / 4;
-        const b1 = (pos0 + rows) / 4;
-        const nb_max = b1 + 4;
-        const tail_start = pos0 & ~@as(usize, 3);
-
-        var sc = try std.testing.allocator.alloc(f32, rows * nb_max);
-        defer std.testing.allocator.free(sc);
-        for (0..rows) |r| {
-            for (0..nb_max) |b| sc[r * nb_max + b] = if (b < b0) @floatFromInt(b) else 1e9;
-            for (b0..@min(b1 + 1, nb_max)) |b| sc[r * nb_max + b] = -std.math.inf(f32);
-        }
-
         for (0..rows) |r| {
             const dep: usize = meta.depth[r];
-            const sparse = (pos0 >> 2) > 512;
-            const nkr: usize = if (sparse) 2048 + (pos0 & 3) + dep + 1 else pos0 + dep + 1;
+            const end = pos0 + dep + 1;
+            const complete_r = end >> 2;
+            const sparse = complete_r > 512;
+            const nkr: usize = if (sparse) 2048 + (end & 3) else end;
             try std.testing.expect(nkr <= 65 * 32);
             if (sparse) {
-                try std.testing.expect(b0 >= 513); // guaranteed >= 512 finite blocks before b0
-                var seen_anc: u16 = 0;
+                // Tail logical keys are [4*complete_r .. end); any logical key >= pos0 maps through nthAnc.
+                const tail_start = end & ~@as(usize, 3);
                 for (2048..nkr) |j| {
-                    const tail_pos = tail_start + (j - 2048);
-                    if (tail_pos < pos0) continue;
-                    const anc = nthAnc(meta.anc_mask[r], tail_pos - pos0);
-                    const k: u4 = @intCast(anc);
-                    try std.testing.expectEqual(@as(u16, 0), (seen_anc >> k) & 1);
-                    seen_anc |= @as(u16, 1) << k;
+                    const lk = tail_start + (j - 2048);
+                    const phys = if (lk < pos0) lk else pos0 + nthAnc(meta.anc_mask[r], lk - pos0);
+                    if (lk >= pos0) {
+                        const node = phys - pos0;
+                        try std.testing.expect(((meta.anc_mask[r] >> @intCast(node)) & 1) == 1);
+                    }
                 }
-                try std.testing.expectEqual(meta.anc_mask[r], seen_anc);
+                // Completed tree-overlapping blocks b in [pos0/4 .. complete_r) map every lk >= pos0 to an ancestor.
+                for (pos0 / 4..complete_r) |b| {
+                    for (0..4) |k| {
+                        const lk = 4 * b + k;
+                        if (lk >= pos0) {
+                            const node = nthAnc(meta.anc_mask[r], lk - pos0);
+                            try std.testing.expect(((meta.anc_mask[r] >> @intCast(node)) & 1) == 1);
+                        }
+                    }
+                }
             } else {
                 var seen_anc: u16 = 0;
                 for (pos0..nkr) |j| {
@@ -386,6 +385,17 @@ test "ddtree: QSA sparse tree key_at_tree + mask_scores + fix_nkr at pos0=2044, 
             }
         }
     }
+
+    // Verify dilated PLE ancestors (-3, -6, -9) on a 10-node chain + branch.
+    const p10 = [_]i8{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 11, 12, 13, 14 };
+    const m10 = try ddtree.finalizeMeta(&p10);
+    try std.testing.expectEqual([3]i8{ -1, -1, -1 }, m10.ple_dil_anc[2]);
+    try std.testing.expectEqual([3]i8{ 0, -1, -1 }, m10.ple_dil_anc[3]);
+    try std.testing.expectEqual([3]i8{ 6, 3, 0 }, m10.ple_dil_anc[9]);
+    try std.testing.expectEqual([3]i8{ 7, 4, 1 }, m10.ple_dil_anc[10]);
+    // Branch node 14: 14 -> 13 -> 12 -> 11 -> 2 -> 1 -> 0 (-3 is 11, -6 is 0, -9 is -1).
+    try std.testing.expectEqual([3]i8{ 11, 0, -1 }, m10.ple_dil_anc[14]);
+    try std.testing.expectEqual([3]i8{ 12, 1, -1 }, m10.ple_dil_anc[15]);
 }
 
 test "ddtree: 16-node c=1+1 expansion keeps full 7-step spine plus helper branches and packs 16-node paths" {
