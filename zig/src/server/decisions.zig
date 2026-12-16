@@ -243,8 +243,16 @@ fn choiceList(cx: *Cx, question: Value) errors.Refused!Listed {
         if (try foldedSeen(cx, &seen, stripped)) return cx.fail(.request, "option name {s} repeats another name", .{try pyrepr.repr(cx.a, name)});
         names[i] = stripped;
         details[i] = try renderText(cx, option.get("description"));
-        labels[i] = alphabet[i .. i + 1];
     }
+    // Canonical option order: the prompt and hidden state do not depend on the request order.
+    for (1..n) |i| {
+        var j = i;
+        while (j > 0 and std.mem.order(u8, names[j - 1], names[j]) == .gt) : (j -= 1) {
+            std.mem.swap([]const u8, &names[j - 1], &names[j]);
+            std.mem.swap([]const u8, &details[j - 1], &details[j]);
+        }
+    }
+    for (0..n) |i| labels[i] = alphabet[i .. i + 1];
     return .{ .names = names, .details = details, .labels = labels };
 }
 
