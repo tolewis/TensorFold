@@ -376,6 +376,8 @@ pub const Engine = struct {
         score: ?*const fn (ctx: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{Failed}!f64 = null,
         /// Each branch's label logits at its last row after the decision's shared trunk.
         decide: ?*const fn (ctx: *anyopaque, d: *Decision) error{ Failed, Refused }!void = null,
+        /// The last token's readout hidden (mb `hidden_len` bf16 values) after `prompt` prefills; no logits, no decode.
+        readout_hidden: ?*const fn (ctx: *anyopaque, prompt: []const u32, hidden: []u16) error{ Failed, Unsupported }!void = null,
         /// Queue `request` for the family's learner; it stays valid until `done`. Null: this engine does not learn.
         learn: ?*const fn (ctx: *anyopaque, request: *const LearnRequest, sink: LearnSink) LearnError!void = null,
         /// Recall's record for every later request's drafts and writes, before any request (null: no record read).
@@ -461,6 +463,12 @@ pub const Engine = struct {
     pub fn decide(e: Engine, d: *Decision) error{ Failed, Refused, Unsupported }!void {
         const f = e.vtable.decide orelse return error.Unsupported;
         return f(e.ctx, d);
+    }
+
+    /// The readout-hidden capture hook, or Unsupported when this engine keeps none.
+    pub fn readoutHidden(e: Engine, prompt: []const u32, hidden: []u16) error{ Failed, Refused, Unsupported }!void {
+        const f = e.vtable.readout_hidden orelse return error.Unsupported;
+        return f(e.ctx, prompt, hidden);
     }
 
     /// The Sliding Weights hook, or Unsupported when this engine does not learn.

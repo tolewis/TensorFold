@@ -156,7 +156,7 @@ pub const LaneHost = struct {
     pub fn engine(h: *LaneHost) Engine {
         // decisions' label scores only when the backend gives them, so the route refuses as before otherwise
         const vt = h.core.backend.vtable;
-        return .{ .ctx = h, .vtable = if (vt.score != null and vt.decide != null) &decided_vtable else if (vt.score != null) &scored_vtable else &plain_vtable };
+        return .{ .ctx = h, .vtable = if (vt.score != null and vt.decide != null) &decided_vtable else if (vt.score != null) &scored_vtable else if (vt.readout_hidden != null) &readout_vtable else &plain_vtable };
     }
 
     /// Advertise the cache capabilities: warm turns follow the store, so a cache-less start claims none.
@@ -191,6 +191,12 @@ pub const LaneHost = struct {
         break :blk v;
     };
 
+    const readout_vtable: Engine.VTable = blk: {
+        var v = plain_vtable;
+        v.readout_hidden = readoutHiddenFn;
+        break :blk v;
+    };
+
     /// The family's queue as a keepalive target, when it set one.
     fn keepaliveFn(ctx: *anyopaque) ?api.keepalive.Target {
         return self(ctx).keepalive_target;
@@ -198,6 +204,11 @@ pub const LaneHost = struct {
 
     fn self(ctx: *anyopaque) *LaneHost {
         return @ptrCast(@alignCast(ctx));
+    }
+
+    fn readoutHiddenFn(ctx: *anyopaque, prompt: []const u32, hidden: []u16) void {
+        const h = self(ctx);
+        h.core.backend.vtable.readout_hidden.?(h.core.backend.vtable.ctx, prompt, hidden);
     }
 
     fn infoFn(ctx: *anyopaque) Info {

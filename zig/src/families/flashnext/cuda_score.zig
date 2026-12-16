@@ -99,3 +99,21 @@ pub fn withoutScore(comptime scored: @import("lanes").backend.Backend.VTable) @i
     v.score = null;
     return v;
 }
+
+/// The readout-hidden capture hook: forward the prompt, then copy the last token's hidden row
+/// (readout.mixed: 2048 bf16 values for qwen4) to `hidden`. No decode, no logits.
+pub fn ReadoutHiddenHook(comptime Cuda: type, comptime Tri: type) type {
+    return struct {
+        pub fn call(ptr: *anyopaque, prompt: []const u32, hidden: []u16) anyerror!void {
+            const self: *Cuda = @ptrCast(@alignCast(ptr));
+            if (self.ranks != null) return error.UnsupportedRankOperation;
+            if (prompt.len == 0 or prompt.len > self.context) return error.PromptOutsideContext;
+            if (hidden.len < 2048) return error.UnexpectedTensor;
+            const seq = try self.engine.newSeq(prompt.len);
+            defer seq.deinit(self.engine.gpa);
+            try self.engine.forward(Tri, self.tri(), seq, prompt, .{ .logits = .last });
+            const s = self.engine.batch_s.?;
+            try cuda.memory.download(self.engine.stream.d, s.mixed, std.mem.sliceAsBytes(hidden[0..2048]));
+        }
+    };
+}
