@@ -1066,6 +1066,7 @@ pub const Runner = struct {
     pub const seqBytesPerRank = st.seqBytesPerRank;
     pub const initSeqValue = st.initSeqValue;
     pub const newSeq = st.newSeq;
+    pub const newSeqCap = st.newSeqCap;
     pub const freeSeq = st.freeSeq;
     pub const bind = st.bind;
     pub const resetSeq = st.resetSeq;
