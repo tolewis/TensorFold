@@ -273,6 +273,41 @@ pub fn anySampled(plans: []const Plan) bool {
     return false;
 }
 
+const SubtreeOrder = struct { picks: []const u32, probs: []const f64 };
+
+/// Connected best-first expansion order over a DFS pre-order host tree (`parents[u] < 0` for root children,
+/// `0 <= parents[u] < u` otherwise) so width selection keeps high-probability sibling branches ahead of low-probability
+/// deep spine tails while ascending selection preserves DFS pre-order.
+fn bestSubtreeOrder(a: std.mem.Allocator, parents: []const i32, chances: []const f64) !SubtreeOrder {
+    const n = @min(parents.len, chances.len);
+    const selected = try a.alloc(bool, n);
+    @memset(selected, false);
+    const picks = try a.alloc(u32, n);
+    const probs = try a.alloc(f64, n);
+    var count: usize = 0;
+    while (count < n) {
+        var best_u: ?usize = null;
+        var best_p: f64 = -1.0;
+        for (0..n) |u| {
+            if (selected[u]) continue;
+            const par = parents[u];
+            if (par >= @as(i32, @intCast(u))) continue;
+            if (par >= 0 and !selected[@intCast(par)]) continue;
+            const p = chances[u];
+            if (best_u == null or p > best_p) {
+                best_u = u;
+                best_p = p;
+            }
+        }
+        const pick = best_u orelse break;
+        selected[pick] = true;
+        picks[count] = @intCast(pick);
+        probs[count] = chances[pick];
+        count += 1;
+    }
+    return .{ .picks = picks[0..count], .probs = probs[0..count] };
+}
+
 /// Trim draft prefixes by landing probability to the shared width with the most expected tokens a ms.
 pub fn allocate(e: *Engine, plans: []Plan) !void {
     plainCopies(e, plans);
@@ -280,8 +315,10 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
     const a = e.arena.allocator();
     const fixed = try a.alloc(u32, plans.len);
     const probs = try a.alloc([]const f64, plans.len);
+    const tree_orders = try a.alloc(?[]const u32, plans.len);
+    @memset(tree_orders, null);
     const cuts = try a.alloc(?usize, plans.len); // the cut each plan's chances hook marked, committed with its cache
-    for (plans, fixed, probs, cuts) |p, *fx, *pr, *mark| {
+    for (plans, fixed, probs, cuts, tree_orders) |p, *fx, *pr, *mark, *tord| {
         const prior = p.stream.draft_chances_cut;
         p.stream.draft_chances_cut = null;
         errdefer p.stream.draft_chances_cut = prior;
@@ -296,8 +333,14 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
         } else {
             fx.* = 1;
             const chances = try planChances(e, p, n);
+            const host_tree = p.kind == .head and p.parents != null and p.held == 0 and p.branch_from == 0 and p.lanes == null;
+            const ranked = if (host_tree) blk: {
+                const ord = try bestSubtreeOrder(a, p.parents.?, chances);
+                tord.* = ord.picks;
+                break :blk ord.probs;
+            } else chances;
             const controls = @import("mtp_policy.zig").Controls{ .cap = e.cfg.most_drafts, .floor = e.cfg.draft_confidence };
-            pr.* = if (p.kind == .head and e.cfg.draft_confidence != null) chances[0..controls.prefix(chances)] else chances;
+            pr.* = if (p.kind == .head and e.cfg.draft_confidence != null) ranked[0..controls.prefix(ranked)] else ranked;
         }
         mark.* = p.stream.draft_chances_cut;
         p.stream.draft_chances_cut = prior;
@@ -344,7 +387,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
         const ms = own.get(1 + @as(i64, counts[0]));
         try trail.event(e, &.{ f("ev", trail.str("lone-price")), f("stream", trail.str(plans[0].stream.id)), f("rows", trail.int(counts[0] + 1)), f("expected", ev.bits(expected)), f("ms", if (ms) |value| ev.bits(value) else .null), f("probe", .{ .bool = trial != null }) });
     }
-    for (plans, counts, probs) |*p, c, pr| {
+    for (plans, counts, probs, tree_orders) |*p, c, pr, tord| {
         if (p.kind == .head) {
             p.stream.granted = c;
             if (e.cfg.granted_depth) {
@@ -355,7 +398,19 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
             }
         }
         if (p.kind == .forced or p.count() == 0 or c == p.count()) continue;
-        try cut.prefix(a, p, c);
+        if (c == 0) {
+            try cut.prefix(a, p, 0);
+        } else if (tord) |picks| {
+            const keep_n = @min(@as(usize, c), picks.len);
+            const sel = try a.dupe(u32, picks[0..keep_n]);
+            std.mem.sort(u32, sel, {}, std.sort.asc(u32));
+            const sub = try trim.select(a, p.tokens, p.parents.?, sel);
+            try cut.selected(a, p, sel);
+            p.tokens = sub.tokens;
+            p.parents = if (accept.isChain(sub.parents)) null else sub.parents;
+        } else {
+            try cut.prefix(a, p, c);
+        }
     }
     if (plans.len == 1 and plans[0].deferred_copy.len > 0) {
         const p = &plans[0];
@@ -618,3 +673,17 @@ test "plan yields host-token tree helper branches to primary spine when not alon
     try std.testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, p_shared.tokens);
     try std.testing.expect(p_shared.parents == null);
 }
+
+test "host DDTree bestSubtreeOrder keeps high-probability sibling branch ahead of low-probability spine tail" {
+    const a = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    // DFS pre-order: spine [0, 1, 2] with probs [0.75, 0.50, 0.08], plus root sibling branch [3] with prob 0.32.
+    const pars = [_]i32{ -1, 0, 1, -1 };
+    const probs = [_]f64{ 0.75, 0.50, 0.08, 0.32 };
+    const ord = try bestSubtreeOrder(aa, &pars, &probs);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 2 }, ord.picks);
+    try std.testing.expectEqualSlices(f64, &.{ 0.75, 0.50, 0.32, 0.08 }, ord.probs);
+}
+

@@ -632,10 +632,10 @@ pub const DraftJob = struct { seq: *Seq, anchor: u32, committed: usize, want: us
 
 /// Batched propose runs at TP=1, or TP=2 with XPU_TP_SPIN=1 (the rank hand-offs become spin barriers, so no host
 /// event reset sits between streams). Supports both full-vocab gather and TP top-k merge (XPU_DF2_TP_TOPK=1 +
-/// optional XPU_DF2_SHORTLIST=1). DDTree keeps the per-stream path.
+/// optional XPU_DF2_SHORTLIST=1). DDTree solo rounds keep the per-stream tree path; concurrent rounds batch here.
 pub fn batchDraftUsable(r: *const Runner) bool {
     const df = r.df orelse return false;
-    if (!(r.multislot or r.df2_packed_on) or r.ddtree_on or df.host_id_ms.len < max_slots * dflash2.max_block) return false;
+    if (!(r.multislot or r.df2_packed_on) or df.host_id_ms.len < max_slots * dflash2.max_block) return false;
     return r.tp == 1 or (r.tp == 2 and r.comm.spin_mode);
 }
 
