@@ -182,6 +182,7 @@ pub const LaneHost = struct {
     const scored_vtable: Engine.VTable = blk: {
         var v = plain_vtable;
         v.score = scoring.score;
+        if (h.core.backend.vtable.readout_hidden != null) v.readout_hidden = readoutHiddenFn;
         break :blk v;
     };
 
@@ -206,9 +207,9 @@ pub const LaneHost = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    fn readoutHiddenFn(ctx: *anyopaque, prompt: []const u32, hidden: []u16) void {
+    fn readoutHiddenFn(ctx: *anyopaque, prompt: []const u32, hidden: []f32) error{ Failed, Unsupported }!void {
         const h = self(ctx);
-        h.core.backend.vtable.readout_hidden.?(h.core.backend.vtable.ctx, prompt, hidden);
+        return h.core.backend.vtable.readout_hidden.?(h.core.backend.vtable.ctx, prompt, hidden);
     }
 
     fn infoFn(ctx: *anyopaque) Info {

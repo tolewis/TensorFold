@@ -147,7 +147,7 @@ pub const Backend = struct {
         /// One logit per label at the row after `prompt` and, when `mass`, the vocabulary's logsumexp (decisions).
         score: ?*const fn (ptr: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) anyerror!f64 = null,
         /// The last token's readout hidden (qwen4 hidden bf16 values) after prefills `prompt`; no decode.
-        readout_hidden: ?*const fn (ptr: *anyopaque, prompt: []const u32, hidden: []u16) anyerror!void = null,
+        readout_hidden: ?*const fn (ptr: *anyopaque, prompt: []const u32, hidden: []f32) anyerror!void = null,
         /// Each branch's label logits at trunk ++ branch's last row (Engine.decide); Refused names its `problem`.
         decide: ?*const fn (ptr: *anyopaque, trunk: []const u32, branches: []const []const u32, counts: []const usize, labels: []const u32, logits: []f64, problem: *[]const u8) anyerror!void = null,
         /// `first` with the first token drawn among `mask`'s allowed tokens (structured output).

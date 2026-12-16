@@ -161,6 +161,7 @@ pub fn Xpu(comptime S: type) type {
                     .probabilities = if (has_probs) probabilitiesFn else null,
                     .release = releaseFn,
                     .score = if (@hasDecl(S.Engine, "score")) scoreFn else null,
+                    .readout_hidden = if (@hasDecl(S.Engine, "readoutHidden")) readoutHiddenFn else null,
                 },
             };
         }
@@ -461,7 +462,13 @@ pub fn Xpu(comptime S: type) type {
 
         /// A decision, on the engine thread between two rounds: the engine scores it on its own sequence.
         fn scoreFn(ptr: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) anyerror!f64 {
-            return of(ptr).e.score(prompt, labels, logits, mass);
+            return self(ptr).e.score(prompt, labels, logits, mass);
+        }
+}
+
+        /// The readout hidden, on the engine thread: forward the prompt, then copy the last row of readout.mixed.
+        fn readoutHiddenFn(ptr: *anyopaque, prompt: []const u32, hidden: []u16) anyerror!void {
+            return self(ptr).e.readoutHidden(prompt, hidden);
         }
 
         /// Every stream's window in turn, each on its own sequence (a stream's bits never depend on the others').

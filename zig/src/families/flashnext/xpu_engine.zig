@@ -512,17 +512,19 @@ pub const Engine = struct {
         e.m.pos = e.r.cur.pos;
     }
 
-    pub fn stepRowOpts(e: *Engine, token: u32, greedy: bool) !void {
-        try e.r.forwardPassOpts(&.{token}, true, .last, null, .{ .greedy = greedy });
-        e.m.pos = e.r.cur.pos;
+    /// The readout hidden outward: after `forwardPass` with `.none`, copy the last token's readout.mixed
+    /// row (bf16, r.shp.ms.dims values) to host. No decode, no logits.
+    pub fn readoutHidden(e: *Engine, prompt: []const u32, hidden: []u16) !void {
+        try e.r.forwardPass(prompt, false, .none, null);
+        try e.r.fetchRowHidden(hidden, prompt.len);
     }
 
-    pub fn verifyRows(e: *Engine, ids: []const u32) !void {
-        try e.r.forwardPass(ids, false, .all, null);
-    }
-
-    pub fn verifyRowsOpts(e: *Engine, ids: []const u32, greedy: bool, cutoff_on: bool) !void {
-        try e.r.forwardPassOpts(ids, false, .all, null, .{ .greedy = greedy, .moe_cutoff = cutoff_on });
+    /// Baseline decision: label logits at the row after `prompt` + the vocab logsumexp when `mass`.
+    pub fn score(e: *Engine, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{ Failed, Unsupported }!f64 {
+        try e.r.promptScores(prompt, labels, logits, mass);
+        const out = try e.r.labelLogSum(labels, logits, mass);
+        e.r.discardRows();
+        return out;
     }
 
     pub fn df2PackedOn(e: *const Engine) bool {

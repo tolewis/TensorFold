@@ -376,7 +376,9 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
         error.Failed => return cx.fail(.server, "decision adapter failed", .{}),
     };
     const logits = try cx.a.alloc(f64, item.n_options);
-    adapter_head.logits(head.weight, head.max_options, head.hidden_size, hidden, logits) catch return cx.refuse("the head shape does not match the options");
+    const hiddenf = cx.a.alloc(f32, head.hidden_size) catch return error.OutOfMemory;
+    for (hidden, hiddenf) |h, *f| f.* = adapter_head.bits(h);
+    adapter_head.logits(head.weight, head.max_options, head.hidden_size, hiddenf, logits);
     return .{ .logits = logits, .logsumexp = 0 };
 }
 
