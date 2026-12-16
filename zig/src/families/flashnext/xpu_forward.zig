@@ -1106,7 +1106,14 @@ pub const Runner = struct {
     /// `prompt` + labels -> row at the last forward, label logits in out, and last_lse.
     pub fn promptScores(r: *Runner, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) !void {
         try r.resetSeq(r.cur);
-        try r.forwardPass(prompt, false, .last, null);
+        const step = @min(@as(usize, 64), r.chunk_cap);
+        var t: usize = 0;
+        while (t < prompt.len) {
+            const n = @min(step, prompt.len - t);
+            const last = (t + n == prompt.len);
+            try r.forwardPass(prompt[t .. t + n], true, if (last) .last else .none, null);
+            t += n;
+        }
         const row = try r.gpa.alloc(f32, vocab);
         defer r.gpa.free(row);
         try r.fetchRowLogits(row);

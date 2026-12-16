@@ -515,8 +515,17 @@ pub const Engine = struct {
     /// The readout hidden outward: after `forwardPass` with `.none`, copy the last token's readout.mixed
     /// row (bf16, r.shp.ms.dims values) to host. No decode, no logits.
     pub fn readoutHidden(e: *Engine, prompt: []const u32, hidden: []f32) !void {
-        try e.r.forwardPass(prompt, false, .none, null);
-        try e.r.fetchRowHidden(hidden, prompt.len);
+        try e.r.resetSeq(e.r.cur);
+        const step = @min(@as(usize, 64), e.r.chunk_cap);
+        var t: usize = 0;
+        while (t < prompt.len) {
+            const n = @min(step, prompt.len - t);
+            const last = (t + n == prompt.len);
+            try e.r.forwardPass(prompt[t .. t + n], true, if (last) .last else .none, null);
+            e.m.pos = e.r.cur.pos;
+            t += n;
+        }
+        try e.r.fetchRowHidden(hidden, 1);
     }
 
     /// Baseline decision: label logits at the row after `prompt` + the vocab logsumexp when `mass`.
