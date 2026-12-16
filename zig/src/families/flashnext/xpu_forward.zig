@@ -1096,9 +1096,9 @@ pub const Runner = struct {
         defer r.gpa.free(buf);
         try d0.copy(buf.ptr, src, hdims * 2);
         try d0.sync();
-        const pair = @as([*]const u16, @ptrCast(buf))[0..hdims];
         for (0..hdims) |i| {
-            const t = @as(u32, pair[i]) << 16;
+            const pair = std.mem.readInt(u16, buf[i * 2 ..][0..2], .little);
+            const t = @as(u32, pair) << 16;
             out[i] = @as(*const f32, @ptrCast(&t)).*;
         }
     }

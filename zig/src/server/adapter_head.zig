@@ -44,7 +44,7 @@ fn readWeightData(a: Allocator, io: std.Io, file: std.Io.File, name: []const u8)
     const shape = tensor.object.get("shape") orelse return LoadError.BadHead;
     const total = blk: {
         var total: usize = 1;
-        for (shape.array) |dim| total *= @intCast(dim.integer);
+        for (shape.array.items) |dim| total *= @intCast(dim.integer);
         break :blk total * 4;
     };
     const data = try a.alloc(u8, total);
