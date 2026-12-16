@@ -32,6 +32,7 @@ const Prepared = struct {
     prompt_ids: []const u32,
     label_ids: []const u32,
     adapter: bool = false,
+    returns_hidden: bool = false,
     n_options: usize = 2,
 };
 
@@ -377,9 +378,8 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
     };
     const logits = try cx.a.alloc(f64, item.n_options);
     adapter_head.logits(head.weight, head.max_options, head.hidden_size, hidden, logits);
-    return .{ .logits = logits, .logsumexp = @log(hidden.len * 0 + 1) };
+    return .{ .logits = logits, .logsumexp = 0, .hidden = hidden };
 }
-
 
 fn scoreAll(srv: *Server, cx: *Cx, prepared: []const Prepared) errors.Refused![]Scored {
     const scored = try cx.a.alloc(Scored, prepared.len);
@@ -413,6 +413,7 @@ fn build(cx: *Cx, body: Value, prepared: []const Prepared, scored: []const Score
         const map = try json.newObject(a);
         for (item.names, probs) |name, p| try map.put(a, name, .{ .float = p });
         try one.put(a, "probabilities", .{ .object = map });
+        if (item.returns_hidden and row.hidden.len > 0) try one.put(a, "hidden", .{ .array = .{ .sizes = &.{one_dim}, .ptr = @constCast(row.hidden), .type = .f32 } });
         try one.put(a, "label_mass", .{ .float = labelMass(row.logits, row.logsumexp) });
         switch (item.kind) {
             .choice => {
