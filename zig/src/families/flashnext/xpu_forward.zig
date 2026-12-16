@@ -1092,12 +1092,15 @@ pub const Runner = struct {
         const a0 = &r.acts[0];
         const hdims = r.shp.ms.dims;
         const src = off(a0.mixed, (rows - 1) * hdims * 2);
-        const buf = try r.gpa.alloc(u8, hdims * 2);
-        defer r.gpa.free(buf);
-        try d0.copy(buf.ptr, src, hdims * 2);
+        const n = hdims * 2;
+        if (d0.staging.len == 0) {
+            const cap: usize = 8 << 20;
+            d0.staging = @as([*]u8, @ptrCast(try d0.g.hostAlloc(cap)))[0..cap];
+        }
+        try d0.copy(d0.staging.ptr, src, n);
         try d0.sync();
         for (0..hdims) |i| {
-            const pair = std.mem.readInt(u16, buf[i * 2 ..][0..2], .little);
+            const pair = std.mem.readInt(u16, d0.staging[i * 2 ..][0..2], .little);
             const t = @as(u32, pair) << 16;
             out[i] = @as(*const f32, @ptrCast(&t)).*;
         }
