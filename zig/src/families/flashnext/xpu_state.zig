@@ -422,24 +422,19 @@ pub const PhaseSizes = struct {
 
 /// Scratch of XPU_DDTREE=1 (16-node `c = 1 + 1` best-first tree verify):
 /// - `d_tree`: 256-byte device copy of `xpu_ddtree.TreeMeta`
-/// - `tree_gdn_state`: `[gdn_slots, nv, 128, 128]` f32 GDN branch save/restore slots
 /// - `tree_scores`: `[7, 16, 16]` f32 DFlash-2 pairwise selector lattice scores (rank 0)
+/// (GDN branch save/restore slots live 100% in on-chip SLM inside `fn_gdn_tree_rec_1read`: zero global state buffer.)
 pub const DdTreeScratch = struct {
     d_tree: *anyopaque,
-    tree_gdn_state: *anyopaque,
     tree_scores: *anyopaque,
-    gdn_bytes: usize,
 };
 
 /// Allocate the XPU_DDTREE=1 scratch of one rank.
-pub fn allocDdTree(d: *Dev, a: *RankActs, nv: usize) !void {
-    const gdn_bytes = ddtree.gdn_slots * nv * 128 * 128 * @sizeOf(f32);
+pub fn allocDdTree(d: *Dev, a: *RankActs) !void {
     const scores_bytes = ddtree.max_lattice_depth * ddtree.topk * ddtree.topk * @sizeOf(f32);
     a.ddtree = .{
         .d_tree = try d.allocZero(@sizeOf(ddtree.TreeMeta)),
-        .tree_gdn_state = try d.allocZero(gdn_bytes),
         .tree_scores = try d.allocZero(scores_bytes),
-        .gdn_bytes = gdn_bytes,
     };
 }
 
@@ -447,7 +442,6 @@ pub fn allocDdTree(d: *Dev, a: *RankActs, nv: usize) !void {
 pub fn freeDdTree(d: *Dev, a: *RankActs) void {
     const dt = a.ddtree orelse return;
     d.freeBuf(dt.d_tree, @sizeOf(ddtree.TreeMeta));
-    d.freeBuf(dt.tree_gdn_state, dt.gdn_bytes);
     d.freeBuf(dt.tree_scores, ddtree.max_lattice_depth * ddtree.topk * ddtree.topk * @sizeOf(f32));
     a.ddtree = null;
 }

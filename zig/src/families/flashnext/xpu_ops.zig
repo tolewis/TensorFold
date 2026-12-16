@@ -1264,8 +1264,9 @@ pub fn pleRankTree(r: *Runner, rk: usize, lw: *const LayerW, rs: *RankSeq, rows:
     });
 }
 
-/// XPU_DDTREE=1 tree GDN step (`fn_gdn_step_tree`, FP_CONTRACT OFF, no -cl-mad-enable).
-/// Saves branch states into `dt.tree_gdn_state`, and saves `first_leaf` state into `rs.tmp_state[li]`.
+/// XPU_DDTREE=1 single-read SLM tree GDN step (`fn_gdn_tree_front` + `fn_gdn_tree_rec_1read` + `gdn_norm`,
+/// FP_CONTRACT OFF, no -cl-mad-enable). Reads `rs.state[li]` once across 512 work-groups, keeps all 8 branch
+/// slots in 32 KiB on-chip SLM, and saves `first_leaf` state into `rs.tmp_state[li]`.
 pub fn gdnRankTree(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq, rows: usize, out_f32: *anyopaque) !void {
     const d = &r.devs[rk];
     const a = &r.acts[rk];
@@ -1276,9 +1277,14 @@ pub fn gdnRankTree(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *Ran
     const nv_i: i32 = @intCast(shp.nv);
 
     try linearBf16(d, lw.proj, a.mixed, rs.saved_proj[li], rows);
-    try d.launch(kd.gdn_step_tree, .{ .x = @intCast(shp.nk) }, .{
-        rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, lw.norm.?, rs.state[li], rs.tmp_state[li],
-        dt.tree_gdn_state, dt.d_tree,   a.gout,  eps,        nk_i,    nv_i,
+    try d.launch(kd.gdn_tree_front, .{ .x = @intCast(rows), .y = @intCast(shp.nk + shp.nv) }, .{
+        rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, dt.d_tree, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
+    });
+    try d.launch(kd.gdn_tree_rec, .{ .x = 16, .y = @intCast(shp.nv) }, .{
+        a.gq, a.gk, a.gv, a.ggb, rs.state[li], rs.tmp_state[li], dt.d_tree, a.ys, nk_i, nv_i,
+    });
+    try d.launch(d.k.gdn_norm, .{ .x = @intCast(rows), .y = @intCast(shp.nv) }, .{
+        a.ys, rs.saved_proj[li], lw.norm.?, eps, a.gout, nk_i, nv_i,
     });
     try linearF32(d, lw.out, a.gout, out_f32, rows);
 }

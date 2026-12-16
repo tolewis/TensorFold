@@ -368,7 +368,7 @@ pub const GraphKvKernels = struct {
     qsa_emit: ze.H,
 };
 
-/// XPU_DDTREE=1 7-node best-first DDTree speculative verification kernels (`fn_ddtree.cl` + `fn_ddtree_gdn.cl`).
+/// XPU_DDTREE=1 16-node (`c = 1 + 1`) DDTree speculative verification kernels (`fn_ddtree.cl` + `fn_ddtree_gdn.cl`).
 pub const DdTreeKernels = struct {
     df2_lattice: ze.H,
     ple_conv_tree: ze.H,
@@ -380,8 +380,11 @@ pub const DdTreeKernels = struct {
     compact_kv: ze.H,
     shift_ple: ze.H,
     compact_rows: ze.H,
-    gdn_step_tree: ze.H,
-    gdn_replay_path: ze.H,
+    gdn_tree_front: ze.H,
+    gdn_tree_rec: ze.H,
+    gdn_replay_front: ze.H,
+    gdn_replay_rec: ze.H,
+    gdn_shift_conv: ze.H,
     ratio: usize,
 };
 
@@ -1131,7 +1134,6 @@ pub const Dev = struct {
         const tm = try d.g.module(tree_bin);
         const gm = try d.g.module(gdn_bin);
         const ratio: usize = if (shape_35) 2 else 3;
-        const gdn_wg: u32 = @intCast(256 * ratio);
         d.kf_ddtree = .{
             .df2_lattice = try d.loadK(tm, "fn_df2_lattice", 256),
             .ple_conv_tree = try d.loadK(gm, "fn_ple_conv_tree", 512),
@@ -1143,8 +1145,11 @@ pub const Dev = struct {
             .compact_kv = try d.loadK(tm, "fn_tree_compact_kv_int8", 256),
             .shift_ple = try d.loadK(tm, "fn_tree_shift_ple", 256),
             .compact_rows = try d.loadK(tm, "fn_tree_compact_rows", 256),
-            .gdn_step_tree = try d.loadK(gm, "fn_gdn_step_tree", gdn_wg),
-            .gdn_replay_path = try d.loadK(gm, "fn_gdn_replay_path", gdn_wg),
+            .gdn_tree_front = try d.loadK(gm, "fn_gdn_tree_front", 256),
+            .gdn_tree_rec = try d.loadK(gm, "fn_gdn_tree_rec_1read", 128),
+            .gdn_replay_front = try d.loadK(gm, "fn_gdn_replay_front", 128),
+            .gdn_replay_rec = try d.loadK(gm, "fn_gdn_replay_rec", 128),
+            .gdn_shift_conv = try d.loadK(gm, "fn_tree_shift_gdn_conv", 256),
             .ratio = ratio,
         };
     }

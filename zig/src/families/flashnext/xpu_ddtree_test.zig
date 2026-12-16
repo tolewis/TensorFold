@@ -172,54 +172,40 @@ test "ddtree: Ngram.treeIds matches serial lastIds along every root-to-node path
     }
 }
 
-test "ddtree: host mirror of fn_gdn_step_tree + fn_gdn_replay_path is bit-exact vs serial" {
-    const parents = [_]i8{ -1, 0, 1, 2, 2, 4, 0, 6 };
+test "ddtree: host mirror of 16-node single-read SLM fn_gdn_tree_rec_1read + fn_gdn_replay_rec is 0-ULP bit-exact vs serial" {
+    const parents = [_]i8{ -1, 0, 1, 2, 3, 4, 5, 6, 2, 8, 1, 10, 0, 0, 13, 14 };
     const meta = try ddtree.finalizeMeta(&parents);
     const D: usize = 4;
 
-    // Synthetic conv tail [3][D], projections P[8][D], conv weights cw[4], decay g[8], beta[8]
     const conv0 = [3][D]f32{
         .{ 0.1, -0.2, 0.3, -0.4 },
         .{ 0.5, 0.2, -0.1, 0.3 },
         .{ -0.3, 0.4, 0.2, -0.1 },
     };
     const cw = [4]f32{ 0.25, -0.5, 0.75, 1.0 };
-    var P: [8][D]f32 = undefined;
-    var g_dec: [8]f32 = undefined;
-    var beta: [8]f32 = undefined;
-    for (0..8) |r| {
-        g_dec[r] = 0.85 + 0.01 * @as(f32, @floatFromInt(r));
-        beta[r] = 0.2 + 0.05 * @as(f32, @floatFromInt(r));
-        for (0..D) |d| P[r][d] = 0.1 * @as(f32, @floatFromInt(@as(i32, @intCast(r * D + d)) - 12));
+    var P: [16][D]f32 = undefined;
+    var g_dec: [16]f32 = undefined;
+    var beta: [16]f32 = undefined;
+    for (0..16) |r| {
+        g_dec[r] = 0.82 + 0.008 * @as(f32, @floatFromInt(r));
+        beta[r] = 0.15 + 0.03 * @as(f32, @floatFromInt(r));
+        for (0..D) |d| P[r][d] = 0.07 * @as(f32, @floatFromInt(@as(i32, @intCast(r * D + d)) - 24));
     }
 
-    const stepOne = struct {
-        fn run(s: *[D]f32, w0: [D]f32, w1: [D]f32, w2: [D]f32, w3: [D]f32, cww: [4]f32, g: f32, b: f32) f32 {
-            var kv: f32 = 0.0;
+    const frontAct = struct {
+        fn run(w0: [D]f32, w1: [D]f32, w2: [D]f32, w3: [D]f32, cww: [4]f32) [D]f32 {
             var x: [D]f32 = undefined;
             for (0..D) |d| {
                 const acc = cww[0] * w0[d] + cww[1] * w1[d] + cww[2] * w2[d] + cww[3] * w3[d];
                 x[d] = acc / (1.0 + @exp(-acc));
-                s[d] *= g;
-                kv += s[d] * x[d];
             }
-            const delta = (x[0] - kv) * b;
-            var out: f32 = 0.0;
-            for (0..D) |d| {
-                s[d] += x[d] * delta;
-                out += s[d] * x[d];
-            }
-            return out;
+            return x;
         }
     }.run;
 
-    // 1. Run tree step (exact mirror of fn_gdn_step_tree)
-    var s_tree: [D]f32 = .{ 0.2, -0.1, 0.3, 0.05 };
-    var slots: [ddtree.gdn_slots][D]f32 = undefined;
-    var tmp_state: [D]f32 = undefined;
-    var tree_out: [8]f32 = undefined;
+    // 1. Run fn_gdn_tree_front + single-read SLM fn_gdn_tree_rec_1read (zero global branch state buffer)
+    var x_front: [16][D]f32 = undefined;
     for (0..meta.n_nodes) |r| {
-        if (meta.gdn_restore[r] >= 0) s_tree = slots[@intCast(meta.gdn_restore[r])];
         const dep: usize = meta.depth[r];
         const a3 = meta.ple_anc[r][2];
         const a2 = meta.ple_anc[r][1];
@@ -227,14 +213,34 @@ test "ddtree: host mirror of fn_gdn_step_tree + fn_gdn_replay_path is bit-exact 
         const w0 = if (a3 >= 0) P[@intCast(a3)] else conv0[dep + 0];
         const w1 = if (a2 >= 0) P[@intCast(a2)] else conv0[dep + 1];
         const w2 = if (a1 >= 0) P[@intCast(a1)] else conv0[dep + 2];
-        tree_out[r] = stepOne(&s_tree, w0, w1, w2, P[r], cw, g_dec[r], beta[r]);
-        if (meta.gdn_save[r] >= 0) slots[@intCast(meta.gdn_save[r])] = s_tree;
+        x_front[r] = frontAct(w0, w1, w2, P[r], cw);
+    }
+
+    var s_tree: [D]f32 = .{ 0.2, -0.1, 0.3, 0.05 };
+    var slm_slots: [ddtree.gdn_slots][D]f32 = undefined;
+    var tmp_state: [D]f32 = undefined;
+    var tree_out: [16]f32 = undefined;
+    for (0..meta.n_nodes) |r| {
+        if (meta.gdn_restore[r] >= 0) s_tree = slm_slots[@intCast(meta.gdn_restore[r])];
+        var kv: f32 = 0.0;
+        for (0..D) |d| {
+            s_tree[d] *= g_dec[r];
+            kv += s_tree[d] * x_front[r][d];
+        }
+        const delta = (x_front[r][0] - kv) * beta[r];
+        var out: f32 = 0.0;
+        for (0..D) |d| {
+            s_tree[d] += x_front[r][d] * delta;
+            out += s_tree[d] * x_front[r][d];
+        }
+        tree_out[r] = out;
+        if (meta.gdn_save[r] >= 0) slm_slots[@intCast(meta.gdn_save[r])] = s_tree;
         if (r == meta.first_leaf) tmp_state = s_tree;
     }
 
-    // 2. Verify bit-exact parity against serial along EVERY root-to-node path
+    // 2. Verify 0-ULP bit-exact parity of readout AND committed state + conv window along EVERY root-to-node path
     for (0..meta.n_nodes) |target| {
-        var rev_path: [8]usize = undefined;
+        var rev_path: [16]u32 = undefined;
         var plen: usize = 0;
         var cur: i8 = @intCast(target);
         while (cur >= 0) {
@@ -242,24 +248,61 @@ test "ddtree: host mirror of fn_gdn_step_tree + fn_gdn_replay_path is bit-exact 
             plen += 1;
             cur = parents[@intCast(cur)];
         }
+        var fwd_path: [16]u32 = undefined;
+        for (0..plen) |k| fwd_path[k] = rev_path[plen - 1 - k];
+
         var s_ser: [D]f32 = .{ 0.2, -0.1, 0.3, 0.05 };
         var c_ser = conv0;
         var last_out: f32 = 0.0;
-        var k = plen;
-        while (k > 0) {
-            k -= 1;
-            const node = rev_path[k];
-            last_out = stepOne(&s_ser, c_ser[0], c_ser[1], c_ser[2], P[node], cw, g_dec[node], beta[node]);
+        for (fwd_path[0..plen]) |node| {
+            const xf = frontAct(c_ser[0], c_ser[1], c_ser[2], P[node], cw);
+            var kv: f32 = 0.0;
+            for (0..D) |d| {
+                s_ser[d] *= g_dec[node];
+                kv += s_ser[d] * xf[d];
+            }
+            const delta = (xf[0] - kv) * beta[node];
+            var out: f32 = 0.0;
+            for (0..D) |d| {
+                s_ser[d] += xf[d] * delta;
+                out += s_ser[d] * xf[d];
+            }
+            last_out = out;
             c_ser[0] = c_ser[1];
             c_ser[1] = c_ser[2];
             c_ser[2] = P[node];
         }
-        // Output at `target` must be bit-identical
         try std.testing.expectEqual(@as(u32, @bitCast(last_out)), @as(u32, @bitCast(tree_out[target])));
-        // If `target == first_leaf`, tmp_state must be bit-identical to serial state
         if (target == meta.first_leaf) {
             for (0..D) |d| try std.testing.expectEqual(@as(u32, @bitCast(s_ser[d])), @as(u32, @bitCast(tmp_state[d])));
         }
+
+        // Mirror fn_gdn_replay_front + fn_gdn_replay_rec + fn_tree_shift_gdn_conv using 4-bit packPath
+        const packed_p = ddtree.packPath(fwd_path[0..plen]);
+        var s_rep: [D]f32 = .{ 0.2, -0.1, 0.3, 0.05 };
+        for (0..plen) |k| {
+            const pr: usize = @intCast((packed_p >> @intCast(k * 4)) & 0xF);
+            const w0 = if (k + 0 < 3) conv0[k + 0] else P[@intCast((packed_p >> @intCast((k + 0 - 3) * 4)) & 0xF)];
+            const w1 = if (k + 1 < 3) conv0[k + 1] else P[@intCast((packed_p >> @intCast((k + 1 - 3) * 4)) & 0xF)];
+            const w2 = if (k + 2 < 3) conv0[k + 2] else P[@intCast((packed_p >> @intCast((k + 2 - 3) * 4)) & 0xF)];
+            const xf = frontAct(w0, w1, w2, P[pr], cw);
+            var kv: f32 = 0.0;
+            for (0..D) |d| {
+                s_rep[d] *= g_dec[pr];
+                kv += s_rep[d] * xf[d];
+            }
+            const delta = (xf[0] - kv) * beta[pr];
+            for (0..D) |d| s_rep[d] += xf[d] * delta;
+        }
+        var c_rep = conv0;
+        var next_c: [3][D]f32 = undefined;
+        for (0..3) |j| {
+            const src = j + plen;
+            next_c[j] = if (src < 3) c_rep[src] else P[@intCast((packed_p >> @intCast((src - 3) * 4)) & 0xF)];
+        }
+        c_rep = next_c;
+        for (0..D) |d| try std.testing.expectEqual(@as(u32, @bitCast(s_ser[d])), @as(u32, @bitCast(s_rep[d])));
+        for (0..3) |j| for (0..D) |d| try std.testing.expectEqual(@as(u32, @bitCast(c_ser[j][d])), @as(u32, @bitCast(c_rep[j][d])));
     }
 }
 
