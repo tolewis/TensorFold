@@ -526,6 +526,8 @@ pub const Engine = struct {
             t += n;
         }
         try e.r.fetchRowHidden(hidden, 1);
+        try e.r.discardRows();
+        e.m.pos = 0;
     }
 
     /// The backbone's input embedding rows for `ids`, f32 [ids.len, hidden_size].
@@ -538,6 +540,7 @@ pub const Engine = struct {
         e.r.promptScores(prompt, labels, logits, mass) catch return error.Failed;
         const out = e.r.labelLogSum(labels, logits, mass) catch return error.Failed;
         e.r.discardRows() catch return error.Failed;
+        e.m.pos = 0;
         return out;
     }
 
