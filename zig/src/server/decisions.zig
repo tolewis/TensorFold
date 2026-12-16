@@ -296,7 +296,9 @@ fn contentOf(a: Allocator, input: []const u8, lines: []const []const u8) Allocat
 
 fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.Refused!Prepared {
     var adapter = false;
-    if (question == .object) if (question.get("adapter")) |v| { adapter = v == .bool and v.bool; }
+    if (question == .object) {
+        if (question.get("adapter")) |v| { adapter = v == .bool and v.bool; }
+    }
     const word = try wording(cx, input, question);
     const prompt_text = try renderPrompt(srv, cx, word.content);
     const prompt_ids = try encodePrompt(srv, cx, prompt_text);

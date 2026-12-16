@@ -462,7 +462,7 @@ pub fn Xpu(comptime S: type) type {
 
         /// A decision, on the engine thread between two rounds: the engine scores it on its own sequence.
         fn scoreFn(ptr: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) anyerror!f64 {
-            return self(ptr).e.score(prompt, labels, logits, mass);
+            return of(ptr).e.score(prompt, labels, logits, mass);
         }
 
         /// The readout hidden, on the engine thread: forward the prompt, then copy the last row of readout.mixed.
