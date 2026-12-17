@@ -11,8 +11,6 @@ pub const st = @import("xpu_state.zig");
 pub const ops = @import("xpu_ops.zig");
 pub const dflash2 = @import("xpu_dflash2.zig");
 pub const df2_packed = @import("xpu_df2_packed.zig");
-pub const lazy_head = @import("xpu_lazy_head.zig");
-pub const moe_cutoff = @import("xpu_moe_cutoff.zig");
 pub const graph = @import("xpu_graph.zig");
 pub const multislot = @import("xpu_multislot.zig");
 const ddtree = @import("xpu_ddtree.zig");
@@ -22,10 +20,6 @@ pub const Seq = st.Seq;
 pub const Snap = st.Snap;
 pub const RankActs = st.RankActs;
 pub const LogitsMode = enum { none, last, all };
-pub const PassOpts = struct {
-    greedy: bool = false,
-    moe_cutoff: bool = false,
-};
 
 /// XPU_TP_SP_HC: the fewest rows a sequence-parallel HC pass takes (each rank's slice stays a prefill readout).
 pub const sp_hc_min_rows: usize = 64;
@@ -156,17 +150,9 @@ pub const Runner = struct {
     ple_vram_tables: [max_tp]ple_vram.RankTable = undefined,
     host_ple_hist: []i64 = &.{}, // [ple.max_n] pinned pre-pass history for linear gather
     host_ple_ids: []i64 = &.{}, // [chunk_cap * heads] pinned precomputed IDs for tree/batch gather
-    // DCBD Stage 3 (XPU_DF2_PACKED=1), Stage 4 (XPU_MOE_CUTOFF=1..512), Stage 5 (XPU_LAZY_HEAD=1)
+    // DCBD Stage 3 (XPU_DF2_PACKED=1)
     df2_packed_on: bool = false,
     df2_packed_scratch: ?df2_packed.PackedScratch = null,
-    lazy_head_on: bool = false,
-    lazy_head_greedy: bool = false,
-    lazy_head_bufs: ?lazy_head.DeviceBuffers = null,
-    moe_cutoff: u32 = 0,
-    moe_cutoff_active: bool = false,
-    moe_cutoff_multislot: bool = false,
-    moe_cutoff_tree: bool = false,
-    host_moe_live_mask: []u64 = &.{},
     // Sequence binding
     own: Seq = undefined,
     cur: *Seq = undefined,
@@ -319,7 +305,6 @@ pub const Runner = struct {
             r.gpa.destroy(pa);
         }
         if (r.ple_async_b.len > 0) st.freeHostSlice(u16, &r.devs[0], r.gpus[0..r.tp], r.ple_async_b);
-        if (r.host_moe_live_mask.len > 0) st.freeHostSlice(u64, &r.devs[0], r.gpus[0..r.tp], r.host_moe_live_mask);
         if (r.df2_packed_scratch) |sc| if (sc.meta_host.len > 0) r.devs[0].g.free(@ptrCast(sc.meta_host.ptr));
         r.graphs.deinit(r.graphDropper()); // regular lists before the context goes
         r.ms_graphs.deinit(r.graphDropper());
@@ -1024,42 +1009,6 @@ pub const Runner = struct {
         r.df2_packed_on = true;
     }
 
-    /// DCBD Stage 4 (`XPU_MOE_CUTOFF=1..512`): load prefix-safe MoE routed-expert cutoff kernels and device LIVE_MASK.
-    pub fn loadMoeCutoff(r: *Runner, cap_in: u32) !void {
-        if (cap_in == 0) return;
-        const shape_35 = (r.shp.ms.experts_n == 256);
-        r.host_moe_live_mask = try st.allocHostSlice(u64, &r.devs[0], r.gpus[0..r.tp], 1);
-        r.host_moe_live_mask[0] = std.math.maxInt(u64);
-        for (0..r.tp) |rk| {
-            try r.devs[rk].loadMoeCutoff(shape_35);
-            r.acts[rk].d_moe_live_mask = try r.devs[rk].allocZero(8);
-            r.gpus[rk] = r.devs[rk].g;
-        }
-        r.moe_cutoff = @min(cap_in, @as(u32, @intCast(r.shp.ms.experts_n)));
-    }
-
-    pub fn lastMoeLiveMask(r: *const Runner) u64 {
-        return if (r.host_moe_live_mask.len > 0) r.host_moe_live_mask[0] else std.math.maxInt(u64);
-    }
-
-    /// DCBD Stage 5 (`XPU_LAZY_HEAD=1`): build certified 2-bit XMX MSB sketch + error bounds from uploaded Q4 head.
-    pub fn loadLazyHead(r: *Runner) !void {
-        if (r.tp != 1) {
-            std.log.warn("XPU_LAZY_HEAD=1: supported at TP=1 (tp={d}); it stays off", .{r.tp});
-            return;
-        }
-        const head = r.weights[0].head;
-        if (head.w == null or head.s == null or head.b == null or !lazy_head.eligible(head.k, head.n, 1, ld.max_multi_rows)) {
-            std.log.warn("XPU_LAZY_HEAD=1: head shape ({d}x{d}) is ineligible; it stays off", .{ head.k, head.n });
-            return;
-        }
-        const d0 = &r.devs[0];
-        try d0.loadLazyHead();
-        r.lazy_head_bufs = try lazy_head.DeviceBuffers.initFromUploadedHead(r.gpa, d0, head, ld.max_multi_rows);
-        r.gpus[0] = d0.g;
-        r.lazy_head_on = true;
-    }
-
     pub fn syncAll(r: *Runner) !void {
         try r.comm.syncAll(r.gpus[0..r.tp], r.lists[0..r.tp]);
         for (r.devs[0..r.tp]) |*d| d.imm_dirty = false;
@@ -1091,11 +1040,6 @@ pub const Runner = struct {
     pub const gdnMultiRank = ops.gdnMultiRank;
     pub const attnMultiRank = ops.attnMultiRank;
     pub const verifyMulti = ops.verifyMulti;
-    pub const verifyMultiOpts = ops.verifyMultiOpts;
-
-    pub fn forwardPass(r: *Runner, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque) !void {
-        return r.forwardPassOpts(ids, inplace, logits_mode, save_prompt_streams, .{});
-    }
 
     /// Copies the last readout row (.mixed bf16, hidden_size values) to host as f32.
     pub fn fetchRowHidden(r: *Runner, out: []f32, rows: usize) !void {
@@ -1193,7 +1137,7 @@ pub const Runner = struct {
         return @log(sum) + m;
     }
 
-    pub fn forwardPassOpts(r: *Runner, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque, opts: PassOpts) !void {
+    pub fn forwardPass(r: *Runner, ids: []const u32, inplace: bool, logits_mode: LogitsMode, save_prompt_streams: ?[max_tp]*anyopaque) !void {
         const s = r.cur;
         if (s.win_open) try r.keepRows(s.win_rows);
         try ops.checkIds(ids);
@@ -1202,27 +1146,6 @@ pub const Runner = struct {
         if (@as(usize, s.pos) + rows > s.cap) return error.PromptTooLong;
         if (!inplace and rows > max_verify_rows) return error.WindowTooWide;
 
-        const l_rows: usize = switch (logits_mode) {
-            .none => 0,
-            .last => 1,
-            .all => rows,
-        };
-        const use_cutoff = opts.moe_cutoff and !inplace and rows >= 2 and r.moe_cutoff > 0 and
-            r.devs[0].kf_moe_cutoff != null and r.acts[0].d_moe_live_mask != null;
-        const use_lazy = opts.greedy and l_rows > 0 and r.tp == 1 and r.lazy_head_on and r.lazy_head_bufs != null and
-            lazy_head.eligible(r.weights[0].head.k, r.weights[0].head.n, l_rows, r.lazy_head_bufs.?.max_rows);
-        r.moe_cutoff_active = use_cutoff;
-        r.moe_cutoff_multislot = false;
-        r.lazy_head_greedy = use_lazy;
-        defer {
-            r.moe_cutoff_active = false;
-            r.lazy_head_greedy = false;
-        }
-        if (use_cutoff) {
-            r.host_moe_live_mask[0] = if (rows >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rows)) - 1;
-        } else if (r.host_moe_live_mask.len > 0) {
-            r.host_moe_live_mask[0] = std.math.maxInt(u64);
-        }
         const pos0: usize = s.pos;
         // --drafter: an in-place pass's taps land in the drafter's scratch, a window's in the stream's own buffer
         const df_taps: ?*anyopaque = if (r.df) |df| (if (inplace) df.taps else s.df.vtaps) else null;
@@ -1283,8 +1206,6 @@ pub const Runner = struct {
             .logits_mode = @backingInt(logits_mode),
             .bucket = bucket,
             .has_df_taps = df_taps != null,
-            .moe_cutoff = r.moe_cutoff_active,
-            .lazy_head = r.lazy_head_greedy,
         };
         const lists = r.graphs.get(key) orelse r.recordGraph(s, ids, key, inplace, logits_mode, df_taps, pos0) catch |err| {
             std.log.warn("XPU_L0_GRAPH: recording a {d}-row pass failed ({s}); passes run on the immediate lists from now on", .{ rows, @errorName(err) });
@@ -1388,9 +1309,6 @@ pub const Runner = struct {
                 try d.launch(d.k.embed_bf16, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
             } else {
                 try d.launch(d.k.embed_q4, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
-            }
-            if (r.moe_cutoff_active) {
-                try d.launch(d.kf_moe_cutoff.?.init, .{ .x = 1 }, .{ a.d_moe_live_mask.?, @as(i32, @intCast(rows)) });
             }
         }
 
@@ -1577,16 +1495,6 @@ pub const Runner = struct {
         if (logits_mode != .none) {
             const l_rows: usize = if (logits_mode == .last) 1 else rows;
             const h_off: usize = if (logits_mode == .last) (rows - 1) * r.shp.ms.wide * 2 else 0;
-            if (r.lazy_head_greedy) {
-                const d0 = &r.devs[0];
-                const a0 = &r.acts[0];
-                try ops.hcReadout(d0, a0, r.weights[0].mixer, off(a0.h, h_off), a0.dummy, a0.dummy, 0, l_rows);
-                try r.lazy_head_bufs.?.launchGreedyArgmax(d0, d0.kf_lazy_head.?, r.weights[0].head, a0.mixed, l_rows, a0.out_tok.?);
-                if (r.moe_cutoff_active) try d0.copy(r.host_moe_live_mask.ptr, a0.d_moe_live_mask.?, 8);
-                try d0.copy(r.host_tok.ptr, a0.out_tok.?, l_rows * 4);
-                if (!graph_rec) try d0.sync();
-                return;
-            }
             for (0..r.tp) |rk| {
                 const d = &r.devs[rk];
                 const a = &r.acts[rk];
@@ -1619,7 +1527,6 @@ pub const Runner = struct {
             try d0.launch(d0.k.logits_best, .{ .x = @intCast(l_rows) }, .{
                 a0.part_v.?, a0.part_i.?, a0.part_s.?, a0.out_tok.?, a0.out_best.?,
             });
-            if (r.moe_cutoff_active) try d0.copy(r.host_moe_live_mask.ptr, a0.d_moe_live_mask.?, 8);
             try d0.copy(r.host_tok.ptr, a0.out_tok.?, l_rows * 4);
             if (!graph_rec) try d0.sync();
         } else {
@@ -1717,10 +1624,6 @@ pub const Runner = struct {
     /// XPU_DDTREE=1: verify an `n_nodes` (`1..16`) tree (`ids[0]` = anchor, `parents[0] == -1`, DFS pre-order).
     /// Supports both L0 graph replay (`graph.Key.is_tree = true`) and immediate submission.
     pub fn verifyTree(r: *Runner, ids: []const u32, parents: []const i32) !void {
-        return r.verifyTreeOpts(ids, parents, .{});
-    }
-
-    pub fn verifyTreeOpts(r: *Runner, ids: []const u32, parents: []const i32, opts: PassOpts) !void {
         if (!r.ddtree_on) return error.DdTreeOff;
         if (ids.len == 0 or ids.len > ddtree.max_nodes or parents.len != ids.len) return error.WindowTooWide;
         try ops.checkIds(ids);
@@ -1732,27 +1635,10 @@ pub const Runner = struct {
         r.last_tree_meta = meta;
         s.win_tree_meta = meta;
         if (meta.is_tree == 0) {
-            return r.forwardPassOpts(ids, false, .all, null, opts);
+            return r.forwardPass(ids, false, .all, null);
         }
         const pos0 = s.pos;
         const rows = ids.len;
-
-        const use_cutoff = opts.moe_cutoff and rows >= 2 and r.moe_cutoff > 0 and
-            r.devs[0].kf_moe_cutoff != null and r.acts[0].d_moe_live_mask != null;
-        const use_lazy = opts.greedy and rows > 0 and r.tp == 1 and r.lazy_head_on and r.lazy_head_bufs != null and
-            lazy_head.eligible(r.weights[0].head.k, r.weights[0].head.n, rows, r.lazy_head_bufs.?.max_rows);
-        r.moe_cutoff_active = use_cutoff;
-        r.moe_cutoff_multislot = false;
-        r.moe_cutoff_tree = use_cutoff;
-        r.lazy_head_greedy = use_lazy;
-        defer {
-            r.moe_cutoff_active = false;
-            r.moe_cutoff_tree = false;
-            r.lazy_head_greedy = false;
-        }
-        if (r.host_moe_live_mask.len > 0) {
-            r.host_moe_live_mask[0] = if (rows >= 64) ~@as(u64, 0) else ((@as(u64, 1) << @intCast(rows)) - 1);
-        }
 
         s.win_pos0 = pos0;
         s.win_rows = @intCast(rows);
@@ -1795,8 +1681,6 @@ pub const Runner = struct {
             .bucket = bucket,
             .has_df_taps = df_taps != null,
             .is_tree = true,
-            .moe_cutoff = r.moe_cutoff_active,
-            .lazy_head = r.lazy_head_greedy,
         };
         const lists = r.graphs.get(key) orelse r.recordGraphTree(s, ids, meta, key, df_taps, pos0) catch |err| {
             std.log.warn("XPU_L0_GRAPH: recording a {d}-row tree pass failed ({s}); passes run on the immediate lists from now on", .{ rows, @errorName(err) });
@@ -1878,9 +1762,6 @@ pub const Runner = struct {
                 try d.launch(d.k.embed_bf16, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
             } else {
                 try d.launch(d.k.embed_q4, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
-            }
-            if (r.moe_cutoff_active) {
-                try d.launch(d.kf_moe_cutoff.?.init, .{ .x = 1 }, .{ a.d_moe_live_mask.?, @as(i32, @intCast(rows)) });
             }
         }
 
@@ -2014,15 +1895,6 @@ pub const Runner = struct {
         }
 
         // Final head & argmax over all `rows` tree nodes
-        if (r.lazy_head_greedy) {
-            const d0 = &r.devs[0];
-            const a0 = &r.acts[0];
-            try ops.hcReadout(d0, a0, r.weights[0].mixer, a0.h, a0.dummy, a0.dummy, 0, rows);
-            try r.lazy_head_bufs.?.launchGreedyArgmax(d0, d0.kf_lazy_head.?, r.weights[0].head, a0.mixed, rows, a0.out_tok.?);
-            if (r.moe_cutoff_active) try d0.copy(r.host_moe_live_mask.ptr, a0.d_moe_live_mask.?, 8);
-            try d0.copy(r.host_tok.ptr, a0.out_tok.?, rows * 4);
-            return;
-        }
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
@@ -2052,7 +1924,6 @@ pub const Runner = struct {
         try d0.launch(d0.k.logits_best, .{ .x = @intCast(rows) }, .{
             a0.part_v.?, a0.part_i.?, a0.part_s.?, a0.out_tok.?, a0.out_best.?,
         });
-        if (r.moe_cutoff_active) try d0.copy(r.host_moe_live_mask.ptr, a0.d_moe_live_mask.?, 8);
         try d0.copy(r.host_tok.ptr, a0.out_tok.?, rows * 4);
         try d0.copy(r.host_best.ptr, a0.out_best.?, rows * 16);
     }

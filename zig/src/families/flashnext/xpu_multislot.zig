@@ -101,12 +101,6 @@ pub fn addr(p: ?*anyopaque) u64 {
     return if (p) |q| @intFromPtr(q) else 0;
 }
 
-/// Per-pass options for DCBD greedy lazy-head and prefix-safe MoE cutoff on shared verify passes.
-pub const VerifyOpts = struct {
-    greedy: bool = false,
-    moe_cutoff: bool = false,
-};
-
 /// What a recorded shared pass depends on beyond the table, the ids and the PLE rows.
 pub const GraphKey = struct {
     total: u8,
@@ -115,8 +109,6 @@ pub const GraphKey = struct {
     bucket: u8,
     has_df_taps: bool,
     fuse_hc: bool,
-    moe_cutoff: bool = false,
-    lazy_head: bool = false,
 };
 
 /// Bucketed per-slot window grid height for recorded L0 graphs: 8 for windows <= 8 (all DFlash-2 depth<=7 rounds),
@@ -128,10 +120,6 @@ pub fn graphMaxLen(max_len: usize) usize {
 
 /// The key of a pass of layout `lay`, or null past the last KV bucket (the pass then runs on the immediate lists).
 pub fn graphKey(lay: Layout, has_df_taps: bool, fuse_hc: bool) ?GraphKey {
-    return graphKeyOpts(lay, has_df_taps, fuse_hc, false, false);
-}
-
-pub fn graphKeyOpts(lay: Layout, has_df_taps: bool, fuse_hc: bool, moe_cutoff: bool, lazy_head: bool) ?GraphKey {
     const bucket = graph.kvBucket(lay.pos_end) orelse return null;
     return .{
         .total = @intCast(lay.total),
@@ -140,8 +128,6 @@ pub fn graphKeyOpts(lay: Layout, has_df_taps: bool, fuse_hc: bool, moe_cutoff: b
         .bucket = bucket,
         .has_df_taps = has_df_taps,
         .fuse_hc = fuse_hc,
-        .moe_cutoff = moe_cutoff,
-        .lazy_head = lazy_head,
     };
 }
 
@@ -263,10 +249,6 @@ pub fn usable(r: *const Runner) bool {
 /// The shared verify pass of `seqs` (windows `wins`, batch order) in one weight pass of up to `max_rows` rows.
 /// The row tokens land in r.host_tok[0 .. total] as in the stock pass.
 pub fn verify(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
-    return verifyOpts(r, seqs, wins, .{});
-}
-
-pub fn verifyOpts(r: *Runner, seqs: []*Seq, wins: []const []const u32, opts: VerifyOpts) !void {
     if (seqs.len != wins.len or seqs.len == 0 or seqs.len > max_slots) return error.WindowTooWide;
     var ins: [max_slots]SlotIn = undefined;
     for (seqs, wins, 0..) |sq, w, s| {
@@ -290,22 +272,6 @@ pub fn verifyOpts(r: *Runner, seqs: []*Seq, wins: []const []const u32, opts: Ver
     for (wins) |w| {
         for (w, 0..) |tok, j| r.host_ids[row0 + j] = @intCast(tok);
         row0 += w.len;
-    }
-    const use_cutoff = opts.moe_cutoff and lay.total >= 2 and r.moe_cutoff > 0 and r.devs[0].kf_moe_cutoff != null and r.acts[0].d_moe_live_mask != null;
-    const use_lazy = opts.greedy and r.tp == 1 and r.lazy_head_on and r.lazy_head_bufs != null and
-        fwd.lazy_head.eligible(r.weights[0].head.k, r.weights[0].head.n, lay.total, r.lazy_head_bufs.?.max_rows);
-    r.moe_cutoff_active = use_cutoff;
-    r.moe_cutoff_multislot = use_cutoff;
-    r.lazy_head_greedy = use_lazy;
-    defer {
-        r.moe_cutoff_active = false;
-        r.moe_cutoff_multislot = false;
-        r.lazy_head_greedy = false;
-    }
-    if (use_cutoff) {
-        r.host_moe_live_mask[0] = if (lay.total >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(lay.total)) - 1;
-    } else if (r.host_moe_live_mask.len > 0) {
-        r.host_moe_live_mask[0] = std.math.maxInt(u64);
     }
     const fuse_hc = r.tp_hc_fuse and lay.total > 1 and r.comm.spinHcNormEligible(lay.total, r.shp.ms.dims);
     const graphed = graphUsable(r, lay.total) and try graphPass(r, seqs, wins, lay, fuse_hc);
@@ -422,9 +388,6 @@ fn body(r: *Runner, seqs: []*Seq, wins: []const []const u32, lay: Layout, fuse_h
         } else {
             try d.launch(d.k.embed_q4, .{ .x = @intCast(total) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.h, @as(i32, @intCast(dims_n)), @as(i32, @intCast(streams)) });
         }
-        if (r.moe_cutoff_active) {
-            try d.launch(d.kf_moe_cutoff.?.init, .{ .x = 1 }, .{ a.d_moe_live_mask.?, @as(i32, @intCast(total)) });
-        }
     }
 
     // Layer 0 of every slot, queued before the host PLE work so the GPUs run it meanwhile
@@ -515,17 +478,10 @@ fn body(r: *Runner, seqs: []*Seq, wins: []const []const u32, lay: Layout, fuse_h
             a.h, df_taps orelse a.d_ms.?, @as(i32, @intCast(r.shp.ms.wide * 2)), @as(i32, @intCast(tap_b)), a.d_ms.?,
         });
         try ops.hcReadout(d, a, r.weights[rk].mixer, a.h, a.dummy, a.dummy, 0, total);
-        if (!r.lazy_head_greedy) try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, total);
+        try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, total);
     }
     const d0 = &r.devs[0];
     const a0 = &r.acts[0];
-    if (r.lazy_head_greedy) {
-        try r.lazy_head_bufs.?.launchGreedyArgmax(d0, d0.kf_lazy_head.?, r.weights[0].head, a0.mixed, total, a0.out_tok.?);
-        if (r.moe_cutoff_active) try d0.copy(r.host_moe_live_mask.ptr, a0.d_moe_live_mask.?, 8);
-        try d0.copy(r.host_tok.ptr, a0.out_tok.?, total * 4);
-        if (!rec) try d0.sync();
-        return;
-    }
     if (!rec) {
         try r.syncAll();
     } else if (r.tp > 1) {
@@ -541,7 +497,6 @@ fn body(r: *Runner, seqs: []*Seq, wins: []const []const u32, lay: Layout, fuse_h
     }
     try d0.launch(d0.k.logits_part, .{ .x = 256, .y = @intCast(total) }, .{ a0.logits_bf16.?, @as(i32, vocab), a0.part_v.?, a0.part_i.?, a0.part_s.? });
     try d0.launch(d0.k.logits_best, .{ .x = @intCast(total) }, .{ a0.part_v.?, a0.part_i.?, a0.part_s.?, a0.out_tok.?, a0.out_best.? });
-    if (r.moe_cutoff_active) try d0.copy(r.host_moe_live_mask.ptr, a0.d_moe_live_mask.?, 8);
     try d0.copy(r.host_tok.ptr, a0.out_tok.?, total * 4);
     if (!rec) try d0.sync();
 }
@@ -574,7 +529,7 @@ fn graphUsable(r: *const Runner, total: usize) bool {
 /// XPU_L0_GRAPH=1: the shared pass as a replay of its recorded lists (recorded first when the cache has no entry).
 /// False past the last KV bucket or when recording failed (shared passes then stay on the immediate lists).
 fn graphPass(r: *Runner, seqs: []*Seq, wins: []const []const u32, lay: Layout, fuse_hc: bool) !bool {
-    const key = graphKeyOpts(lay, r.df != null, fuse_hc, r.moe_cutoff_active, r.lazy_head_greedy) orelse return false;
+    const key = graphKey(lay, r.df != null, fuse_hc) orelse return false;
     const lists = r.ms_graphs.get(key) orelse record(r, seqs, wins, lay, key, fuse_hc) catch |err| {
         std.log.warn("XPU_MULTISLOT: recording a {d}-row {d}-slot pass failed ({s}); shared passes run on the immediate lists from now on", .{ lay.total, lay.slots, @errorName(err) });
         r.ms_graph_off = true;

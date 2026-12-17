@@ -58,8 +58,6 @@ pub fn main(init: std.process.Init) !void {
     const df2_xmx_attn: bool = try env.read(bool, "XPU_DF2_XMX_ATTN", false);
     const df2_async: bool = try env.read(bool, "XPU_DF2_ASYNC", false);
     const df2_packed: bool = try env.read(bool, "XPU_DF2_PACKED", false);
-    const lazy_head: bool = try env.read(bool, "XPU_LAZY_HEAD", false);
-    const moe_cutoff: u32 = try env.read(u32, "XPU_MOE_CUTOFF", 0);
     const ddtree_on: bool = try env.read(bool, "XPU_DDTREE", false);
     const ddtree_nodes: u32 = try env.read(u32, "XPU_DDTREE_NODES", 15);
     const ddtree_temp: f64 = try env.read(f64, "XPU_DDTREE_TEMP", 1.0);
@@ -121,8 +119,6 @@ pub fn main(init: std.process.Init) !void {
         .df2_xmx_attn = df2_xmx_attn,
         .df2_async = df2_async,
         .df2_packed = df2_packed,
-        .lazy_head = lazy_head,
-        .moe_cutoff = moe_cutoff,
         .ddtree = ddtree_on,
         .ddtree_nodes = ddtree_nodes,
         .ddtree_temp = ddtree_temp,
@@ -340,18 +336,11 @@ fn runVerifyTest(e: *Engine, prompt: []const u32, serial: []const u32) !void {
                 const at = got.items.len - 1 + j;
                 block[j] = if (perfect and at < serial.len) serial[at] else 0;
             }
-            const cutoff_ok = e.moeCutoffCap() > 0;
-            try e.verifyRowsOpts(&block, true, cutoff_ok);
+            try e.verifyRows(&block);
             var g: [8]i32 = undefined;
             try e.rowTokens(&g);
-            var live_limit: u32 = 8;
-            if (cutoff_ok) {
-                if (eng.moe_cutoff.firstCutoffLocalRow(e.lastMoeLiveMask(), 0, 8)) |fc| {
-                    live_limit = @intCast(fc);
-                }
-            }
             var acc: u32 = 0;
-            while (acc + 1 < live_limit and @as(u32, @intCast(g[acc])) == block[acc + 1]) acc += 1;
+            while (acc + 1 < 8 and @as(u32, @intCast(g[acc])) == block[acc + 1]) acc += 1;
             try e.keepRows(acc + 1);
             for (g[0 .. acc + 1]) |t| try got.append(gpa, @intCast(t));
             rounds += 1;
@@ -376,14 +365,12 @@ fn runVerifyTest(e: *Engine, prompt: []const u32, serial: []const u32) !void {
             if (at1 < serial.len) block[13] = serial[at1];
             if (at1 + 1 < serial.len) block[14] = serial[at1 + 1];
             if (at1 + 2 < serial.len) block[15] = serial[at1 + 2];
-            const cutoff_ok = e.moeCutoffCap() > 0;
-            try e.verifyTreeOpts(&block, &parents, true, cutoff_ok);
+            try e.verifyTree(&block, &parents);
             var g: [16]i32 = undefined;
             try e.rowTokens(&g);
             var picks: [16]u32 = undefined;
             for (0..16) |i| picks[i] = @intCast(g[i]);
-            const live_mask: u64 = if (cutoff_ok) e.lastMoeLiveMask() else ~@as(u64, 0);
-            const acc = ddtree.treeAcceptMasked(&e.r.cur.win_tree_meta, &block, &picks, serial.len - got.items.len, &.{}, live_mask);
+            const acc = ddtree.treeAccept(&e.r.cur.win_tree_meta, &block, &picks, serial.len - got.items.len, &.{});
             try e.keepPath(acc.path[0..acc.keep]);
             for (0..acc.keep) |k| try got.append(gpa, acc.emit[k]);
             rounds += 1;
@@ -488,7 +475,7 @@ fn runMtpFromReady(e: *Engine, prompt: []const u32, first_tok: u32, serial: []co
         prev_start = e.m.pos;
         const v0 = eng.nowSec();
         if (win_len == 1) {
-            try e.stepRowOpts(win[0], true);
+            try e.stepRow(win[0]);
             const next_tok = try e.argmax();
             prev_kept[0] = next_tok;
             prev_kept_n = 1;
@@ -498,14 +485,12 @@ fn runMtpFromReady(e: *Engine, prompt: []const u32, first_tok: u32, serial: []co
         } else if (use_tree) {
             var win_parents: [ddtree.max_nodes]i32 = @splat(-1);
             for (0..nd) |i| win_parents[i + 1] = parents_draft[i];
-            const cutoff_ok = e.moeCutoffCap() > 0;
-            try e.verifyTreeOpts(win[0..win_len], win_parents[0..win_len], true, cutoff_ok);
+            try e.verifyTree(win[0..win_len], win_parents[0..win_len]);
             var g: [ddtree.max_nodes]i32 = undefined;
             try e.rowTokens(g[0..win_len]);
             var picks: [ddtree.max_nodes]u32 = undefined;
             for (0..win_len) |i| picks[i] = @intCast(g[i]);
-            const live_mask: u64 = if (cutoff_ok) e.lastMoeLiveMask() else ~@as(u64, 0);
-            const acc_res = ddtree.treeAcceptMasked(&e.r.cur.win_tree_meta, win[0..win_len], picks[0..win_len], serial.len - got.items.len, &.{}, live_mask);
+            const acc_res = ddtree.treeAccept(&e.r.cur.win_tree_meta, win[0..win_len], picks[0..win_len], serial.len - got.items.len, &.{});
             try e.keepPath(acc_res.path[0..acc_res.keep]);
             for (0..acc_res.keep) |k| {
                 prev_kept[k] = acc_res.emit[k];
@@ -517,18 +502,11 @@ fn runMtpFromReady(e: *Engine, prompt: []const u32, first_tok: u32, serial: []co
             total_accepted += acc_res.keep - 1;
             root_copy_miss = false;
         } else {
-            const cutoff_ok = e.moeCutoffCap() > 0 and !used_lookup;
-            try e.verifyRowsOpts(win[0..win_len], true, cutoff_ok);
+            try e.verifyRows(win[0..win_len]);
             var g: [16]i32 = undefined;
             try e.rowTokens(g[0..win_len]);
-            var nd_live = nd;
-            if (cutoff_ok) {
-                if (eng.moe_cutoff.firstCutoffLocalRow(e.lastMoeLiveMask(), 0, win_len)) |fc| {
-                    nd_live = @min(nd, fc - 1);
-                }
-            }
             var acc: usize = 0;
-            while (acc < nd_live and @as(u32, @intCast(g[acc])) == drafts[acc]) acc += 1;
+            while (acc < nd and @as(u32, @intCast(g[acc])) == drafts[acc]) acc += 1;
             try e.keepRows(@intCast(acc + 1));
             for (0..acc + 1) |k| {
                 const tok: u32 = @intCast(g[k]);

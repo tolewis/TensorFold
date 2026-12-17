@@ -329,7 +329,6 @@ pub const RankActs = struct {
     wts: *anyopaque, // [chunk_rows, 11] f32
     active: *anyopaque, // [chunk_rows * 10] i32
     exp_grp: *anyopaque, // [chunk_rows * 10] i32
-    d_moe_live_mask: ?*anyopaque = null, // [1] u64 (XPU_MOE_CUTOFF=1..512)
     n_act: *anyopaque, // [4] i32
     row_list: *anyopaque, // [chunk_cap * 11] i32
     moe_act: *anyopaque, // [chunk_cap * 10, 640] bf16

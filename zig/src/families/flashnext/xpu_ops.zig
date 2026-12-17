@@ -945,37 +945,18 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const plan = moePlan(rows, fast != null, d.kf_fuse != null, shp.sh_w > 0);
     const fuse: ?ld.FuseKernels = if (plan.fused_route) d.kf_fuse else null;
     const route = .{ a.router_l, a.picks, a.wts, a.active, a.exp_grp, a.n_act, a.row_list };
-    const cutoff_on = r.moe_cutoff_active and rows >= 2 and d.kf_moe_cutoff != null and a.d_moe_live_mask != null;
-    const cutoff_cap_i: i32 = @intCast(r.moe_cutoff);
-    const cutoff_ms_i: i32 = if (r.moe_cutoff_tree) 2 else @intFromBool(r.moe_cutoff_multislot);
-    const ms_meta = if (r.moe_cutoff_tree) a.ddtree.?.d_tree else (a.d_ms orelse a.dummy);
     const xmx_on = moe_xmx.active(rows, d.kf_moe_xmx != null) and (rows <= q4f.max_rows or d.kf_prefill == null);
     if (vplan.route) {
         // routed by fn_vf_router_route_mr above
-        if (cutoff_on) {
-            try d.launch(d.kf_moe_cutoff.?.cutoff_mr, .{ .x = 1 }, .{
-                a.picks, a.active, a.exp_grp, a.n_act, a.row_list, a.d_moe_live_mask.?, ms_meta, r_i, first_e, local_e, cutoff_cap_i, cutoff_ms_i, @as(i32, 1),
-            });
-        }
     } else if (fuse) |kf| {
         if (rows == 1) {
             try d.launch(kf.topk_compact_1, .{ .x = 1 }, route ++ .{ first_e, local_e });
         } else {
             try d.launch(kf.topk_compact_mr, .{ .x = 1 }, route ++ .{ r_i, first_e, local_e });
-            if (cutoff_on) {
-                try d.launch(d.kf_moe_cutoff.?.cutoff_mr, .{ .x = 1 }, .{
-                    a.picks, a.active, a.exp_grp, a.n_act, a.row_list, a.d_moe_live_mask.?, ms_meta, r_i, first_e, local_e, cutoff_cap_i, cutoff_ms_i, @as(i32, 1),
-                });
-            }
         }
     } else {
         try d.launch(if (kf_ctrl) |f| f.route_topk else d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
         if (rows > 16 and !xmx_on) if (d.kf_prefill) |kp| {
-            if (cutoff_on and r.moe_cutoff_multislot and rows <= ld.max_multi_rows) {
-                try d.launch(d.kf_moe_cutoff.?.cutoff_multi_picks, .{ .x = 1 }, .{
-                    a.picks, a.d_moe_live_mask.?, ms_meta, r_i, cutoff_cap_i, first_e,
-                });
-            }
             const use_c128 = if (d.kf_moev3) |mv|
                 (mv.mode == 1 and d.kf_v2 == null and kp.w8 != null and kp.w8.?.layout.denseFits(rows, shp.ms.dims))
             else
@@ -983,19 +964,8 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
             try d.launch(if (use_c128) d.kf_moev3.?.compact128 else kp.moe_compact64, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
             return moePrefill(d, a, lw, shp, kp, rows, out_f32);
         };
-        if (cutoff_on and rows <= 16) {
-            try d.launch(d.kf_moe_cutoff.?.cutoff_mr, .{ .x = 1 }, .{
-                a.picks, a.active, a.exp_grp, a.n_act, a.row_list, a.d_moe_live_mask.?, ms_meta, r_i, first_e, local_e, cutoff_cap_i, cutoff_ms_i, @as(i32, 0),
-            });
-        } else {
-            if (cutoff_on and r.moe_cutoff_multislot and rows > 16 and rows <= ld.max_multi_rows) {
-                try d.launch(d.kf_moe_cutoff.?.cutoff_multi_picks, .{ .x = 1 }, .{
-                    a.picks, a.d_moe_live_mask.?, ms_meta, r_i, cutoff_cap_i, first_e,
-                });
-            }
-            const compact = if (kf_ctrl != null and rows <= 16) kf_ctrl.?.moe_compact else d.k.moe_compact;
-            try d.launch(compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
-        }
+        const compact = if (kf_ctrl != null and rows <= 16) kf_ctrl.?.moe_compact else d.k.moe_compact;
+        try d.launch(compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
     }
 
     if (xmx_on) return moeXmxDpas(d, a, lw, shp, rows, vplan.down_combine, out_f32);
@@ -1561,15 +1531,8 @@ pub fn attnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, ai: usize, seqs: 
 }
 
 pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
-    return verifyMultiOpts(r, seqs, wins, .{});
-}
-
-pub fn verifyMultiOpts(r: *Runner, seqs: []*Seq, wins: []const []const u32, opts: multislot.VerifyOpts) !void {
     // XPU_MULTISLOT=1: up to 48 rows on the pointer-table kernels, one launch a layer for every slot
-    if (multislot.usable(r)) return multislot.verifyOpts(r, seqs, wins, opts);
-    if (r.host_moe_live_mask.len > 0) {
-        r.host_moe_live_mask[0] = std.math.maxInt(u64);
-    }
+    if (multislot.usable(r)) return multislot.verify(r, seqs, wins);
     var total: usize = 0;
     for (seqs, wins) |sq, w| {
         if (sq.win_open) try r.keepRowsSeq(sq, sq.win_rows);
@@ -1725,22 +1688,7 @@ pub fn verifyMultiOpts(r: *Runner, seqs: []*Seq, wins: []const []const u32, opts
             r_at += m;
         }
         try hcReadout(d, a, r.weights[rk].mixer, a.h, a.dummy, a.dummy, 0, total);
-        if (!(opts.greedy and r.tp == 1 and r.lazy_head_on and fwd.lazy_head.eligible(r.weights[0].head.k, r.weights[0].head.n, total, r.lazy_head_bufs.?.max_rows))) {
-            try linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, total);
-        }
-    }
-    if (opts.greedy and r.tp == 1 and r.lazy_head_on and fwd.lazy_head.eligible(r.weights[0].head.k, r.weights[0].head.n, total, r.lazy_head_bufs.?.max_rows)) {
-        const d0 = &r.devs[0];
-        const a0 = &r.acts[0];
-        try r.lazy_head_bufs.?.launchGreedyArgmax(d0, d0.kf_lazy_head.?, r.weights[0].head, a0.mixed, total, a0.out_tok.?);
-        try d0.copy(r.host_tok.ptr, a0.out_tok.?, total * 4);
-        try d0.sync();
-        r.last_rows = @intCast(total);
-        for (seqs) |sq| {
-            sq.win_open = true;
-            sq.win_is_tree = false;
-        }
-        return;
+        try linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, total);
     }
     try r.syncAll();
 
