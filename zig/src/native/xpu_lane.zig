@@ -822,6 +822,7 @@ pub fn Xpu(comptime S: type) type {
         /// A stream's sequence back: the engine's own is free again, another is freed.
         pub fn dropSeq(self: *Self, seq: *Seq) void {
             if (comptime !has_head) return;
+            if (comptime @hasDecl(S.Engine, "clearMedia")) self.e.clearMedia(seq);
             if (seq == &self.e.own) self.own_free = true else self.e.freeSeq(seq);
         }
     };

@@ -19,6 +19,7 @@ pub fn Prompt(comptime Self: type, comptime S: type) type {
             if (own) self.own_free = false;
             const l = gop.value_ptr;
             e.bind(l.seq);
+            if (comptime @hasDecl(S.Engine, "clearMedia")) e.clearMedia(l.seq);
             s.cached = 0;
             var at: usize = 0;
             if (s.images.len == 0) {
