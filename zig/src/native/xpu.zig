@@ -234,8 +234,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = "--rope-yarn: the native Intel GPU engine has no YaRN rope; serve without --rope-yarn, or on CUDA";
         return null;
     }
-    if (o.vision != null) {
-        problem.* = "--vision: the native Intel GPU engine reads text only";
+    if (o.vision != null and !(has_qwen27 and std.mem.eql(u8, o.model_type, "qwen4_exp"))) {
+        problem.* = "--vision: the native Intel GPU engine reads text only (except qwen4_exp)";
         return null;
     }
     if (std.mem.eql(u8, o.model_type, "inkling2_loop")) return @import("xpu_inkling2.zig").open(a, gpa, io, o, problem);

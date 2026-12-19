@@ -208,12 +208,22 @@ fn copyKv(d: *Dev, live: KvRefs, kept: KvRefs, b: AttnBytes, ik_at: usize, save:
     if (b.pl_s > 0) try copyPart(d, live.pooled_s.?, kept.pooled_s.?, b.pl_s, save);
 }
 
+pub const MediaState = struct {
+    vis_feats: [max_tp]?*anyopaque = @splat(null),
+    src_idx: [max_tp]?*anyopaque = @splat(null),
+    rope_pos: [max_tp]?*anyopaque = @splat(null),
+    n_prompt: u32 = 0,
+    rope_delta: i32 = 0,
+    n_llm: u32 = 0,
+};
+
 pub const Seq = struct {
     slot: u32 = 0,
     cap: usize,
     pos: u32 = 0,
     history: [2]i64,
     ranks: [max_tp]RankSeq = undefined,
+    media: ?MediaState = null,
     // Pending verify-window rollback bookkeeping
     win_open: bool = false,
     win_is_tree: bool = false,
@@ -224,12 +234,28 @@ pub const Seq = struct {
     win_ids: [max_verify_rows]u32 = @splat(0),
     // --drafter: the DFlash2 context ring, the open window's taps and the ring's cursors
     df: dflash2.SeqState = .{},
+
+    pub fn clearMedia(s: *Seq, r: *Runner) void {
+        const m = s.media orelse return;
+        const vis_bytes: usize = @as(usize, m.n_llm) * 2048 * 2;
+        const idx_bytes: usize = @as(usize, m.n_prompt) * 4;
+        const rope_bytes: usize = @as(usize, m.n_prompt) * 3 * 4;
+        for (0..r.tp) |rk| {
+            const d = &r.devs[rk];
+            if (m.vis_feats[rk]) |p| d.freeBuf(p, vis_bytes);
+            if (m.src_idx[rk]) |p| d.freeBuf(p, idx_bytes);
+            if (m.rope_pos[rk]) |p| d.freeBuf(p, rope_bytes);
+        }
+        s.media = null;
+    }
 };
 
 /// Prompt-cache snapshot at prompt position `at`.
 pub const Snap = struct {
     at: u32,
     history: [2]i64,
+    rope_delta: i32 = 0,
+    media_n_prompt: u32 = 0,
     conv: [max_tp][linear_n]*anyopaque = undefined,
     state: [max_tp][linear_n]*anyopaque = undefined,
     kc: [max_tp][attn_n]*anyopaque = undefined,
@@ -814,6 +840,7 @@ pub fn freeSeq(r: *Runner, s: *Seq) void {
     if (s == &r.own) return;
     if (r.cur == s) r.cur = &r.own;
     r.flushDeferred() catch {};
+    s.clearMedia(r);
     // XPU_L0_GRAPH=1: the passes recorded on this stream point at the buffers freed below
     r.graphs.invalidateSeq(@intFromPtr(s), r.graphDropper());
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;

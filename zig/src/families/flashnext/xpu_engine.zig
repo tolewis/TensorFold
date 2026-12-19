@@ -1,5 +1,6 @@
 //! Qwen3.8 Flash Next (qwen4_exp) XPU Engine adapter for `native/xpu_lane.zig` and standalone `xpu-flashnext`.
 const std = @import("std");
+const core = @import("core");
 pub const ple = @import("xpu_ple.zig");
 pub const ld = @import("xpu_load.zig");
 pub const fwd = @import("xpu_forward.zig");
@@ -111,6 +112,8 @@ pub const Options = struct {
     ddtree_nodes: u32 = 15,
     ddtree_temp: f64 = 1.0,
     ddtree_cut: f64 = 0.05,
+    vision_dir: ?[]const u8 = null,
+    vision_marks: [3]u32 = .{ 248053, 248056, 248054 },
 };
 
 pub const Engine = struct {
@@ -125,6 +128,7 @@ pub const Engine = struct {
     mtp_drafts: u32,
     mtp_conf: f64,
     load_seconds: f64,
+    vision_marks: [3]u32 = .{ 248053, 248056, 248054 },
     head: ?u8 = null,
     own: fwd.Seq = undefined,
     decision_seq: ?*fwd.Seq = null,
@@ -162,6 +166,18 @@ pub const Engine = struct {
             runner.deinit();
             return err;
         };
+        if (o.vision_dir) |vdir| {
+            runner.vis_tower = fwd.xpu_vision.Tower.load(gpa, io, &runner.devs[0], vdir, .{}) catch |err| {
+                runner.deinit();
+                return err;
+            };
+            for (1..o.tp) |rk| {
+                runner.vis_kernels[rk] = fwd.xpu_vision.VisionKernels.load(&runner.devs[rk]) catch |err| {
+                    runner.deinit();
+                    return err;
+                };
+            }
+        }
         runner.gdn_fast = o.pf_gdn4;
         if (o.prefill_v2) runner.loadPrefillV2() catch |err| {
             runner.deinit();
@@ -492,8 +508,99 @@ pub const Engine = struct {
 
     pub fn reset(e: *Engine) !void {
         if (e.r.ple_async) |pa| pa.discardPending();
+        e.r.cur.clearMedia(e.r);
         try e.r.resetSeq(e.r.cur);
         e.m.pos = 0;
+    }
+
+    pub fn attachMedia(e: *Engine, ids: []const u32, images: anytype) !void {
+        const r = e.r;
+        const s = r.cur;
+        s.clearMedia(r);
+        const tower = &(r.vis_tower orelse return error.VisionNotLoaded);
+
+        const layout = try core.qwen_vl.rope.Layout.init(ids, images, .{
+            .start = e.vision_marks[0],
+            .image = e.vision_marks[1],
+            .end = e.vision_marks[2],
+        }, 2);
+
+        var n_llm_total: u32 = 0;
+        for (images) |img| n_llm_total += img.tokens;
+
+        const src_idx_host = try e.gpa.alloc(i32, ids.len);
+        defer e.gpa.free(src_idx_host);
+        @memset(src_idx_host, -1);
+
+        var llm_off: u32 = 0;
+        for (images) |img| {
+            for (0..img.tokens) |k| {
+                src_idx_host[img.at + k] = @intCast(llm_off + k);
+            }
+            llm_off += img.tokens;
+        }
+
+        const rope_pos_host = try e.gpa.alloc(i32, 3 * ids.len);
+        defer e.gpa.free(rope_pos_host);
+        for (0..ids.len) |p| {
+            const pos3 = layout.position(@intCast(p));
+            rope_pos_host[p] = @intCast(pos3[0]);
+            rope_pos_host[ids.len + p] = @intCast(pos3[1]);
+            rope_pos_host[2 * ids.len + p] = @intCast(pos3[2]);
+        }
+
+        const vis_bytes: usize = @as(usize, n_llm_total) * 2048 * 2;
+        const idx_bytes: usize = ids.len * 4;
+        const rope_bytes: usize = ids.len * 3 * 4;
+
+        var med: fwd.st.MediaState = .{
+            .n_prompt = @intCast(ids.len),
+            .rope_delta = layout.shift,
+            .n_llm = n_llm_total,
+        };
+        errdefer {
+            for (0..r.tp) |rk| {
+                const d = &r.devs[rk];
+                if (med.vis_feats[rk]) |p| d.freeBuf(p, vis_bytes);
+                if (med.src_idx[rk]) |p| d.freeBuf(p, idx_bytes);
+                if (med.rope_pos[rk]) |p| d.freeBuf(p, rope_bytes);
+            }
+        }
+
+        for (0..r.tp) |rk| {
+            const d = &r.devs[rk];
+            med.vis_feats[rk] = try d.alloc(vis_bytes);
+            med.src_idx[rk] = try d.upload(std.mem.sliceAsBytes(src_idx_host));
+            med.rope_pos[rk] = try d.upload(std.mem.sliceAsBytes(rope_pos_host));
+        }
+
+        // Encode each image on Rank 0
+        var feat_off: usize = 0;
+        for (images) |img| {
+            const px_bf16 = try e.gpa.alloc(u16, img.pixels.len);
+            defer e.gpa.free(px_bf16);
+            for (img.pixels, 0..) |f, i| {
+                const u: u32 = @bitCast(f);
+                px_bf16[i] = @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+            }
+            const out_ptr: *anyopaque = @ptrFromInt(@intFromPtr(med.vis_feats[0].?) + feat_off);
+            try tower.encode(px_bf16, img.gh, img.gw, out_ptr);
+            feat_off += @as(usize, img.tokens) * 2048 * 2;
+        }
+        try r.devs[0].sync();
+
+        // Broadcast vis_feats[0] to follower ranks if tp > 1
+        if (r.tp > 1) {
+            const host_vis = try e.gpa.alloc(u8, vis_bytes);
+            defer e.gpa.free(host_vis);
+            try r.devs[0].download(host_vis, med.vis_feats[0].?);
+            for (1..r.tp) |rk| {
+                try r.devs[rk].copy(med.vis_feats[rk].?, host_vis.ptr, vis_bytes);
+                try r.devs[rk].sync();
+            }
+        }
+
+        s.media = med;
     }
 
     pub fn sync(e: *Engine) !void {

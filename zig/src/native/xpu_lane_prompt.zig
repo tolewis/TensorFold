@@ -30,6 +30,9 @@ pub fn Prompt(comptime Self: type, comptime S: type) type {
                 } else s.reuse_failed = true;
             }
             if (at == 0) try e.reset();
+            if (comptime @hasDecl(S.Engine, "attachMedia")) {
+                if (s.images.len > 0) try e.attachMedia(ids, s.images);
+            }
             l.filled = at;
             s.fill_at.store(@intCast(at), .release);
             return l;

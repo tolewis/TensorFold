@@ -15,6 +15,7 @@ pub const graph = @import("xpu_graph.zig");
 pub const multislot = @import("xpu_multislot.zig");
 const ddtree = @import("xpu_ddtree.zig");
 const pf = @import("xpu_prefill.zig");
+pub const xpu_vision = @import("xpu_vision.zig");
 pub const RankSeq = st.RankSeq;
 pub const Seq = st.Seq;
 pub const Snap = st.Snap;
@@ -112,6 +113,23 @@ pub const Runner = struct {
     host_cache: bool = false, // XPU_HOST_CACHE=1: prompt-cache snapshots live in host RAM, not VRAM
     host_cache_fast: bool = false, // XPU_HOST_CACHE_FAST=1: save and restore them through xpu_host_cache_dma.zig
     prefill_v2: bool = false, // XPU_PREFILL_V2=1: devs[rk].kf_v2 loaded; set by loadPrefillV2
+    vis_tower: ?xpu_vision.Tower = null,
+    vis_kernels: [max_tp]?xpu_vision.VisionKernels = @splat(null),
+
+    pub fn visSpliceKernel(r: *const Runner, rk: usize) ?ze.H {
+        if (rk == 0) return if (r.vis_tower) |t| t.k_splice else null;
+        return if (r.vis_kernels[rk]) |k| k.k_splice else null;
+    }
+
+    pub fn visAttnPrepMropeKernel(r: *const Runner, rk: usize) ?ze.H {
+        if (rk == 0) return if (r.vis_tower) |t| t.k_attn_prep_mrope else null;
+        return if (r.vis_kernels[rk]) |k| k.k_attn_prep_mrope else null;
+    }
+
+    pub fn visIdxPoolMropeKernel(r: *const Runner, rk: usize) ?ze.H {
+        if (rk == 0) return if (r.vis_tower) |t| t.k_idx_pool_mrope else null;
+        return if (r.vis_kernels[rk]) |k| k.k_idx_pool_mrope else null;
+    }
     pf_qsa4: u8 = 0, // XPU_PF_QSA4: 0=off, 1=tile8_v4+prep_pf, 2=tile8_v4s+prep_pf, 3=prep_pf only
     hc_pf_hc4: bool = false, // XPU_PF_HC4=1: rows > 16 HC prefill via fn_hc_prefill.cl 128-GRF (devs[rk].hc_kernels); set by loadHcPrefill
     pf_moe4: u8 = 0, // XPU_PF_MOE4=1|2: 128-GRF MoE glue + 256-GRF v3 MoE W4A8 GEMMs; set by loadMoeV3
@@ -312,6 +330,8 @@ pub const Runner = struct {
         for (0..r.tp) |rk| st.freeDdTree(&r.devs[rk], &r.acts[rk]);
         for (0..r.tp) |rk| st.freePrefillW8(&r.devs[rk]);
         for (0..r.tp) |rk| st.freePrefillV2(&r.devs[rk]);
+        if (r.vis_tower) |*t| t.deinit();
+        for (0..r.tp) |rk| if (r.vis_kernels[rk]) |*k| k.deinit();
         for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
         if (r.draft_ids.len > 0) r.gpa.free(r.draft_ids);
@@ -1182,7 +1202,7 @@ pub const Runner = struct {
 
     fn graphConditions(r: *const Runner, rows: usize, save_prompt_streams: bool, df_row0: usize) graph.Conditions {
         return .{
-            .enabled = r.l0_graph,
+            .enabled = r.l0_graph and r.cur.media == null,
             .kv_int8 = r.kv_int8,
             .fast_ctrl = r.devs[0].kf_ctrl != null and r.acts[0].qsa_fast != null,
             .profiling = r.devs[0].prof.on,
@@ -1309,6 +1329,19 @@ pub const Runner = struct {
                 try d.launch(d.k.embed_bf16, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
             } else {
                 try d.launch(d.k.embed_q4, .{ .x = @intCast(rows) }, .{ a.ids, ew.w, ew.s.?, ew.b.?, a.h, @as(i32, @intCast(r.shp.ms.dims)), @as(i32, @intCast(streams)) });
+            }
+            if (s.media) |m| if (pos0 < m.n_prompt) {
+                if (r.visSpliceKernel(rk)) |k_splice| {
+                    try d.launch(k_splice, .{ .x = @intCast(rows), .y = @intCast(r.shp.ms.dims / 256) }, .{
+                        a.h,
+                        m.vis_feats[rk].?,
+                        m.src_idx[rk].?,
+                        @as(i32, @intCast(pos0)),
+                        @as(i32, @intCast(r.shp.ms.wide)),
+                        @as(i32, @intCast(r.shp.ms.dims)),
+                        @as(i32, @intCast(m.n_prompt)),
+                    });
+                }
             }
         }
 

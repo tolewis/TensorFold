@@ -1,5 +1,6 @@
 //! Qwen3.8 Flash Next (`qwen4_exp`) on the XPU server: TP={1,2,4} over Level Zero P2P + Host RAM PLE + MTP drafting.
 const std = @import("std");
+const core = @import("core");
 const api = @import("engine_api");
 const lanes = @import("lanes");
 const lane = @import("xpu_lane.zig");
@@ -174,6 +175,16 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const ddtree_temp: f64 = try settings.read(f64, "XPU_DDTREE_TEMP", 1.0);
     const ddtree_cut: f64 = try settings.read(f64, "XPU_DDTREE_CUT", 0.05);
 
+    const vision_dir: ?[]const u8 = if (o.vision != null) blk: {
+        if (std.c.getenv("XPU_VISION_WEIGHTS")) |p| break :blk try gpa.dupe(u8, std.mem.span(p));
+        const p1 = try std.fmt.allocPrint(gpa, "{s}/model-visual.safetensors", .{o.dir});
+        if (std.Io.Dir.cwd().access(io, p1, .{})) |_| break :blk p1 else |_| gpa.free(p1);
+        const p2 = try std.fmt.allocPrint(gpa, "{s}/../vision/model-visual.safetensors", .{o.dir});
+        if (std.Io.Dir.cwd().access(io, p2, .{})) |_| break :blk p2 else |_| gpa.free(p2);
+        break :blk try gpa.dupe(u8, o.dir);
+    } else null;
+    defer if (vision_dir) |vd| gpa.free(vd);
+
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
         .context = @intCast(window),
         .tp = tp,
@@ -221,6 +232,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .ddtree_nodes = ddtree_nodes,
         .ddtree_temp = ddtree_temp,
         .ddtree_cut = ddtree_cut,
+        .vision_dir = vision_dir,
     }) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load Qwen3.8 Flash Next from {s} at tp={d}: {s}", .{ o.dir, tp, @errorName(err) });
         return null;
@@ -306,7 +318,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     defer gpa.free(p1);
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, pf_hc_q8={s}, tp_sp_hc={s}, ple={s}, moe_shard={s}, moe_xmx={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, sam_copy={s}, df2_packed={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
+        "{s}, attn_prefill={s}, tp_ar={s}, tp_hc_fuse={s}, pf_hc_q8={s}, tp_sp_hc={s}, ple={s}, moe_shard={s}, moe_xmx={s}, l0_graph={s}, multislot={s}, sample={s}, cache={s}, root_copies={s}, copy_match={d}, sam_copy={s}, df2_packed={s}, vision={s}, chunk_busy={d}, chunk_solo={d}, vram={d:.2} GiB, ple_ram={d:.2} GiB, streams={d})",
         .{
             p1,
             engine.attnPrefillName(),
@@ -325,6 +337,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             copy_match,
             if (sam_copy_on) "on" else "off",
             if (engine.df2PackedOn()) "on" else "off",
+            if (o.vision != null) "on" else "off",
             chunks.busy,
             chunks.solo,
             vram_gib,
@@ -333,12 +346,43 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         },
     );
 
+    const vis_marks: [3]u32 = .{ 248053, 248056, 248054 };
+    const vis_offer: ?api.Vision = if (o.vision) |vo| blk: {
+        const VisPrepare = struct {
+            fn f(_: *anyopaque, alloc: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+                const cfg: core.qwen_vl.Config = .{
+                    .patch_size = 16,
+                    .temporal_patch_size = 2,
+                    .merge_size = 2,
+                    .min_pixels = 65536,
+                    .max_pixels = 16777216,
+                    .mean = .{ 0.5, 0.5, 0.5 },
+                    .std = .{ 0.5, 0.5, 0.5 },
+                };
+                const p = try core.qwen_vl.prepare(alloc, cfg, bytes, max_tokens);
+                return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+            }
+        };
+        break :blk .{
+            .ctx = engine,
+            .prepare = VisPrepare.f,
+            .image_token = vis_marks[1],
+            .markers = &vis_marks,
+            .wrap = null,
+            .image_tokens = vo.image_tokens,
+            .max_images = vo.max_images,
+            .image_share = vo.image_share,
+            .explain = "Qwen4-VL Xe2 XPU vision tower",
+        };
+    } else null;
+
     h.host = api.LaneHost.init(gpa, io, &h.core, .{
         .name = Spec.name,
         .lanes = h.backend.streams,
         .context_window = @intCast(window),
         .context_fitted = true,
         .startup = h.startup,
+        .vision = vis_offer,
         .draft_sources = .{ .drafter = if (engine.r.df != null) .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter orelse "" } else null },
     });
     if (sam_copy_on) {

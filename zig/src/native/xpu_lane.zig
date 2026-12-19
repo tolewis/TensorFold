@@ -602,7 +602,8 @@ pub fn Xpu(comptime S: type) type {
         /// `c = 1 + 1` helper-branch trees run only when a single stream is active on the backend (`c == 1`).
         /// Under multi-stream concurrency (`batch_len > 1` or `lane_of.count() > 1`), helper branches yield (`c = 1 + 0`).
         fn helperTreeAllowed(self: *const Self, batch_len: usize) bool {
-            return self.ddtreeOn() and batch_len <= 1 and self.lane_of.count() <= 1;
+            const has_media = if (comptime @hasField(S.Engine.Sequence, "media")) self.e.r.cur.media != null else false;
+            return self.ddtreeOn() and batch_len <= 1 and self.lane_of.count() <= 1 and !has_media;
         }
 
         /// One-row rounds were fed in place; drafted windows keep their path's rows (chain prefix or DDTree path).

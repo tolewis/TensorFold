@@ -375,8 +375,9 @@ KERNEL(256) void fn_vis_splice(
     global ushort *hidden,
     global const ushort *vis_feats,
     global const int *src_idx,
-    int pos0, int wide, int dim) {
+    int pos0, int wide, int dim, int n_prompt) {
   const int r = get_group_id(0);
+  if (pos0 + r >= n_prompt) return;
   const int s = src_idx[pos0 + r];
   if (s < 0) return;
 
@@ -394,7 +395,7 @@ KERNEL(256) void fn_vis_splice(
 // ============================================================================
 // 7. MRoPE Attention Prep + Indexer Pool (interleaved axis = d % 3 for [11, 11, 10])
 // ============================================================================
-#define IKC_MASK 4095
+#define IKC_MASK 16383
 
 static inline int partner_dim(int d, int half_d) { return d < half_d ? d + half_d : d - half_d; }
 

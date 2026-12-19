@@ -628,6 +628,48 @@ fn qsaPrep(r: *Runner, rk: usize, lw: *const LayerW, kv: KvRefs, p: *anyopaque, 
         return;
     }
     if (r.kv_int8) {
+        if (r.cur.media) |med| {
+            const k_prep = r.visAttnPrepMropeKernel(rk).?;
+            try d.launch(k_prep, .{ .x = @intCast(m), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
+                p,
+                pos0_i,
+                lw.q_scale.?,
+                lw.k_scale.?,
+                lw.i_scale.?,
+                inv,
+                q,
+                kv.kc,
+                kv.kc_s.?,
+                kv.vc,
+                kv.vc_s.?,
+                iq,
+                kv.ikc,
+                med.rope_pos[rk].?,
+                @as(i32, @intCast(med.n_prompt)),
+                med.rope_delta,
+                eps,
+                pw_i,
+                nq_i,
+                nkv_i,
+            });
+            if (pool_groups > 0) {
+                const k_pool = r.visIdxPoolMropeKernel(rk).?;
+                try d.launch(k_pool, .{ .x = @intCast(pool_groups) }, .{
+                    kv.ikc,
+                    kv.pooled,
+                    kv.pooled_s.?,
+                    pos0_i,
+                    lw.ik_scale.?,
+                    inv,
+                    med.rope_pos[rk].?,
+                    @as(i32, @intCast(med.n_prompt)),
+                    med.rope_delta,
+                    eps,
+                    m_i,
+                });
+            }
+            return;
+        }
         const prep_args = .{
             p,      pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, inv,
             q,      kv.kc,  kv.kc_s.?,    kv.vc,        kv.vc_s.?,    iq,
@@ -1532,7 +1574,12 @@ pub fn attnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, ai: usize, seqs: 
 
 pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
     // XPU_MULTISLOT=1: up to 48 rows on the pointer-table kernels, one launch a layer for every slot
-    if (multislot.usable(r)) return multislot.verify(r, seqs, wins);
+    var has_media = false;
+    for (seqs) |sq| if (sq.media != null) {
+        has_media = true;
+        break;
+    };
+    if (!has_media and multislot.usable(r)) return multislot.verify(r, seqs, wins);
     var total: usize = 0;
     for (seqs, wins) |sq, w| {
         if (sq.win_open) try r.keepRowsSeq(sq, sq.win_rows);

@@ -262,3 +262,26 @@ fn uploadTensor(d: *Dev, sf: *safetensors.File, name: []const u8) !*anyopaque {
     const t = sf.get(name) orelse return error.MissingTensor;
     return try d.upload(t.bytes);
 }
+
+pub const VisionKernels = struct {
+    dev: *Dev,
+    mod: ze.H,
+    k_splice: ze.H,
+    k_attn_prep_mrope: ze.H,
+    k_idx_pool_mrope: ze.H,
+
+    pub fn load(d: *Dev) !VisionKernels {
+        const mod = try d.g.module(&xpu_images.flashnext_vision);
+        return .{
+            .dev = d,
+            .mod = mod,
+            .k_splice = try d.g.kernel(mod, "fn_vis_splice"),
+            .k_attn_prep_mrope = try d.g.kernel(mod, "fn_attn_prep_mrope"),
+            .k_idx_pool_mrope = try d.g.kernel(mod, "fn_idx_pool_mrope"),
+        };
+    }
+
+    pub fn deinit(self: *VisionKernels) void {
+        _ = self.dev.g.api.zeModuleDestroy(self.mod);
+    }
+};
