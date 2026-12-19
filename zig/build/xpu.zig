@@ -50,6 +50,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "flashnext35_is2", "zig/kernels/xpu/flashnext/flashnext.cl", " -DFN_SHAPE=35 -DFN_MOE_ISHARD=2 -I zig/kernels/xpu/flashnext" },
         // XPU_KV_INT8=1: the int8 K/V attention of both Flash Next shapes (shape-free), FMA contraction on, GRF 128
         .{ "flashnext_fast", "zig/kernels/xpu/flashnext/fn_mixers_fast.cl", " -cl-mad-enable" },
+        .{ "flashnext_vision", "zig/kernels/xpu/flashnext/fn_vision_xpu.cl", " -cl-mad-enable" },
         // XPU_FAST_Q4=1: the fast Q4-G32 image (own unit: explicit fma, no FP_CONTRACT OFF)
         .{ "flashnext_q4fast", "zig/kernels/xpu/flashnext/fn_q4_fast.cl", " -DFN_SHAPE=125 -cl-mad-enable" },
         .{ "flashnext35_q4fast", "zig/kernels/xpu/flashnext/fn_q4_fast.cl", " -DFN_SHAPE=35 -cl-mad-enable" },
