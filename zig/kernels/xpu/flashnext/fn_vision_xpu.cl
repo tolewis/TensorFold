@@ -225,7 +225,7 @@ KERNEL(64) void fn_vis_flash_attn_dpas(
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 
-  // Normalize and store O[h, q0..q0+7, 0..71]
+  // Normalize and store O[qr, h, 0..71] in token-major [N, 1152]
   UNROLL for (int r = 0; r < 8; r++) {
     const int qr = q0 + r;
     if (qr >= N) break;
@@ -233,7 +233,7 @@ KERNEL(64) void fn_vis_flash_attn_dpas(
     UNROLL for (int c = 0; c < 5; c++) {
       const int d = c * 16 + lane;
       if (d < 72) {
-        O[q_base + (long)qr * 72 + d] = to_bf(out_reg[c][r] * inv_l);
+        O[(long)qr * 1152 + (long)h * 72 + d] = to_bf(out_reg[c][r] * inv_l);
       }
     }
   }
@@ -375,16 +375,16 @@ KERNEL(256) void fn_vis_splice(
     global ushort *hidden,
     global const ushort *vis_feats,
     global const int *src_idx,
-    int wide, int dim) {
-  const int pos = get_group_id(0);
-  const int s = src_idx[pos];
+    int pos0, int wide, int dim) {
+  const int r = get_group_id(0);
+  const int s = src_idx[pos0 + r];
   if (s < 0) return;
 
   const int d = get_group_id(1) * 256 + get_local_id(0);
   if (d >= dim) return;
 
   const ushort val = vis_feats[(long)s * dim + d];
-  const long row_base = (long)pos * wide;
+  const long row_base = (long)r * wide;
   hidden[row_base + 0 * dim + d] = val;
   hidden[row_base + 1 * dim + d] = val;
   hidden[row_base + 2 * dim + d] = val;

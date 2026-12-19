@@ -202,6 +202,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const flashnext35 align(8) = @embedFile("flashnext35.bin").*;
         \\pub const flashnext35_is2 align(8) = @embedFile("flashnext35_is2.bin").*;
         \\pub const flashnext_fast align(8) = @embedFile("flashnext_fast.bin").*;
+        \\pub const flashnext_vision align(8) = @embedFile("flashnext_vision.bin").*;
         \\pub const flashnext_q4fast align(8) = @embedFile("flashnext_q4fast.bin").*;
         \\pub const flashnext35_q4fast align(8) = @embedFile("flashnext35_q4fast.bin").*;
         \\pub const flashnext35_q4fast_is2 align(8) = @embedFile("flashnext35_q4fast_is2.bin").*;
@@ -298,6 +299,20 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         fn_runner.addImport("lanes", lanes);
         const fn_exe = b.addExecutable(.{ .name = "xpu-flashnext", .root_module = fn_runner });
         b.step("xpu-flashnext", "Build the Qwen3.8 Flash Next XPU TP={1,2,4} forward & MTP runner").dependOn(&b.addInstallArtifact(fn_exe, .{}).step);
+
+        const vis_mod = b.createModule(.{
+            .root_source_file = b.path("zig/src/families/flashnext/xpu_vision_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        vis_mod.addImport("xpu_flashnext_kernels", embedded_fn);
+        vis_mod.addImport("xpu_tp", tp_mod);
+        vis_mod.addImport("core", runner_core);
+        vis_mod.addImport("ze", ze_mod);
+        vis_mod.addImport("lanes", lanes);
+        const vis_exe = b.addExecutable(.{ .name = "xpu-vision-test", .root_module = vis_mod });
+        b.step("xpu-vision-test", "Build the XPU Qwen4-VL vision tower silicon test").dependOn(&b.addInstallArtifact(vis_exe, .{}).step);
     }
     // device tests: a skip message and exit 0 without a Level Zero device or a model (`xpu-tests` is Nemotron's, -Dxpu)
     const tests_step = b.step("xpu-qwen27-tests", "Build the 27B XPU device tests (means, seam, close and tf-xpu-qwen27-tail-test)");
