@@ -569,7 +569,7 @@ pub const Engine = struct {
 
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
-            med.vis_feats[rk] = try d.alloc(vis_bytes);
+            med.vis_feats[rk] = try d.g.deviceAlloc(vis_bytes);
             med.src_idx[rk] = try d.upload(std.mem.sliceAsBytes(src_idx_host));
             med.rope_pos[rk] = try d.upload(std.mem.sliceAsBytes(rope_pos_host));
         }
@@ -593,7 +593,7 @@ pub const Engine = struct {
         if (r.tp > 1) {
             const host_vis = try e.gpa.alloc(u8, vis_bytes);
             defer e.gpa.free(host_vis);
-            try r.devs[0].download(host_vis, med.vis_feats[0].?);
+            try r.devs[0].copy(host_vis.ptr, med.vis_feats[0].?, host_vis.len);
             for (1..r.tp) |rk| {
                 try r.devs[rk].copy(med.vis_feats[rk].?, host_vis.ptr, vis_bytes);
                 try r.devs[rk].sync();

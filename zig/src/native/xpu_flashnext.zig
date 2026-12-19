@@ -349,17 +349,28 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const vis_marks: [3]u32 = .{ 248053, 248056, 248054 };
     const vis_offer: ?api.Vision = if (o.vision) |vo| blk: {
         const VisPrepare = struct {
-            fn f(_: *anyopaque, alloc: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+            fn f(ctx: *anyopaque, alloc: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+                const eng: *fn_xpu.Engine = @ptrCast(@alignCast(ctx));
                 const cfg: core.qwen_vl.Config = .{
-                    .patch_size = 16,
-                    .temporal_patch_size = 2,
-                    .merge_size = 2,
+                    .depth = 0,
+                    .hidden = 0,
+                    .heads = 0,
+                    .intermediate = 0,
+                    .out_hidden = 0,
+                    .patch = 16,
+                    .temporal = 2,
+                    .merge = 2,
+                    .positions = 0,
+                    .image_token = vis_marks[1],
+                    .vision_start = vis_marks[0],
+                    .vision_end = vis_marks[2],
                     .min_pixels = 65536,
                     .max_pixels = 16777216,
+                    .rescale = 1.0 / 255.0,
                     .mean = .{ 0.5, 0.5, 0.5 },
                     .std = .{ 0.5, 0.5, 0.5 },
                 };
-                const p = try core.qwen_vl.prepare(alloc, cfg, bytes, max_tokens);
+                const p = try core.qwen_vl.geometry.prepare(eng.r.io, alloc, bytes, cfg, max_tokens);
                 return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
             }
         };

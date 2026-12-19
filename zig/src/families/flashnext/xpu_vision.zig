@@ -107,7 +107,7 @@ pub const Tower = struct {
         var sf = try safetensors.File.open(gpa, io, sidecar_path);
         defer sf.close(io);
 
-        const mod = try d.g.module(&xpu_images.flashnext_vision);
+        const mod = if (@hasDecl(xpu_images, "flashnext_vision")) try d.g.module(&xpu_images.flashnext_vision) else return error.MissingVisionKernel;
 
         var self: Tower = undefined;
         self.gpa = gpa;
@@ -271,7 +271,7 @@ pub const VisionKernels = struct {
     k_idx_pool_mrope: ze.H,
 
     pub fn load(d: *Dev) !VisionKernels {
-        const mod = try d.g.module(&xpu_images.flashnext_vision);
+        const mod = if (@hasDecl(xpu_images, "flashnext_vision")) try d.g.module(&xpu_images.flashnext_vision) else return error.MissingVisionKernel;
         return .{
             .dev = d,
             .mod = mod,
