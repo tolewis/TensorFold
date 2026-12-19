@@ -21,13 +21,17 @@ pub fn Prompt(comptime Self: type, comptime S: type) type {
             e.bind(l.seq);
             s.cached = 0;
             var at: usize = 0;
-            if (s.reuse.saved) |saved| {
-                const snap: *S.Engine.Snapshot = @ptrCast(@alignCast(saved));
-                if (snap.at < ids.len) {
-                    try e.snapRestore(snap);
-                    at = snap.at;
-                    s.cached = snap.at;
-                } else s.reuse_failed = true;
+            if (s.images.len == 0) {
+                if (s.reuse.saved) |saved| {
+                    const snap: *S.Engine.Snapshot = @ptrCast(@alignCast(saved));
+                    if (snap.at < ids.len) {
+                        try e.snapRestore(snap);
+                        at = snap.at;
+                        s.cached = snap.at;
+                    } else s.reuse_failed = true;
+                }
+            } else {
+                s.reuse.hook = null;
             }
             if (at == 0) try e.reset();
             if (comptime @hasDecl(S.Engine, "attachMedia")) {

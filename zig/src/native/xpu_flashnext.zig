@@ -372,7 +372,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             .image_tokens = vo.image_tokens,
             .max_images = vo.max_images,
             .image_share = vo.image_share,
-            .explain = "Qwen4-VL Xe2 XPU vision tower",
+            .explain = core.qwen_vl.geometry.problem,
         };
     } else null;
 
