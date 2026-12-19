@@ -34,6 +34,7 @@ const Prepared = struct {
     label_ids: []const u32,
     adapter: bool = false,
     returns_hidden: bool = false,
+    list_options: bool = false,
     n_options: usize = 2,
 };
 
@@ -330,6 +331,7 @@ fn prepareOne(srv: *Server, cx: *Cx, input: []const u8, question: Value) errors.
         .label_ids = if (adapter) &.{} else try labelIds(srv, cx, prompt_text, prompt_ids, word.labels),
         .adapter = adapter,
         .returns_hidden = returns_hidden,
+        .list_options = list_options,
         .n_options = word.names.len,
     };
 }
@@ -391,6 +393,7 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadHead => return cx.fail(.server, "cannot read the adapter head", .{}),
     };
+    if (head.requires_list_options and !item.list_options) return cx.refuse("the loaded adapter head requires list_options true");
     const hidden = cx.a.alloc(f32, head.hidden_size) catch return error.OutOfMemory;
     @memset(hidden, 0);
     srv.engine.readoutHidden(item.prompt_ids, hidden) catch |e| switch (e) {
@@ -427,7 +430,7 @@ fn adapterScore(srv: *Server, cx: *Cx, item: Prepared) errors.Refused!Scored {
         }
     }
     const logits = try cx.a.alloc(f64, item.n_options);
-    adapter_head.logits(head.q, head.p, head.hidden_size, head.rank, hidden, option_embs, item.n_options, logits);
+    adapter_head.scoreOptions(&head, hidden, option_embs, item.n_options, logits);
     return .{ .logits = logits, .logsumexp = 0, .hidden = hidden, .option_token_ids = option_token_ids, .option_embs = option_embs };
 }
 
