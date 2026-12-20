@@ -35,8 +35,8 @@ KERNEL(128) void fn_vis_gemm_dpas(
     global ushort *C,
     int M, int N, int K,
     int has_bias, int epilogue) {
-  local ushort As[32][18];
-  local ushort Bs[64][18];
+  local ushort As[32][34];
+  local ushort Bs[64][34];
 
   const int lid = get_local_id(0);
   const int sg = get_sub_group_id();
@@ -50,42 +50,67 @@ KERNEL(128) void fn_vis_gemm_dpas(
   float8 acc0 = (float8)(0.0f);
   float8 acc1 = (float8)(0.0f);
 
-  for (int k0 = 0; k0 < K; k0 += 16) {
-    // Load A[m0..m0+31, k0..k0+15] into As[32][18] (32*16 = 512 elems, 4 per thread)
-    UNROLL for (int i = 0; i < 4; i++) {
-      const int idx = lid + i * 128;
-      const int r = idx >> 4;
-      const int c = idx & 15;
+  const bool vec_ok = ((K & 7) == 0);
+  const int ar0 = sg_m * 16;
+  const int br0 = sg_n * 16;
+
+  for (int k0 = 0; k0 < K; k0 += 32) {
+    const int k_rem = K - k0;
+    const int k_steps = (k_rem >= 32) ? 2 : 1;
+
+    if (vec_ok && k_rem >= 32) {
+      // Load A[m0..m0+31, k0..k0+31] via uint4 (8 BF16s per load: 32*4 = 128 loads, 1 per thread)
+      const int r = lid >> 2;
+      const int c4 = lid & 3;
       const int gm = m0 + r;
-      As[r][c] = (gm < M) ? A[(long)gm * K + k0 + c] : (ushort)0;
-    }
-    // Load B[n0..n0+63, k0..k0+15] into Bs[64][18] (64*16 = 1024 elems, 8 per thread)
-    UNROLL for (int i = 0; i < 8; i++) {
-      const int idx = lid + i * 128;
-      const int r = idx >> 4;
-      const int c = idx & 15;
-      const int gn = n0 + r;
-      Bs[r][c] = (gn < N) ? B[(long)gn * K + k0 + c] : (ushort)0;
+      uint4 v = (gm < M) ? vload4(0, (global const uint *)(A + (long)gm * K + k0 + c4 * 8)) : (uint4)(0);
+      vstore4(v, 0, (local uint *)(&As[r][c4 * 8]));
+
+      // Load B[n0..n0+63, k0..k0+31] via uint4 (64*4 = 256 loads, 2 per thread)
+      UNROLL for (int i = 0; i < 2; i++) {
+        const int idx = lid + i * 128;
+        const int rb = idx >> 2;
+        const int cb4 = idx & 3;
+        const int gn = n0 + rb;
+        uint4 vb = (gn < N) ? vload4(0, (global const uint *)(B + (long)gn * K + k0 + cb4 * 8)) : (uint4)(0);
+        vstore4(vb, 0, (local uint *)(&Bs[rb][cb4 * 8]));
+      }
+    } else {
+      // Scalar fallback for tail k_rem < 32 or unaligned K
+      UNROLL for (int i = 0; i < 8; i++) {
+        const int idx = lid + i * 128;
+        const int r = idx >> 5;
+        const int c = idx & 31;
+        const int gm = m0 + r;
+        As[r][c] = (gm < M && c < k_rem) ? A[(long)gm * K + k0 + c] : (ushort)0;
+      }
+      UNROLL for (int i = 0; i < 16; i++) {
+        const int idx = lid + i * 128;
+        const int r = idx >> 5;
+        const int c = idx & 31;
+        const int gn = n0 + r;
+        Bs[r][c] = (gn < N && c < k_rem) ? B[(long)gn * K + k0 + c] : (ushort)0;
+      }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Prepare A (two 8x16 tiles for 16 rows) and B (16x16 tile for 16 cols)
-    short8 a0, a1;
-    int8 b0;
-    const int ar0 = sg_m * 16;
-    const int br0 = sg_n * 16;
-    UNROLL for (int r = 0; r < 8; r++) {
-      a0[r] = (short)As[ar0 + r][lane];
-      a1[r] = (short)As[ar0 + 8 + r][lane];
+    UNROLL for (int ks = 0; ks < 2; ks++) {
+      if (ks >= k_steps) break;
+      const int ko = ks * 16;
+      short8 a0, a1;
+      int8 b0;
+      UNROLL for (int r = 0; r < 8; r++) {
+        a0[r] = (short)As[ar0 + r][ko + lane];
+        a1[r] = (short)As[ar0 + 8 + r][ko + lane];
+      }
+      UNROLL for (int p = 0; p < 8; p++) {
+        const ushort lo = Bs[br0 + lane][ko + p * 2];
+        const ushort hi = Bs[br0 + lane][ko + p * 2 + 1];
+        b0[p] = (int)((uint)lo | ((uint)hi << 16));
+      }
+      acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, acc0);
+      acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b0, acc1);
     }
-    UNROLL for (int p = 0; p < 8; p++) {
-      const ushort lo = Bs[br0 + lane][p * 2];
-      const ushort hi = Bs[br0 + lane][p * 2 + 1];
-      b0[p] = (int)((uint)lo | ((uint)hi << 16));
-    }
-
-    acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, acc0);
-    acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b0, acc1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 
@@ -133,8 +158,8 @@ KERNEL(64) void fn_vis_flash_attn_dpas(
     global ushort *O,
     int N, int H) {
   local ushort Qs[32][80];
-  local ushort Ks[16][80];
-  local ushort Vs[16][80];
+  local ushort Ks[32][80];
+  local ushort Vs[32][80];
 
   const int lid = get_local_id(0);
   const int sg = get_sub_group_id();
@@ -144,13 +169,14 @@ KERNEL(64) void fn_vis_flash_attn_dpas(
   const int q_wg0 = get_group_id(0) * 32;
   const float scale = 0.11785113019775793f; // 1 / sqrt(72)
 
-  // Load Q[h, q_wg0..q_wg0+31, 0..71] into SLM
+  // Load Q[h, q_wg0..q_wg0+31, 0..71] into SLM using vectorized uint4 loads (9 vecs per row)
   const long q_base = (long)h * N * 72;
-  for (int idx = lid; idx < 32 * 80; idx += 64) {
-    const int qr = idx / 80;
-    const int qd = idx % 80;
+  for (int idx = lid; idx < 32 * 10; idx += 64) {
+    const int qr = idx / 10;
+    const int qc = idx % 10;
     const int gq = q_wg0 + qr;
-    Qs[qr][qd] = (gq < N && qd < 72) ? Q[q_base + (long)gq * 72 + qd] : (ushort)0;
+    uint4 vq = (gq < N && qc < 9) ? vload4(0, (global const uint *)(Q + q_base + (long)gq * 72 + qc * 8)) : (uint4)(0);
+    vstore4(vq, 0, (local uint *)(&Qs[qr][qc * 8]));
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -163,64 +189,71 @@ KERNEL(64) void fn_vis_flash_attn_dpas(
   }
   UNROLL for (int c = 0; c < 5; c++) out_reg[c] = (float8)(0.0f);
 
-  for (int k0 = 0; k0 < N; k0 += 16) {
-    // Load K[h, k0..k0+15, 0..71] and V[h, k0..k0+15, 0..71] into SLM
-    for (int idx = lid; idx < 16 * 80; idx += 64) {
-      const int kr = idx / 80;
-      const int kd = idx % 80;
+  for (int k0 = 0; k0 < N; k0 += 32) {
+    // Load K[h, k0..k0+31, 0..71] and V[h, k0..k0+31, 0..71] into SLM using uint4
+    for (int idx = lid; idx < 32 * 10; idx += 64) {
+      const int kr = idx / 10;
+      const int kc = idx % 10;
       const int gk = k0 + kr;
-      if (gk < N && kd < 72) {
-        Ks[kr][kd] = K[q_base + (long)gk * 72 + kd];
-        Vs[kr][kd] = V[q_base + (long)gk * 72 + kd];
+      if (gk < N && kc < 9) {
+        vstore4(vload4(0, (global const uint *)(K + q_base + (long)gk * 72 + kc * 8)), 0, (local uint *)(&Ks[kr][kc * 8]));
+        vstore4(vload4(0, (global const uint *)(V + q_base + (long)gk * 72 + kc * 8)), 0, (local uint *)(&Vs[kr][kc * 8]));
       } else {
-        Ks[kr][kd] = 0;
-        Vs[kr][kd] = 0;
+        vstore4((uint4)(0), 0, (local uint *)(&Ks[kr][kc * 8]));
+        vstore4((uint4)(0), 0, (local uint *)(&Vs[kr][kc * 8]));
       }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // S = Q * K^T (8x16)
-    float8 s_acc = (float8)(0.0f);
-    UNROLL for (int c = 0; c < 5; c++) {
-      short8 q_c;
-      const int d = c * 16 + lane;
+    // Run 2x k16 DPAS sub-tiles per KV tile (halving barrier count)
+    for (int kt = 0; kt < 2; kt++) {
+      const int k_sub = k0 + kt * 16;
+      if (k_sub >= N) break;
+      const int k_slm = kt * 16;
+
+      // S = Q * K^T (8x16)
+      float8 s_acc = (float8)(0.0f);
+      UNROLL for (int c = 0; c < 5; c++) {
+        short8 q_c;
+        const int d = c * 16 + lane;
+        UNROLL for (int r = 0; r < 8; r++) {
+          q_c[r] = (short)Qs[sg * 8 + r][d];
+        }
+        int8 k_b;
+        UNROLL for (int p = 0; p < 8; p++) {
+          const ushort lo = Ks[k_slm + lane][c * 16 + p * 2];
+          const ushort hi = Ks[k_slm + lane][c * 16 + p * 2 + 1];
+          k_b[p] = (int)((uint)lo | ((uint)hi << 16));
+        }
+        s_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(q_c, k_b, s_acc);
+      }
+
+      // Online softmax per row
+      short8 p_reg;
+      const int gk_lane = k_sub + lane;
       UNROLL for (int r = 0; r < 8; r++) {
-        q_c[r] = (short)Qs[sg * 8 + r][d];
+        float s_val = (gk_lane < N) ? (s_acc[r] * scale) : -1e30f;
+        float m_cur = sub_group_reduce_max(s_val);
+        float m_new = fmax(row_m[r], m_cur);
+        float alpha = exp(row_m[r] - m_new);
+        float p_val = (gk_lane < N) ? exp(s_val - m_new) : 0.0f;
+        float l_cur = sub_group_reduce_add(p_val);
+        row_l[r] = row_l[r] * alpha + l_cur;
+        row_m[r] = m_new;
+        UNROLL for (int c = 0; c < 5; c++) out_reg[c][r] *= alpha;
+        p_reg[r] = (short)to_bf(p_val);
       }
-      int8 k_b;
-      UNROLL for (int p = 0; p < 8; p++) {
-        const ushort lo = Ks[lane][c * 16 + p * 2];
-        const ushort hi = Ks[lane][c * 16 + p * 2 + 1];
-        k_b[p] = (int)((uint)lo | ((uint)hi << 16));
-      }
-      s_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(q_c, k_b, s_acc);
-    }
 
-    // Online softmax per row
-    short8 p_reg;
-    const int gk_lane = k0 + lane;
-    UNROLL for (int r = 0; r < 8; r++) {
-      float s_val = (gk_lane < N) ? (s_acc[r] * scale) : -1e30f;
-      float m_cur = sub_group_reduce_max(s_val);
-      float m_new = fmax(row_m[r], m_cur);
-      float alpha = exp(row_m[r] - m_new);
-      float p_val = (gk_lane < N) ? exp(s_val - m_new) : 0.0f;
-      float l_cur = sub_group_reduce_add(p_val);
-      row_l[r] = row_l[r] * alpha + l_cur;
-      row_m[r] = m_new;
-      UNROLL for (int c = 0; c < 5; c++) out_reg[c][r] *= alpha;
-      p_reg[r] = (short)to_bf(p_val);
-    }
-
-    // O += P * V
-    UNROLL for (int c = 0; c < 5; c++) {
-      int8 v_b;
-      UNROLL for (int p = 0; p < 8; p++) {
-        const ushort lo = Vs[p * 2][c * 16 + lane];
-        const ushort hi = Vs[p * 2 + 1][c * 16 + lane];
-        v_b[p] = (int)((uint)lo | ((uint)hi << 16));
+      // O += P * V
+      UNROLL for (int c = 0; c < 5; c++) {
+        int8 v_b;
+        UNROLL for (int p = 0; p < 8; p++) {
+          const ushort lo = Vs[k_slm + p * 2][c * 16 + lane];
+          const ushort hi = Vs[k_slm + p * 2 + 1][c * 16 + lane];
+          v_b[p] = (int)((uint)lo | ((uint)hi << 16));
+        }
+        out_reg[c] = intel_sub_group_bf16_bf16_matrix_mad_k16(p_reg, v_b, out_reg[c]);
       }
-      out_reg[c] = intel_sub_group_bf16_bf16_matrix_mad_k16(p_reg, v_b, out_reg[c]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }

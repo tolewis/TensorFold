@@ -78,6 +78,7 @@ KERNEL(256) void fn_attn_prep_int8_dpos(global const ushort *P, global const int
   local float red[16];
   local float red_v[16];
   const int pos0 = DPOS[0];
+  const int rope_delta = DPOS[1];
   const int r = get_group_id(0), head = get_group_id(1), d = get_local_id(0);
   const int NI = 4, IHD = 128, HD = 256, HALF = 32;
   const int pos = pos0 + r;
@@ -100,7 +101,7 @@ KERNEL(256) void fn_attn_prep_int8_dpos(global const ushort *P, global const int
   const int p = partner_dim(d, HALF);
   const float xn = rbf((x * rinv) * w[d]);
   const float xpn = rbf((bf(P[src + p]) * rinv) * w[p]);
-  const float out = rbf(apply_rope(xn, xpn, d, HALF, pos, INV));
+  const float out = rbf(apply_rope(xn, xpn, d, HALF, pos + rope_delta, INV));
   if (head < NQ) {
     Q[((long)r * NQ + head) * HD + d] = to_bf(out);
   } else if (!index) {
@@ -137,6 +138,7 @@ KERNEL(128) void fn_qsa_pool_int8_dpos(global const ushort *IKC, global char *PO
   local float red[8];
   local float xs[128];
   const int pos0 = DPOS[0];
+  const int rope_delta = DPOS[1];
   const int DI = 128, HALF = 32, RATIO = 4;
   const int b = pos0 / RATIO + get_group_id(0), d = get_local_id(0);
   if (RATIO * b + RATIO > pos0 + R) return;
@@ -151,7 +153,7 @@ KERNEL(128) void fn_qsa_pool_int8_dpos(global const ushort *IKC, global char *PO
   const int p = partner_dim(d, HALF);
   const float xn = rbf((x * rinv) * W[d]);
   const float xpn = rbf((xs[p] * rinv) * W[p]);
-  const float out = rbf(apply_rope(xn, xpn, d, HALF, RATIO * b, INV));
+  const float out = rbf(apply_rope(xn, xpn, d, HALF, RATIO * b + rope_delta, INV));
   const float amax = wg_max(fabs(out), red, 8);
   POOLED[(long)b * DI + d] = q8(out, q8_inv(amax));
   if (d == 0) PS[b] = q8_scale(amax);

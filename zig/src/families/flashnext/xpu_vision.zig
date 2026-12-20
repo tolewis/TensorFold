@@ -206,7 +206,25 @@ pub const Tower = struct {
         if (n_patches > max_patches) return error.TooManyPatches;
         if (pixels_bf16.len != @as(usize, n_patches) * in_dim) return error.InvalidPixelCount;
 
+        const prof_on = if (std.c.getenv("XPU_VISION_PROFILE")) |v| std.mem.span(v).len > 0 and v[0] == '1' else false;
+        const ns_per_ms: f64 = 1e6;
+        var t0: u64 = if (prof_on) nowNs() else 0;
+        var t_upload: u64 = 0;
+        var t_patch: u64 = 0;
+        var t_ln: u64 = 0;
+        var t_gemm: u64 = 0;
+        var t_rope: u64 = 0;
+        var t_attn: u64 = 0;
+        var t_merger: u64 = 0;
+        const t_total0 = t0;
+
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, self.ws_pixels, pixels_bf16.ptr, pixels_bf16.len * 2, null, 0, null));
+        if (prof_on) {
+            try d.sync();
+            const t1 = nowNs();
+            t_upload = t1 - t0;
+            t0 = t1;
+        }
 
         // 1. patch_embed
         try self.launchGemm(self.ws_pixels, self.patch_embed_w, self.patch_embed_b, self.ws_h, n_patches, hidden_size, in_dim, 1, 0);
@@ -215,25 +233,73 @@ pub const Tower = struct {
         try d.launch(self.k_pos_embed, .{ .x = n_patches, .y = (hidden_size + 255) / 256 }, .{
             self.ws_h, self.pos_embed_w, @as(i32, @intCast(gh)), @as(i32, @intCast(gw)), @as(i32, hidden_size),
         });
+        if (prof_on) {
+            try d.sync();
+            const t1 = nowNs();
+            t_patch = t1 - t0;
+            t0 = t1;
+        }
 
         // 3. 27 ViT blocks
         for (&self.blocks) |*blk| {
             try self.launchLayerNorm(self.ws_h, blk.norm1_w, blk.norm1_b, self.ws_norm, n_patches, hidden_size);
+            if (prof_on) {
+                try d.sync();
+                const t1 = nowNs();
+                t_ln += t1 - t0;
+                t0 = t1;
+            }
             try self.launchGemm(self.ws_norm, blk.qkv_w, blk.qkv_b, self.ws_qkv, n_patches, 3 * hidden_size, hidden_size, 1, 0);
+            if (prof_on) {
+                try d.sync();
+                const t1 = nowNs();
+                t_gemm += t1 - t0;
+                t0 = t1;
+            }
 
             try d.launch(self.k_qkv_rope2d, .{ .x = n_patches, .y = num_heads }, .{
                 self.ws_qkv, self.ws_q, self.ws_k, self.ws_v, @as(i32, @intCast(n_patches)), @as(i32, @intCast(gw)),
             });
+            if (prof_on) {
+                try d.sync();
+                const t1 = nowNs();
+                t_rope += t1 - t0;
+                t0 = t1;
+            }
 
             try d.launch(self.k_flash_attn, .{ .x = (n_patches + 31) / 32, .y = num_heads }, .{
                 self.ws_q, self.ws_k, self.ws_v, self.ws_o, @as(i32, @intCast(n_patches)), @as(i32, num_heads),
             });
+            if (prof_on) {
+                try d.sync();
+                const t1 = nowNs();
+                t_attn += t1 - t0;
+                t0 = t1;
+            }
 
             try self.launchGemm(self.ws_o, blk.proj_w, blk.proj_b, self.ws_h, n_patches, hidden_size, hidden_size, 1, 3);
+            if (prof_on) {
+                try d.sync();
+                const t1 = nowNs();
+                t_gemm += t1 - t0;
+                t0 = t1;
+            }
 
             try self.launchLayerNorm(self.ws_h, blk.norm2_w, blk.norm2_b, self.ws_norm, n_patches, hidden_size);
+            if (prof_on) {
+                try d.sync();
+                const t1 = nowNs();
+                t_ln += t1 - t0;
+                t0 = t1;
+            }
             try self.launchGemm(self.ws_norm, blk.fc1_w, blk.fc1_b, self.ws_mlp, n_patches, intermediate_size, hidden_size, 1, 1);
             try self.launchGemm(self.ws_mlp, blk.fc2_w, blk.fc2_b, self.ws_h, n_patches, hidden_size, intermediate_size, 1, 3);
+            if (prof_on) {
+                try d.sync();
+                const t1 = nowNs();
+                t_gemm += t1 - t0;
+                t0 = t1;
+            }
         }
 
         // 4. Merger
@@ -243,6 +309,27 @@ pub const Tower = struct {
         try self.launchGemm(self.ws_merge, self.merger_fc2_w, self.merger_fc2_b, out_dev_ptr, n_llm, out_dim, merge_dim, 1, 0);
 
         try d.sync();
+        if (prof_on) {
+            const t1 = nowNs();
+            t_merger = t1 - t0;
+            const t_total = t1 - t_total0;
+            std.debug.print(
+                "XPU_VISION_PROFILE patches={d} ({d}x{d}) upload_ms={d:.2} patch_embed_ms={d:.2} blocks_ln_ms={d:.2} blocks_gemm_ms={d:.2} blocks_rope_ms={d:.2} blocks_attn_ms={d:.2} merger_ms={d:.2} total_ms={d:.2}\n",
+                .{
+                    n_patches,
+                    gh,
+                    gw,
+                    @as(f64, @floatFromInt(t_upload)) / ns_per_ms,
+                    @as(f64, @floatFromInt(t_patch)) / ns_per_ms,
+                    @as(f64, @floatFromInt(t_ln)) / ns_per_ms,
+                    @as(f64, @floatFromInt(t_gemm)) / ns_per_ms,
+                    @as(f64, @floatFromInt(t_rope)) / ns_per_ms,
+                    @as(f64, @floatFromInt(t_attn)) / ns_per_ms,
+                    @as(f64, @floatFromInt(t_merger)) / ns_per_ms,
+                    @as(f64, @floatFromInt(t_total)) / ns_per_ms,
+                },
+            );
+        }
     }
 
     fn launchGemm(self: *Tower, a: *anyopaque, b: *anyopaque, bias: *anyopaque, c: *anyopaque, m: u32, n: u32, k: u32, has_bias: i32, epilogue: i32) !void {
@@ -257,6 +344,12 @@ pub const Tower = struct {
         });
     }
 };
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
 
 fn uploadTensor(d: *Dev, sf: *safetensors.File, name: []const u8) !*anyopaque {
     const t = sf.get(name) orelse return error.MissingTensor;

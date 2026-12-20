@@ -135,7 +135,7 @@ pub const Runner = struct {
     // XPU_L0_GRAPH=1: 1..16-row passes replay recorded regular command lists (xpu_graph.zig); set by loadGraph
     l0_graph: bool = false,
     graphs: graph.GraphCache = .{},
-    host_pos: []i32 = &.{}, // [1] the pass's pos0, copied to acts[rk].d_pos first in a recorded pass
+    host_pos: []i32 = &.{}, // [2] {pos0, rope_delta}, copied to acts[rk].d_pos first in a recorded pass
     // XPU_MULTISLOT=1: shared verify passes of up to 48 rows on the pointer-table kernels (xpu_multislot.zig)
     multislot: bool = false,
     host_ms: []multislot.Meta = &.{}, // [tp] pinned, rank rk's table, copied to acts[rk].d_ms first in a pass
@@ -596,7 +596,7 @@ pub const Runner = struct {
             r.gpus[rk] = r.devs[rk].g; // keep the module, kernel, queue and buffer handles tracked in gpus[rk].owned
         }
         if (r.host_pos.len == 0) {
-            r.host_pos = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..r.tp], 1);
+            r.host_pos = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..r.tp], 2);
             r.gpus[0] = r.devs[0].g;
         }
         r.l0_graph = true;
@@ -640,7 +640,7 @@ pub const Runner = struct {
             r.gpus[rk] = r.devs[rk].g;
         }
         if (r.host_pos.len == 0) {
-            r.host_pos = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..r.tp], 1);
+            r.host_pos = try st.allocHostSlice(i32, &r.devs[0], r.gpus[0..r.tp], 2);
         }
         r.host_tree = try st.allocHostSlice(ddtree.TreeMeta, &r.devs[0], r.gpus[0..r.tp], 1);
         r.gpus[0] = r.devs[0].g;
@@ -1177,7 +1177,7 @@ pub const Runner = struct {
             @memcpy(s.win_ids[0..rows], ids);
         }
 
-        const graphed = r.graphConditions(rows, save_prompt_streams != null, df_row0).usable() and
+        const graphed = r.graphConditions(rows, save_prompt_streams != null, df_row0, pos0).usable() and
             try r.graphPass(s, ids, inplace, logits_mode, df_taps, pos0);
         if (!graphed) try r.passBody(s, ids, inplace, logits_mode, save_prompt_streams, df_taps, df_row0, pos0, false);
         r.last_rows = switch (logits_mode) {
@@ -1200,9 +1200,10 @@ pub const Runner = struct {
         }
     }
 
-    fn graphConditions(r: *const Runner, rows: usize, save_prompt_streams: bool, df_row0: usize) graph.Conditions {
+    fn graphConditions(r: *const Runner, rows: usize, save_prompt_streams: bool, df_row0: usize, pos0: usize) graph.Conditions {
+        const post_media = if (r.cur.media) |m| pos0 >= m.n_prompt else true;
         return .{
-            .enabled = r.l0_graph and r.cur.media == null,
+            .enabled = r.l0_graph and post_media,
             .kv_int8 = r.kv_int8,
             .fast_ctrl = r.devs[0].kf_ctrl != null and r.acts[0].qsa_fast != null,
             .profiling = r.devs[0].prof.on,
@@ -1238,6 +1239,7 @@ pub const Runner = struct {
         try r.flushDeferred();
         for (ids, 0..) |tok, i| r.host_ids[i] = @intCast(tok);
         r.host_pos[0] = @intCast(pos0);
+        r.host_pos[1] = if (s.media) |m| (if (pos0 >= m.n_prompt) m.rope_delta else 0) else 0;
         if (r.ple_vram_on) {
             const hlen = s.history.len;
             @memcpy(r.host_ple_hist[0..hlen], s.history[0..hlen]);
@@ -1322,7 +1324,7 @@ pub const Runner = struct {
             norm_ptrs[rk] = r.acts[rk].norm;
             const d = &r.devs[rk];
             const a = &r.acts[rk];
-            if (graph_rec) try d.copy(a.d_pos.?, r.host_pos.ptr, 4);
+            if (graph_rec) try d.copy(a.d_pos.?, r.host_pos.ptr, 8);
             try d.copy(a.ids, r.host_ids.ptr, rows * 4);
             const ew = r.weights[rk].embed;
             if (ew.dense) {
@@ -1699,6 +1701,7 @@ pub const Runner = struct {
             return;
         }
         r.host_pos[0] = @intCast(pos0);
+        r.host_pos[1] = if (s.media) |m| (if (pos0 >= m.n_prompt) m.rope_delta else 0) else 0;
         r.host_tree[0] = meta;
         try r.passBodyTree(s, ids, &meta, df_taps, pos0, false);
         try r.syncAll();
@@ -1726,6 +1729,7 @@ pub const Runner = struct {
         try r.flushDeferred();
         for (ids, 0..) |tok, i| r.host_ids[i] = @intCast(tok);
         r.host_pos[0] = @intCast(pos0);
+        r.host_pos[1] = if (s.media) |m| (if (pos0 >= m.n_prompt) m.rope_delta else 0) else 0;
         r.host_tree[0] = meta.*;
         if (r.ple_vram_on) {
             try ple.Ngram.treeIds(r.ngram.hash, &s.history, ids, meta.parent[0..rows], r.host_ple_ids[0 .. rows * r.ngram.hash.heads]);
@@ -1789,7 +1793,7 @@ pub const Runner = struct {
             norm_ptrs[rk] = r.acts[rk].norm;
             const d = &r.devs[rk];
             const a = &r.acts[rk];
-            try d.copy(a.d_pos.?, r.host_pos.ptr, 4);
+            try d.copy(a.d_pos.?, r.host_pos.ptr, 8);
             try d.copy(a.ddtree.?.d_tree, r.host_tree.ptr, @sizeOf(ddtree.TreeMeta));
             try d.copy(a.ids, r.host_ids.ptr, rows * 4);
             const ew = r.weights[rk].embed;

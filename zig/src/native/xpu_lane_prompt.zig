@@ -2,6 +2,19 @@
 const std = @import("std");
 const lanes = @import("lanes");
 
+pub const vision_start_token: u32 = 248053;
+
+/// Returns the smallest index of `<|vision_start|>` (248053) in `ids`, or `ids.len` if absent.
+pub fn firstVisPos(ids: []const u32) usize {
+    return std.mem.indexOfScalar(u32, ids, vision_start_token) orelse ids.len;
+}
+
+/// True when a saved snapshot at `snap_at` can be restored for a prompt of length `ids_len`
+/// with its first vision token at `first_vis` (for text-only prompts, `first_vis == ids_len`).
+pub fn snapEligible(snap_at: usize, ids_len: usize, first_vis: usize) bool {
+    return snap_at < ids_len and snap_at <= first_vis;
+}
+
 pub fn Prompt(comptime Self: type, comptime S: type) type {
     return struct {
         const has_solo = @hasDecl(S, "soloRows");
@@ -22,17 +35,15 @@ pub fn Prompt(comptime Self: type, comptime S: type) type {
             if (comptime @hasDecl(S.Engine, "clearMedia")) e.clearMedia(l.seq);
             s.cached = 0;
             var at: usize = 0;
-            if (s.images.len == 0) {
-                if (s.reuse.saved) |saved| {
-                    const snap: *S.Engine.Snapshot = @ptrCast(@alignCast(saved));
-                    if (snap.at < ids.len) {
-                        try e.snapRestore(snap);
-                        at = snap.at;
-                        s.cached = snap.at;
-                    } else s.reuse_failed = true;
-                }
-            } else {
-                s.reuse.hook = null;
+            const first_vis = if (s.images.len > 0) firstVisPos(ids) else ids.len;
+            if (s.images.len > 0) s.reuse.hook = null;
+            if (s.reuse.saved) |saved| {
+                const snap: *S.Engine.Snapshot = @ptrCast(@alignCast(saved));
+                if (snapEligible(snap.at, ids.len, first_vis)) {
+                    try e.snapRestore(snap);
+                    at = snap.at;
+                    s.cached = snap.at;
+                } else s.reuse_failed = true;
             }
             if (at == 0) try e.reset();
             if (comptime @hasDecl(S.Engine, "attachMedia")) {
@@ -84,4 +95,19 @@ pub fn Prompt(comptime Self: type, comptime S: type) type {
             if (self.lane_of.getPtr(s)) |l| if (l.filled) |at| s.keepInterruptedPrefill(@intCast(at));
         }
     };
+}
+
+test "firstVisPos and snapEligible for multimodal text-prefix cache reuse" {
+    const text_only = [_]u32{ 1, 2, 3, 4 };
+    try std.testing.expectEqual(@as(usize, 4), firstVisPos(&text_only));
+    try std.testing.expect(snapEligible(3, text_only.len, firstVisPos(&text_only)));
+    try std.testing.expect(!snapEligible(4, text_only.len, firstVisPos(&text_only)));
+
+    const with_vis = [_]u32{ 10, 20, 30, vision_start_token, 40, 50, vision_start_token, 60 };
+    const fv = firstVisPos(&with_vis);
+    try std.testing.expectEqual(@as(usize, 3), fv);
+    try std.testing.expect(snapEligible(2, with_vis.len, fv));
+    try std.testing.expect(snapEligible(3, with_vis.len, fv));
+    try std.testing.expect(!snapEligible(4, with_vis.len, fv));
+    try std.testing.expect(!snapEligible(with_vis.len, with_vis.len, fv));
 }

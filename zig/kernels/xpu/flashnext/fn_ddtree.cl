@@ -113,10 +113,11 @@ KERNEL(256) void fn_attn_prep_int8_tree_dpos(global const ushort *P, global cons
   local float red[16];
   local float red_v[16];
   const int pos0 = DPOS[0];
+  const int rope_delta = DPOS[1];
   const int r = get_group_id(0), head = get_group_id(1), d = get_local_id(0);
   const int NI = 4, IHD = 128, HD = 256, HALF = 32;
   const int pos_slot = pos0 + r;
-  const int pos_rope = pos0 + (int)TREE->depth[r];
+  const int pos_rope = pos0 + (int)TREE->depth[r] + rope_delta;
   const long row = (long)r * PW;
   if (head >= NQ + NKV + NI) {
     if (d < IHD) IKC[(long)(pos_slot & IKC_MASK) * IHD + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
