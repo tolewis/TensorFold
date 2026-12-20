@@ -204,6 +204,7 @@ KERNEL(128) void fn_tree_qsa_tail_scores(global const ushort *IQ, global const u
   const int d = get_local_id(0);
   if (r >= R) return;
   const int pos0 = DPOS[0];
+  const int rope_delta = DPOS[1];
   const int b0 = pos0 / 4;
   const int b = b0 + kb;
   if (b >= nb_max) return;
@@ -230,7 +231,7 @@ KERNEL(128) void fn_tree_qsa_tail_scores(global const ushort *IQ, global const u
   const int p = partner_dim(d, HALF);
   const float xn = rbf((x * rinv) * W[d]);
   const float xpn = rbf((xs[p] * rinv) * W[p]);
-  const float out = rbf(apply_rope(xn, xpn, d, HALF, lp0, INV));
+  const float out = rbf(apply_rope(xn, xpn, d, HALF, lp0 + rope_delta, INV));
   const float amax = wg_max(fabs(out), red, 8);
   pk[d] = q8(out, q8_inv(amax));
   barrier(CLK_LOCAL_MEM_FENCE);
